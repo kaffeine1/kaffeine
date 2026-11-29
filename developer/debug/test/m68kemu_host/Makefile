@@ -1,0 +1,290 @@
+TEST_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+M68KEMU_DIR := $(abspath $(TEST_DIR)/../../../../rom/m68kemu)
+PYTHON ?= python3
+OPENLIBRARY_ARGS ?=
+MEMHEADER_ARGS ?=
+MEMORY_BOUNDS_ARGS ?=
+
+CXXFLAGS = -std=c++20 -Wall -Wextra -Wno-unused-parameter -g \
+           -I$(TEST_DIR)/stubs -I$(M68KEMU_DIR) -I$(M68KEMU_DIR)/Moira
+
+TESTS = test_m68kemu test_moira_exec test_hello_thunks test_engine
+
+all: $(TESTS)
+
+test_m68kemu: $(TEST_DIR)/test_m68kemu.cpp
+	$(CXX) $(CXXFLAGS) -o $@ $<
+
+test_moira_exec: $(TEST_DIR)/test_moira_exec.cpp
+	$(CXX) $(CXXFLAGS) -o $@ $<
+
+test_hello_thunks: $(TEST_DIR)/test_hello_thunks.cpp
+	$(CXX) $(CXXFLAGS) -o $@ $<
+
+test_engine: $(TEST_DIR)/test_engine.cpp
+	$(CXX) $(CXXFLAGS) -o $@ $<
+
+test: all test-memory-bounds test-openlibrary-versions test-memheader
+	./test_m68kemu
+	./test_moira_exec
+	./test_hello_thunks
+	./test_engine
+
+test-memory-bounds:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_memory_bounds.py" --cxx "$(CXX)" $(MEMORY_BOUNDS_ARGS)
+
+test-memory-bounds-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_memory_bounds.py" --cxx "$(CXX)" --sanitize $(MEMORY_BOUNDS_ARGS)
+
+test-openlibrary-versions:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_openlibrary_versions.py" --cxx "$(CXX)" $(OPENLIBRARY_ARGS)
+
+test-openlibrary-versions-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_openlibrary_versions.py" --cxx "$(CXX)" --sanitize $(OPENLIBRARY_ARGS)
+
+# How the pointers native functions return reach the program
+NATIVE_RETURNS_ARGS ?=
+test: test-native-returns
+
+test-native-returns:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_native_returns.py" --cc "$(CC)" $(NATIVE_RETURNS_ARGS)
+
+test-native-returns-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_native_returns.py" --cc "$(CC)" --sanitize $(NATIVE_RETURNS_ARGS)
+
+.PHONY: test-native-returns test-native-returns-sanitize
+
+test-memheader:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_memheader.py" --cc "$(CC)" $(MEMHEADER_ARGS)
+
+test-memheader-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_memheader.py" --cc "$(CC)" --sanitize $(MEMHEADER_ARGS)
+
+clean:
+	rm -f $(TESTS)
+
+.PHONY: all test test-memheader test-memheader-sanitize test-openlibrary-versions test-openlibrary-versions-sanitize test-memory-bounds test-memory-bounds-sanitize clean
+
+# The thunk tables against the library interfaces; no compiler is needed.
+test: test-thunk-tables
+
+test-thunk-tables:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_thunk_tables.py"
+
+.PHONY: test-thunk-tables
+
+# The full host suite already requires this Moira checkout.
+LIBRARY_LOADING_ARGS ?=
+test: test-library-loading-versions
+
+test-library-loading-versions:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_library_loading_versions.py" --cxx "$(CXX)" $(LIBRARY_LOADING_ARGS)
+
+test-library-loading-versions-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_library_loading_versions.py" --cxx "$(CXX)" --sanitize $(LIBRARY_LOADING_ARGS)
+
+.PHONY: test-library-loading-versions test-library-loading-versions-sanitize
+
+# Requested root-stack reservation: ordinary fixture in test, sanitizer optional.
+REQUESTED_STACK_ARGS ?=
+test: test-requested-stack
+
+test-requested-stack:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_requested_stack.py" --cc "$(CC)" $(REQUESTED_STACK_ARGS)
+
+test-requested-stack-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_requested_stack.py" --cc "$(CC)" --sanitize $(REQUESTED_STACK_ARGS)
+
+.PHONY: test-requested-stack test-requested-stack-sanitize
+
+# Process stream borrowing and translation: ordinary fixture in test, sanitizer optional.
+PROCESS_STREAMS_ARGS ?=
+test: test-process-streams
+
+test-process-streams:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_process_streams.py" --cc "$(CC)" $(PROCESS_STREAMS_ARGS)
+
+test-process-streams-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_process_streams.py" --cc "$(CC)" --sanitize $(PROCESS_STREAMS_ARGS)
+
+.PHONY: test-process-streams test-process-streams-sanitize
+
+# Exec ports, I/O requests, tasks, CopyMem and NewMinList: ordinary fixture in test, sanitizer optional.
+EXEC_PORTS_ARGS ?=
+test: test-exec-ports
+
+test-exec-ports:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_exec_ports.py" --cc "$(CC)" $(EXEC_PORTS_ARGS)
+
+test-exec-ports-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_exec_ports.py" --cc "$(CC)" --sanitize $(EXEC_PORTS_ARGS)
+
+.PHONY: test-exec-ports test-exec-ports-sanitize
+
+# Initial Process arguments: ordinary fixture in test, sanitizer optional.
+INITIAL_ARGUMENTS_ARGS ?=
+test: test-initial-arguments
+
+test-initial-arguments:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_initial_arguments.py" --cc "$(CC)" $(INITIAL_ARGUMENTS_ARGS)
+
+test-initial-arguments-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_initial_arguments.py" --cc "$(CC)" --sanitize $(INITIAL_ARGUMENTS_ARGS)
+
+.PHONY: test-initial-arguments test-initial-arguments-sanitize
+
+# Guest GetArgStr and SetArgStr: ordinary fixture in test, sanitizer optional.
+ARGUMENT_APIS_ARGS ?=
+test: test-argument-apis
+
+test-argument-apis:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_argument_apis.py" --cc "$(CC)" $(ARGUMENT_APIS_ARGS)
+
+test-argument-apis-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_argument_apis.py" --cc "$(CC)" --sanitize $(ARGUMENT_APIS_ARGS)
+
+.PHONY: test-argument-apis test-argument-apis-sanitize
+
+# 68k disk library loading on well-formed and malformed images: ordinary fixture in test, sanitizer optional.
+LIBRARY_LOADING_BOUNDS_ARGS ?=
+test: test-library-loading-bounds
+
+test-library-loading-bounds:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_library_loading_bounds.py" --cxx "$(CXX)" $(LIBRARY_LOADING_BOUNDS_ARGS)
+
+test-library-loading-bounds-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_library_loading_bounds.py" --cxx "$(CXX)" --sanitize $(LIBRARY_LOADING_BOUNDS_ARGS)
+
+.PHONY: test-library-loading-bounds test-library-loading-bounds-sanitize
+
+# Hunk files read into containment, well-formed and malformed: ordinary fixture in test, sanitizer optional.
+HUNK_FILE_LOADER_ARGS ?=
+test: test-hunk-file-loader
+
+test-hunk-file-loader:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_hunk_file_loader.py" --cxx "$(CXX)" $(HUNK_FILE_LOADER_ARGS)
+
+test-hunk-file-loader-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_hunk_file_loader.py" --cxx "$(CXX)" --sanitize $(HUNK_FILE_LOADER_ARGS)
+
+.PHONY: test-hunk-file-loader test-hunk-file-loader-sanitize
+
+# Copy of a LoadSeg() seglist into containment, and its release: ordinary fixture in test, sanitizer optional.
+SEGLIST_COPY_ARGS ?=
+test: test-seglist-copy
+
+test-seglist-copy:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_seglist_copy.py" --cxx "$(CXX)" $(SEGLIST_COPY_ARGS)
+
+test-seglist-copy-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_seglist_copy.py" --cxx "$(CXX)" --sanitize $(SEGLIST_COPY_ARGS)
+
+.PHONY: test-seglist-copy test-seglist-copy-sanitize
+
+# AllocBitMap result projection: ordinary fixture in test, sanitizer optional.
+BITMAP_RESULT_ARGS ?=
+test: test-bitmap-result
+
+test-bitmap-result:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_bitmap_result.py" --cc "$(CC)" $(BITMAP_RESULT_ARGS)
+
+test-bitmap-result-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_bitmap_result.py" --cc "$(CC)" --sanitize $(BITMAP_RESULT_ARGS)
+
+.PHONY: test-bitmap-result test-bitmap-result-sanitize
+
+# Generated shadow layouts follow the build: ordinary fixture in test, sanitizer optional.
+SHADOW_LAYOUTS_ARGS ?=
+test: test-shadow-layouts
+
+test-shadow-layouts:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_shadow_layouts.py" --cc "$(CC)" $(SHADOW_LAYOUTS_ARGS)
+
+test-shadow-layouts-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_shadow_layouts.py" --cc "$(CC)" --sanitize $(SHADOW_LAYOUTS_ARGS)
+
+.PHONY: test-shadow-layouts test-shadow-layouts-sanitize
+
+# A 68k child without a guest Process: ordinary fixture in test, sanitizer optional.
+CHILD_PROJECTION_ARGS ?=
+test: test-child-projection
+
+test-child-projection:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_child_projection.py" --cc "$(CC)" $(CHILD_PROJECTION_ARGS)
+
+test-child-projection-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_child_projection.py" --cc "$(CC)" --sanitize $(CHILD_PROJECTION_ARGS)
+
+.PHONY: test-child-projection test-child-projection-sanitize
+
+# ExecBase lists and scheduler fields kept out of the native SysBase: ordinary fixture in test, sanitizer optional.
+EXECBASE_PRIVATE_ARGS ?=
+test: test-execbase-private
+
+test-execbase-private:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_execbase_private.py" --cc "$(CC)" $(EXECBASE_PRIVATE_ARGS)
+
+test-execbase-private-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_execbase_private.py" --cc "$(CC)" --sanitize $(EXECBASE_PRIVATE_ARGS)
+
+.PHONY: test-execbase-private test-execbase-private-sanitize
+
+# The records of the BOOPSI classes a 68k program makes, across their first block
+CLASS_STORAGE_ARGS ?=
+test: test-class-storage
+
+test-class-storage:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_class_storage.py" --cxx "$(CXX)" $(CLASS_STORAGE_ARGS)
+
+test-class-storage-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_class_storage.py" --cxx "$(CXX)" --sanitize $(CLASS_STORAGE_ARGS)
+
+.PHONY: test-class-storage test-class-storage-sanitize
+
+# Font bridge (TextAttr/TTextAttr and TextFont names): ordinary fixture in test, sanitizer optional.
+FONT_BRIDGE_ARGS ?=
+test: test-font-bridge
+
+test-font-bridge:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_font_bridge.py" --cxx "$(CXX)" $(FONT_BRIDGE_ARGS)
+
+test-font-bridge-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_font_bridge.py" --cxx "$(CXX)" --sanitize $(FONT_BRIDGE_ARGS)
+
+.PHONY: test-font-bridge test-font-bridge-sanitize
+
+# locale.library FormatString() from 68k code: ordinary fixture in test, sanitizer optional.
+LOCALE_FORMATSTRING_ARGS ?=
+test: test-locale-formatstring
+
+test-locale-formatstring:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_locale_formatstring.py" --cc "$(CC)" $(LOCALE_FORMATSTRING_ARGS)
+
+test-locale-formatstring-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_locale_formatstring.py" --cc "$(CC)" --sanitize $(LOCALE_FORMATSTRING_ARGS)
+
+.PHONY: test-locale-formatstring test-locale-formatstring-sanitize
+
+# DeleteMsgPort shadow lifecycle: ordinary fixture in test, sanitizer optional.
+DELETEMSGPORT_SHADOW_ARGS ?=
+test: test-deletemsgport-shadow
+
+test-deletemsgport-shadow:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_deletemsgport_shadow.py" --cxx "$(CXX)" $(DELETEMSGPORT_SHADOW_ARGS)
+
+test-deletemsgport-shadow-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_deletemsgport_shadow.py" --cxx "$(CXX)" --sanitize $(DELETEMSGPORT_SHADOW_ARGS)
+
+.PHONY: test-deletemsgport-shadow test-deletemsgport-shadow-sanitize
+
+# commodities CreateCxObj object types handed to native code: ordinary fixture in test, sanitizer optional.
+CX_OBJECTS_ARGS ?=
+test: test-cx-objects
+
+test-cx-objects:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_cx_objects.py" --cxx "$(CXX)" $(CX_OBJECTS_ARGS)
+
+test-cx-objects-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_cx_objects.py" --cxx "$(CXX)" --sanitize $(CX_OBJECTS_ARGS)
+
+.PHONY: test-cx-objects test-cx-objects-sanitize

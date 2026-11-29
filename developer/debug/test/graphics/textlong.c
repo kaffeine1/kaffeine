@@ -1,6 +1,5 @@
 /*
     Copyright (C) 2026, The AROS Development Team. All rights reserved.
-    Author: Michele Dipace (@kaffeine1)
 
     Text() of a text wider than a WORD counts. graphics works out the extent
     of a text, and the raster that it draws the text into, in WORDs, so 8193
@@ -19,8 +18,7 @@
     TextExtent() ended the extent of a font without tables at the advance
     of the text, so four y 4 pixels apart got a raster too small for the
     last one, which a TmpRas of that size shows.
-    Output in the form of the kaffeine target tests: a line per check and a
-    summary.
+    Output: a line per check and a summary.
 */
 
 #include <proto/exec.h>
@@ -230,9 +228,8 @@ static void texts(struct Window *win, UBYTE *area, UBYTE *text)
 int main(void)
 {
     static struct TextAttr topaz8 = { (STRPTR)"topaz.font", 8, FS_NORMAL, 0 };
-    struct TextFont *font = NULL, *old;
+    struct TextFont *font = NULL;
     struct Window *win;
-    struct RastPort *rp;
     UBYTE *area, *text;
 
     area = AllocVec(2 * GUARD + LARGE, MEMF_ANY);
@@ -242,8 +239,9 @@ int main(void)
                          TAG_DONE);
     if (check(area && text && win && (font = OpenFont(&topaz8)), "a window, topaz 8 and the buffers"))
     {
-        rp = win->RPort;
-        old = rp->Font;
+        struct RastPort *rp = win->RPort;
+        struct TextFont *old = rp->Font;
+
         SetFont(rp, font);
         SetBPen(rp, 0);
         SetDrMd(rp, JAM1);

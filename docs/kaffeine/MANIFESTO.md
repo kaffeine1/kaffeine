@@ -10,10 +10,9 @@ platforms.
 
 AROS is the native operating system. For 68k software its compatibility
 layer is `m68kemu.library`, a library that AROS already has. Kaffeine is the
-name of a JIT engine. For 68k code it is to be an optional library of its
-own, `kaffeine-jit68.library`, which `m68kemu.library` can use beside its
-interpreter: an engine, not a compatibility library and not a replacement
-for one.
+name of the JIT work that AROS ships as the optional `m68kjit.library`.
+`m68kemu.library` uses it when requested and keeps Moira as its default
+interpreter.
 
 The wider aim, applications from different architectures and environments
 on the same desktop, belongs to AROS as a whole. It would need engines and

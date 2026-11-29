@@ -1,0 +1,1090 @@
+/*
+    Copyright (C) 2026, The AROS Development Team. All rights reserved.
+    Author: Fabian Schmieder (@metaneutrons)
+*/
+/* m68kemu_shadow.c — Generic struct shadow engine + generated layout tables */
+
+#include <aros/debug.h>
+#include <exec/types.h>
+#include <exec/ports.h>
+#include <exec/execbase.h>
+#include <dos/dosextens.h>
+#include <proto/exec.h>
+#include <proto/dos.h>
+#include <proto/graphics.h>
+#include <string.h>
+#include <stddef.h>
+
+#include <intuition/intuition.h>
+#include <intuition/screens.h>
+#include <graphics/displayinfo.h>
+#include <libraries/asl.h>
+#include "m68kemu_intern.h"
+#include "m68kemu_offsets.h"
+#include "m68kemu_shadow.h"
+
+/* Shadow table ops (defined in m68kemu_thunks.c) */
+extern ULONG shadow_register(struct M68KEmuContext *ctx, ULONG m68k_addr, void *native, UWORD type);
+extern void *shadow_lookup(struct M68KEmuContext *ctx, ULONG m68k_addr);
+extern void  shadow_remove(struct M68KEmuContext *ctx, ULONG m68k_addr);
+
+/* ── Generated layout tables (297 structs, 3169 fields) ── */
+/*
+ * An SMP exec keeps the running task, the quantum and the nest counts per
+ * CPU. ExecBase has placeholders of the same size and position there.
+ */
+#if defined(__AROSEXEC_SMP__)
+#define ThisTask    SMPPrivate1
+#define Quantum     SMPPrivate2
+#define Elapsed     SMPPrivate3
+#define IDNestCnt   SMPPrivate4
+#define TDNestCnt   SMPPrivate5
+#endif
+#include "m68kemu_shadow_layouts.h"
+#if defined(__AROSEXEC_SMP__)
+#undef ThisTask
+#undef Quantum
+#undef Elapsed
+#undef IDNestCnt
+#undef TDNestCnt
+#endif
+
+/* ── Engine ── */
+
+static void sync_fields(struct M68KEmuContext *ctx,
+                        const struct M68KFieldMap *fields,
+                        ULONG m68k_base, void *native)
+{
+    for (const struct M68KFieldMap *f = fields; f->type != SF_END; f++)
+    {
+        UBYTE *src = (UBYTE *)native + f->native_off;
+        switch (f->type) {
+        case SF_BYTE:
+            ctx->mem[m68k_base + f->m68k_off] = *src;
+            break;
+        case SF_WORD:
+            m68k_write16(ctx, m68k_base + f->m68k_off, *(UWORD *)src);
+            break;
+        case SF_LONG:
+            m68k_write32(ctx, m68k_base + f->m68k_off, *(ULONG *)src);
+            break;
+        case SF_PTR: {
+            void *ptr = *(void **)src;
+            if (!ptr) { m68k_write32(ctx, m68k_base + f->m68k_off, 0); break; }
+            /* Check if this native pointer already has a shadow */
+            ULONG existing = 0;
+            for (UWORD i = 0; i < ctx->num_shadows; i++)
+                if (ctx->shadow_map[i].native_ptr == ptr &&
+                    ctx->shadow_map[i].type == f->shadow_type)
+                    { existing = ctx->shadow_map[i].m68k_addr; break; }
+            if (existing) {
+                m68k_write32(ctx, m68k_base + f->m68k_off, existing);
+            } else if (f->sub_layout) {
+                /* Known struct type — create a proper sub-shadow */
+                ULONG mp = M68KEmu_HeapAlloc(ctx, f->sub_layout->m68k_size, 0);
+                if (mp) {
+                    shadow_register(ctx, mp, ptr, f->shadow_type);
+                    m68k_write32(ctx, m68k_base + f->m68k_off, mp);
+                    sync_fields(ctx, f->sub_layout->fields, mp, ptr);
+                } else {
+                    m68k_write32(ctx, m68k_base + f->m68k_off, 0);
+                }
+            } else {
+                /* Unknown struct — write 0 rather than an empty placeholder
+                   that m68k code would dereference into garbage */
+                m68k_write32(ctx, m68k_base + f->m68k_off, 0);
+            }
+            break;
+        }
+        }
+    }
+}
+
+/* The program's own task: its stack is the emulated one. Startup code that
+   copies its stack to a bigger one reads the bounds from tc_SPLower and
+   tc_SPUpper (a NULL there made it copy through all memory). */
+void m68k_task_stack(struct M68KEmuContext *ctx, ULONG mtask, struct Task *task)
+{
+    if (!mtask || task != FindTask(NULL))
+        return;
+    m68k_write32(ctx, mtask + 54, ctx->stack_top - 4);   /* tc_SPReg */
+    m68k_write32(ctx, mtask + 58, ctx->stack_bottom);    /* tc_SPLower */
+    m68k_write32(ctx, mtask + 62, ctx->stack_top);       /* tc_SPUpper */
+}
+
+/* Process streams are native BPTR handles, not containment pointers. Each
+   field is written when the guest Process is first seen, and again only
+   when what was written no longer stands for the native stream: the
+   stream is another one, or it has another handle now. Otherwise the
+   field is left alone, so a value the program stores in its own pr_CIS,
+   pr_COS or pr_CES stays. What was last written is kept with the
+   Process's entry in the registry; equal handles alone would not show
+   that the stream is the same, since a dropped handle is given out again. */
+void m68k_process_streams(struct M68KEmuContext *ctx, ULONG mproc, struct Task *task)
+{
+    static const UWORD field[3] = { M68K_PR_CIS, M68K_PR_COS, M68K_PR_CES };
+    struct Process *proc;
+    BPTR native[3];
+    UWORD e;
+
+    if (!mproc || !task || task->tc_Node.ln_Type != NT_PROCESS)
+        return;
+    for (e = 0; e < ctx->num_shadows && ctx->shadow_map[e].m68k_addr != mproc; e++)
+        ;
+    if (e == ctx->num_shadows)
+        return;
+    proc = (struct Process *)task;
+    native[0] = proc->pr_CIS;
+    native[1] = proc->pr_COS;
+    native[2] = proc->pr_CES;
+    for (int i = 0; i < 3; i++)
+    {
+        ULONG handle = m68k_bptr_out(ctx, native[i]);
+
+        if (ctx->shadow_map[e].streams_valid &&
+            ctx->shadow_map[e].stream_native[i] == native[i] &&
+            ctx->shadow_map[e].stream_handle[i] == handle)
+            continue;
+        m68k_write32(ctx, mproc + field[i], handle);
+        ctx->shadow_map[e].stream_native[i] = native[i];
+        ctx->shadow_map[e].stream_handle[i] = handle;
+    }
+    ctx->shadow_map[e].streams_valid = TRUE;
+}
+
+/* SelectInput() (which 0) or SelectOutput() (which 1) chose a stream for
+   this Process: its guest Process shows the choice at once, also over a
+   value the program had stored in the field itself. */
+void m68k_process_stream_selected(struct M68KEmuContext *ctx, ULONG mproc, struct Task *task,
+                                  int which, BPTR stream)
+{
+    static const UWORD field[2] = { M68K_PR_CIS, M68K_PR_COS };
+    ULONG handle;
+
+    if (!mproc || !task || task->tc_Node.ln_Type != NT_PROCESS || which < 0 || which > 1)
+        return;
+    handle = m68k_bptr_out(ctx, stream);
+    for (UWORD e = 0; e < ctx->num_shadows; e++)
+        if (ctx->shadow_map[e].m68k_addr == mproc)
+        {
+            m68k_write32(ctx, mproc + field[which], handle);
+            ctx->shadow_map[e].stream_native[which] = stream;
+            ctx->shadow_map[e].stream_handle[which] = handle;
+            return;
+        }
+}
+
+/* A Screen's embedded ViewPort and RastPort are passed on by address, and
+   its ColorMap goes to the pen functions: give them shadows as well. */
+/* A deep screen's ColorMap has 256 entries, but only the 8 the palette prefs
+   set have colours; the free ones are black. Give the free pens an AGA-like
+   palette (the pointer colours in 17-19 as on AGA, a 6x6x6 colour cube, then
+   a grey ramp), once per ColorMap, so a
+   program that draws or shows pens by number sees 256 colours. Allocated
+   pens are left alone and ObtainPen() still sets a free pen's colour. */
+static void m68k_aga_palette(struct M68KEmuContext *ctx, struct Screen *scr)
+{
+    struct ColorMap *cm = scr->ViewPort.ColorMap;
+    struct PaletteExtra *pe = cm ? cm->PalExtra : NULL;
+    int i, slot = -1;
+    WORD idx;
+
+    if (!pe || cm->Count < 256 || !scr->RastPort.BitMap ||
+        GetBitMapAttr(scr->RastPort.BitMap, BMA_DEPTH) <= 8)
+        return;
+    for (i = 0; i < 4; i++)
+    {
+        if (ctx->aga_cmaps[i] == cm)
+            return;
+        if (!ctx->aga_cmaps[i] && slot < 0)
+            slot = i;
+    }
+    if (slot < 0)
+        return;
+    ctx->aga_cmaps[slot] = cm;
+
+    ObtainSemaphore(&pe->pe_Semaphore);
+    for (idx = (WORD)pe->pe_FirstFree, i = 0; idx >= 0 && idx < 256 && i < 256;
+         idx = ((WORD *)pe->pe_AllocList)[idx], i++)
+    {
+        ULONG r, g, b;
+
+        if (idx >= 17 && idx <= 19)
+        {
+            /* the pointer's pens on AGA, which programs use as plain colours */
+            static const UBYTE pointer[3][3] = { { 0xee, 0x44, 0x44 }, { 0x00, 0x00, 0x00 }, { 0xee, 0xee, 0xcc } };
+            r = pointer[idx - 17][0];
+            g = pointer[idx - 17][1];
+            b = pointer[idx - 17][2];
+        }
+        else if (idx < 216)
+        {
+            r = (idx / 36) * 51;
+            g = ((idx / 6) % 6) * 51;
+            b = (idx % 6) * 51;
+        }
+        else
+            r = g = b = (idx - 216) * 255 / 39;
+        SetRGB32(&scr->ViewPort, idx, r * 0x01010101, g * 0x01010101, b * 0x01010101);
+    }
+    ReleaseSemaphore(&pe->pe_Semaphore);
+}
+
+/* &Screen->LayerInfo (68k offset 224): programs lock the screen's layers
+   through it (MUI: LockLayerInfo(&w->WScreen->LayerInfo)). Without an entry
+   of its own the address resolves to the 68k copy in the program's memory,
+   which is no Layer_Info for native layers.library: its semaphore is not
+   one. The entry names the native Layer_Info; shadow_destroy() takes it
+   away with the screen's shadow. */
+static void screen_layerinfo_register(struct M68KEmuContext *ctx, ULONG ms, struct Screen *scr)
+{
+    const struct M68KStructLayout *lil = shadow_find_layout("Layer_Info");
+
+    if (lil && !shadow_lookup(ctx, ms + M68K_SCR_LAYERINFO))
+        shadow_register(ctx, ms + M68K_SCR_LAYERINFO, &scr->LayerInfo, lil->shadow_type);
+}
+
+void m68k_screen_extras(struct M68KEmuContext *ctx, ULONG ms, struct Screen *scr)
+{
+    const struct M68KStructLayout *cml = shadow_find_layout("ColorMap");
+    ULONG cm = 0;
+
+    /* the generated table leaves out the fields before the ViewPort that
+       programs size their windows from */
+    m68k_write16(ctx, ms + 8,  (UWORD)scr->LeftEdge);
+    m68k_write16(ctx, ms + 10, (UWORD)scr->TopEdge);
+    m68k_write16(ctx, ms + 12, (UWORD)scr->Width);
+    m68k_write16(ctx, ms + 14, (UWORD)scr->Height);
+    m68k_write16(ctx, ms + 16, (UWORD)scr->MouseY);
+    m68k_write16(ctx, ms + 18, (UWORD)scr->MouseX);
+    m68k_write16(ctx, ms + 20, scr->Flags);
+    ctx->mem[ms + 30] = scr->BarHeight;
+    ctx->mem[ms + 31] = scr->BarVBorder;
+    ctx->mem[ms + 32] = scr->BarHBorder;
+    ctx->mem[ms + 33] = scr->MenuVBorder;
+    ctx->mem[ms + 34] = scr->MenuHBorder;
+    /* the decoration's real borders: programs placing gadgets from them
+       must agree with the window they get */
+    ctx->mem[ms + 35] = scr->WBorTop;
+    ctx->mem[ms + 36] = scr->WBorLeft;
+    ctx->mem[ms + 37] = scr->WBorRight;
+    ctx->mem[ms + 38] = scr->WBorBottom;
+    if (scr->Font)
+    {
+        /* struct TextAttr with a copy of the font name, one per font */
+        const char *name = (const char *)scr->Font->ta_Name;
+        ULONG len = name ? strlen(name) + 1 : 1;
+        ULONG ta = 0;
+        for (UWORD i = 0; i < ctx->num_shadows; i++)
+            if (ctx->shadow_map[i].native_ptr == scr->Font && ctx->shadow_map[i].type == 42)
+                { ta = ctx->shadow_map[i].m68k_addr; break; }
+        if (ta)
+            m68k_write32(ctx, ms + 40, ta);
+        else if ((ta = M68KEmu_HeapAlloc(ctx, 8 + len, 0)))
+        {
+            shadow_register(ctx, ta, scr->Font, 42);
+            memset(ctx->mem + ta, 0, 8 + len);
+            if (name)
+                memcpy(ctx->mem + ta + 8, name, len);
+            m68k_write32(ctx, ta, ta + 8);
+            m68k_write16(ctx, ta + 4, scr->Font->ta_YSize);
+            ctx->mem[ta + 6] = scr->Font->ta_Style;
+            ctx->mem[ta + 7] = scr->Font->ta_Flags;
+            m68k_write32(ctx, ms + 40, ta);
+        }
+    }
+
+    if (!shadow_lookup(ctx, ms + M68K_SCR_VIEWPORT))
+        shadow_register(ctx, ms + M68K_SCR_VIEWPORT, &scr->ViewPort, 6);
+    if (!shadow_lookup(ctx, ms + M68K_SCR_RASTPORT))
+        shadow_register(ctx, ms + M68K_SCR_RASTPORT, &scr->RastPort, 3);
+    screen_layerinfo_register(ctx, ms, scr);
+
+    /* sc_BitMap of a screen the program did not open: an AGA-like 8 plane
+       description (no planes), so 1 << Depth names the 256 pens of the
+       screen's ColorMap rather than 1 << 24 or 1 << 32 */
+    if (!m68k_read32(ctx, ms + M68K_SCR_BITMAP + 8))
+    {
+        ULONG depth = scr->RastPort.BitMap ? GetBitMapAttr(scr->RastPort.BitMap, BMA_DEPTH) : 8;
+
+        m68k_write16(ctx, ms + M68K_SCR_BITMAP + 0, (UWORD)(((scr->Width + 15) >> 4) << 1));
+        m68k_write16(ctx, ms + M68K_SCR_BITMAP + 2, (UWORD)scr->Height);
+        ctx->mem[ms + M68K_SCR_BITMAP + 4] = 0;
+        ctx->mem[ms + M68K_SCR_BITMAP + 5] = (UBYTE)(depth > 8 ? 8 : depth);
+        m68k_write32(ctx, ms + M68K_SCR_RASTPORT + 4, ms + M68K_SCR_BITMAP);
+    }
+    m68k_aga_palette(ctx, scr);
+    if (!scr->ViewPort.ColorMap || !cml)
+        return;
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].native_ptr == scr->ViewPort.ColorMap)
+            { cm = ctx->shadow_map[i].m68k_addr; break; }
+    if (!cm && (cm = M68KEmu_HeapAlloc(ctx, cml->m68k_size, 0)))
+    {
+        if (shadow_register(ctx, cm, scr->ViewPort.ColorMap, cml->shadow_type))
+            sync_fields(ctx, cml->fields, cm, scr->ViewPort.ColorMap);
+        else
+        {
+            M68KEmu_HeapFree(ctx, cm, cml->m68k_size);
+            cm = 0;
+        }
+    }
+    m68k_write32(ctx, ms + M68K_SCR_VIEWPORT + 4, cm);
+}
+
+/* dri_Pens and dri_Font point at native data: give the program a big-endian
+   copy of the pen table (one per table, type 9) and a TextFont shadow */
+static void m68k_drawinfo_extras(struct M68KEmuContext *ctx, ULONG md, struct DrawInfo *dri)
+{
+    ULONG pens = 0;
+    UWORD n = 0, i;
+
+    if (dri->dri_Pens)
+    {
+        n = dri->dri_NumPens > 64 ? 64 : dri->dri_NumPens;
+        for (i = 0; i < ctx->num_shadows; i++)
+            if (ctx->shadow_map[i].native_ptr == dri->dri_Pens && ctx->shadow_map[i].type == 9)
+                { pens = ctx->shadow_map[i].m68k_addr; break; }
+        if (!pens && (pens = M68KEmu_HeapAlloc(ctx, (n + 1) * 2, 0)))
+            shadow_register(ctx, pens, dri->dri_Pens, 9);
+        if (pens)
+        {
+            for (i = 0; i < n; i++)
+                m68k_write16(ctx, pens + i * 2, dri->dri_Pens[i]);
+            m68k_write16(ctx, pens + n * 2, (UWORD)~0);
+        }
+    }
+    m68k_write32(ctx, md + 4, pens);
+    m68k_write32(ctx, md + 8, dri->dri_Font ? shadow_create_by_name(ctx, "TextFont", dri->dri_Font) : 0);
+    /* the program's screens are 8-plane views of the display: a deeper
+       dri_Depth has it fill more Planes[] than a BitMap holds */
+    if (dri->dri_Depth > 8)
+        m68k_write16(ctx, md + 12, 8);
+}
+
+/* A program that draws text itself reads the glyphs: tf_CharData (bitplane
+   bytes, tf_Modulo per row), tf_CharLoc (offset << 16 | width per char),
+   tf_CharSpace and tf_CharKern (words), for LoChar..HiChar plus the
+   not-a-char glyph. Copy them into m68k memory once per font. */
+#define SHADOW_GLYPHS   13
+#define SHADOW_FONTNAME 15   /* 14 is SHADOW_OWNRP in m68kemu_thunks.c */
+
+/* The name of a font in the program's memory: the ln_Name of the TextFont,
+   for its shadow and for AskFont. A copy is found again by its content, so
+   one name is one string however many sizes are open, and a font freed and
+   allocated again at the same address gets its own name. The copies are
+   kept in ctx->fontnames[], and past those as entries of type
+   SHADOW_FONTNAME. 0 for a font without a name. */
+ULONG m68k_font_name(struct M68KEmuContext *ctx, struct TextFont *tf)
+{
+    const char *s = tf ? (const char *)tf->tf_Message.mn_Node.ln_Name : NULL;
+    size_t slen;
+    ULONG naddr = 0, nlen;
+    int free_slot = -1;
+
+    if (!s || !s[0])
+        return 0;
+    for (int k = 0; k < 16; k++)
+    {
+        ULONG cn = ctx->fontnames[k];
+        if (cn && cn < ctx->mem_size &&
+            memchr(ctx->mem + cn, 0, ctx->mem_size - cn) &&
+            strcmp((const char *)(ctx->mem + cn), s) == 0)
+            return cn;
+        if (!cn && free_slot < 0)
+            free_slot = k;
+    }
+    for (UWORD j = 0; j < ctx->num_shadows; j++)
+        if (ctx->shadow_map[j].type == SHADOW_FONTNAME)
+        {
+            ULONG cn = ctx->shadow_map[j].m68k_addr;
+            if (cn && cn < ctx->mem_size &&
+                memchr(ctx->mem + cn, 0, ctx->mem_size - cn) &&
+                strcmp((const char *)(ctx->mem + cn), s) == 0)
+                return cn;
+        }
+    slen = strnlen(s, ctx->mem_size);
+    if (slen >= ctx->mem_size)
+        return 0;
+    nlen = (ULONG)slen + 1;
+    if (!(naddr = M68KEmu_HeapAlloc(ctx, nlen, 0)))
+        return 0;
+    memcpy(ctx->mem + naddr, s, nlen);
+    if (free_slot >= 0)
+        ctx->fontnames[free_slot] = naddr;
+    else if (!shadow_register(ctx, naddr, ctx->mem + naddr, SHADOW_FONTNAME))
+    {
+        M68KEmu_HeapFree(ctx, naddr, nlen);
+        return 0;
+    }
+    return naddr;
+}
+
+static void m68k_textfont_extras(struct M68KEmuContext *ctx, ULONG mf, struct TextFont *tf)
+{
+    ULONG count, i, blk = 0, loc, space, kern, data, size;
+
+    m68k_write32(ctx, mf + 10, m68k_font_name(ctx, tf));
+
+    if (!tf->tf_CharLoc || tf->tf_HiChar < tf->tf_LoChar)
+        return;
+    count = (ULONG)tf->tf_HiChar - tf->tf_LoChar + 2;
+    loc   = 0;
+    space = loc + count * 4;
+    kern  = space + count * 2;
+    data  = kern + count * 2;
+    size  = data + (tf->tf_CharData && tf->tf_Modulo > 0 ? (ULONG)tf->tf_Modulo * tf->tf_YSize : 0);
+
+    for (UWORD j = 0; j < ctx->num_shadows; j++)
+        if (ctx->shadow_map[j].native_ptr == tf->tf_CharLoc && ctx->shadow_map[j].type == SHADOW_GLYPHS)
+            { blk = ctx->shadow_map[j].m68k_addr; break; }
+    if (!blk)
+    {
+        if (!(blk = M68KEmu_HeapAlloc(ctx, size, MEMF_CLEAR)))
+            return;
+        if (!shadow_register(ctx, blk, tf->tf_CharLoc, SHADOW_GLYPHS))
+        {
+            M68KEmu_HeapFree(ctx, blk, size);
+            return;
+        }
+        for (i = 0; i < count; i++)
+        {
+            m68k_write32(ctx, blk + loc + i * 4, ((ULONG *)tf->tf_CharLoc)[i]);
+            if (tf->tf_CharSpace)
+                m68k_write16(ctx, blk + space + i * 2, ((WORD *)tf->tf_CharSpace)[i]);
+            if (tf->tf_CharKern)
+                m68k_write16(ctx, blk + kern + i * 2, ((WORD *)tf->tf_CharKern)[i]);
+        }
+        if (size > data)
+            memcpy(ctx->mem + blk + data, tf->tf_CharData, size - data);
+    }
+    m68k_write32(ctx, mf + 34, size > data ? blk + data : 0);
+    m68k_write32(ctx, mf + 40, blk + loc);
+    m68k_write32(ctx, mf + 44, tf->tf_CharSpace ? blk + space : 0);
+    m68k_write32(ctx, mf + 48, tf->tf_CharKern ? blk + kern : 0);
+}
+
+/* One shadow per native structure: a program that asks again (every
+   LockPubScreen) gets the same one, brought up to date. */
+ULONG shadow_create(struct M68KEmuContext *ctx,
+                    const struct M68KStructLayout *layout,
+                    void *native)
+{
+    ULONG m = 0;
+
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].native_ptr == native && ctx->shadow_map[i].type == layout->shadow_type)
+            { m = ctx->shadow_map[i].m68k_addr; break; }
+    if (!m)
+    {
+        if (!(m = M68KEmu_HeapAlloc(ctx, layout->m68k_size, 0)))
+            return 0;
+        memset(ctx->mem + m, 0, layout->m68k_size);
+        if (!shadow_register(ctx, m, native, layout->shadow_type)) {
+            M68KEmu_HeapFree(ctx, m, layout->m68k_size);
+            return 0;
+        }
+    }
+    {
+        /* a library base keeps its m68k node: it is linked into the
+           ExecBase lists and named in m68k memory */
+        UBYTE node[14];
+        BOOL lib = FALSE;
+
+        for (int i = 0; i < ctx->num_libs; i++)
+            if (ctx->libs[i].m68k_addr == m)
+                lib = TRUE;
+        if (lib)
+            memcpy(node, ctx->mem + m, sizeof(node));
+        sync_fields(ctx, layout->fields, m, native);
+        if (lib)
+            memcpy(ctx->mem + m, node, sizeof(node));
+    }
+    if (!strcmp(layout->name, "Screen"))
+        m68k_screen_extras(ctx, m, (struct Screen *)native);
+    else if (!strcmp(layout->name, "DrawInfo"))
+        m68k_drawinfo_extras(ctx, m, (struct DrawInfo *)native);
+    else if (!strcmp(layout->name, "TextFont"))
+        m68k_textfont_extras(ctx, m, (struct TextFont *)native);
+    return m;
+}
+
+void shadow_sync(struct M68KEmuContext *ctx,
+                 const struct M68KStructLayout *layout,
+                 ULONG m68k_addr, void *native)
+{
+    sync_fields(ctx, layout->fields, m68k_addr, native);
+}
+
+void shadow_destroy(struct M68KEmuContext *ctx,
+                    const struct M68KStructLayout *layout,
+                    ULONG m68k_addr)
+{
+    if (layout && !strcmp(layout->name, "Screen"))
+        shadow_remove(ctx, m68k_addr + M68K_SCR_LAYERINFO);   /* its embedded Layer_Info entry */
+    shadow_remove(ctx, m68k_addr);
+    M68KEmu_HeapFree(ctx, m68k_addr, layout->m68k_size);
+}
+
+/* True when m68k_addr is an embedded Process->pr_MsgPort registered inside a
+   Process shadow (m68k_process_of) rather than a standalone HeapAlloc block. */
+static BOOL msgport_is_embedded_proc_port(const struct M68KEmuContext *ctx,
+                                          ULONG m68k_addr)
+{
+    const struct M68KStructLayout *tl;
+    ULONG proc_addr;
+
+    if (m68k_addr < (ULONG)M68K_PR_MSGPORT)
+        return FALSE;
+    proc_addr = m68k_addr - (ULONG)M68K_PR_MSGPORT;
+    if (!proc_addr)
+        return FALSE;
+    if (ctx->m68k_proc && proc_addr == ctx->m68k_proc)
+        return TRUE;
+    tl = shadow_find_layout("Task");
+    if (!tl)
+        return FALSE;
+    for (UWORD k = 0; k < ctx->num_shadows; k++)
+        if (ctx->shadow_map[k].type == tl->shadow_type &&
+            ctx->shadow_map[k].m68k_addr == proc_addr)
+            return TRUE;
+    return FALSE;
+}
+
+/* Remove every shadow_map[] entry pointing to native, and its name in the
+   table AddPort() keeps for FindPort(). Free guest heap space
+   strictly for standalone MsgPort shadows (layout->shadow_type), preserving
+   embedded type-4 blocks, embedded Process->pr_MsgPort blocks, non-MsgPort
+   shadows, and any guest address still referenced by another shadow entry. */
+static void msgport_invalidate_aliases(struct M68KEmuContext *ctx,
+                                       const struct M68KStructLayout *layout,
+                                       struct MsgPort *native)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; )
+    {
+        if (ctx->shadow_map[i].native_ptr == (void *)native)
+        {
+            ULONG alias_addr = ctx->shadow_map[i].m68k_addr;
+            UWORD alias_type = ctx->shadow_map[i].type;
+            ctx->shadow_map[i] = ctx->shadow_map[--ctx->num_shadows];
+            /* a port AddPort() named for FindPort() is not found any more */
+            for (UWORD p = 0; p < sizeof(ctx->pubports) / sizeof(ctx->pubports[0]); p++)
+                if (ctx->pubports[p] == alias_addr)
+                    ctx->pubports[p] = 0;
+            if (layout && alias_type == layout->shadow_type &&
+                !msgport_is_embedded_proc_port(ctx, alias_addr))
+            {
+                BOOL still_mapped = FALSE;
+                for (UWORD j = 0; j < ctx->num_shadows; j++)
+                    if (ctx->shadow_map[j].m68k_addr == alias_addr)
+                    {
+                        still_mapped = TRUE;
+                        break;
+                    }
+                if (!still_mapped)
+                    M68KEmu_HeapFree(ctx, alias_addr, layout->m68k_size);
+            }
+        }
+        else
+        {
+            i++;
+        }
+    }
+}
+
+/* Track a freshly created CreateMsgPort() native port as owned by this
+   context. Drops any stale shadow_map[] entries left at a recycled native
+   address (freeing stale standalone type-193 shadows while preserving
+   embedded type-4 and Process->pr_MsgPort blocks), creates a fresh MsgPort
+   shadow, and rolls back DeleteMsgPort() if tracking or shadow creation
+   fails. */
+ULONG m68k_msgport_own(struct M68KEmuContext *ctx, struct MsgPort *native)
+{
+    const struct M68KStructLayout *layout = shadow_find_layout("MsgPort");
+    ULONG m;
+
+    if (!native)
+        return 0;
+    if (!layout || ctx->num_owned_ports >= M68KEMU_MAX_OWNED_PORTS)
+    {
+        DeleteMsgPort(native);
+        return 0;
+    }
+    msgport_invalidate_aliases(ctx, layout, native);
+    m = shadow_create(ctx, layout, native);
+    if (!m)
+    {
+        DeleteMsgPort(native);
+        return 0;
+    }
+    for (UWORD i = 0; i < ctx->num_owned_ports; i++)
+        if (ctx->owned_ports[i] == native)
+            return m;
+    ctx->owned_ports[ctx->num_owned_ports++] = native;
+    return m;
+}
+
+/* Destroy a CreateMsgPort()-owned native MsgPort referenced by m68k_port
+   (either the original handle or a distinct MsgPort shadow alias such as from
+   FindPort) and invalidate every shadow_map[] entry pointing to that native
+   port so no alias dangles to freed native memory. Refuses foreign FindPort(),
+   Process->pr_MsgPort, DOS handler ports, type-4 twin/UserPort, non-MsgPort
+   shadows, NULL-native entries, and raw containment addresses. */
+void m68k_msgport_destroy(struct M68KEmuContext *ctx, ULONG m68k_port)
+{
+    const struct M68KStructLayout *layout = shadow_find_layout("MsgPort");
+    struct MsgPort *native = NULL;
+    UWORD owned_idx = M68KEMU_MAX_OWNED_PORTS;
+
+    if (!m68k_port || !layout)
+        return;
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == m68k_port &&
+            ctx->shadow_map[i].type == layout->shadow_type)
+        {
+            native = (struct MsgPort *)ctx->shadow_map[i].native_ptr;
+            break;
+        }
+    if (!native)
+        return;
+    for (UWORD i = 0; i < ctx->num_owned_ports; i++)
+        if (ctx->owned_ports[i] == native)
+        {
+            owned_idx = i;
+            break;
+        }
+    if (owned_idx == M68KEMU_MAX_OWNED_PORTS)
+        return;
+
+    ctx->owned_ports[owned_idx] = ctx->owned_ports[--ctx->num_owned_ports];
+    DeleteMsgPort(native);
+    msgport_invalidate_aliases(ctx, layout, native);
+}
+
+/* ── Layout lookup by name ── */
+
+const struct M68KStructLayout *shadow_find_layout(const char *name)
+{
+    for (int i = 0; shadow_gen_layouts[i].name; i++) {
+        if (strcmp(shadow_gen_layouts[i].name, name) == 0)
+            return &shadow_gen_layouts[i];
+    }
+    return NULL;
+}
+
+/* ── Convenience: create shadow by struct name ── */
+
+ULONG shadow_create_by_name(struct M68KEmuContext *ctx,
+                            const char *struct_name, void *native)
+{
+    const struct M68KStructLayout *layout = shadow_find_layout(struct_name);
+    if (!layout) {
+        D(bug("[m68kemu] shadow_create_by_name: unknown struct '%s'\n", struct_name));
+        return 0;
+    }
+    return shadow_create(ctx, layout, native);
+}
+
+
+/* ── m68k→native struct translation ── */
+
+/* Convert m68k TagItem list (8 bytes per entry) to native (16 bytes on 64-bit).
+   String-valued tags are resolved to host pointers.
+   Caller must free_native_taglist / FreeVec the returned array. Returns NULL on failure. */
+struct TagItem *m68k_to_native_taglist(struct M68KEmuContext *ctx, ULONG m68k_addr)
+{
+    struct TagItem *ht;
+    int n = 0, max = 256;
+    ULONG p = m68k_addr, guard = 0;
+
+    if (!m68k_addr) return NULL;
+    ht = (struct TagItem *)AllocVec((max + 1) * sizeof(struct TagItem), MEMF_CLEAR);
+    if (!ht) return NULL;
+
+    while (p && n < max && guard++ < 2048)
+    {
+        ULONG tag = m68k_read32(ctx, p), v = m68k_read32(ctx, p + 4);
+        IPTR d = v;
+        void *nat;
+
+        if (tag == TAG_DONE) break;
+        if (tag == TAG_MORE) { p = v; continue; }
+        if (tag == TAG_SKIP) { p += 8 * (v + 1); continue; }
+        if (tag == TAG_IGNORE) { p += 8; continue; }
+
+        /* Without the tag's type: an object the program got from a library
+           (shadow or handle) maps to the native one; an address in the
+           program's own heap or hunks is a pointer; small values and the
+           known flag and display mode tags stay numbers. */
+        if (tag == WA_IDCMP || tag == WA_Flags || tag == SA_DisplayID || tag == SA_Overscan ||
+            tag == BIDTAG_SourceID || tag == BIDTAG_MonitorID || tag == BIDTAG_DIPFMustHave || tag == BIDTAG_DIPFMustNotHave ||
+            tag == ASLSM_InitialDisplayID || tag == ASLSM_PropertyFlags || tag == ASLSM_PropertyMask)
+            d = v;
+        else if (v >= M68KEMU_HANDLE_BASE && (nat = m68k_to_host_or_shadow(ctx, v)))
+            d = (IPTR)nat;
+        else if (v >= M68KEMU_HEAP_BASE && v < ctx->mem_size)
+            d = (IPTR)m68k_to_host_or_shadow(ctx, v);
+        ht[n].ti_Tag = tag;
+        ht[n].ti_Data = d;
+        n++;
+        p += 8;
+    }
+    ht[n].ti_Tag = TAG_DONE;
+    return ht;
+}
+
+void free_native_taglist(struct TagItem *tags)
+{
+    if (tags) FreeVec(tags);
+}
+
+/* Translate an m68k struct to a native struct using a layout table.
+   Allocates and returns a native struct. Caller must FreeMem it. */
+void *m68k_to_native_struct(struct M68KEmuContext *ctx,
+                            const char *struct_name, ULONG m68k_addr)
+{
+    const struct M68KStructLayout *layout = shadow_find_layout(struct_name);
+    if (!layout || !m68k_addr) return NULL;
+
+    /* Find native size from the gen table */
+    ULONG native_size = 0;
+    for (int i = 0; shadow_gen_layouts[i].name; i++) {
+        if (strcmp(shadow_gen_layouts[i].name, struct_name) == 0) {
+            /* We don't store native_size in the layout, estimate from last field */
+            native_size = layout->m68k_size * 3; /* conservative overestimate */
+            break;
+        }
+    }
+    if (!native_size) return NULL;
+
+    void *native = AllocMem(native_size, MEMF_CLEAR);
+    if (!native) return NULL;
+
+    /* Reverse sync: read m68k fields, write to native offsets */
+    for (const struct M68KFieldMap *f = layout->fields; f->type != SF_END; f++) {
+        UBYTE *dst = (UBYTE *)native + f->native_off;
+        switch (f->type) {
+        case SF_BYTE:
+            *dst = ctx->mem[m68k_addr + f->m68k_off];
+            break;
+        case SF_WORD:
+            *(UWORD *)dst = m68k_read16(ctx, m68k_addr + f->m68k_off);
+            break;
+        case SF_LONG:
+            *(ULONG *)dst = m68k_read32(ctx, m68k_addr + f->m68k_off);
+            break;
+        case SF_PTR: {
+            ULONG mptr = m68k_read32(ctx, m68k_addr + f->m68k_off);
+            if (mptr)
+                *(void **)dst = m68k_to_host_or_shadow(ctx, mptr);
+            break;
+        }
+        }
+    }
+    return native;
+}
+
+/* ── ExecBase shadow init ── */
+
+/* IDNestCnt and TDNestCnt of the program's ExecBase show its own Disable()
+   and Forbid() nesting, -1 when there is none. Inside the emulator a
+   Disable() also counts as a Forbid(); the program sees the two apart. */
+static void m68k_nest_counts_at(struct M68KEmuContext *ctx, ULONG m68k_base)
+{
+    LONG forbid = ctx->forbid - ctx->disable;
+
+    if (forbid < 0)
+        forbid = 0;
+    ctx->mem[m68k_base + M68K_EXECBASE_IDNESTCNT] = (UBYTE)(ctx->disable - 1);
+    ctx->mem[m68k_base + M68K_EXECBASE_TDNESTCNT] = (UBYTE)(forbid - 1);
+}
+
+void m68k_nest_counts(struct M68KEmuContext *ctx)
+{
+    if (ctx->m68k_sysbase && ctx->mem)
+        m68k_nest_counts_at(ctx, ctx->m68k_sysbase);
+}
+
+/* What exec keeps for one CPU or for its scheduler alone is not in the
+   native SysBase of an SMP build, and its interrupt, port, task and
+   semaphore lists are guarded by locks the program never takes. None of
+   that is taken from the native ExecBase: the five lists are empty lists
+   in the program's memory, and the scheduler fields hold values the
+   emulator owns. FindName() on PortList and SemaphoreList goes through
+   FindPort() and FindSemaphore(), which take the locks (see the FindName
+   thunk). */
+static void m68k_execbase_private(struct M68KEmuContext *ctx, ULONG m68k_base)
+{
+    static const struct { UWORD off; UBYTE type; } lists[] =
+    {
+        { M68K_EXECBASE_INTRLIST,      NT_INTERRUPT },
+        { M68K_EXECBASE_PORTLIST,      NT_MSGPORT },
+        { M68K_EXECBASE_TASKREADY,     NT_TASK },
+        { M68K_EXECBASE_TASKWAIT,      NT_TASK },
+        { M68K_EXECBASE_SEMAPHORELIST, NT_SEMAPHORE },
+    };
+
+    for (int i = 0; i < 5; i++)
+    {
+        ULONG l = m68k_base + lists[i].off;
+
+        m68k_write32(ctx, l + 0, l + 4);        /* lh_Head: the tail node */
+        m68k_write32(ctx, l + 4, 0);            /* lh_Tail */
+        m68k_write32(ctx, l + 8, l);            /* lh_TailPred: the head node */
+        ctx->mem[l + 12] = lists[i].type;
+        ctx->mem[l + 13] = 0;
+    }
+    m68k_write32(ctx, m68k_base + M68K_EXECBASE_IDLECOUNT, 0);
+    m68k_write32(ctx, m68k_base + M68K_EXECBASE_DISPCOUNT, 0);
+    m68k_write16(ctx, m68k_base + M68K_EXECBASE_QUANTUM, 4);    /* exec's time slice, in ticks */
+    m68k_write16(ctx, m68k_base + M68K_EXECBASE_ELAPSED, 4);
+    m68k_write16(ctx, m68k_base + M68K_EXECBASE_SYSFLAGS, 0);
+    m68k_write16(ctx, m68k_base + M68K_EXECBASE_ATTNRESCHED, 0);
+    m68k_nest_counts_at(ctx, m68k_base);
+}
+
+/* Name a library, device or resource base and add it to its ExecBase list */
+void m68k_publish_base(struct M68KEmuContext *ctx, ULONG base, const char *name)
+{
+    ULONG len, mname, list, pred;
+    UBYTE type;
+
+    if (!base || !name || !name[0] || !ctx->lists_base)
+        return;
+    len = strlen(name);
+    if (len > 9 && !strcmp(name + len - 7, ".device"))
+        list = M68K_EXECBASE_DEVICELIST, type = NT_DEVICE;
+    else if (len > 9 && !strcmp(name + len - 9, ".resource"))
+        list = M68K_EXECBASE_RESOURCELIST, type = NT_RESOURCE;
+    else
+        list = M68K_EXECBASE_LIBLIST, type = NT_LIBRARY;
+    list += ctx->lists_base;
+
+    mname = m68k_read32(ctx, base + 10);
+    if (!(mname >= M68KEMU_HEAP_BASE && mname < ctx->mem_size) &&
+        (mname = M68KEmu_HeapAlloc(ctx, len + 1, 0)))
+    {
+        memcpy(ctx->mem + mname, name, len + 1);
+        m68k_write32(ctx, base + 10, mname);
+    }
+    ctx->mem[base + 8] = type;
+
+    pred = m68k_read32(ctx, list + 8);                  /* AddTail */
+    m68k_write32(ctx, base + 0, list + 4);
+    m68k_write32(ctx, base + 4, pred);
+    m68k_write32(ctx, pred, base);
+    m68k_write32(ctx, list + 8, base);
+}
+
+ULONG shadow_init_execbase(struct M68KEmuContext *ctx, ULONG m68k_base, void *native_sysbase)
+{
+    const struct M68KStructLayout *layout = shadow_find_layout("ExecBase");
+    if (!layout) return 0;
+
+    shadow_register(ctx, m68k_base, native_sysbase, layout->shadow_type);
+    sync_fields(ctx, layout->fields, m68k_base, native_sysbase);
+
+    /* Override AttnFlags — report 68040 with FPU */
+    /* AFF_68010 (1) | AFF_68020 (2) | AFF_68030 (4) | AFF_68040 (8) | AFF_FPU40 (0x40) */
+    m68k_write16(ctx, m68k_base + M68K_EXECBASE_ATTNFLAGS, M68K_ATTNFLAGS_040FPU);
+
+    /* VBlankFrequency (530) and PowerSupplyFrequency (531): the emulator's
+       vertical blank runs at 50 Hz; programs divide by these to turn ticks
+       into seconds */
+    ctx->mem[m68k_base + 530] = 50;
+    ctx->mem[m68k_base + 531] = 50;
+
+    /* Override ThisTask — create a Process shadow in containment space.
+       The synced value is a truncated native pointer, unusable by m68k code. */
+    {
+        struct Task *task = FindTask(NULL);
+        ULONG m68k_proc = M68KEmu_HeapAlloc(ctx, M68K_SIZEOF_PROCESS, 0); /* m68k Process size */
+        const struct M68KStructLayout *tl = shadow_find_layout("Task");
+
+        /* a Process that is not in the registry could not keep what belongs
+           to it: then there is none, as when there is no memory for it */
+        if (m68k_proc && (!tl || !shadow_register(ctx, m68k_proc, task, tl->shadow_type)))
+        {
+            M68KEmu_HeapFree(ctx, m68k_proc, M68K_SIZEOF_PROCESS);
+            m68k_proc = 0;
+        }
+        if (m68k_proc)
+        {
+            shadow_sync(ctx, tl, m68k_proc, task);
+            /* tc_UserData is the program's own and no layout row writes it:
+               it starts with 0, in a block the heap does not clear */
+            m68k_write32(ctx, m68k_proc + M68K_TC_USERDATA, 0);
+            m68k_task_stack(ctx, m68k_proc, task);
+            /* Set pr_CLI if running from CLI — build a real m68k CLI struct */
+            if (task->tc_Node.ln_Type == NT_PROCESS)
+            {
+                struct Process *proc = (struct Process *)task;
+                if (proc->pr_CLI)
+                {
+                    ULONG m68k_cli = M68KEmu_HeapAlloc(ctx, M68K_SIZEOF_CLI, 0);
+                    if (m68k_cli)
+                    {
+                        /* pr_CLI is a BPTR (address >> 2) */
+                        m68k_write32(ctx, m68k_proc + M68K_PR_CLI, m68k_cli >> 2);
+                        /* cli_DefaultStack */
+                        m68k_write32(ctx, m68k_cli + M68K_CLI_DEFAULTSTACK, 4096);
+                        /* cli_Module: the program's segment link */
+                        m68k_write32(ctx, m68k_cli + M68K_CLI_MODULE, ctx->seg_start ? ((ctx->seg_start - 4) >> 2) : 1);
+                        /* cli_CommandName — BPTR to BCPL string */
+                        if (ctx->program_name[0])
+                        {
+                            ULONG len = (ULONG)strnlen(ctx->program_name, sizeof(ctx->program_name) - 1);
+                            ULONG m68k_name = M68KEmu_HeapAlloc(ctx, len + 2, 0);
+                            if (m68k_name)
+                            {
+                                ctx->mem[m68k_name] = (UBYTE)len;
+                                memcpy(ctx->mem + m68k_name + 1, ctx->program_name, len);
+                                m68k_write32(ctx, m68k_cli + M68K_CLI_COMMANDNAME, m68k_name >> 2);
+                            }
+                        }
+                    }
+                }
+                m68k_write32(ctx, m68k_proc + M68K_PR_WINDOWPTR, 0);
+                ctx->m68k_proc = m68k_proc;
+                /* pr_Arguments (offset 204) */
+                if (ctx->m68k_argptr)
+                    m68k_write32(ctx, m68k_proc + M68K_PR_ARGUMENTS, ctx->m68k_argptr);
+                m68k_process_streams(ctx, m68k_proc, task);
+            }
+            m68k_write32(ctx, m68k_base + M68K_EXECBASE_THISTASK, m68k_proc);
+        }
+    }
+
+    /* Library node fields */
+    struct Library *lib = (struct Library *)native_sysbase;
+    m68k_write16(ctx, m68k_base + M68K_EXECBASE_LIBVERSION, lib->lib_Version);
+    m68k_write16(ctx, m68k_base + M68K_EXECBASE_LIBREVISION, lib->lib_Revision);
+
+    /* ex_EClockFrequency is what ReadEClock() counts at; AROS leaves the
+       field 0 where the E clock is no CIA */
+    {
+        ULONG freq = 0;
+
+        m68k_eclock_now(ctx, &freq);
+        if (freq)
+            m68k_write32(ctx, m68k_base + 568, freq);
+    }
+
+    /* exec's ID string lives in the Kickstart ROM: programs find the ROM
+       (and its version) from where lib_IdString points */
+    if (lib->lib_IdString)
+    {
+        ULONG id = M68KEMU_ROM_BASE + 0x100;
+        ULONG len = strnlen((const char *)lib->lib_IdString, 79);
+
+        memcpy(ctx->mem + id, lib->lib_IdString, len);
+        ctx->mem[id + len] = 0;
+        m68k_write32(ctx, m68k_base + 24, id);
+    }
+
+    /* MemList: a MemHeader per heap region, Fast RAM first (higher
+       priority), each one's chunks the region's free list */
+    {
+        static const struct { const char *name; UWORD attrs; BYTE pri; int rgn; } mem[] =
+        {
+            { "expansion fast memory", MEMF_PUBLIC | MEMF_FAST | MEMF_LOCAL | MEMF_KICK, 0, RGN_FAST },
+            { "chip memory", MEMF_PUBLIC | MEMF_CHIP | MEMF_LOCAL | MEMF_24BITDMA | MEMF_KICK, -10, RGN_CHIP },
+        };
+        ULONG ml = m68k_base + M68K_EXECBASE_MEMLIST, pred = ml;
+
+        m68k_write32(ctx, ml + 4, 0);                                   /* lh_Tail */
+        ctx->mem[ml + 12] = NT_MEMORY;
+        for (int i = 0; i < 2; i++)
+        {
+            struct M68KHeapRegion *r = &ctx->rgn[mem[i].rgn];
+            ULONG len = strlen(mem[i].name) + 1;
+            ULONG mh = M68KEmu_HeapAlloc(ctx, M68K_SIZEOF_MEMHEADER + len,
+                                         MEMF_CLEAR | (mem[i].rgn == RGN_CHIP ? MEMF_CHIP : MEMF_FAST));
+
+            if (!mh)
+                continue;
+            memcpy(ctx->mem + mh + M68K_SIZEOF_MEMHEADER, mem[i].name, len);
+            ctx->mem[mh + 8] = NT_MEMORY;
+            ctx->mem[mh + 9] = (UBYTE)mem[i].pri;
+            m68k_write32(ctx, mh + 10, mh + M68K_SIZEOF_MEMHEADER);     /* ln_Name */
+            m68k_write16(ctx, mh + M68K_MH_ATTRIBUTES, mem[i].attrs);
+            m68k_write32(ctx, mh + M68K_MH_LOWER, r->start);
+            m68k_write32(ctx, mh + M68K_MH_UPPER, r->end);
+            /* AddTail */
+            m68k_write32(ctx, mh + 0, ml + 4);
+            m68k_write32(ctx, mh + 4, pred);
+            m68k_write32(ctx, pred == ml ? ml : pred, mh);
+            m68k_write32(ctx, ml + 8, mh);
+            pred = mh;
+            r->mh = mh;
+            m68k_write32(ctx, mh + M68K_MH_FIRST, r->free);
+            m68k_write32(ctx, mh + M68K_MH_FREE, r->avail);
+        }
+    }
+
+    /* LibList, DeviceList and ResourceList hold the program's own bases,
+       exec first, so a program walking them finds what it can open */
+    {
+        static const UWORD lists[] = { M68K_EXECBASE_LIBLIST, M68K_EXECBASE_DEVICELIST, M68K_EXECBASE_RESOURCELIST };
+        static const UBYTE types[] = { NT_LIBRARY, NT_DEVICE, NT_RESOURCE };
+
+        for (int i = 0; i < 3; i++)
+        {
+            ULONG l = m68k_base + lists[i];
+            m68k_write32(ctx, l + 0, l + 4);
+            m68k_write32(ctx, l + 4, 0);
+            m68k_write32(ctx, l + 8, l);
+            ctx->mem[l + 12] = types[i];
+        }
+        ctx->lists_base = m68k_base;
+        for (int i = 0; i < ctx->num_libs; i++)
+            m68k_publish_base(ctx, ctx->libs[i].m68k_addr, ctx->libs[i].name);
+    }
+
+    /* The lists and fields that are not the program's to see on an SMP
+       build: nothing of them comes from the native ExecBase */
+    m68k_execbase_private(ctx, m68k_base);
+
+    return m68k_base;
+}
+
+/* A program sets pr_WindowPtr in its Process to choose where DOS puts its
+   requesters, -1 for none. DOS reads it from the native process, so the
+   value goes there before each library call: -1 and 0 as they are, a
+   window as its native window. */
+void m68k_sync_windowptr(struct M68KEmuContext *ctx)
+{
+    struct Process *me;
+    ULONG v;
+
+    if (!ctx->m68k_proc)
+        return;
+    v = m68k_read32(ctx, ctx->m68k_proc + M68K_PR_WINDOWPTR);
+    if (v == ctx->windowptr)
+        return;
+    ctx->windowptr = v;
+    me = (struct Process *)FindTask(NULL);
+    if (me->pr_Task.tc_Node.ln_Type != NT_PROCESS)
+        return;
+    if (!ctx->windowptr_set)
+    {
+        ctx->windowptr_native = me->pr_WindowPtr;
+        ctx->windowptr_set = TRUE;
+    }
+    if (v == 0xffffffff)
+        me->pr_WindowPtr = (APTR)-1;
+    else if (v == 0)
+        me->pr_WindowPtr = NULL;
+    else
+        me->pr_WindowPtr = shadow_lookup(ctx, v);
+}
+
+void m68k_restore_windowptr(struct M68KEmuContext *ctx)
+{
+    struct Process *me = (struct Process *)FindTask(NULL);
+
+    if (ctx->windowptr_set && me->pr_Task.tc_Node.ln_Type == NT_PROCESS)
+        me->pr_WindowPtr = ctx->windowptr_native;
+    ctx->windowptr_set = FALSE;
+    ctx->windowptr = 0;
+}

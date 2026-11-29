@@ -6,9 +6,8 @@
 #include <kern/amiga_dhcp.h>
 #include <net/if.h>
 #include <net/if_sana.h>
-#include <net/sana2arp.h>   /* for autoip_start() */
-
-extern struct ifnet *ifnet;
+#include <net/netmodule.h>
+#include <api/netservice_api.h>
 
 /*
  * DHCP client launching has been EXTERNALISED to the dhcp service daemon
@@ -21,14 +20,24 @@ extern struct ifnet *ifnet;
  * teardown still call run_dhclient()/kill_dhclient() etc. to mark intent, but
  * the actual process management is the daemon's job - the stack only records
  * the per-interface ifi_aros_usedhcp flag (set by addifent), which the daemon
- * reads back through SIOCGIFDHCP.  These remain as no-ops so existing callers
- * are undisturbed; autoip (IPv4LL) stays in the stack.
+ * reads back through SIOCGIFDHCP.  run_dhclient() only tells the daemon to
+ * relaunch its clients, and only for a DHCP interface - a link that came up
+ * (S2EVENT_CONNECT) or an interface added at run time needs a new lease; the
+ * kill calls stay no-ops.  autoip (IPv4LL) stays in the stack.
  */
 
-void run_dhclient(struct ifnet *ifp)        { (void)ifp; }
+void run_dhclient(struct ifnet *ifp)
+{
+    if(ifp->if_data.ifi_aros_usedhcp)
+        netservice_resume("dhcp");
+}
 void kill_dhclient(struct ifnet *ifp)       { (void)ifp; }
 #if INET6 && DHCP6
-void run_dhclient6(struct ifnet *ifp)       { (void)ifp; }
+void run_dhclient6(struct ifnet *ifp)
+{
+    if(ifp->if_data.ifi_aros_usedhcp6)
+        netservice_resume("dhcp");
+}
 void kill_dhclient6(struct ifnet *ifp)      { (void)ifp; }
 #endif
 void dhcp_stop_all(void)                    { }
@@ -54,7 +63,8 @@ void run_dhcp(void)
             ssc->ss_cflags &= ~SSF_DELAYUP;
             if(!ifp->if_data.ifi_aros_usedhcp &&
                     ssc->ss_ipaddr.s_addr == INADDR_ANY)
-                autoip_start(ifp);  /* no DHCPv4 and no address assigned */
+                /* no DHCPv4 and no address assigned: IPv4 finds one itself */
+                (void)netfamily_if_event_to(AF_INET, NFE_AUTOADDR, ifp);
         }
     }
 }

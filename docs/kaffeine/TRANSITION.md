@@ -7,35 +7,45 @@ Author: Michele Dipace (@kaffeine1)
 
 [Manifesto](MANIFESTO.md) | [Current implementation](../../README.KAFFEINE.md)
 
-Last updated: 22 November 2026.
+## AROS baseline, 29 November 2026
 
-This page records where the work stands while it moves from a renamed copy
-of the 68k compatibility library onto the library of AROS mainline. It is
-updated when something actually moves. Nothing on it is a plan presented as
-a result.
+This tree integrates AROS master
+[`83004d5c`](https://github.com/aros-development-team/AROS/commit/83004d5cc9f5b3703d531c26f421d45d7a35f9fb).
+Its default build uses the AROS modules `m68kemu.library` and the optional
+`m68kjit.library`. Moira remains the default. The JIT interface was merged
+in #2359, and the original AArch64 engine in #2360. AROS commit
+[`82580b7b`](https://github.com/aros-development-team/AROS/commit/82580b7b5325c1b3fbac8e7fc1278cec33ce8950)
+adds the x86-64 and RISC-V 64 generators and moves the architecture
+code under `arch/`.
 
-## Current upstream status, 22 November 2026
+The baseline also includes the merged compatibility work: native structure
+offsets (#2341), HUNK loading and child seglists (#2342), DOS calls and
+native handles (#2361 and #2362), Exec ports and I/O requests (#2366),
+BOOPSI class storage (#2384), Task and Process shadow layouts (#2385),
+preservation of the caller's `IoErr()` (#2386), Commodities (#2406 and
+#2419), MakeLibrary and MakeFunctions (#2407), DeleteMsgPort (#2408),
+screen layer routing (#2413), fonts (#2414), FormatString (#2415),
+68k library init and A0 (#2418), and generated thunk return values (#2422). The imported tree also contains
+the canonical seglist host fixtures (#2405), and fixes in graphics
+(#2352), Commodities (#2343) and the genmodule host tool (#2412).
+Open AROS pull requests remain candidates for future imports.
 
-- The optional-engine interface and interpreter integration in
-  [AROS PR #2359](https://github.com/aros-development-team/AROS/pull/2359)
-  merged on 21 November. Moira remains the default.
-- The AArch64 engine is named `m68kjit.library` in the still-open
-  [AROS PR #2360](https://github.com/aros-development-team/AROS/pull/2360).
-  The corresponding source here retains the local `kaffeine-jit68` name.
-  Reported host checks pass and selected AROS targets build. A native
-  probe exercises the engine alone; small 68k programs pass with the
-  proposed pair under QEMU. No application with that pair or physical-
-  hardware result is claimed. See the
-  [technical case study](jit-case-study.md).
-- Earlier fixes to `m68kemu.library` have also merged, including
-  [native structure offsets](https://github.com/aros-development-team/AROS/pull/2341)
-  and [loader checks](https://github.com/aros-development-team/AROS/pull/2342).
-  The community preview and most application runs still describe the
-  legacy `kaffeine.library`.
+The matching legacy source and preview material are still available.
+`rom/kaffeine` and `experimental/kaffeine-jit68` preserve the earlier
+implementation and standalone engine, respectively. To reproduce an older
+full-system setup, use its documented commit or the pre-sync Kaffeine
+master [`5cc197dbca`](https://github.com/kaffeine1/kaffeine/commit/5cc197dbca).
+That revision also preserves the Kaffeine-side changes to shared AROS
+modules. The current tree takes those shared modules from AROS master.
 
-The detailed sections below preserve the 20 November transition checkpoint.
-Statements there about work being local or not yet proposed describe that
-checkpoint, not the current state of the linked AROS pull requests.
+In separate offline ARM64 QEMU runs on 28 November, a diagnostic build of
+Amigram 68k opened, changed conversation and exited with both Moira and the
+optional JIT. The JIT ran 7,365,662 instructions and the interpreter and
+JIT runs agreed on the observed GUI steps and exit status. These runs used
+the native 8-bit guest display, AROS `28fbd1d6` with #2406 applied and,
+for the JIT run, an AArch64 engine built from #2360 on 21 November.
+
+The following sections describe the historical 20 November checkpoint.
 
 ## Decision recorded by 20 November 2026
 

@@ -6,19 +6,15 @@ home for software from the Amiga ecosystem. AROS is the native operating
 system. The compatibility bridge should preserve verified API behavior,
 objects and formats as CPU engines and host hardware evolve.
 
-The 68k compatibility library is AROS's `m68kemu.library`; Kaffeine is
-the experimental JIT work. AROS merged the
-[optional-engine interface](https://github.com/aros-development-team/AROS/pull/2359),
-which keeps Moira as the default interpreter. The separate AArch64 engine
-is `m68kjit.library` in its
-[open upstream PR](https://github.com/aros-development-team/AROS/pull/2360).
-The corresponding source in this repository retains the historical
-`kaffeine-jit68` name. Host checks and small native test programs have
-passed under QEMU with the proposed engine; applications with that upstream
-pair and physical hardware have not been tested. See the
-[technical case study](docs/kaffeine/jit-case-study.md), the
-[engine page](docs/kaffeine/jit68-engine.md) and the
-[transition record](docs/kaffeine/TRANSITION.md).
+AROS provides [`m68kemu.library`](rom/m68kemu/README.md) for 68k
+compatibility and keeps Moira as the default interpreter. The optional
+[`m68kjit.library`](workbench/libs/m68kjit/README.md) contains the Kaffeine
+JIT work and is selected through `M68KEMU_CPU`. AROS merged its
+[engine interface](https://github.com/aros-development-team/AROS/pull/2359)
+and [original AArch64 engine](https://github.com/aros-development-team/AROS/pull/2360).
+The imported AROS tree also contains the x86-64 and RISC-V 64 code
+generators. See the [transition record](docs/kaffeine/TRANSITION.md) for
+the source baseline and the scope of the application checks.
 
 The results below mostly concern the earlier `kaffeine.library`, built
 from `rom/kaffeine` of this repository. Its application demonstrations

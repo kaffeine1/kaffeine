@@ -74,11 +74,13 @@ struct NepAudioMode
     struct PsdInterface *nam_ZeroBWIF;    /* Interface for without bandwidth use */
     struct PsdEndpoint *nam_EP;           /* Iso Endpoint */
     struct PsdRTIsoHandler *nam_RTIso;    /* Iso Pipe */
+    BOOL                nam_RTIsoRunning; /* started and not stopped since */
     struct PsdPipe     *nam_EP0Pipe;      /* Endpoint 0 pipe */
     struct MsgPort     *nam_TaskMsgPort;  /* Message Port of Subtask */
 
     ULONG               nam_IfNum;        /* Interface number */
     IPTR                nam_EPNum;        /* Endpoint number */
+    IPTR                nam_EPAddr;       /* Endpoint address (number | direction bit) for endpoint-recipient wIndex */
 
     struct NepAudioUnit *nam_RootUnit;    /* Root unit containing control information */
     ULONG               nam_AHIModeID;    /* AHI Mode ID */

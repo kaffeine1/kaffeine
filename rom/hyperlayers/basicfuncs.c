@@ -4,6 +4,8 @@
     Desc: Basic support functions for layers.library.
 */
 
+#include <graphics/gfxmacros.h>
+#include <graphics/rpattr.h>
 #include <aros/config.h>
 #include <aros/asmcall.h>
 #include <exec/memory.h>
@@ -12,6 +14,7 @@
 #include <graphics/regions.h>
 #include <graphics/layers.h>
 #include <graphics/gfx.h>
+#include <cybergraphx/cybergraphics.h>
 #include <utility/hooks.h>
 #include <setjmp.h>
 
@@ -48,52 +51,7 @@
 #define CR2NR_NOBITMAP 0
 #define CR2NR_BITMAP   1
 
-#if !(AROS_FLAVOUR & AROS_FLAVOUR_NATIVE)
-/*
- * These functions cause the infamous "fixed or forbidden register was spilled"
- * bug/feature in m68k gcc, so these were written straight in asm. They can be
- * found in config/m68k-native/layers, for the m68k AROSfA target. Other targets,
- * that use stack passing, can use these versions.
- */
 
-void BltRPtoCR(struct RastPort *    rp,
-               struct ClipRect *    cr,
-               ULONG                Mode,
-               struct LayersBase *  LayersBase)
-{
-    BltBitMap(rp->BitMap,
-              cr->bounds.MinX,
-              cr->bounds.MinY,
-              cr->BitMap,
-              CR_BMOFFX(cr), CR_BMOFFY(cr),
-              cr->bounds.MaxX - cr->bounds.MinX + 1,
-              cr->bounds.MaxY - cr->bounds.MinY + 1,
-              Mode,
-              ~0,
-              NULL);
-
-}
-
-void BltCRtoRP(struct RastPort *   rp,
-               struct ClipRect *   cr,
-               ULONG               Mode,
-               struct LayersBase  * LayersBase)
-{
-    BltBitMap(cr->BitMap,
-              CR_BMOFFX(cr),
-              CR_BMOFFY(cr),
-              rp->BitMap,
-              cr->bounds.MinX,
-              cr->bounds.MinY,
-              cr->bounds.MaxX - cr->bounds.MinX + 1,
-              cr->bounds.MaxY - cr->bounds.MinY + 1,
-              Mode,
-              ~0,
-              NULL);
-
-}
-
-#endif /* if !native */
 
 /***************************************************************************/
 /*                                  HOOK                                   */
@@ -106,6 +64,95 @@ struct layerhookmsg
     WORD MinX, MinY, MaxX, MaxY;
     LONG OffsetX, OffsetY;
 };
+
+#if defined(__AROSEXEC_SMP__)
+/*
+ * A RastPort for a hook to render into bm, made with graphics' own
+ * functions: InitRastPort() gives a fresh one - a RastPort is never
+ * duplicated by assignment, its private space belongs to graphics - and
+ * the public drawing state of src is carried over through the setters:
+ * font, pens and draw mode (or the direct colours when src renders with
+ * those), write mask, area pattern and outline, line pattern, pen size,
+ * position, and the caller's TmpRas/AreaInfo buffers. Layer stays NULL,
+ * as for every backfill hook's RastPort.
+ */
+static void _InitHookRastPort(struct RastPort *hrp, struct RastPort *src, struct BitMap *bm,
+                              struct LayersBase *LayersBase)
+{
+  IPTR penmode = TRUE, fg = 0, bg = 0;
+
+  InitRastPort(hrp);
+  hrp->BitMap = bm;
+
+  if (NULL != src->Font)
+    SetFont(hrp, src->Font);
+  SetABPenDrMd(hrp, src->FgPen, src->BgPen, src->DrawMode);
+  SetWriteMask(hrp, src->Mask);
+  if (NULL != src->AreaPtrn)
+    SetAfPt(hrp, src->AreaPtrn, src->AreaPtSz);
+  if (src->Flags & AREAOUTLINE)
+    SetOutlinePen(hrp, src->AOlPen);
+  hrp->LinePtrn  = src->LinePtrn;
+  hrp->linpatcnt = src->linpatcnt;
+  hrp->PenWidth  = src->PenWidth;
+  hrp->PenHeight = src->PenHeight;
+  hrp->TmpRas    = src->TmpRas;
+  hrp->AreaInfo  = src->AreaInfo;
+  hrp->RP_User   = src->RP_User;
+  Move(hrp, src->cp_x, src->cp_y);
+
+  /* direct colours rather than pens, when that is how src renders */
+  if (NULL != src->BitMap && NULL != bm)
+  {
+    GetRPAttrs(src, RPTAG_PenMode, (IPTR)&penmode,
+                    RPTAG_FgColor, (IPTR)&fg,
+                    RPTAG_BgColor, (IPTR)&bg,
+                    TAG_DONE);
+    if (!penmode)
+      SetRPAttrs(hrp, RPTAG_PenMode, FALSE,
+                      RPTAG_FgColor, fg,
+                      RPTAG_BgColor, bg,
+                      TAG_DONE);
+  }
+}
+#endif
+
+/*
+ * The RastPort a hook renders into bm through. With one CPU the
+ * application's RastPort rp is used, its BitMap swapped for the duration:
+ * the layer lock keeps everyone else away from it. On SMP that RastPort
+ * may be read on another CPU at any moment (graphics reads rp->BitMap
+ * before it takes the layer lock), so its BitMap must never change, not
+ * even for a hook call, and the hook gets a RastPort made for the call.
+ */
+struct RastPort *_ObtainHookRastPort(struct HookRastPort *h, struct RastPort *rp,
+                                     struct BitMap *bm, struct LayersBase *LayersBase)
+{
+#if defined(__AROSEXEC_SMP__)
+  _InitHookRastPort(&h->rp, rp, bm, LayersBase);
+  return &h->rp;
+#else
+  h->rp = rp;
+  h->bm = rp->BitMap;
+  rp->BitMap = bm;
+  return rp;
+#endif
+}
+
+void _ReleaseHookRastPort(struct HookRastPort *h, struct LayersBase *LayersBase)
+{
+#if defined(__AROSEXEC_SMP__)
+  /* SetRPAttrs() may attach extra data to a RastPort; freeing it is left to
+     the RastPort's owner (see SetRPAttrsA()) */
+  if (NULL != h->rp.RP_Extra)
+  {
+    FreeVec(h->rp.RP_Extra);
+    h->rp.RP_Extra = NULL;
+  }
+#else
+  h->rp->BitMap = h->bm;
+#endif
+}
 
 void _CallLayerHook(struct Hook * h,
                     struct RastPort * rp,
@@ -196,10 +243,17 @@ void _FreeLayer(struct Layer * l, struct LayersBase *LayersBase)
     cr = _cr;
   }
 
-#if LAYERS_BACKING_SURFACE
   if (IL(l)->surface)
+  {
+    _AccountSurface(l, 0, LayersBase);
     FreeBitMap(IL(l)->surface);
-#endif
+  }
+  if (IL(l)->occludeshape && IL(l)->occludeshape != l->visibleshape)
+    DisposeRegion(IL(l)->occludeshape);
+  if (IL(l)->compshape)
+    DisposeRegion(IL(l)->compshape);
+  if (IL(l)->inputshape)
+    DisposeRegion(IL(l)->inputshape);
   DisposeRegion(l->DamageList);
   DisposeRegion(l->VisibleRegion);
   DisposeRegion(l->shape);
@@ -250,7 +304,11 @@ void _FreeExtLayerInfo(struct Layer_Info * li, struct LayersBase *LayersBase)
 
     if(li->LayerInfo_extra == NULL)
         return;
-    
+
+    /* Should composited layers be left behind, the display must forget their surfaces */
+    if (LIE(li)->lie_Surfaces && LIE(li)->lie_ScreenBM)
+        LayerSurfacesChanged(LIE(li)->lie_ScreenBM, NULL);
+
     FreeMem(li->LayerInfo_extra, sizeof(struct LayerInfo_extra));
 
     li->LayerInfo_extra = NULL;
@@ -324,26 +382,20 @@ struct ClipRect * _AllocClipRect(struct Layer * L, struct LayersBase *LayersBase
    /* I want to access the list of free ClipRects alone */
     L->SuperSaveClipRects = CR->Next;
     L->SuperSaveClipRectCounter--;
-
-    CR->Flags  = 0;
-    CR->Next   = NULL;
-    CR->lobs   = NULL;
-    CR->BitMap = NULL;
-    CR->_p1    = NULL;
-    CR->_p2    = NULL;
-    return CR;
   }
-
-  CR = AllocPooled(LayersBase->lb_ClipRectPool, sizeof(struct ClipRect));
-  if (NULL != CR)
+  else
   {
-    CR->Flags  = 0;
-    CR->Next   = NULL;
-    CR->lobs   = NULL;
-    CR->BitMap = NULL;
-    CR->_p1    = NULL;
-    CR->_p2    = NULL;
+    CR = AllocPooled(LayersBase->lb_ClipRectPool, sizeof(struct ClipRect));
+    if (NULL == CR)
+      return NULL;
   }
+
+  CR->Flags  = 0;
+  CR->Next   = NULL;
+  CR->lobs   = NULL;
+  CR->BitMap = NULL;
+  CR->_p1    = NULL;
+  CR->_p2    = NULL;
   return CR;
 }
 
@@ -453,7 +505,6 @@ BOOL _AllocClipRectBitMap(struct ClipRect *cr, struct BitMap *display_bm, int al
  */
 BOOL _BackClipRect(struct ClipRect *cr, struct Layer *l, int aligndx, struct LayersBase *LayersBase)
 {
-#if LAYERS_BACKING_SURFACE
   if (NULL != IL(l)->surface &&
       cr->bounds.MinX >= l->bounds.MinX && cr->bounds.MinY >= l->bounds.MinY &&
       cr->bounds.MaxX - l->bounds.MinX < IL(l)->surfw &&
@@ -464,11 +515,9 @@ BOOL _BackClipRect(struct ClipRect *cr, struct Layer *l, int aligndx, struct Lay
     cr->Flags |= CR_SHAREDBITMAP;
     return TRUE;
   }
-#endif
   return _AllocClipRectBitMap(cr, l->rp->BitMap, aligndx, LayersBase);
 }
 
-#if LAYERS_BACKING_SURFACE
 /*
  * Make the layer's surface at least w x h, keeping its content and
  * re-pointing the ClipRects that view it. Content outside the old size
@@ -478,6 +527,7 @@ BOOL _EnsureSurfaceSize(struct Layer *l, WORD w, WORD h, struct LayersBase *Laye
 {
   struct BitMap *old = IL(l)->surface, *new;
   struct ClipRect *lists[3], *cr;
+  ULONG newbytes = 0;
   int i;
 
   if (NULL == old)
@@ -487,9 +537,23 @@ BOOL _EnsureSurfaceSize(struct Layer *l, WORD w, WORD h, struct LayersBase *Laye
   if (w < IL(l)->surfw) w = IL(l)->surfw;
   if (h < IL(l)->surfh) h = IL(l)->surfh;
 
-  new = AllocBitMap(w, h, l->rp->BitMap->Depth, 0, l->rp->BitMap);
+  /* A composited surface stays within the screen's budget (the old one is replaced) */
+  if (IS_COMPOSITED(l))
+  {
+    newbytes = _SurfaceBytes(l->rp->BitMap, w, h, IL(l)->alphasurface, LayersBase);
+    if (!_SurfaceBudgetAllows(l->LayerInfo, l->rp->BitMap, newbytes, IL(l)->surfbytes, LayersBase))
+      return FALSE;
+  }
+
+  /* An alpha surface keeps its format: the screen's layout with its alpha byte */
+  if (IL(l)->alphasurface)
+    new = AllocBitMap(w, h, 32, BMF_SPECIALFMT | SHIFT_PIXFMT(IL(l)->alphaformat) | BMF_CLEAR, l->rp->BitMap);
+  else
+    new = AllocBitMap(w, h, l->rp->BitMap->Depth, 0, l->rp->BitMap);
   if (NULL == new)
     return FALSE;
+  if (IS_COMPOSITED(l))
+    _AccountSurface(l, newbytes, LayersBase);
 
   BltBitMap(old, 0, 0, new, 0, 0, IL(l)->surfw, IL(l)->surfh, 0x0c0, 0xff, NULL);
 
@@ -507,7 +571,305 @@ BOOL _EnsureSurfaceSize(struct Layer *l, WORD w, WORD h, struct LayersBase *Laye
   IL(l)->surfh = h;
   return TRUE;
 }
-#endif
+
+/***************************************************************************/
+/*                           COMPOSITED LAYERS                             */
+/***************************************************************************/
+
+/*
+ * The ClipRect list of a composited layer: exactly one hidden ClipRect
+ * covering the layer, a view into the surface at (0,0). Nothing of the
+ * layer is ever in the screen bitmap, so the visible/hidden split of the
+ * other layer kinds does not apply; VisibleRegion is still maintained by
+ * the callers for the hit test and the layers behind.
+ */
+void _SetCompositedClipRects(struct Layer *l, struct LayersBase *LayersBase)
+{
+  struct ClipRect * cr = l->ClipRect;
+
+  if (NULL == cr)
+  {
+    cr = _AllocClipRect(l, LayersBase);
+    l->ClipRect = cr;
+    if (NULL == cr)
+      return;
+  }
+  else if (NULL != cr->Next)
+  {
+    _FreeClipRectListBM(l, cr->Next, LayersBase);
+    cr->Next = NULL;
+  }
+
+  cr->bounds = l->bounds;
+  cr->lobs   = (struct Layer *)(IPTR)TRUE;
+  cr->BitMap = IL(l)->surface;
+  CR_SETBMOFF(cr, 0, 0);
+  cr->Flags |= CR_SHAREDBITMAP;
+}
+
+/*
+ * Bytes a surface of this size takes: chunky, 1, 2 or 4 bytes per pixel
+ * from the screen's depth (a 24 bit deep screen is a 32 bit 0RGB/BGR0
+ * layout here; a packed 24 bit one is counted generously), 4 for a per
+ * pixel alpha surface. The same formula sizes the screen bitmap for the
+ * budget, so the two match. (The BytesPerRow of a HIDD struct BitMap is
+ * not the real row size, and the pixel format is not reachable from here.)
+ */
+ULONG _SurfaceBytes(struct BitMap *screenbm, LONG width, LONG height, BOOL alphasurface, struct LayersBase *LayersBase)
+{
+  ULONG depth = alphasurface ? 32 : GetBitMapAttr(screenbm, BMA_DEPTH);
+  ULONG bpp   = (depth <= 8) ? 1 : (depth <= 16) ? 2 : 4;
+
+  return (ULONG)width * (ULONG)height * bpp;
+}
+
+/*
+ * May a composited surface of newbytes be allocated for this Layer_Info,
+ * oldbytes being the surface it replaces (0 for a new one)? The surfaces
+ * of a screen together may take LAYERS_SURFACE_BUDGET_FACTOR screen
+ * bitmaps, and at least LAYERS_SURFACE_MINFREE of the largest free block
+ * must stay free.
+ */
+BOOL _SurfaceBudgetAllows(struct Layer_Info *li, struct BitMap *screenbm, ULONG newbytes, ULONG oldbytes,
+                          struct LayersBase *LayersBase)
+{
+  ULONG budget = LAYERS_SURFACE_BUDGET_FACTOR *
+                 _SurfaceBytes(screenbm, GetBitMapAttr(screenbm, BMA_WIDTH), GetBitMapAttr(screenbm, BMA_HEIGHT), FALSE, LayersBase);
+  ULONG inuse  = (NULL != LIE(li)) ? LIE(li)->lie_SurfaceBytes : 0;
+  ULONG largest;
+
+  inuse = (inuse > oldbytes) ? inuse - oldbytes : 0;
+  if (inuse + newbytes > budget)
+    return FALSE;
+
+  largest = AvailMem(MEMF_ANY | MEMF_LARGEST);
+  if (largest < newbytes || largest - newbytes < LAYERS_SURFACE_MINFREE)
+    return FALSE;
+
+  return TRUE;
+}
+
+/* Set the bytes the layer's surface is counted with in its Layer_Info (0: not counted) */
+void _AccountSurface(struct Layer *l, ULONG bytes, struct LayersBase *LayersBase)
+{
+  struct LayerInfo_extra * lie = (NULL != l->LayerInfo) ? LIE(l->LayerInfo) : NULL;
+
+  if (NULL != lie)
+    lie->lie_SurfaceBytes = lie->lie_SurfaceBytes - IL(l)->surfbytes + bytes;
+  IL(l)->surfbytes = bytes;
+}
+
+/*
+ * Does the point (screen coordinates) hit the layer? Visible, inside the
+ * shape and, for a composited layer with a per pixel alpha surface, not
+ * on a fully transparent pixel. WhichLayer() and IsLayerHitAt().
+ */
+BOOL _IsLayerHitAt(struct Layer *l, LONG x, LONG y, struct LayersBase *LayersBase)
+{
+  if (!IS_VISIBLE(l) || !IsPointInRegion(l->visibleshape, x, y))
+    return FALSE;
+
+  /* An input shape decides alone where the layer takes input (LA_InputShape) */
+  if (NULL != IL(l)->inputshape)
+    return IsPointInRegion(IL(l)->inputshape, x - l->bounds.MinX, y - l->bounds.MinY);
+
+  if (IS_COMPOSITED(l) && IL(l)->alphasurface && NULL != IL(l)->surface)
+    return 0 != LayerSurfaceAlpha(IL(l)->surface, x - l->bounds.MinX, y - l->bounds.MinY);
+
+  return TRUE;
+}
+
+/*
+ * Turn a composited layer into an ordinary smart refresh layer in place,
+ * keeping its content: the layers behind back up what it now hides (a
+ * blended one hid nothing), its visible parts go into the screen bitmap
+ * and its surface stays as the backing store of its hidden ClipRects (as
+ * far as it is big enough; _BackClipRect gives the rest bitmaps of their
+ * own). Used when a growing surface is not allowed any more (budget) or
+ * cannot be allocated. Called with the layers locked.
+ */
+void _UncompositeLayer(struct Layer *l, struct LayersBase *LayersBase)
+{
+  struct Layer_Info * li = l->LayerInfo;
+  struct Layer * _l, * lparent;
+  struct Region r;
+
+  if (!IS_COMPOSITED(l))
+    return;
+
+  if (IS_TRANSLUCENT(l))
+  {
+    if (IS_VISIBLE(l))
+    {
+      /* as CreateLayerTagList() does for a new opaque layer */
+      lparent = l->parent;
+      _l = l->back;
+      while (NULL != _l)
+      {
+        if (IS_VISIBLE(_l) && DO_OVERLAP(&l->visibleshape->bounds, &_l->shape->bounds))
+          _BackupPartsOfLayer(_l, l->visibleshape, 0, FALSE, LayersBase);
+        else
+          ClearRegionRegion(l->visibleshape, _l->VisibleRegion);
+
+        if (_l == lparent)
+        {
+          if (IS_VISIBLE(_l) || NULL == lparent || NULL == lparent->parent)
+            break;
+          lparent = lparent->parent;
+        }
+        _l = _l->back;
+      }
+    }
+    if (IL(l)->occludeshape && IL(l)->occludeshape != l->visibleshape)
+      DisposeRegion(IL(l)->occludeshape);
+    IL(l)->occludeshape = l->visibleshape;
+    IL(l)->intflags &= ~INTFLAG_TRANSLUCENT;
+  }
+
+  l->Flags &= ~LAYERCOMPOSITED;
+  if (NULL != LIE(li))
+    LIE(li)->lie_NumComposited--;
+  _AccountSurface(l, 0, LayersBase);
+
+  if (IS_VISIBLE(l))
+  {
+    /* its visible parts become ClipRects in the screen bitmap, copied from the surface */
+    InitRegion(&r);
+    SetRegion(l->VisibleRegion, &r);
+    ClearRegion(l->VisibleRegion);
+    _ShowPartsOfLayer(l, &r, LayersBase);
+    ClearRegion(&r);
+  }
+
+  /* the display stops showing the surface */
+  UPDATE_SURFACES(li);
+}
+
+/*
+ * Rebuild the Layer_Info's back to front list of surface requests from its
+ * visible composited layers and hand it to the display. Called once at the
+ * end of every layer operation of a Layer_Info that has composited layers
+ * (UPDATE_SURFACES). A request's Shape is the part of the layer that is
+ * visible (its visibleshape inside its VisibleRegion, screen coordinates),
+ * NULL when that is the whole rectangle. The Shape regions belong to the
+ * layers and are only changed here, right before the hand over.
+ */
+void _UpdateSurfaces(struct Layer_Info *li, struct LayersBase *LayersBase)
+{
+  struct LayerInfo_extra * lie = LIE(li);
+  struct HIDD_CompositeRequest * head = NULL, ** tail = &head;
+  struct Layer * l;
+  ULONG z = 0;
+
+  if (NULL == lie || NULL == lie->lie_ScreenBM)
+    return;
+
+  /* bottom layer first */
+  l = li->top_layer;
+  while (NULL != l && NULL != l->back)
+    l = l->back;
+
+  for (; NULL != l; l = l->front)
+  {
+    struct HIDD_CompositeRequest * rq;
+    struct Region * vis;
+
+    if (!IS_COMPOSITED(l) || !IS_VISIBLE(l) || NULL == IL(l)->surface)
+      continue;
+
+    vis = AndRegionRegionND(l->visibleshape, l->VisibleRegion);
+    if (NULL == vis)
+      continue;
+    if (IS_EMPTYREGION(vis))
+    {
+      DisposeRegion(vis);
+      continue;
+    }
+
+    rq = &IL(l)->request;
+    rq->BitMap    = HIDD_BM_OBJ(IL(l)->surface);
+    rq->Src.MinX  = 0;
+    rq->Src.MinY  = 0;
+    rq->Src.MaxX  = l->Width - 1;
+    rq->Src.MaxY  = l->Height - 1;
+    rq->Dest      = l->bounds;
+
+    if (NULL == vis->RegionRectangle->Next &&
+        vis->bounds.MinX + vis->RegionRectangle->bounds.MinX == l->bounds.MinX &&
+        vis->bounds.MinY + vis->RegionRectangle->bounds.MinY == l->bounds.MinY &&
+        vis->bounds.MinX + vis->RegionRectangle->bounds.MaxX == l->bounds.MaxX &&
+        vis->bounds.MinY + vis->RegionRectangle->bounds.MaxY == l->bounds.MaxY)
+    {
+      rq->Shape = NULL;
+    }
+    else
+    {
+      if (NULL == IL(l)->compshape)
+        IL(l)->compshape = NewRegion();
+      if (NULL != IL(l)->compshape && SetRegion(vis, IL(l)->compshape))
+        rq->Shape = IL(l)->compshape;
+      else
+        rq->Shape = NULL; /* out of memory: show the whole rectangle rather than nothing */
+    }
+    DisposeRegion(vis);
+
+    rq->Opacity = IL(l)->opacity;
+    if (IL(l)->alphasurface)
+      rq->AlphaMode = vHidd_CompAlpha_PerPixel;
+    else if (IL(l)->opacity != 0xFF)
+      rq->AlphaMode = vHidd_CompAlpha_Fixed;
+    else
+      rq->AlphaMode = vHidd_CompAlpha_None;
+    rq->Flags  = (vHidd_CompAlpha_None == rq->AlphaMode) ? CRF_OPAQUE : 0;
+    rq->ZOrder = z++;
+    rq->Next   = NULL;
+
+    *tail = rq;
+    tail  = &rq->Next;
+  }
+
+  lie->lie_Surfaces = head;
+  LayerSurfacesChanged(lie->lie_ScreenBM, head);
+}
+
+void _UpdateSurfacesIfAny(struct Layer_Info *li, struct LayersBase *LayersBase)
+{
+  if (NULL != LIE(li) && (0 != LIE(li)->lie_NumComposited || NULL != LIE(li)->lie_Surfaces))
+    _UpdateSurfaces(li, LayersBase);
+}
+
+/*
+ * Backfill a (screen relative) region of a composited layer into its surface.
+ */
+static void _BackFillSurface(struct Layer * l, struct Region * r, struct LayersBase * LayersBase)
+{
+  struct RegionRectangle * RR;
+  struct HookRastPort hrp;
+  struct RastPort * rp;
+
+  if (NULL == IL(l)->surface)
+    return;
+
+  rp = _ObtainHookRastPort(&hrp, l->rp, IL(l)->surface, LayersBase);
+  for (RR = r->RegionRectangle; NULL != RR; RR = RR->Next)
+  {
+    struct Rectangle bmrect;
+
+    bmrect.MinX = RR->bounds.MinX + r->bounds.MinX - l->bounds.MinX;
+    bmrect.MinY = RR->bounds.MinY + r->bounds.MinY - l->bounds.MinY;
+    bmrect.MaxX = RR->bounds.MaxX + r->bounds.MinX - l->bounds.MinX;
+    bmrect.MaxY = RR->bounds.MaxY + r->bounds.MinY - l->bounds.MinY;
+
+    _CallLayerHook(l->BackFill,
+                   rp,
+                   l,
+                   &bmrect,
+                   bmrect.MinX + l->Scroll_X,
+                   bmrect.MinY + l->Scroll_Y,
+                   LayersBase);
+  }
+  _ReleaseHookRastPort(&hrp, LayersBase);
+}
 
 /*
  * From region r create a list of ClipRects: visible ones for r itself,
@@ -528,6 +890,10 @@ struct ClipRect * _CreateClipRectsFromRegion(struct Region *r,
   int looped = FALSE;
   struct ClipRect * firstcr = NULL, * cr;
   struct BitMap * display_bm = l->rp->BitMap;
+
+  /* A composited layer has no visible ClipRects: all are views into its surface */
+  if (IS_COMPOSITED(l))
+    invisible = TRUE;
 
   while (1)
   {
@@ -607,7 +973,7 @@ struct ClipRect * _CreateClipRectsFromRegion(struct Region *r,
 #else
       AndRectRegion(r,&l->bounds);
 #endif
-      if (TRUE == invisible)
+      if (TRUE == invisible && !IS_COMPOSITED(l))
         invisible = FALSE;
       else
         invisible = TRUE;
@@ -621,10 +987,43 @@ struct ClipRect * _CreateClipRectsFromRegion(struct Region *r,
 }
 
 
+/*
+ * A (screen relative) rectangle of the layer got exposed in the screen
+ * bitmap. A superbitmap layer has no backfill: the area shows the
+ * superbitmap (rastport coordinates, shown from Scroll_X/Y). Any other
+ * layer gets its backfill hook called.
+ */
+static void _ExposeRect(struct Layer *l, struct Rectangle *rect, struct LayersBase *LayersBase)
+{
+  if (IS_SUPERREFRESH(l))
+  {
+    BltBitMap(l->SuperBitMap,
+              rect->MinX - l->bounds.MinX + l->Scroll_X,
+              rect->MinY - l->bounds.MinY + l->Scroll_Y,
+              l->rp->BitMap,
+              rect->MinX,
+              rect->MinY,
+              rect->MaxX - rect->MinX + 1,
+              rect->MaxY - rect->MinY + 1,
+              0x0c0,
+              0xff,
+              NULL);
+  }
+  else
+  {
+    _CallLayerHook(l->BackFill,
+                   l->rp,
+                   l,
+                   rect,
+                   rect->MinX,
+                   rect->MinY,
+                   LayersBase);
+  }
+}
+
 int _CopyClipRectsToClipRects(struct Layer * l,
                               struct ClipRect * oldcr,
                               struct ClipRect * newcr,
-                              int srcdx,
                               int destdx,
                               int backupmode,
                               int freelist,
@@ -633,6 +1032,28 @@ int _CopyClipRectsToClipRects(struct Layer * l,
                               struct LayersBase *LayersBase)
 {
   struct BitMap * display_bm = l->rp->BitMap;
+
+  /*
+   * Every ClipRect of a composited layer is a view into its surface:
+   * there is nothing to copy and nothing to back up.
+   */
+  if (IS_COMPOSITED(l))
+  {
+    if (TRUE == freelist)
+    {
+      while (NULL != oldcr)
+      {
+        struct ClipRect * _cr = oldcr->Next;
+        _FreeClipRect(oldcr, l, LayersBase);
+        oldcr = _cr;
+      }
+    }
+    if (IS_EMPTYREGION(l->DamageList))
+      l->Flags &= ~LAYERREFRESH;
+    else
+      l->Flags |=  LAYERREFRESH;
+    return TRUE;
+  }
 
   /*
    * New backing bitmaps are allocated uncleared. Normally the old
@@ -692,7 +1113,6 @@ int _CopyClipRectsToClipRects(struct Layer * l,
       for (rr = uncovered->RegionRectangle; NULL != rr; rr = rr->Next)
       {
         struct Rectangle screenrect, bmrect;
-        struct BitMap * bm = l->rp->BitMap;
 
         screenrect.MinX = rr->bounds.MinX + uncovered->bounds.MinX;
         screenrect.MinY = rr->bounds.MinY + uncovered->bounds.MinY;
@@ -704,15 +1124,18 @@ int _CopyClipRectsToClipRects(struct Layer * l,
         bmrect.MaxX = screenrect.MaxX - _cr->bounds.MinX + CR_BMOFFX(_cr);
         bmrect.MaxY = screenrect.MaxY - _cr->bounds.MinY + CR_BMOFFY(_cr);
 
-        l->rp->BitMap = _cr->BitMap;
-        _CallLayerHook(l->BackFill,
-                       l->rp,
-                       l,
-                       &bmrect,
-                       screenrect.MinX - l->bounds.MinX + l->Scroll_X,
-                       screenrect.MinY - l->bounds.MinY + l->Scroll_Y,
-                       LayersBase);
-        l->rp->BitMap = bm;
+        {
+          struct HookRastPort hrp;
+
+          _CallLayerHook(l->BackFill,
+                         _ObtainHookRastPort(&hrp, l->rp, _cr->BitMap, LayersBase),
+                         l,
+                         &bmrect,
+                         screenrect.MinX - l->bounds.MinX + l->Scroll_X,
+                         screenrect.MinY - l->bounds.MinY + l->Scroll_Y,
+                         LayersBase);
+          _ReleaseHookRastPort(&hrp, LayersBase);
+        }
       }
       DisposeRegion(uncovered);
     }
@@ -1157,10 +1580,18 @@ int _BackupPartsOfLayer(struct Layer * l,
    * area of the layer.
    */
 
-  clipregion = _InternalInstallClipRegion(l, NULL, 0, 0, LayersBase);
+  clipregion = _InternalInstallClipRegion(l, NULL, 0, LayersBase);
 
   ClearRegionRegion(hide_region,l->VisibleRegion);
-  r = AndRegionRegionND(l->visibleshape, l->VisibleRegion);
+
+  if (IS_COMPOSITED(l))
+  {
+    /* nothing to copy: the layer lives in its surface, the display composes it */
+    _SetCompositedClipRects(l, LayersBase);
+    r = NULL;
+  }
+  else
+    r = AndRegionRegionND(l->visibleshape, l->VisibleRegion);
   
   if (r)
   {
@@ -1171,7 +1602,6 @@ int _BackupPartsOfLayer(struct Layer * l,
          _CopyClipRectsToClipRects(l,
                                    l->ClipRect /* source */,
                                    newcr  /* destination */,
-                                   0,
                                    dx,
                                    backupsimplerefresh,
                                    TRUE,
@@ -1190,7 +1620,7 @@ int _BackupPartsOfLayer(struct Layer * l,
    * regular list of cliprects is still maintained.
    */
   if (clipregion)
-    _InternalInstallClipRegion(l, clipregion, dx, dx, LayersBase);
+    _InternalInstallClipRegion(l, clipregion, dx, LayersBase);
 
   return TRUE;
 }
@@ -1227,7 +1657,14 @@ int _ShowPartsOfLayer(struct Layer * l,
   clipregion = InstallClipRegion(l, NULL);
 
   OrRegionRegion(show_region,l->VisibleRegion);
-  r = AndRegionRegionND(l->visibleshape, l->VisibleRegion);
+
+  if (IS_COMPOSITED(l))
+  {
+    _SetCompositedClipRects(l, LayersBase);
+    r = NULL;
+  }
+  else
+    r = AndRegionRegionND(l->visibleshape, l->VisibleRegion);
   if (r != NULL)
   {
       newcr = _CreateClipRectsFromRegion(r,l,FALSE,NULL,0,NULL,LayersBase);
@@ -1235,7 +1672,6 @@ int _ShowPartsOfLayer(struct Layer * l,
       _CopyClipRectsToClipRects(l,
                                 l->ClipRect /* source */,
                                 newcr /* destination */,
-                                0,
                                 0,
                                 FALSE,
                                 TRUE,
@@ -1252,13 +1688,103 @@ int _ShowPartsOfLayer(struct Layer * l,
   return TRUE;
 }
 
+
+/*
+ * A layer l (or its new shape) starts hiding 'hide' from the layers behind
+ * it: walk from l->back to the first visible parent, back up what they lose
+ * (only where 'ovl' overlaps their shape) or just take it out of their
+ * VisibleRegion.
+ */
+void _HideLayersBehind(struct Layer *l, struct Region *hide, struct Rectangle *ovl, struct LayersBase *LayersBase)
+{
+  struct Layer * lparent = l->parent;
+  struct Layer * _l = l->back;
+
+  while (1)
+  {
+    if (IS_VISIBLE(_l) && !IS_TRANSLUCENT(l) && DO_OVERLAP(ovl, &_l->shape->bounds))
+      _BackupPartsOfLayer(_l, hide, 0, FALSE, LayersBase);
+    else
+      ClearRegionRegion(hide, _l->VisibleRegion);
+
+    if (_l == lparent)
+    {
+      if (IS_VISIBLE(_l) || (NULL == lparent->parent))
+        break;
+      else
+        lparent = lparent->parent;
+    }
+    _l = _l->back;
+  }
+}
+
+
+/*
+ * A layer l stops hiding things from the layers behind it: walk from
+ * l->back to the first visible parent, r being the VisibleRegion handed
+ * down. A visible layer whose (visible)shape overlaps ovl1 or ovl2 is shown
+ * from it, the others just get it as their VisibleRegion. 'clear' collects
+ * what nobody showed. Returns the parent the walk ended at.
+ */
+struct Layer *_ShowLayersBehind(struct Layer *l, struct Region *r, struct Region *clear,
+                                struct Rectangle *ovl1, struct Rectangle *ovl2, int visshape,
+                                struct LayersBase *LayersBase)
+{
+  struct Layer * lparent = l->parent;
+  struct Layer * _l = l->back;
+
+  while (1)
+  {
+    struct Rectangle * lb = visshape ? &_l->visibleshape->bounds : &_l->shape->bounds;
+
+    if (IS_VISIBLE(_l) &&
+        (DO_OVERLAP(ovl1, lb) || (NULL != ovl2 && DO_OVERLAP(ovl2, lb))))
+    {
+      ClearRegion(_l->VisibleRegion);
+      _ShowPartsOfLayer(_l, r, LayersBase);
+    }
+    else
+      SetRegion(r, _l->VisibleRegion);
+
+    if (IS_VISIBLE(_l) || IS_ROOTLAYER(_l))
+      AndRegionRegion(_l->VisibleRegion, clear);
+
+    if (_l == lparent)
+    {
+      if (IS_VISIBLE(_l) || (NULL == lparent->parent))
+        break;
+      else
+        lparent = lparent->parent;
+    }
+
+    if (IS_VISIBLE(_l))
+      ClearRegionRegion(OCCLUDESHAPE(_l), r);
+
+    _l = _l->back;
+  }
+  return lparent;
+}
+
 int _ShowLayer(struct Layer * l, struct LayersBase *LayersBase)
 {
   struct Region *r;
   struct RegionRectangle * rr;
   struct ClipRect * prevcr = NULL;
-  struct BitMap * bm = l->rp->BitMap;
   int invisible = FALSE;
+
+  if (IS_COMPOSITED(l))
+  {
+    /* One ClipRect, the surface; the backfill hook paints the whole surface */
+    struct Region * all = NewRectRegion(l->bounds.MinX, l->bounds.MinY, l->bounds.MaxX, l->bounds.MaxY);
+
+    _SetCompositedClipRects(l, LayersBase);
+    if (all)
+    {
+      _BackFillSurface(l, all, LayersBase);
+      DisposeRegion(all);
+    }
+    return TRUE;
+  }
 
   r = AndRegionRegionND(l->shape, l->VisibleRegion);
   AndRegionRegion(l->parent->shape, r);
@@ -1307,30 +1833,7 @@ kprintf("\t\tClearing background! %d/%d-%d/%d  bitmap: %p\n",
          l->rp->BitMap
          );
 #endif
-        if (IS_SUPERREFRESH(l))
-        {
-          BltBitMap(l->SuperBitMap,
-                    cr->bounds.MinX - l->bounds.MinX + l->Scroll_X,
-                    cr->bounds.MinY - l->bounds.MinY + l->Scroll_Y,
-                    l->rp->BitMap,
-                    cr->bounds.MinX,
-                    cr->bounds.MinY,
-                    cr->bounds.MaxX - cr->bounds.MinX + 1,
-                    cr->bounds.MaxY - cr->bounds.MinY + 1,
-                    0x0c0,
-                    0xff,
-                    NULL);
-        }
-        else
-        {
-          _CallLayerHook(l->BackFill,
-                         l->rp,
-                         l,
-                         &cr->bounds,
-                         cr->bounds.MinX,
-                         cr->bounds.MinY,
-                         LayersBase);
-        }
+        _ExposeRect(l, &cr->bounds, LayersBase);
       }
       else
       {
@@ -1351,15 +1854,16 @@ kprintf("\t\tClearing background! %d/%d-%d/%d  bitmap: %p\n",
             bmrect.MaxX = bmrect.MinX + cr->bounds.MaxX - cr->bounds.MinX;
             bmrect.MaxY = bmrect.MinY + cr->bounds.MaxY - cr->bounds.MinY;
 
-            l->rp->BitMap = cr->BitMap;
+            struct HookRastPort hrp;
+
             _CallLayerHook(l->BackFill,
-                           l->rp,
+                           _ObtainHookRastPort(&hrp, l->rp, cr->BitMap, LayersBase),
                            l,
                            &bmrect,
                            cr->bounds.MinX - l->bounds.MinX + l->Scroll_X,
                            cr->bounds.MinY - l->bounds.MinY + l->Scroll_Y,
                            LayersBase);
-            l->rp->BitMap = bm;
+            _ReleaseHookRastPort(&hrp, LayersBase);
           }
         }
       }
@@ -1382,6 +1886,20 @@ kprintf("\t\tClearing background! %d/%d-%d/%d  bitmap: %p\n",
   DisposeRegion(r);
 
   return TRUE;
+}
+
+/*
+ * Limit a (screen relative) region to the layer's shaperegion, if it has
+ * one. The shaperegion is layer relative.
+ */
+void _AndShapeRegion(struct Layer *l, struct Region *r, struct LayersBase *LayersBase)
+{
+  if (l->shaperegion)
+  {
+    _TranslateRect(&r->bounds, -l->bounds.MinX, -l->bounds.MinY);
+    AndRegionRegion(l->shaperegion, r);
+    _TranslateRect(&r->bounds, l->bounds.MinX, l->bounds.MinY);
+  }
 }
 
 /*
@@ -1458,15 +1976,16 @@ kprintf("%s: Adding %d/%d-%d/%d to damagelist!\n",
     
   } /* if (TRUE == addtodamagelist) */
 
-  AndRegionRegion(l->VisibleRegion, r);
-  if (l->shaperegion)
+  if (IS_COMPOSITED(l))
   {
-    /* shaperegion is layer relative, while r is screen relative */
-    
-    _TranslateRect(&r->bounds, -l->bounds.MinX, -l->bounds.MinY);
-    AndRegionRegion(l->shaperegion, r);
-    _TranslateRect(&r->bounds, l->bounds.MinX, l->bounds.MinY);
+    /* The whole area, covered or not: the layer is complete in its surface */
+    _AndShapeRegion(l, r, LayersBase);
+    _BackFillSurface(l, r, LayersBase);
+    return;
   }
+
+  AndRegionRegion(l->VisibleRegion, r);
+  _AndShapeRegion(l, r, LayersBase);
   
   RR  = r->RegionRectangle;
   /* check if a region is empty */
@@ -1485,40 +2004,14 @@ kprintf("\t\t: %s Clearing rect : %d/%d-%d/%d  layer: %p, hook: %p, bitmap: %p\n
         l->BackFill,
         l->rp->BitMap);
 #endif
-     if (IS_SUPERREFRESH(l))
-     {
-       /*
-        * A superbitmap layer has no backfill: the newly exposed area
-        * shows the superbitmap (rastport coordinates, shown from
-        * Scroll_X/Y).
-        */
-       BltBitMap(l->SuperBitMap,
-                 RR->bounds.MinX - l->bounds.MinX + l->Scroll_X,
-                 RR->bounds.MinY - l->bounds.MinY + l->Scroll_Y,
-                 l->rp->BitMap,
-                 RR->bounds.MinX,
-                 RR->bounds.MinY,
-                 RR->bounds.MaxX - RR->bounds.MinX + 1,
-                 RR->bounds.MaxY - RR->bounds.MinY + 1,
-                 0x0c0,
-                 0xff,
-                 NULL);
-     }
-     else
-     _CallLayerHook(l->BackFill,
-                    l->rp,
-                    l,
-                    &RR->bounds,
-                    RR->bounds.MinX,
-                    RR->bounds.MinY,
-                    LayersBase);
+     _ExposeRect(l, &RR->bounds, LayersBase);
     RR = RR->Next;
   }
 
 }
 
 struct Region *_InternalInstallClipRegion(struct Layer *l, struct Region *region,
-                                          WORD srcdx, WORD destdx,
+                                          WORD destdx,
                                           struct LayersBase *LayersBase)
 {
   struct Region * OldRegion;
@@ -1551,7 +2044,6 @@ struct Region *_InternalInstallClipRegion(struct Layer *l, struct Region *region
           _CopyClipRectsToClipRects(l,
                                     l->ClipRect,
                                     l->_cliprects,
-                                    srcdx,
                                     destdx,
                                     FALSE,
                                     TRUE,
@@ -1599,7 +2091,6 @@ struct Region *_InternalInstallClipRegion(struct Layer *l, struct Region *region
       _CopyClipRectsToClipRects(l,
                                 l->_cliprects,
                                 l->ClipRect,
-                                srcdx,
                                 destdx,
                                 FALSE,
                                 FALSE,

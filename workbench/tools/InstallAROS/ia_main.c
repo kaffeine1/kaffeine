@@ -84,6 +84,9 @@ Object *optObjCheckCreateWork = NULL;
 Object *sys_size = NULL;
 Object *work_size = NULL;
 Object *optObjCheckEFI = NULL;
+#ifdef INSTALL_BL_PC_EFI
+Object *optObjCycleBootMode = NULL;
+#endif
 Object *optObjCheckFormatESP = NULL;
 Object *optObjCheckCopyESP = NULL;
 Object *bootopt_grubgroup = NULL;
@@ -194,6 +197,10 @@ int main(int argc, char *argv[])
         NULL
     };
     
+#ifdef INSTALL_BL_PC_EFI
+    static char *opt_bootmodes[] = { "BIOS (GRUB)", "UEFI", NULL };
+#endif
+
     static char *opt_fstypes[] = {
         "FFS-Intl",
         "SFS",
@@ -340,9 +347,9 @@ int main(int argc, char *argv[])
     opt_grub2mode[0] = _(MSG_TEXT);
     opt_grub2mode[1] = _(MSG_GFX);
 
-    gad_back = ImageButton(_(MSG_BACK), "THEME:Images/Gadgets/Previous");
-    gad_proceed = ImageButton(_(MSG_PROCEED), "THEME:Images/Gadgets/Next");
-    gad_cancel = ImageButton(_(MSG_CANCEL2), "THEME:Images/Gadgets/Cancel");
+    gad_back = ImageButton(_(MSG_BACK), "THEMEIMAGES:ArrowLeft");
+    gad_proceed = ImageButton(_(MSG_PROCEED), "THEMEIMAGES:ArrowRight");
+    gad_cancel = ImageButton(_(MSG_CANCEL2), "THEMEIMAGES:Cancel");
 
     driveObjSelect = NewObject(driveselMcc->mcc_Class, NULL,
             MUIA_DriveSelect_InstallInstance, (IPTR)InstallObj,
@@ -655,6 +662,25 @@ int main(int argc, char *argv[])
             End),
         TAG_DONE);
 
+#ifdef INSTALL_BL_PC_EFI
+    optObjCycleBootMode = Install_MakeOption(InstallObj,
+            MUIA_InstallOption_ID, (IPTR)"bootmode",
+            MUIA_InstallOption_ValueTag, MUIA_Cycle_Active,
+            MUIA_InstallOption_Obj, (IPTR)(CycleObject,
+                MUIA_CycleChain, 1,
+                MUIA_Cycle_Entries, opt_bootmodes,
+                MUIA_Cycle_Active, BootLoaderType == BOOTLOADER_EFI,
+                MUIA_Disabled, BIOSBootLoaderType == BOOTLOADER_NONE ||
+                    !BootLoaderData[BOOTLOADER_EFI].match,
+            End),
+        TAG_DONE);
+    if (BootLoaderType == BOOTLOADER_EFI)
+    {
+        OPTOSET(optObjCheckEFI, MUIA_Selected, TRUE);
+        OPTOSET(optObjCyclePartScheme, MUIA_Cycle_Active, 2);
+    }
+#endif
+
     optObjCheckBootloader = Install_MakeOption(InstallObj, 
             MUIA_InstallOption_ID, (IPTR)"reboot",
             MUIA_InstallOption_ValueTag, MUIA_Selected,
@@ -681,7 +707,7 @@ int main(int argc, char *argv[])
 
     Object *app = ApplicationObject,
         MUIA_Application_Title,       __(MSG_TITLE),
-        MUIA_Application_Version,     (IPTR) "$VER: InstallAROS 1.31 (16.12.2024)",
+        MUIA_Application_Version,     (IPTR) "$VER: InstallAROS 1.32 (28.11.2026)",
         MUIA_Application_Copyright,   (IPTR) "Copyright " ISOASCII_COPYRIGHT " 2003-2026, The AROS Development Team. All rights reserved.",
         MUIA_Application_Author,      (IPTR) "John \"Forgoil\" Gustafsson, Nick Andrews & Neil Cafferkey",
         MUIA_Application_Description, __(MSG_DESCRIPTION),
@@ -836,6 +862,10 @@ int main(int argc, char *argv[])
                                             Child, (IPTR) LLabel(_(MSG_INSTALLDEVEL)),
                                             Child, (IPTR) optObjCheckBootloader,
                                             Child, (IPTR) LLabel(_(MSG_INSTALLBOOT)),
+#ifdef INSTALL_BL_PC_EFI
+                                            Child, (IPTR) optObjCycleBootMode,
+                                            Child, (IPTR) LLabel("BIOS / UEFI"),
+#endif
                                         End,
                                         Child, (IPTR) HVSpace,
                                         Child, (IPTR) HVSpace,

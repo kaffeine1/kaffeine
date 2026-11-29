@@ -1,10 +1,10 @@
 /*
     Copyright (C) 2026, The AROS Development Team. All rights reserved.
-    Author: Michele Dipace (@kaffeine1)
 
-    Compile the complete, unmodified DosEntry and streamSane bodies. The
-    fixture substitutes native dependencies, not their dispatch/cleanup logic.
-    This verifies control flow and ownership calls, not native ABI or scheduling.
+    Compile the complete, unmodified DosEntry and streamSane bodies from
+    rom/dos/createnewproc.c. The fixture substitutes native dependencies, not
+    their dispatch or cleanup logic. This verifies control flow and ownership
+    calls, not native ABI or scheduling.
 */
 #include <stdint.h>
 #include <stdio.h>
@@ -33,6 +33,9 @@ typedef int BOOL;
 #define AO_DOSLib 4
 #define AN_FreeVec 8
 #define SIGF_CHILD (1U << 20)
+
+static const char k_arguments[] = "original\n";
+#define ARGUMENTS_LEN ((ULONG)(sizeof(k_arguments) - 1u))
 
 struct Library { int identity; };
 struct DosLibrary { struct Library library; APTR dl_GV; };
@@ -102,7 +105,7 @@ static APTR TaggedOpenLibrary(ULONG tag)
 { check(tag == TAGGEDOPEN_DOS, "opens own DOSBase"); ++f.opens_dos; event('D'); return &f.dos; }
 static struct Library *OpenLibrary(CONST_STRPTR name, ULONG version)
 {
-    check(!strcmp(name, "kaffeine.library") && version == 0, "opens only the emulator library");
+    check(!strcmp(name, "m68kemu.library") && version == 0, "opens only m68kemu.library");
     ++f.opens_engine; event('O');
     if (!f.engine_available) { SetIoErr(4567); return NULL; }
     return &f.engine;
@@ -125,7 +128,7 @@ static ULONG GetSegListInfo(BPTR module, const struct TagItem *tags)
 static LONG native_entry(STRPTR args, ULONG length, struct Process *process)
 {
     ++f.native_entries;
-    check(args == f.arguments && length == strlen(f.arguments) && process == &f.process,
+    check(args == f.arguments && length == ARGUMENTS_LEN && process == &f.process,
           "native entry receives original arguments and Process");
     SetIoErr(f.native_error);
     return f.native_result;
@@ -133,8 +136,8 @@ static LONG native_entry(STRPTR args, ULONG length, struct Process *process)
 static LONG CallEntry(STRPTR args, ULONG length, APTR entry, struct Process *process)
 {
     ++f.native_calls; event('N');
-    // Contain the baseline failure: record the wrong call without jumping
-    // into fake 68k bytes, so the regression fails without a host crash.
+    /* Contain the baseline failure: record the wrong call without jumping
+       into fake 68k bytes, so the regression fails without a host crash. */
     if ((IPTR)entry != (IPTR)native_entry) {
         ++f.wrong_entry_calls;
         SetIoErr(3434);
@@ -143,11 +146,11 @@ static LONG CallEntry(STRPTR args, ULONG length, APTR entry, struct Process *pro
     if (f.mutate_stream) process->pr_CIS = (BPTR)(uintptr_t)f.replacement;
     return native_entry(args, length, process);
 }
-static LONG RunHunk(BPTR module, ULONG stack, STRPTR args, ULONG length)
+static LONG RunHunk(BPTR module, ULONG stack, CONST_STRPTR args, ULONG length)
 {
     ++f.hunk_calls; event('H');
     check(module == (BPTR)(uintptr_t)f.module && f.module_live, "RunHunk receives original live module");
-    check(stack == 5000 && args == f.arguments && length == strlen(f.arguments),
+    check(stack == 5000 && args == f.arguments && length == ARGUMENTS_LEN,
           "RunHunk receives requested stack and unchanged arguments");
     SetIoErr(f.run_error);
     return f.run_result;
@@ -218,11 +221,13 @@ static void prepare(const char *description, BOOL owned)
 {
     case_name = description;
     memset(&f, 0, sizeof(f));
-    f.process.pr_Task.tc_Node.ln_Name = "original-dosentry-fixture";
+    f.process.pr_Task.tc_Node.ln_Name = "dosentry-fixture";
     f.etask.et_Parent = &f.parent;
     f.dos.dl_GV = &f.dos;
     f.process.pr_GlobVec = f.dos.dl_GV;
-    f.arguments = allocate(12); strcpy(f.arguments, "original\n"); f.args_live = TRUE;
+    f.arguments = allocate(sizeof(k_arguments));
+    memcpy(f.arguments, k_arguments, sizeof(k_arguments));
+    f.args_live = TRUE;
     f.segments = allocate(7 * sizeof(BPTR)); f.segments_live = TRUE;
     f.module = allocate(32); f.module_live = TRUE;
     f.segments[0] = 6; f.segments[3] = (BPTR)(uintptr_t)f.module;

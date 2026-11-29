@@ -1,5 +1,5 @@
 /*
-    Copyright (C) 2002-2020, The AROS Development Team. All rights reserved.
+    Copyright (C) 2002-2026, The AROS Development Team. All rights reserved.
 */
 
 #define MUIMASTER_YES_INLINE_STDARG
@@ -30,11 +30,170 @@
 #include "muimaster_intern.h"
 #include "support.h"
 #include "support_classes.h"
+#include "themeimage.h"
 #include "imageadjust_private.h"
 #include "locale.h"
 
+/****** Imageadjust.mui/MUIC_Imageadjust ************
+*
+*   NAME
+*       MUIC_Imageadjust
+*
+*   SUPERCLASS
+*       Register.mui
+*
+*   DESCRIPTION
+*       Edit an image specification through register pages selected at
+*       construction. All provides Pattern, Vector, Color, External, Bitmap and
+*       Gradient. Image provides Pattern, Vector, Color and External. Background
+*       provides Pattern, Color, Bitmap and Gradient. Pen provides only Color.
+*       These are editor configurations, not a promise that every input
+*       specification can be converted in each configuration.
+*       The class owns Group/Register children, external-entry copies and a
+*       generated getter string. Dispose frees that string, delegates child
+*       disposal and returns zero. Hooks and child callbacks rely on the
+*       instance remaining alive. Originator is borrowed. Normal child lifecycle
+*       and deferred requester/popup callbacks must complete before disposal.
+*
+*   METHODS
+*       There are eighteen patterns and twenty-four vector choices. Selecting
+*       one deselects the previous tracked choice. With no tracked choice, Get
+*       falls back to 0:128. The color page delegates to Penadjust; the external
+*       page enumerates files below IMAGES:Zune/ when page three is selected,
+*       clearing the old list first. Enumeration is synchronous and recursive,
+*       with no input pumping, depth/cycle bound or complete error status.
+*       Bitmap acknowledgement or Popasl Active FALSE refreshes its preview only
+*       for a nonempty filename. The preview uses a 255-byte buffer including
+*       the 5: prefix and can truncate long paths. Get instead builds from the
+*       string contents and can differ from that preview. A Workbench AppMessage
+*       uses only its first argument and assumes one exists; successful
+*       NameFromLock/AddPart updates preview and string without selecting the
+*       Bitmap page.
+*       Gradient controls select scaled 7: or tiled 8:, angle zero through 179
+*       and two color endpoints. The buttons labelled Vertical and Horizontal
+*       set zero and ninety respectively. Loading a gradient reduces endpoint
+*       channels to eight-bit values and expands each byte back to 32 bits; it
+*       is not a lossless 32-bit roundtrip. Swap exchanges endpoint colors and
+*       refreshes the preview.
+*
+*   NOTES
+*       Spec input must be a valid string with the prefix and content
+*       appropriate for the available controls. The setter switches on the first
+*       byte and reads from byte two without generally validating the colon or
+*       length. Unknown prefixes leave controls unchanged; 6: parses a number
+*       but implements no selection. Numeric conversions for
+*       pattern/vector/config are unchecked. Passing a prefix for an absent page
+*       is not a supported conversion: several branches use fixed page indices
+*       or missing controls.
+*       For a 2: color input, Penadjust copies a complete 32-byte MUI_PenSpec
+*       starting at input+2. Provide that much readable storage, not merely a
+*       short terminated string. For 3:/4: external input, matching uses a
+*       directory and filename exactly as listed; an input with no path
+*       separator only matches an entry without a directory. Output for
+*       external selections always uses 3:,
+*       including an input originally using 4:.
+*       External entries copy directory and filename into the List pool, but
+*       allocation failure for either string is not rolled back. Enumeration
+*       ignores many errors and insertion failures and can leave a partial list.
+*       The External list offers the images of the active theme (named
+*       THEMEIMAGES:<Name>, without size or type, so the selection follows
+*       the theme), then the image sets below the external image directory
+*       and below THEMES:, named relative to those directories. As in MUI
+*       only files ending in lowercase or uppercase .mf0, .mb0, .mbr, .mim,
+*       .mi1 or .image are listed; other files are not validated as images.
+*       Display labels strip lowercase suffixes and show the image set in a
+*       second column. Directory recursion follows the ExAll
+*       type classification without resolving soft-link targets or detecting
+*       cycles.
+*
+*/
+/****** Imageadjust.mui/MUIA_Imageadjust_Type ************
+*
+*   NAME
+*       MUIA_Imageadjust_Type
+*
+*   FUNCTION
+*       Choose the set and order of editor pages.
+*
+*   INPUTS
+*       Initialize only, LONG. Default MUIV_Imageadjust_Type_All (0). Other
+*       declared values are Image (1), Background (2) and Pen (3). No local
+*       setter or getter.
+*
+*   NOTES
+*       All: Pattern, Vector, Color, External, Bitmap, Gradient. Image: Pattern,
+*       Vector, Color, External. Background: Pattern, Color, Bitmap, Gradient.
+*       Pen: Color. Supply one of these values; there is no default construction
+*       branch for unknown values and already-created components have no
+*       complete failure cleanup on that path. Keep active-page selection within
+*       the constructed page range: Spec Get indexes its fixed mapping without
+*       an independent bounds check.
+*
+*/
+/****** Imageadjust.mui/MUIA_Imageadjust_Spec ************
+*
+*   NAME
+*       MUIA_Imageadjust_Spec
+*
+*   FUNCTION
+*       Load editor controls or generate the specification for the active page.
+*
+*   INPUTS
+*       Initialize, set and get in this AROS implementation, despite the header
+*       get-only annotation. Input is a readable specification string; NULL is
+*       treated as 0:128. No input string ownership is transferred.
+*
+*   NOTES
+*       The last constructor Spec tag is used; Set processes each Spec in tag
+*       order. Input is applied to controls rather than retained verbatim. With
+*       no input, 0:128 is applied; on Pen configuration the existing Penadjust
+*       default remains m5 and Get yields 2:m5. Unsupported prefix/configuration
+*       combinations are not validated; follow the class input restrictions.
+*       Get frees the previous generated string before allocating a new one and
+*       reports TRUE even if allocation fails or no valid selection exists, then
+*       returning literal 0:128 as fallback. Every returned pointer is borrowed:
+*       do not free or modify it, and copy it before another Get or disposal.
+*       Set does not itself free the last getter buffer, but synchronous
+*       notifications can cause another Get.
+*       Pattern output is 0:index+128; vector output is 1:index; color is 2:
+*       plus Penadjust output; external is 3:relative-directory/filename; bitmap
+*       is 5: plus string contents; gradient is the current generated 7:/8:
+*       string. Get is not a lossless serialization of the original input. User
+*       control changes do not automatically emit Imageadjust_Spec
+*       notifications; explicit Set forwards its original tags through Register.
+*
+*/
+/****** Imageadjust.mui/MUIA_Imageadjust_Originator ************
+*
+*   NAME
+*       MUIA_Imageadjust_Originator
+*
+*   FUNCTION
+*       Supply the Popimage receiver for external-list double-click acceptance.
+*
+*   INPUTS
+*       Initialize only, borrowed Object pointer; default NULL. No local setter
+*       or getter.
+*
+*   NOTES
+*       For All/Image configurations, a non-NULL originator receives a queued
+*       private MUIM_Popimage_CloseWindow(TRUE) through the application when the
+*       external list emits DoubleClick. It must be a compatible live Popimage
+*       with an existing editor window and remain alive until queued execution
+*       completes. No lifetime reference, compatibility check or queue
+*       cancellation is provided. Other page choices do not use this pointer for
+*       automatic acceptance.
+*
+*/
+
 extern struct Library *MUIMasterBase;
 
+/*
+ * Duplicate a non-NULL terminated string into the supplied live pool;
+ * return owned pooled pointer or NULL for NULL input/allocation failure.
+ * Caller must free using original length plus one and matching pool. No
+ * truncation or overflow checking.
+ */
 STATIC STRPTR StrDupPooled(APTR pool, CONST_STRPTR str)
 {
     char *newstr;
@@ -46,6 +205,12 @@ STATIC STRPTR StrDupPooled(APTR pool, CONST_STRPTR str)
     return newstr;
 }
 
+/*
+ * Read borrowed bitmap String_Contents; for nonempty input format 5: plus
+ * filename in 255 stack bytes and synchronously set preview. Requires live
+ * controls and hook message holding instance pointer. Empty input leaves
+ * old preview, long paths truncate; no return status.
+ */
 static void Bitmap_Function(struct Hook *hook, Object *obj, APTR msg)
 {
     struct Imageadjust_DATA *data = *(struct Imageadjust_DATA **)msg;
@@ -61,6 +226,12 @@ static void Bitmap_Function(struct Hook *hook, Object *obj, APTR msg)
 }
 
 
+/*
+ * Use first Workbench argument to build a 5: path in 255 stack bytes, then
+ * set preview and string on successful NameFromLock/AddPart. Requires non-
+ * NULL AppMessage with at least one valid argument and live controls; no
+ * argument-count check or page switch. No ownership transfer.
+ */
 static void AppMessage_Function(struct Hook *hook, Object *obj, void **msg)
 {
     struct Imageadjust_DATA *data = *(struct Imageadjust_DATA **)msg;
@@ -81,6 +252,13 @@ static void AppMessage_Function(struct Hook *hook, Object *obj, void **msg)
 }
 
 
+/*
+ * Read angle/type and borrowed endpoint RGB values, format into instance
+ * gradient_imagespec and synchronously update preview. Requires live
+ * gradient controls and successful valid RGB getters; pointers are
+ * dereferenced without checking. No return status or Imageadjust_Spec
+ * notification.
+ */
 static void Gradient_Function(struct Hook *hook, Object *obj, APTR msg)
 {
     struct Imageadjust_DATA *data = *(struct Imageadjust_DATA **)msg;
@@ -108,6 +286,12 @@ static void Gradient_Function(struct Hook *hook, Object *obj, APTR msg)
         data->gradient_imagespec);
 }
 
+/*
+ * Read endpoint RGB pointers, preserve start locally, set start from end
+ * and end from saved start, then refresh gradient. Requires live endpoints
+ * and valid getters; setters may notify synchronously. No ownership
+ * transfer or return status.
+ */
 static void GradientSwap_Function(struct Hook *hook, Object *obj, APTR msg)
 {
     struct Imageadjust_DATA *data = *(struct Imageadjust_DATA **)msg;
@@ -128,6 +312,12 @@ static void GradientSwap_Function(struct Hook *hook, Object *obj, APTR msg)
 }
 
 
+/*
+ * Deselect previous tracked pattern when not -1 and store new index from
+ * callback message. Requires known index in 0..17 and live instance/images;
+ * no bounds check. Does not select the new image itself or notify Spec; no
+ * return status.
+ */
 static VOID Pattern_Select_Function(struct Hook *hook, Object *obj,
     void **msg)
 {
@@ -141,6 +331,12 @@ static VOID Pattern_Select_Function(struct Hook *hook, Object *obj,
 }
 
 
+/*
+ * Deselect previous tracked vector when not -1 and store callback index.
+ * Requires index in 0..23 and live instance/images; no bounds check. New
+ * selection is supplied by the triggering object, not this hook; no Spec
+ * notification or result.
+ */
 static VOID Vector_Select_Function(struct Hook *hook, Object *obj,
     void **msg)
 {
@@ -163,6 +359,12 @@ struct ExternalListEntry
     LONG type;
 };
 
+/*
+ * Format borrowed entry basename into shared static 256-byte buffer and
+ * strip supported lowercase suffix. Requires non-NULL entry and valid
+ * display slot; NULL filename leaves slot unchanged. Buffer is overwritten
+ * by next call and must be consumed synchronously; no ownership transfer.
+ */
 static void Imageadjust_External_Display(struct Hook *h, char **strings,
     struct ExternalListEntry *entry)
 {
@@ -181,11 +383,25 @@ static void Imageadjust_External_Display(struct Hook *h, char **strings,
             buf[len - 4] = 0;
         else if (len > 4 && !strcmp(buf + len - 4, ".mbr"))
             buf[len - 4] = 0;
+        else if (len > 4 && !strcmp(buf + len - 4, ".mim"))
+            buf[len - 4] = 0;
+        else if (len > 4 && !strcmp(buf + len - 4, ".mi1"))
+            buf[len - 4] = 0;
         else if (len > 6 && !strcmp(buf + len - 6, ".image"))
             buf[len - 6] = 0;
+
+        /* the image set (and size) the image belongs to */
+        strings[1] = entry->reldir ? entry->reldir : (STRPTR) "";
     }
 }
 
+/*
+ * Allocate pooled entry and duplicate filename/reldir from source. Return
+ * NULL for NULL input, missing filename or entry allocation failure.
+ * String-copy failures leave a partially populated returned entry; no
+ * rollback. Caller/List owns entry and copied strings with recorded
+ * original lengths.
+ */
 static struct ExternalListEntry *Imageadjust_External_Construct(struct Hook
     *h, APTR pool, struct ExternalListEntry *ele)
 {
@@ -208,6 +424,11 @@ static struct ExternalListEntry *Imageadjust_External_Construct(struct Hook
     return NULL;
 }
 
+/*
+ * Free non-NULL entry strings with recorded lengths plus one and then entry
+ * from the supplied pool. Requires matching pool and unchanged allocation-
+ * length metadata. Accept NULL entry; no return or ownership retained.
+ */
 static void Imageadjust_External_Destruct(struct Hook *h, APTR pool,
     struct ExternalListEntry *entry)
 {
@@ -225,7 +446,14 @@ static void Imageadjust_External_Destruct(struct Hook *h, APTR pool,
 /**************************************************************************
  Adds a directory to the list
 **************************************************************************/
-static int AddDirectory(Object *list, STRPTR dir, LONG parent)
+/*
+ * Recursively enumerate ExAll ED_TYPE into live List from a readable path
+ * under IMSPEC_EXTERNAL_PREFIX; parent argument is unused. Return zero on
+ * initial lock/control/buffer failure, otherwise one even after enumeration
+ * errors or partial inserts. Frees local buffers/control/lock; no input
+ * pumping, recursion/cycle guard or aggregate error propagation.
+ */
+static int AddDirectory(Object *list, STRPTR dir, CONST_STRPTR root)
 {
     BPTR lock = Lock(dir, ACCESS_READ);
     struct ExAllControl *eac;
@@ -294,11 +522,12 @@ static int AddDirectory(Object *list, STRPTR dir, LONG parent)
                 strcpy(buf, dir);
                 AddPart(buf, ead->ed_Name, len);
 
-                if (!is_directory && namelen > 4
-                    && !strcmp(ead->ed_Name + namelen - 4, ".mf1"))
-                    add_me = FALSE;
-                if (!is_directory && namelen > 4
-                    && !strcmp(ead->ed_Name + namelen - 4, ".mb1"))
+                /* As in MUI, only files named as external images are
+                   offered: .mbr, .mb0, .mf0, .mim, .mi1 and .image. That
+                   leaves out the selected images of pairs (.mb1, .mf1),
+                   which are never selected on their own. */
+                if (!is_directory
+                    && !zune_themeimage_is_image(ead->ed_Name))
                     add_me = FALSE;
 
                 if (add_me)
@@ -307,7 +536,7 @@ static int AddDirectory(Object *list, STRPTR dir, LONG parent)
                     //bug("AddDirectory: adding image %s\n", buf);
 
 
-                    ele.reldir = dir + strlen(IMSPEC_EXTERNAL_PREFIX);
+                    ele.reldir = dir + strlen(root);
                     ele.dirlen = strlen(ele.reldir);
                     ele.filename = ead->ed_Name;
                     ele.namelen = strlen(ele.filename);
@@ -321,7 +550,7 @@ static int AddDirectory(Object *list, STRPTR dir, LONG parent)
                 }
                 if (num != -1 && is_directory)
                 {
-                    AddDirectory(list, buf, num);
+                    AddDirectory(list, buf, root);
                 }
                 FreeVec(buf);
             }
@@ -339,9 +568,106 @@ static int AddDirectory(Object *list, STRPTR dir, LONG parent)
 
 
 
+#ifdef __AROS__
+/**************************************************************************
+ Adds the images of the active theme to the list
+**************************************************************************/
+/*
+ * Offer every image of the active theme once, under a name that states
+ * neither size nor type ("THEMEIMAGES:<Name>"). Such a specification
+ * follows the theme and the image size selected for it. Return zero if
+ * the theme has no image sets, otherwise one.
+ */
+static int AddThemeImages(Object *list)
+{
+    static const char themedir[] = THEMEIMAGE_PREFIX;
+    ULONG sizes[THEMEIMAGE_MAXSIZES];
+    ULONG count, i;
+    struct FileInfoBlock *fib;
+
+    count = zune_themeimage_sizes(THEMEIMAGE_SETS_DIR, 0, sizes,
+        THEMEIMAGE_MAXSIZES);
+    if (!count)
+        return 0;
+
+    fib = AllocDosObject(DOS_FIB, NULL);
+    if (!fib)
+        return 0;
+
+    for (i = 0; i < count; i++)
+    {
+        char dir[40];
+        BPTR lock;
+
+        snprintf(dir, sizeof(dir), "%s%lupt", THEMEIMAGE_SETS_DIR,
+            (unsigned long)sizes[i]);
+        lock = Lock(dir, ACCESS_READ);
+        if (!lock)
+            continue;
+
+        if (Examine(lock, fib))
+        {
+            while (ExNext(lock, fib))
+            {
+                struct ExternalListEntry ele;
+                struct ExternalListEntry *entry;
+                char name[108];
+                char *ext;
+                IPTR entries = 0, j;
+                BOOL known = FALSE;
+
+                if (fib->fib_DirEntryType > 0
+                    || !zune_themeimage_is_image(fib->fib_FileName))
+                    continue;
+
+                strlcpy(name, fib->fib_FileName, sizeof(name));
+                if ((ext = strrchr(name, '.')) != NULL)
+                    *ext = 0;
+
+                /* the same image is usually found in several sizes */
+                get(list, MUIA_List_Entries, &entries);
+                for (j = 0; j < entries; j++)
+                {
+                    entry = NULL;
+                    DoMethod(list, MUIM_List_GetEntry, j, (IPTR) & entry);
+                    if (entry && entry->reldir && entry->filename
+                        && !strcmp(entry->reldir, themedir)
+                        && !Stricmp(entry->filename, name))
+                    {
+                        known = TRUE;
+                        break;
+                    }
+                }
+                if (known)
+                    continue;
+
+                ele.reldir = (STRPTR) themedir;
+                ele.dirlen = strlen(themedir);
+                ele.filename = name;
+                ele.namelen = strlen(name);
+                ele.type = fib->fib_DirEntryType;
+                DoMethod(list, MUIM_List_InsertSingle, (IPTR) & ele,
+                    MUIV_List_Insert_Bottom);
+            }
+        }
+        UnLock(lock);
+    }
+    FreeDosObject(DOS_FIB, fib);
+
+    return 1;
+}
+#endif
+
 /**************************************************************************
  ...
 **************************************************************************/
+/*
+ * Apply input prefix to current controls, using 0:128 for NULL. Requires
+ * valid appropriately padded string and a compatible editor configuration.
+ * Numeric parse results and most control statuses are unchecked; absent
+ * pages and external path matching have documented limitations. Input is
+ * not retained; no success result.
+ */
 STATIC VOID Imageadjust_SetImagespec(Object *obj,
     struct Imageadjust_DATA *data, char *spec)
 {
@@ -403,7 +729,7 @@ STATIC VOID Imageadjust_SetImagespec(Object *obj,
     case '4':
         {
             struct ExternalListEntry *entry = NULL;
-            LONG entries = 0;
+            IPTR entries = 0;
             int i;
 
             set(obj, MUIA_Group_ActivePage, 3);
@@ -417,10 +743,13 @@ STATIC VOID Imageadjust_SetImagespec(Object *obj,
                     && entry->reldir != NULL && entry->filename != NULL)
                 {
                     STRPTR file = FilePart(s + 2);
-                    //bug("entry->reldir = %s, s + 2 = %s, len=%d\n",
-                    //entry->reldir, s + 2, strlen(s + 2) - strlen(file) - 1);
-                    if (!strncmp(entry->reldir, s + 2,
-                            strlen(s + 2) - strlen(file) - 1))
+                    LONG dirlen = (char *) file - (s + 2);
+
+                    /* drop the separator, unless it ends a volume name */
+                    if (dirlen > 0 && s[2 + dirlen - 1] == '/')
+                        dirlen--;
+                    if (dirlen == (LONG) entry->dirlen
+                        && !strncmp(entry->reldir, s + 2, dirlen))
                     {
                         //bug("entry->filename = %s, file = %s\n",
                         //entry->filename, file);
@@ -489,6 +818,13 @@ STATIC VOID Imageadjust_SetImagespec(Object *obj,
     }
 }
 
+/*
+ * Create configuration-specific Register children/hooks, initialize
+ * gradient, install external scan/double-click routing and apply last Spec.
+ * Return object or zero on superclass failure. Requires valid Type and
+ * appropriate Spec; child allocation/insertion failures lack comprehensive
+ * cleanup/reporting. Originator remains borrowed.
+ */
 IPTR Imageadjust__OM_NEW(struct IClass *cl, Object *obj, struct opSet *msg)
 {
     struct Imageadjust_DATA *data;
@@ -561,6 +897,7 @@ IPTR Imageadjust__OM_NEW(struct IClass *cl, Object *obj, struct opSet *msg)
         external_group = (Object *) ListviewObject,
             MUIA_Listview_List, (IPTR) (external_list =
                 (Object *) ListObject, InputListFrame,
+                MUIA_List_Format, (IPTR) ",",
                 MUIA_List_ConstructHook, MUIV_List_ConstructHook_String,
                 MUIA_List_DestructHook, MUIV_List_DestructHook_String,
                 End),
@@ -889,6 +1226,12 @@ IPTR Imageadjust__OM_NEW(struct IClass *cl, Object *obj, struct opSet *msg)
     return (IPTR) obj;
 }
 
+/*
+ * Free last generated getter string, delegate child disposal to Register
+ * and return zero. Requires completed child requester/popup callbacks and
+ * queued originator work. Does not dispose borrowed Originator or
+ * independently cancel callbacks.
+ */
 IPTR Imageadjust__OM_DISPOSE(struct IClass *cl, Object *obj, Msg msg)
 {
     struct Imageadjust_DATA *data = INST_DATA(cl, obj);
@@ -900,6 +1243,12 @@ IPTR Imageadjust__OM_DISPOSE(struct IClass *cl, Object *obj, Msg msg)
     return 0;
 }
 
+/*
+ * Apply each Spec to controls in tag order and return Register setter
+ * result for original tags. Type/Originator are not updated locally. Input
+ * must satisfy class restrictions; does not preserve original string or
+ * expose conversion success.
+ */
 IPTR Imageadjust__OM_SET(struct IClass *cl, Object *obj,
     struct opSet *msg)
 {
@@ -920,6 +1269,13 @@ IPTR Imageadjust__OM_SET(struct IClass *cl, Object *obj,
     return DoSuperMethodA(cl, obj, (Msg) msg);
 }
 
+/*
+ * For Spec, free prior generated buffer, map current page and generate
+ * current selection or literal fallback 0:128, returning TRUE. Requires
+ * valid active page and writable storage. Returned pointer is borrowed
+ * until next Get/disposal; no allocation-error result. Delegate other
+ * queries.
+ */
 IPTR Imageadjust__OM_GET(struct IClass *cl, Object *obj,
     struct opGet *msg)
 {
@@ -1019,8 +1375,12 @@ IPTR Imageadjust__OM_GET(struct IClass *cl, Object *obj,
                                 strlen(entry->filename) + 1;
                             if ((data->imagespec = AllocVec(len, 0)))
                             {
-                                snprintf(data->imagespec, len, "3:%s/%s",
-                                    entry->reldir, entry->filename);
+                                snprintf(data->imagespec, len, "3:%s%s%s",
+                                    entry->reldir,
+                                    (entry->dirlen == 0
+                                        || entry->reldir[entry->dirlen - 1]
+                                        == ':') ? "" : "/",
+                                    entry->filename);
                                 D(bug("Imageadjust_OM_GET: imspec=%s\n",
                                         data->imagespec));
                             }
@@ -1058,6 +1418,12 @@ IPTR Imageadjust__OM_GET(struct IClass *cl, Object *obj,
     return (DoSuperMethodA(cl, obj, (Msg) msg));
 }
 
+/*
+ * Private MUIM_Imageadjust_ReadExternal clears external list, enables
+ * Quiet, synchronously scans IMAGES:Zune/, then disables Quiet and returns
+ * zero. Requires All/Image external list and live instance. Ignores scan
+ * status, loses old selection and does not restore previous Quiet value.
+ */
 IPTR Imageadjust__MUIM_Imageadjust_ReadExternal(struct IClass *cl,
     Object *obj, Msg msg)
 {
@@ -1065,12 +1431,29 @@ IPTR Imageadjust__MUIM_Imageadjust_ReadExternal(struct IClass *cl,
 
     DoMethod(data->external_list, MUIM_List_Clear);
     set(data->external_list, MUIA_List_Quiet, TRUE);
-    AddDirectory(data->external_list, IMSPEC_EXTERNAL_PREFIX, -1);
+#ifdef __AROS__
+    /* the images of the active theme, whatever theme that is */
+    AddThemeImages(data->external_list);
+#endif
+    /* the image sets, named relative to their directory as in MUI */
+    AddDirectory(data->external_list, IMSPEC_EXTERNAL_PREFIX,
+        IMSPEC_EXTERNAL_PREFIX);
+#ifdef __AROS__
+    /* every theme is an image set as well */
+    AddDirectory(data->external_list, THEMEIMAGE_SETS_PREFIX,
+        THEMEIMAGE_SETS_PREFIX);
+#endif
     set(data->external_list, MUIA_List_Quiet, FALSE);
     return 0;
 }
 
 #if 0
+/*
+ * Inactive #if 0 helper: would queue private Popimage Close(TRUE) to
+ * borrowed originator when present, then return zero. Not dispatched or
+ * executable in this build. Would require live application/originator and
+ * completed queue lifetime.
+ */
 IPTR Imageadjust__MUIM_Imageadjust_ExternalSelected(struct IClass *cl,
     Object *obj, Msg msg)
 {
@@ -1084,6 +1467,12 @@ IPTR Imageadjust__MUIM_Imageadjust_ExternalSelected(struct IClass *cl,
 #endif
 
 #if ZUNE_BUILTIN_IMAGEADJUST
+/*
+ * Dispatch local overrides and private ReadExternal, returning their
+ * results; delegate other messages to Register. Requires ABI-correct
+ * message and live object except construction. Inactive ExternalSelected is
+ * not dispatched; resources follow class lifecycle contract.
+ */
 BOOPSI_DISPATCHER(IPTR, Imageadjust_Dispatcher, cl, obj, msg)
 {
     switch (msg->MethodID)

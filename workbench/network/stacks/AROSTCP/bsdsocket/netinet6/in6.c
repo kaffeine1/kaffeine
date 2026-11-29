@@ -34,7 +34,8 @@
 #include <net/if.h>
 #include <net/if_dl.h>
 #include <net/if_sana.h>
-#include <net/sana2request.h>
+#include <kern/amiga_dhcp.h>
+#include <net/netmodule.h>
 #include <net/route.h>
 
 #include <netinet/in.h>
@@ -45,6 +46,9 @@
 #include <net/rtsock_protos.h>
 
 #include <devices/sana2.h>
+#include <protos/kern/kern_random_protos.h>
+#include <protos/net/route_protos.h>
+#include <net/netcore_map.h>        /* always the last include */
 
 struct in6_ifaddr *in6_ifaddr = NULL;
 struct ifqueue    ip6intrq    = {0};
@@ -54,7 +58,6 @@ int ip6_forwarding = 0;
 int ip6_v6only     = 1;   /* sockets default to IPv6-only */
 int ip6_use_tempaddr = 1; /* enable privacy extensions by default */
 
-extern struct ifnet loif;
 
 /* ------------------------------------------------------------------
  * Utility: compare two IPv6 addresses.
@@ -94,7 +97,7 @@ in6_control_locked(struct socket *so, int cmd, caddr_t data, struct ifnet *ifp)
     struct in6_ifreq  *ifr  = (struct in6_ifreq *)data;
     struct in6_aliasreq *ifra = (struct in6_aliasreq *)data;
     struct in6_ifaddr *ia   = NULL, *oia;
-    int error = 0;
+    int error = 0, isnew = 0;
 
     /* locate existing IPv6 address for this interface */
     if(ifp) {
@@ -130,6 +133,7 @@ in6_control_locked(struct socket *so, int cmd, caddr_t data, struct ifnet *ifp)
             m = m_getclr(M_WAIT, MT_IFADDR);
             if(m == NULL)
                 return ENOBUFS;
+            isnew = 1;
             if((oia = in6_ifaddr) != NULL) {
                 for(; oia->ia_next; oia = oia->ia_next)
                     ;
@@ -179,6 +183,18 @@ in6_control_locked(struct socket *so, int cmd, caddr_t data, struct ifnet *ifp)
         if(ia == NULL)
             return EADDRNOTAVAIL;
         break;
+
+    case SIOCGIFAFLAG_IN6:
+        /* the flags of the address given, on this interface (KAME) */
+        for(; ia; ia = ia->ia_next)
+            if(ia->ia6_ifp == ifp &&
+                    IN6_ARE_ADDR_EQUAL(&ia->ia_addr.sin6_addr,
+                                       &ifr->ifr_ifru.ifru_addr.sin6_addr))
+                break;
+        if(ia == NULL)
+            return EADDRNOTAVAIL;
+        ifr->ifr_ifru.ifru_flags6 = ia->ia6_ifaflags;
+        return 0;
 
     default:
         if(ifp == NULL || ifp->if_ioctl == NULL)
@@ -236,9 +252,25 @@ done_plen:
             if(error)
                 return error;
         }
-        ia->ia6_flags    = ifra->ifra_flags;
+        /*
+         * The request's IN6_IFF_* flags are the address's, in ia6_ifaflags;
+         * ia6_flags is the generic ifaddr's, where in6_ifinit() has just set
+         * IFA_ROUTE for in6_ifscrub() to find. The states the stack keeps -
+         * tentative, duplicated, deprecated - are not the caller's to set.
+         */
+        ia->ia6_ifaflags = (ia->ia6_ifaflags & IN6_IFF_STACKSTATE) |
+                           (ifra->ifra_flags & ~IN6_IFF_STACKSTATE);
         ia->ia6_lifetime_vltime = ifra->ifra_lifetime.ia6t_vltime;
         ia->ia6_lifetime_pltime = ifra->ifra_lifetime.ia6t_pltime;
+        /*
+         * A new unicast address is tentative until duplicate address
+         * detection finds nobody else using it (RFC 4862 section 5.4), as the
+         * link-local is (in6_if_up()). Interfaces that cannot multicast
+         * cannot ask, and the loopback has nobody to ask.
+         */
+        if(isnew && !IN6_IS_ADDR_MULTICAST(&ia->ia_addr.sin6_addr) &&
+                (ifp->if_flags & (IFF_MULTICAST | IFF_LOOPBACK)) == IFF_MULTICAST)
+            nd6_dad_start(ia);
         rt_newaddrmsg(RTM_NEWADDR, &ia->ia_ifa, 0, NULL);
         return 0;
 
@@ -268,6 +300,67 @@ in6_ifscrub(struct ifnet *ifp, struct in6_ifaddr *ia)
     else
         rtinit(&ia->ia_ifa, RTM_DELETE, 0);
     ia->ia6_flags &= ~IFA_ROUTE;
+}
+
+/*
+ * in6_solicited_join - the address joins its solicited-node group,
+ * ff02::1:ffXX:XXXX from its last 24 bits (RFC 4291 section 2.7.1), which
+ * Neighbor Solicitations for it are sent to (RFC 4861 section 7.2.1). The
+ * membership belongs to the address: in6_purgeaddr() leaves it. Several
+ * addresses with the same last 24 bits share one group by reference count.
+ * An address given anew, on a record that already had one, moves its
+ * membership. Interfaces that cannot multicast do neighbour discovery
+ * without it.
+ */
+static void
+in6_solicited_join(struct ifnet *ifp, struct in6_ifaddr *ia)
+{
+    struct in6_ifaddr_priv *iap = IA6_PRIV(ia);
+    struct in6_addr maddr;
+
+    if((ifp->if_flags & IFF_MULTICAST) == 0)
+        return;
+    bzero(&maddr, sizeof(maddr));
+    maddr.s6_addr[0]  = 0xff;
+    maddr.s6_addr[1]  = 0x02;
+    maddr.s6_addr[11] = 0x01;
+    maddr.s6_addr[12] = 0xff;
+    maddr.s6_addr[13] = ia->ia_addr.sin6_addr.s6_addr[13];
+    maddr.s6_addr[14] = ia->ia_addr.sin6_addr.s6_addr[14];
+    maddr.s6_addr[15] = ia->ia_addr.sin6_addr.s6_addr[15];
+
+    if(iap->ia6p_solicited != NULL) {
+        if(iap->ia6p_solicited->in6m_ifp == ifp &&
+                IN6_ARE_ADDR_EQUAL(&iap->ia6p_solicited->in6m_addr, &maddr))
+            return;
+        in6_delmulti(iap->ia6p_solicited);
+        iap->ia6p_solicited = NULL;
+    }
+    iap->ia6p_solicited = in6_addmulti(&maddr, ifp);
+}
+
+/*
+ * in6_join_allnodes - the interface joins the all-nodes group, ff02::1
+ * (RFC 4291 section 2.8), once: Router Advertisements and MLD Queries are
+ * sent to it. The membership belongs to the interface and in6_ifdetach()
+ * releases it. No report is ever sent for this group (mld6.c). The IPv6
+ * counterpart of in_join_allhosts().
+ */
+static void
+in6_join_allnodes(struct ifnet *ifp)
+{
+    struct in6_multi *in6m;
+    struct in6_addr allnodes;
+
+    if((ifp->if_flags & IFF_MULTICAST) == 0)
+        return;
+    bzero(&allnodes, sizeof(allnodes));
+    allnodes.s6_addr[0]  = 0xff;
+    allnodes.s6_addr[1]  = 0x02;
+    allnodes.s6_addr[15] = 0x01;
+    IN6_LOOKUP_MULTI(allnodes, ifp, in6m);
+    if(in6m == NULL)
+        (void)in6_addmulti(&allnodes, ifp);
 }
 
 /* ------------------------------------------------------------------
@@ -300,6 +393,9 @@ in6_ifinit(struct ifnet *ifp, struct in6_ifaddr *ia,
         ia->ia_ifa.ifa_addr = (struct sockaddr *)&ia->ia_addr;
     }
 
+    /* the address is ours from here on: neighbours must be able to ask for it */
+    in6_solicited_join(ifp, ia);
+
     /* build prefix mask from prefix length */
     if(ia->ia6_plen > 0) {
         int i, plen = ia->ia6_plen;
@@ -320,16 +416,9 @@ in6_ifinit(struct ifnet *ifp, struct in6_ifaddr *ia,
         if(ia->ia_dstaddr.sin6_family != AF_INET6)
             return 0;
         flags |= RTF_HOST;
-    } else {
-        /*
-         * On broadcast/multicast interfaces (e.g. Ethernet), set
-         * RTF_CLONING so that rtalloc1() can create per-host cloned
-         * routes for each neighbor.  Without this, all neighbors on
-         * the prefix share one route entry and stomp on each other's
-         * cached link-layer address in rt_gateway / rt_llinfo.
-         */
-        flags |= RTF_CLONING;
     }
+    /* On a broadcast link the prefix route is not cloned: its neighbours
+     * are in the neighbour cache (nd6.c), one per (interface, address). */
 
     error = rtinit(&ia->ia_ifa, RTM_ADD, flags);
     if(error == 0)
@@ -352,7 +441,29 @@ in6_purgeaddr(struct ifaddr *ifa)
     struct ifnet *ifp = ia->ia6_ifp;
     struct ifaddr *ifa2;
 
+    /* an address deleted during duplicate address detection must not be
+     * probed for, or written to, by the DAD timer once it is freed */
+    nd6_dad_stop(ia);
+
     in6_ifscrub(ifp, ia);
+
+    /*
+     * Routes hold no reference on their rt_ifa: any route that resolved
+     * through this address would be left pointing at it once it is
+     * freed below, and deleting them later (rt_purgeif() on a reload, for
+     * one) would call ifa_rtrequest through freed memory. Delete them now,
+     * as in_control() does for an IPv4 address.
+     */
+    rt_purgeifa((struct ifaddr *)ia);
+
+    /* nor is it a neighbour of ours any more */
+    nd6_ifaddr_gone(ifp, &ia->ia_addr.sin6_addr);
+
+    /* the address no longer answers neighbour solicitations */
+    if(IA6_PRIV(ia)->ia6p_solicited != NULL) {
+        in6_delmulti(IA6_PRIV(ia)->ia6p_solicited);
+        IA6_PRIV(ia)->ia6p_solicited = NULL;
+    }
 
     /* unlink from ifp address list */
     if((ifa2 = ifp->if_addrlist) == (struct ifaddr *)ia) {
@@ -389,11 +500,149 @@ in6_localaddr(struct in6_addr *in6)
     if(IN6_IS_ADDR_LOOPBACK(in6) || IN6_IS_ADDR_LINKLOCAL(in6))
         return 1;
 
+    /* on a link we have an address on, as in_localaddr() for IPv4 and KAME */
     for(ia = in6_ifaddr; ia; ia = ia->ia_next) {
-        if(IN6_ARE_ADDR_EQUAL(in6, &ia->ia_addr.sin6_addr))
+        int i;
+
+        for(i = 0; i < 16; i++)
+            if((in6->s6_addr[i] ^ ia->ia_addr.sin6_addr.s6_addr[i]) &
+                    ia->ia_prefixmask.sin6_addr.s6_addr[i])
+                break;
+        if(i == 16)
             return 1;
     }
     return 0;
+}
+
+/*
+ * in6_matchlen - the number of leading bits a and b have in common.
+ */
+static int
+in6_matchlen(const struct in6_addr *a, const struct in6_addr *b)
+{
+    int i, n = 0;
+
+    for(i = 0; i < 16; i++) {
+        u_int8_t x = a->s6_addr[i] ^ b->s6_addr[i];
+
+        if(x == 0) {
+            n += 8;
+            continue;
+        }
+        while(!(x & 0x80)) {
+            n++;
+            x <<= 1;
+        }
+        break;
+    }
+    return n;
+}
+
+/* the length of ia's prefix, from its prefix mask */
+static int
+in6_ia_plen(const struct in6_ifaddr *ia)
+{
+    int i, n = 0;
+
+    for(i = 0; i < 16; i++) {
+        u_int8_t x = ia->ia_prefixmask.sin6_addr.s6_addr[i];
+
+        while(x & 0x80) {
+            n++;
+            x <<= 1;
+        }
+        if(ia->ia_prefixmask.sin6_addr.s6_addr[i] != 0xff)
+            break;
+    }
+    return n;
+}
+
+/*
+ * in6_addrlabel - the label of an address in the default policy table of
+ * RFC 6724 section 2.1 (the longest prefix that matches).
+ */
+static int
+in6_addrlabel(const struct in6_addr *a)
+{
+    static const struct {
+        u_int8_t prefix[16];
+        int len, label;
+    } policy[] = {
+        { { 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1 },           128,  0 },  /* ::1 */
+        { { 0,0,0,0, 0,0,0,0, 0,0,0xff,0xff, 0,0,0,0 },      96,  4 },  /* ::ffff:0:0/96 */
+        { { 0 },                                              96,  3 },  /* ::/96 */
+        { { 0x20,0x01,0,0 },                                  32,  5 },  /* 2001::/32 (Teredo) */
+        { { 0x20,0x02 },                                      16,  2 },  /* 2002::/16 (6to4) */
+        { { 0x3f,0xfe },                                      16, 12 },  /* 3ffe::/16 (6bone) */
+        { { 0xfe,0xc0 },                                      10, 11 },  /* fec0::/10 (site-local) */
+        { { 0xfc },                                            7, 13 },  /* fc00::/7 (ULA) */
+    };
+    int i, best = -1, label = 1;                /* ::/0 */
+
+    for(i = 0; i < (int)(sizeof(policy) / sizeof(policy[0])); i++)
+        if(policy[i].len > best &&
+                in6_matchlen(a, (const struct in6_addr *)policy[i].prefix) >= policy[i].len) {
+            best = policy[i].len;
+            label = policy[i].label;
+        }
+    return label;
+}
+
+/*
+ * in6_srcbetter - whether a is a better source address than b for dst, of
+ * scope dstscope, by the rules of RFC 6724 section 5 that apply to addresses
+ * of one interface:
+ *  1. the destination itself;
+ *  2. appropriate scope: of two scopes, the smaller one unless it is smaller
+ *     than the destination's (so a link-scope destination gets the
+ *     link-local, and a global one a global address);
+ *  3. a preferred address over a deprecated one;
+ *  6. one whose label is the destination's (so a ULA destination gets the
+ *     ULA, and a global one a global address rather than the ULA);
+ *  7. a temporary address over a public one (RFC 4941);
+ *  8. the longer prefix in common with the destination, counted no further
+ *     than the source's own prefix.
+ * Otherwise the earlier address stays.
+ */
+static int
+in6_srcbetter(struct in6_ifaddr *a, struct in6_ifaddr *b,
+              const struct in6_addr *dst, int dstscope)
+{
+    int sa = in6_addrscope(&a->ia_addr.sin6_addr);
+    int sb = in6_addrscope(&b->ia_addr.sin6_addr);
+    int da = (a->ia6_ifaflags & IN6_IFF_DEPRECATED) != 0;
+    int db = (b->ia6_ifaflags & IN6_IFF_DEPRECATED) != 0;
+    int ta = (a->ia6_ifaflags & IN6_IFF_TEMPORARY) != 0;
+    int tb = (b->ia6_ifaflags & IN6_IFF_TEMPORARY) != 0;
+    int ea = IN6_ARE_ADDR_EQUAL(&a->ia_addr.sin6_addr, dst);
+    int eb = IN6_ARE_ADDR_EQUAL(&b->ia_addr.sin6_addr, dst);
+    int la, lb, ma, mb, pa, pb, ldst;
+
+    if(ea != eb)
+        return ea;
+    if(sa != sb) {
+        if(sa < sb)
+            return sa >= dstscope;
+        return sb < dstscope;
+    }
+    if(da != db)
+        return db;
+    ldst = in6_addrlabel(dst);
+    la = in6_addrlabel(&a->ia_addr.sin6_addr) == ldst;
+    lb = in6_addrlabel(&b->ia_addr.sin6_addr) == ldst;
+    if(la != lb)
+        return la;
+    if(ta != tb)
+        return ta;
+    ma = in6_matchlen(&a->ia_addr.sin6_addr, dst);
+    mb = in6_matchlen(&b->ia_addr.sin6_addr, dst);
+    pa = in6_ia_plen(a);
+    pb = in6_ia_plen(b);
+    if(ma > pa)
+        ma = pa;
+    if(mb > pb)
+        mb = pb;
+    return ma > mb;
 }
 
 /* ------------------------------------------------------------------
@@ -403,39 +652,15 @@ struct in6_ifaddr *
 in6_ifawithifp(struct ifnet *ifp, struct in6_addr *dst)
 {
     struct in6_ifaddr *ia, *besta = NULL;
-    int bestscope = -1;
-    int dstscope  = in6_addrscope(dst);
+    int dstscope = in6_addrscope(dst);
 
     for(ia = in6_ifaddr; ia; ia = ia->ia_next) {
         if(ia->ia6_ifp != ifp)
             continue;
         if(ia->ia6_ifaflags & (IN6_IFF_TENTATIVE | IN6_IFF_DUPLICATED))
             continue;
-        /* skip deprecated addresses if we have a better candidate */
-        if((ia->ia6_ifaflags & IN6_IFF_DEPRECATED) && besta != NULL)
-            continue;
-        int sc = in6_addrscope(&ia->ia_addr.sin6_addr);
-        if(sc == dstscope) {
-            /*
-             * RFC 4941: prefer non-deprecated temporary addresses
-             * for outgoing connections (privacy).
-             */
-            if(besta == NULL || bestscope != dstscope) {
-                besta = ia;
-                bestscope = sc;
-            } else if((ia->ia6_ifaflags & IN6_IFF_TEMPORARY) &&
-                      !(ia->ia6_ifaflags & IN6_IFF_DEPRECATED) &&
-                      (!(besta->ia6_ifaflags & IN6_IFF_TEMPORARY) ||
-                       (besta->ia6_ifaflags & IN6_IFF_DEPRECATED))) {
-                besta = ia;
-                /* bestscope unchanged — already equals sc (== dstscope) */
-            }
-            continue;
-        }
-        if(sc > bestscope) {
-            bestscope = sc;
+        if(besta == NULL || in6_srcbetter(ia, besta, dst, dstscope))
             besta = ia;
-        }
     }
     return besta;
 }
@@ -467,7 +692,26 @@ in6_ifaof_ifpforlinklocal(struct ifnet *ifp)
  * compile time so growing the struct (or shrinking MSIZE) breaks the build
  * loudly instead of silently corrupting memory.
  */
-typedef char in6_ifaddr_fits_mbuf[(sizeof(struct in6_ifaddr) <= MLEN) ? 1 : -1];
+typedef char in6_ifaddr_fits_mbuf[(sizeof(struct in6_ifaddr_priv) <= MLEN) ? 1 : -1];
+
+/*
+ * Has ifp a link-local address, in whatever state - still tentative while
+ * duplicate address detection runs, or duplicated? (KAME's
+ * in6ifa_ifpforlinklocal(ifp, 0).) in6_ifaof_ifpforlinklocal() leaves those
+ * out, rightly for a source address; for "is there one already" it made a
+ * second interface-up during the first one's DAD - which every boot has -
+ * add the same address again.
+ */
+static int
+in6_has_linklocal(const struct ifnet *ifp)
+{
+    const struct in6_ifaddr *ia;
+
+    for(ia = in6_ifaddr; ia; ia = ia->ia_next)
+        if(ia->ia6_ifp == ifp && IN6_IS_ADDR_LINKLOCAL(&ia->ia_addr.sin6_addr))
+            return 1;
+    return 0;
+}
 
 void
 in6_if_up(struct ifnet *ifp)
@@ -485,8 +729,8 @@ in6_if_up(struct ifnet *ifp)
         return;
     }
 
-    /* check if link-local already configured */
-    if(in6_ifaof_ifpforlinklocal(ifp)) {
+    /* check if link-local already configured, in whatever state */
+    if(in6_has_linklocal(ifp)) {
         D(bug("[AROSTCP:IN6] %s: link-local already configured\n", __func__));
         return;
     }
@@ -589,33 +833,11 @@ in6_if_up(struct ifnet *ifp)
     (void)in6_ifinit(ifp, ia, &sin6, 0);
 
     /*
-     * Join required IPv6 multicast groups so the NIC accepts the
-     * corresponding Ethernet multicast MACs (RFC 4291 §2.8):
-     *  - ff02::1        (all-nodes) — needed to receive Router Advertisements
-     *  - ff02::1:ffXX:XXXX (solicited-node) — needed for NDP / DAD
+     * The NIC must accept the all-nodes group for Router Advertisements
+     * (RFC 4291 section 2.8). The link-local's solicited-node group, for
+     * neighbour discovery and DAD, was joined by in6_ifinit() above.
      */
-    D(bug("[AROSTCP:IN6] %s: joining multicast groups\n", __func__));
-    {
-        struct in6_addr maddr;
-
-        /* ff02::1 — all-nodes link-local multicast */
-        bzero(&maddr, sizeof(maddr));
-        maddr.s6_addr[0]  = 0xff;
-        maddr.s6_addr[1]  = 0x02;
-        maddr.s6_addr[15] = 0x01;
-        (void)in6_addmulti(&maddr, ifp);
-
-        /* ff02::1:ffXX:XXXX — solicited-node multicast for our link-local */
-        bzero(&maddr, sizeof(maddr));
-        maddr.s6_addr[0]  = 0xff;
-        maddr.s6_addr[1]  = 0x02;
-        maddr.s6_addr[11] = 0x01;
-        maddr.s6_addr[12] = 0xff;
-        maddr.s6_addr[13] = sin6.sin6_addr.s6_addr[13];
-        maddr.s6_addr[14] = sin6.sin6_addr.s6_addr[14];
-        maddr.s6_addr[15] = sin6.sin6_addr.s6_addr[15];
-        (void)in6_addmulti(&maddr, ifp);
-    }
+    in6_join_allnodes(ifp);
 
     /*
      * Initialize ND state for this interface and start DAD.
@@ -653,8 +875,7 @@ in6_ifconf(int cmd, caddr_t data)
             continue;
 
         bzero(&ifr6, sizeof(ifr6));
-        snprintf(ifr6.ifr_name, sizeof(ifr6.ifr_name),
-                 "%s%u", ifp->if_name, ifp->if_unit);
+        if_fullname(ifp, ifr6.ifr_name, sizeof(ifr6.ifr_name));
         ifr6.ifr_ifru.ifru_addr = ia->ia_addr;
 
         bcopy(&ifr6, ifrp, sizeof(ifr6));
@@ -682,78 +903,17 @@ in6_map_mcast_macaddr(struct in6_addr *addr, u_int8_t *mac)
 }
 
 /*
- * sana_add_mcast6 - tell SANA-II device to accept Ethernet multicast for an
- * IPv6 multicast address via S2_ADDMULTICASTADDRESS.
+ * in6_mcast_device - tell the interface's device to accept (add) or stop
+ * accepting (!add) the link address of an IPv6 group. The device request
+ * is the core's (sana_mcast(), shared with IPv4); only the mapping is ours.
  */
 static int
-sana_add_mcast6(struct ifnet *ifp, struct in6_addr *maddr)
+in6_mcast_device(struct ifnet *ifp, struct in6_addr *maddr, int add)
 {
-    struct sana_softc *ssc = (struct sana_softc *)ifp;
-    struct IOSana2Req *req;
     u_int8_t mac[6];
-    int error = 0;
-
-    if(ifp->if_addrlen != 6)
-        return 0;  /* not Ethernet — nothing to do */
 
     in6_map_mcast_macaddr(maddr, mac);
-
-    D(bug("[AROSTCP:IN6] %s: %s%d registering eth mcast %02x:%02x:%02x:%02x:%02x:%02x\n",
-          __func__, ifp->if_name, ifp->if_unit,
-          mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]));
-
-    req = CreateIOSana2Req(ssc);
-    if(req == NULL) {
-        D(bug("[AROSTCP:IN6] %s: CreateIOSana2Req failed\n", __func__));
-        return ENOBUFS;
-    }
-
-    req->ios2_Req.io_Command = S2_ADDMULTICASTADDRESS;
-    bcopy(mac, req->ios2_SrcAddr, 6);
-    D(bug("[AROSTCP:IN6] %s: calling DoIO(S2_ADDMULTICASTADDRESS)\n", __func__));
-    DoIO((struct IORequest *)req);
-
-    if(req->ios2_Req.io_Error) {
-        D(bug("[AROSTCP:IN6] %s: DoIO error=%d\n",
-              __func__, req->ios2_Req.io_Error));
-        error = EIO;
-    } else {
-        D(bug("[AROSTCP:IN6] %s: DoIO success\n", __func__));
-    }
-
-    DeleteIOSana2Req(req);
-    return error;
-}
-
-/*
- * sana_del_mcast6 - tell SANA-II device to stop accepting an Ethernet multicast.
- */
-static int
-sana_del_mcast6(struct ifnet *ifp, struct in6_addr *maddr)
-{
-    struct sana_softc *ssc = (struct sana_softc *)ifp;
-    struct IOSana2Req *req;
-    u_int8_t mac[6];
-    int error = 0;
-
-    if(ifp->if_addrlen != 6)
-        return 0;
-
-    in6_map_mcast_macaddr(maddr, mac);
-
-    req = CreateIOSana2Req(ssc);
-    if(req == NULL)
-        return ENOBUFS;
-
-    req->ios2_Req.io_Command = S2_DELMULTICASTADDRESS;
-    bcopy(mac, req->ios2_SrcAddr, 6);
-    DoIO((struct IORequest *)req);
-
-    if(req->ios2_Req.io_Error)
-        error = EIO;
-
-    DeleteIOSana2Req(req);
-    return error;
+    return sana_mcast(ifp, mac, add);
 }
 
 /*
@@ -785,14 +945,11 @@ in6_addmulti(struct in6_addr *maddr, struct ifnet *ifp)
         }
     }
 
-    /* register Ethernet multicast address with the NIC */
-    D(bug("[AROSTCP:IN6] %s: calling sana_add_mcast6\n", __func__));
-    if(sana_add_mcast6(ifp, maddr) != 0) {
+    /* register the group's link address with the device */
+    if(in6_mcast_device(ifp, maddr, 1) != 0) {
         __log(LOG_ERR, "in6_addmulti: S2_ADDMULTICASTADDRESS failed for %s%d\n",
               ifp->if_name, ifp->if_unit);
         /* continue anyway — some drivers accept all multicast */
-    } else {
-        D(bug("[AROSTCP:IN6] %s: sana_add_mcast6 succeeded\n", __func__));
     }
 
     /* allocate a new entry */
@@ -828,11 +985,15 @@ in6_delmulti(struct in6_multi *in6m)
     if(--in6m->in6m_refcount > 0)
         return;
 
-    /* Send MLD Done before removing from list */
-    mld6_stop_listening(in6m);
+    /* a membership that outlived its interface has nobody to tell;
+     * see in6_ifdetach() */
+    if(in6m->in6m_ifp != NULL) {
+        /* Send MLD Done before removing from list */
+        mld6_stop_listening(in6m);
 
-    /* unregister Ethernet multicast address from the NIC */
-    sana_del_mcast6(in6m->in6m_ifp, &in6m->in6m_addr);
+        /* unregister the group's link address from the device */
+        in6_mcast_device(in6m->in6m_ifp, &in6m->in6m_addr, 0);
+    }
 
     for(p = &in6_multihead; *p; p = &(*p)->in6m_next) {
         if(*p == in6m) {
@@ -843,38 +1004,68 @@ in6_delmulti(struct in6_multi *in6m)
     FREE(in6m, M_IFADDR);
 }
 
+/*
+ * in6_ifdetach - the interface is going away for good: nothing may keep an
+ * IPv6 membership that names it. Another ifnet can be allocated at the same
+ * address later, and would then look as if it had joined already, so the
+ * device would never be told the group's address; and the MLD timer and
+ * in6_delmulti() would go on using the freed interface.
+ *
+ * By now its addresses are gone (sana_if_deconfigure()), and their
+ * solicited-node memberships with them. The interface's own membership of
+ * the all-nodes group, from in6_join_allnodes(), is released here. What
+ * sockets hold is released by in_pcbifgone() (in6_family.c); an entry
+ * still held is cut loose from the interface and goes with its last
+ * holder. Nothing is
+ * sent and the device is not asked to forget the addresses: it is offline
+ * and about to be closed. The IPv6 counterpart of in_ifdetach().
+ */
+void
+in6_ifdetach(struct ifnet *ifp)
+{
+    struct in6_multi *in6m, **p;
+    struct in6_addr allnodes;
+    spl_t s = splimp();
+
+    bzero(&allnodes, sizeof(allnodes));
+    allnodes.s6_addr[0]  = 0xff;
+    allnodes.s6_addr[1]  = 0x02;
+    allnodes.s6_addr[15] = 0x01;
+
+    p = &in6_multihead;
+    while((in6m = *p) != NULL) {
+        if(in6m->in6m_ifp != ifp) {
+            p = &in6m->in6m_next;
+            continue;
+        }
+        in6m->in6m_timer = 0;
+        in6m->in6m_state = MLD6_IDLE_MEMBER;
+        in6m->in6m_ifp = NULL;
+        if(IN6_ARE_ADDR_EQUAL(&in6m->in6m_addr, &allnodes) &&
+                --in6m->in6m_refcount == 0) {
+            *p = in6m->in6m_next;
+            FREE(in6m, M_IFADDR);
+            continue;
+        }
+        p = &in6m->in6m_next;
+    }
+    splx(s);
+}
+
 /* ==================================================================
  * IPv6 Privacy Extensions (RFC 4941) - Temporary Address Management
  * ================================================================== */
 
 /*
- * Generate a random interface identifier for temporary addresses (RFC 4941).
- * Uses AROS-available entropy sources.
+ * A random interface identifier for a temporary address (RFC 8981 section
+ * 3.3.1), from the C runtime's arc4random_buf() through kern_random.c: a
+ * xorshift generator seeded from the clock and the task address made them
+ * guessable, and a temporary address is there so that it cannot be.
  */
 static void
 in6_generate_random_iid(struct in6_addr *addr)
 {
-    u_int32_t *p = (u_int32_t *)&addr->s6_addr[8];
-    static u_int32_t rstate1 = 0, rstate2 = 0;
-
-    /* seed from available entropy if needed */
-    if(rstate1 == 0) {
-        struct timeval _tv;
-        GetSysTime(&_tv);
-        rstate1 = (u_int32_t)(IPTR)FindTask(NULL) ^ 0xdeadbeef;
-        rstate2 = (u_int32_t)(_tv.tv_sec * 1000000 + _tv.tv_usec) ^ 0xcafebabe;
-    }
-
-    /* xorshift64 */
-    rstate1 ^= rstate1 << 13;
-    rstate1 ^= rstate1 >> 7;
-    rstate1 ^= rstate1 << 17;
-    rstate2 ^= rstate2 << 13;
-    rstate2 ^= rstate2 >> 7;
-    rstate2 ^= rstate2 << 17;
-
-    p[0] = rstate1;
-    p[1] = rstate2;
+    kern_random(&addr->s6_addr[8], 8);
 
     /* clear the universal/local bit (RFC 4941 §3.2.1) - set to "local" */
     addr->s6_addr[8] &= ~0x02;
@@ -899,6 +1090,20 @@ in6_tmpifadd(struct ifnet *ifp, struct nd_prefix *pr)
 
     if(pr->ndpr_plen != 64)
         return 0;  /* SLAAC temporary addresses require /64 */
+
+    /*
+     * One temporary address per prefix at a time (RFC 4941 section 3.4): a
+     * Router Advertisement repeating the prefix makes another only once the
+     * current one is deprecated - its preferred lifetime has run out - or
+     * was found to be a duplicate.
+     */
+    for(struct in6_ifaddr *ia = in6_ifaddr; ia; ia = ia->ia_next) {
+        if(ia->ia6_ifp == ifp &&
+                (ia->ia6_ifaflags & IN6_IFF_TEMPORARY) &&
+                !(ia->ia6_ifaflags & (IN6_IFF_DEPRECATED | IN6_IFF_DUPLICATED)) &&
+                bcmp(&ia->ia_addr.sin6_addr, &pr->ndpr_prefix.sin6_addr, 8) == 0)
+            return 0;
+    }
 
     /* build the temporary address: prefix + random IID */
     bzero(&tmpaddr, sizeof(tmpaddr));
@@ -946,7 +1151,7 @@ in6_tmpifadd(struct ifnet *ifp, struct nd_prefix *pr)
         return error;
 
     /* find the newly created address and set temporary flags + lifetimes */
-    GetSysTime(&_tv);
+    GetUpTime(&_tv);
     for(newia = in6_ifaddr; newia; newia = newia->ia_next) {
         if(IN6_ARE_ADDR_EQUAL(&newia->ia_addr.sin6_addr, &tmpaddr) &&
            newia->ia6_ifp == ifp)
@@ -970,20 +1175,7 @@ in6_tmpifadd(struct ifnet *ifp, struct nd_prefix *pr)
               (unsigned long)preferred, (unsigned long)valid));
     }
 
-    /* join solicited-node multicast for the new address */
-    {
-        struct in6_addr maddr;
-        bzero(&maddr, sizeof(maddr));
-        maddr.s6_addr[0]  = 0xff;
-        maddr.s6_addr[1]  = 0x02;
-        maddr.s6_addr[11] = 0x01;
-        maddr.s6_addr[12] = 0xff;
-        maddr.s6_addr[13] = tmpaddr.s6_addr[13];
-        maddr.s6_addr[14] = tmpaddr.s6_addr[14];
-        maddr.s6_addr[15] = tmpaddr.s6_addr[15];
-        (void)in6_addmulti(&maddr, ifp);
-    }
-
+    /* its solicited-node group was joined by in6_ifinit() */
     return 0;
 }
 
@@ -997,17 +1189,20 @@ in6_tmpaddrtimer(void)
     struct in6_ifaddr *ia, *nia;
     struct timeval _tv;
 
-    GetSysTime(&_tv);
+    GetUpTime(&_tv);
 
+    /* temporary addresses (RFC 4941) and those stateless autoconfiguration
+     * made (RFC 4862 section 5.5.4): deprecated at the end of the preferred
+     * lifetime, removed at the end of the valid one */
     for(ia = in6_ifaddr; ia; ia = nia) {
         nia = ia->ia_next;
-        if(!(ia->ia6_ifaflags & IN6_IFF_TEMPORARY))
+        if(!(ia->ia6_ifaflags & (IN6_IFF_TEMPORARY | IN6_IFF_AUTOCONF)))
             continue;
 
         /* check valid lifetime expiry */
         if(ia->ia6_lifetime_expire &&
            (u_int32_t)_tv.tv_sec >= ia->ia6_lifetime_expire) {
-            D(bug("[AROSTCP:IN6] %s: removing expired temporary addr\n",
+            D(bug("[AROSTCP:IN6] %s: removing expired autoconfigured addr\n",
                   __func__));
             in6_purgeaddr((struct ifaddr *)ia);
             continue;
@@ -1022,3 +1217,220 @@ in6_tmpaddrtimer(void)
 }
 
 #endif /* INET6 */
+
+
+/*
+ * IPv6's part in the life of an interface (net/netmodule.h). Registered
+ * from ip6_init().
+ */
+static int
+in6_ifevent(int event, struct ifnet *ifp)
+{
+    struct ifaddr *ifa, *nifa;
+    int deleted = 0;
+
+    switch(event) {
+    case NFE_UP:
+        /* the link-local address (EUI-64) is the stack's own to make */
+        in6_if_up(ifp);
+        break;
+
+    case NFE_LINKDOWN:
+        /* the neighbours were on the network that went; those set by
+         * hand, and our own addresses', stay */
+        nd6_purge_neighbors(ifp, 1);
+        break;
+
+    case NFE_UNCONFIGURE_PRE:
+        /* forget the routers heard on it, the routes they gave, the prefixes */
+        nd6_purge_routers(ifp);
+        nd6_purge_prefixes(ifp);
+        break;
+
+    case NFE_UNCONFIGURE:
+        for(ifa = ifp->if_addrlist; ifa; ifa = nifa) {
+            nifa = ifa->ifa_next;       /* in6_purgeaddr() unlinks+frees ifa */
+            if(ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_INET6) {
+                in6_purgeaddr(ifa);
+                deleted++;
+            }
+        }
+        break;
+
+    case NFE_REMOVING:
+#if DHCP6
+        kill_dhclient6(ifp);
+#endif
+        break;
+
+    case NFE_DETACHING:
+        nd6_ifdetach(ifp);
+        break;
+
+    case NFE_DETACHED:
+        /* (the sockets that name it are the transports' to see to:
+         * their own handler, netinet/tcp_subr.c) */
+        in6_ifdetach(ifp);
+        break;
+    }
+    return (deleted);
+}
+
+/* IPv6's address requests: the list request names no interface, the others one. */
+static int
+in6_ifcontrol(struct socket *so, int cmd, caddr_t data, struct ifnet *ifp)
+{
+    if(cmd == SIOCGLIFADDR)
+        return (in6_ifconf(cmd, data));
+    if(cmd == NFC_LLINFO_RTMSG)
+        return (nd6_llinfo_rtmsg((struct nfc_llinfo_rtmsg *)data));
+    if(cmd == NFC_LLINFO_ROWS) {
+        nd6_llinfo_rows((struct nfc_llinfo_rows *)data);
+        return (0);
+    }
+    return (in6_control(so, cmd, data, ifp));
+}
+
+/*
+ * What the core asks about an IPv6 address (NFQ_xxx, net/netmodule.h).
+ * Only one question is answered; -1 is "not answered", which is what the
+ * core was told about every IPv6 address before.
+ *
+ * NFQ_GATEWAYLINK: a link-local gateway is on the link its zone names (RFC
+ * 4007 section 6), and the route through it takes that interface and its
+ * link-local address - not whichever interface's fe80::/64 the address
+ * happens to match first, which sent the traffic of a route through
+ * fe80::1%eth1 out by eth0, to another neighbour. The answer is the index
+ * of that interface, 0 when the gateway names no link; `res' is then this
+ * host's link-local address on it as the interface has it, or of length 0
+ * when there is no such interface or it has no usable link-local address.
+ */
+static int
+in6_addrquery(int what, const struct sockaddr *sa, struct sockaddr *res)
+{
+    const struct sockaddr_in6 *g6 = (const struct sockaddr_in6 *)sa;
+    struct in6_ifaddr *ia;
+    struct ifnet *ifp;
+
+    if(what != NFQ_GATEWAYLINK)
+        return (-1);
+    if(g6->sin6_scope_id == 0 || !(IN6_IS_ADDR_LINKLOCAL(&g6->sin6_addr) ||
+                                   IN6_IS_ADDR_MC_LINKLOCAL(&g6->sin6_addr)))
+        return (0);
+    bzero((caddr_t)res, sizeof(struct sockaddr_in6));
+    for(ifp = ifnet_list; ifp; ifp = ifp->if_next)
+        if(ifp->if_index == g6->sin6_scope_id)
+            break;
+    if(ifp != NULL && (ia = in6_ifaof_ifpforlinklocal(ifp)) != NULL)
+        *(struct sockaddr_in6 *)res = ia->ia_addr;
+    return ((int)g6->sin6_scope_id);
+}
+
+const struct netfamily_ifops in6_ifops = {
+    AF_INET6, 20, in6_ifevent, in6_ifcontrol, in6_addrquery
+};
+
+/*
+ * IPV6 STARTS WHILE THE STACK RUNS (inet6_start(), netinet6/in6_proto.c):
+ * the interfaces are there already, and nobody will raise for them the
+ * events a starting stack raises. For each interface that is up IPv6 does
+ * what it does when one comes up (NFE_UP): its link-local address, the
+ * all-nodes and solicited-node groups, the interface's neighbour discovery
+ * state, duplicate address detection - after which the routers are
+ * solicited, and what they advertise (prefixes, addresses made from them,
+ * routes, DNS servers) comes by itself. The loopback interface gets IPv6's
+ * loopback address, ::1, which the stack's start-up gives it (loconfig(),
+ * net/if_loop.c) and which went with IPv6 when it stopped.
+ *
+ * The addresses and the default route the configuration gives an
+ * interface, and DHCPv6, come back with the next reload of the
+ * configuration, which reads them again: the stack keeps no copy of an
+ * interface's configuration that a family could apply by itself.
+ *
+ * When the stack itself starts, no interface is up yet when the families
+ * are started, and this does nothing.
+ */
+void
+in6_attach_running(void)
+{
+    struct ifnet *ifp;
+
+    for(ifp = ifnet_list; ifp != NULL; ifp = ifp->if_next) {
+        if(!(ifp->if_flags & IFF_UP))
+            continue;
+        if(ifp->if_flags & IFF_LOOPBACK) {
+            static const struct in6_addr loopback6 = IN6ADDR_LOOPBACK_INIT;
+            struct in6_aliasreq ifra6;
+
+            bzero((caddr_t)&ifra6, sizeof(ifra6));
+            ifra6.ifra_addr.sin6_len    = sizeof(struct sockaddr_in6);
+            ifra6.ifra_addr.sin6_family = AF_INET6;
+            ifra6.ifra_addr.sin6_addr   = loopback6;
+            ifra6.ifra_prefixmask.sin6_len    = sizeof(struct sockaddr_in6);
+            ifra6.ifra_prefixmask.sin6_family = AF_INET6;
+            memset(&ifra6.ifra_prefixmask.sin6_addr, 0xff,
+                   sizeof(ifra6.ifra_prefixmask.sin6_addr));    /* /128 */
+            (void)in6_control((struct socket *)NULL, SIOCAIFADDR_IN6, (caddr_t)&ifra6, ifp);
+        } else
+            (void)in6_ifevent(NFE_UP, ifp);
+    }
+}
+
+/*
+ * IPV6 STOPS (inet6_stop()): what it has on the interfaces goes, on every
+ * interface of the stack - the loopback among them - in the order an
+ * interface loses its configuration and leaves (kern/netconfig_iface.c
+ * sana_remove_unseen()), for this family alone: the DHCPv6 client is told
+ * (NFE_REMOVING); the routers heard on the interface, the routes they
+ * gave and the prefixes are forgotten, each with its entry of the routing
+ * table (NFE_UNCONFIGURE_PRE); every IPv6 route through the interface is
+ * deleted - the neighbour cache entries are freed with the routes they
+ * hang on, and the packets that waited in them; then every IPv6 address
+ * (NFE_UNCONFIGURE: each stops its duplicate address detection, takes the
+ * routes that still used it, and leaves its solicited-node group, ::1 on
+ * the loopback among them); then the interface's neighbour discovery
+ * state (NFE_DETACHING).
+ *
+ * Then the group memberships that are left. Those of sockets were left
+ * when the sockets were closed - none exists now - and those of the
+ * addresses with the addresses; what remains is each interface's own
+ * membership of the all-nodes group (in6_join_allnodes()), for which
+ * nothing is ever sent, and any that a socket did not leave. The devices
+ * stay open, so each is told to forget the group's link address.
+ *
+ * Returns the number of addresses removed.
+ */
+int
+in6_detach_all(void)
+{
+    struct ifnet *ifp;
+    int deleted = 0;
+    spl_t s;
+
+    for(ifp = ifnet_list; ifp != NULL; ifp = ifp->if_next) {
+        (void)in6_ifevent(NFE_REMOVING, ifp);
+        (void)in6_ifevent(NFE_UNCONFIGURE_PRE, ifp);
+        rt_purgeif(ifp, AF_INET6);
+        deleted += in6_ifevent(NFE_UNCONFIGURE, ifp);
+        (void)in6_ifevent(NFE_DETACHING, ifp);
+    }
+
+    s = splimp();
+    while(in6_multihead != NULL) {
+        struct in6_multi *in6m = in6_multihead;
+
+        in6_multihead = in6m->in6m_next;
+        if(in6m->in6m_ifp != NULL)
+            in6_mcast_device(in6m->in6m_ifp, &in6m->in6m_addr, 0);
+        FREE(in6m, M_IFADDR);
+    }
+    splx(s);
+
+    /* this file's variables, as the file has them */
+    in6_ifaddr = NULL;
+    ip6_defhlim = 64;
+    ip6_forwarding = 0;
+    ip6_v6only = 1;
+    ip6_use_tempaddr = 1;
+    return (deleted);
+}

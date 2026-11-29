@@ -50,37 +50,23 @@
 #include <net/route.h>
 #include <net/if.h>
 
-/*
- * conf.h (the aggregating wrapper) defines INET6 and then pulls in
- * <netinet/in_pcb.h>, so struct inpcb is compiled with its IPv6 members.
- * It must precede the explicit netinet includes below for the dual-stack
- * receive path to see inp_laddr6/inp_faddr6/in6p_*.
- */
 #include <conf.h>
 
 #include <netinet/in.h>
 #include <netinet/in_systm.h>
-#include <netinet/ip.h>
-#include <netinet/ip6.h>
+#include <netinet/ip.h>		/* IPTOS_ECN_xxx */
 #include <netinet/in_pcb.h>
-#include <netinet/ip_var.h>
-#include <netinet/in_cksum_protos.h>
+#include <netinet/inetfamily.h>
+#include <protos/net/route_protos.h>
 #include <netinet/tcp.h>
 #include <netinet/tcp_fsm.h>
 #include <netinet/tcp_seq.h>
 #include <netinet/tcp_timer.h>
 #include <netinet/tcp_var.h>
-#include <netinet/tcpip.h>
-#ifdef TCPDEBUG
-#include <netinet/tcp_debug.h>
-struct	tcpiphdr tcp_saveti;
-#endif
 
 #include "tcp_compat.h"
 #include <netinet/tcp_cc.h>
 #include "tcp_syncache.h"
-
-extern int ip_defttl;		/* default TTL for TCP segments */
 
 int	tcprexmtthresh = 3;
 #if defined(__AROS__)
@@ -95,13 +81,28 @@ u_long	tcp_now;
 struct inpcbhead tcb;
 struct inpcbinfo tcbinfo;
 
+/* TCP stops (tcp_deinit()): this file's variables as the file has them */
+void
+tcp_input_defaults(void)
+{
+    tcprexmtthresh = 3;
+    tcp_iss = 0;
+    tcp_ccgen = 0;
+    bzero((caddr_t)&tcpstat, sizeof(tcpstat));
+    tcp_now = 0;
+    bzero((caddr_t)&tcb, sizeof(tcb));
+    bzero((caddr_t)&tcbinfo, sizeof(tcbinfo));
+}
+
 #endif /* TUBA_INCLUDE */
 
 #include <kern/uipc_socket2_protos.h>
+#include <protos/kern/uipc_socket_protos.h>
+#include <net/netcore_map.h>        /* always the last include */
 //#include <netinet/tcp_subr_protos.h>
 
 /*
- * Insert segment ti into reassembly queue of tcp with
+ * Insert segment th into reassembly queue of tcp with
  * control block tp.  Return TH_FIN if reassembly now includes
  * a segment with FIN.  The macro form does the common case inline
  * (segment is the next to be received on an established connection,
@@ -110,24 +111,191 @@ struct inpcbinfo tcbinfo;
  * Set DELACK for segments received in order, but ack immediately
  * when segments are out of order (so fast retransmit can work).
  */
-#define TCP_REASS(tp, ti, m, so, flags) { \
-    if ((ti)->ti_seq == (tp)->rcv_nxt && \
+/*
+ * An ACK may wait for a second in-order segment, never a third (RFC 1122
+ * section 4.2.3.2, RFC 5681 section 4.2): with one already waiting, ACK
+ * now - as FreeBSD's DELAY_ACK(). 4.4BSD delayed every segment, and the
+ * ACK went out only when the application read or the timer fired: on the
+ * tap, one ACK every 14 segments.
+ */
+#define TCP_DELAY_ACK(tp) do { \
+    if ((tp)->t_flags & TF_DELACK) { \
+        (tp)->t_flags &= ~TF_DELACK; \
+        (tp)->t_flags |= TF_ACKNOW; \
+    } else \
+        (tp)->t_flags |= TF_DELACK; \
+} while (0)
+
+/*
+ * Receive buffer autosizing (as FreeBSD's tcp_autorcvbuf()): count what
+ * arrives in order; when, in half an RTT, more than 3/8 of the buffer has
+ * arrived (3/4 of it per RTT - the buffer is what limits the sender), the
+ * buffer doubles, up to tcp_autorcvbuf_max, while the cluster pool has
+ * room (tcp_autobuf_grow()). The window the next ACK advertises takes the
+ * new space.
+ */
+static void
+tcp_autorcvbuf(struct tcpcb *tp, struct socket *so, int len)
+{
+    u_int32_t now;
+
+    if(!(so->so_rcv.sb_flags & SB_AUTOSIZE) || tp->t_srtt == 0)
+        return;
+    now = tcp_ms();
+    if(tp->t_rfbuf_ts == 0) {
+        tp->t_rfbuf_ts = now ? now : 1;
+        tp->t_rfbuf_cnt = 0;
+    }
+    tp->t_rfbuf_cnt += len;
+    if(now - tp->t_rfbuf_ts < (u_int32_t)(tp->t_srtt >> TCP_RTT_SHIFT) / 2)
+        return;
+    if(tp->t_rfbuf_cnt > so->so_rcv.sb_hiwat / 8 * 3 &&
+            so->so_rcv.sb_hiwat < tcp_autorcvbuf_max)
+        (void)tcp_autobuf_grow(tp, &so->so_rcv, 2 * so->so_rcv.sb_hiwat, tcp_autorcvbuf_max);
+    tp->t_rfbuf_ts = 0;                 /* a new period with the next segment */
+}
+
+/*
+ * The ACKs after a loss probe (RFC 8985 section 7.4, as Linux's
+ * tcp_process_tlp_ack()). The probe sent the last segment again; once an
+ * ACK reaches its end:
+ * - a D-SACK for it (the first SACK block below the ACK, RFC 2883) or a
+ *   duplicate ACK with nothing new: both copies arrived, there was no loss;
+ * - an ACK beyond it with neither: the probe repaired a loss, and the
+ *   congestion window is reduced once, as for an ECN echo (no recovery).
+ * An ACK that only reaches the probe's end waits for the next (the D-SACK
+ * of a probe that was not needed may come in the ACK after).
+ */
+static void
+tcp_tlp_ack(struct tcpcb *tp, const struct tcpopt *to, tcp_seq ack, int dup)
+{
+    if(!(tp->t_flagsext & TF_TLP) || SEQ_LT(ack, tp->t_tlp_end))
+        return;
+    if(((to->to_flag & TOF_SACK) && to->to_nsacks > 0 &&
+            SEQ_LEQ(to->to_sacks[0].end, ack) &&
+            SEQ_GT(to->to_sacks[0].end, tp->t_tlp_end - tp->t_maxseg)) || dup) {
+        tp->t_flagsext &= ~TF_TLP;          /* no loss */
+        return;
+    }
+    if(SEQ_GT(ack, tp->t_tlp_end)) {
+        tp->t_flagsext &= ~TF_TLP;
+        if(!(tp->t_flagsext & TF_IN_FASTRECOV))
+            CC_ON_ECN(tp);                  /* the probe repaired a loss */
+    }
+}
+
+#define TCP_REASS(tp, th, tlen, m, so, flags) { \
+    if ((th)->th_seq == (tp)->rcv_nxt && \
         (tp)->t_segq == NULL && \
         (tp)->t_state == TCPS_ESTABLISHED) { \
-        if (ti->ti_flags & TH_PUSH) \
+        if ((th)->th_flags & TH_PUSH) \
 			tp->t_flags |= TF_ACKNOW; \
 		else \
-			tp->t_flags |= TF_DELACK; \
-        (tp)->rcv_nxt += (ti)->ti_len; \
-        flags = (ti)->ti_flags & TH_FIN; \
+			TCP_DELAY_ACK(tp); \
+        (tp)->rcv_nxt += (tlen); \
+        flags = (th)->th_flags & TH_FIN; \
         tcpstat.tcps_rcvpack++;\
-        tcpstat.tcps_rcvbyte += (ti)->ti_len;\
+        tcpstat.tcps_rcvbyte += (tlen);\
+        tcp_autorcvbuf((tp), (so), (tlen)); \
         sbappend(&(so)->so_rcv, (m)); \
         sorwakeup(so); \
     } else { \
-        (flags) = tcp_reass((tp), (ti), (m)); \
+        (flags) = tcp_reass((tp), (th), (tlen), (m)); \
         tp->t_flags |= TF_ACKNOW; \
     } \
+}
+
+/*
+ * The run of contiguous data in the reassembly queue that holds seq: 1 and
+ * *b, or 0.
+ */
+static int
+tcp_sack_run(struct tcpcb *tp, tcp_seq seq, struct sackblk *b)
+{
+    struct mbuf *q = tp->t_segq;
+
+    while(q) {
+        const tcp_ahdr_t *th = (const tcp_ahdr_t *)q->m_pkthdr.header;
+        tcp_seq start = th->th_seq, end = th->th_seq + th->th_qlen;
+
+        for(q = q->m_nextpkt; q; q = q->m_nextpkt) {
+            th = (const tcp_ahdr_t *)q->m_pkthdr.header;
+            if(th->th_seq != end)
+                break;
+            end = th->th_seq + th->th_qlen;
+        }
+        if(SEQ_GEQ(seq, start) && SEQ_LT(seq, end)) {
+            b->start = start;
+            b->end = end;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void tcp_ack_rtt(struct tcpcb *, const struct tcpopt *, tcp_seq);
+
+/* Add b to the n blocks of nb, unless one starts where it does or nb is full. */
+static void
+tcp_sack_addblk(struct sackblk *nb, int *n, const struct sackblk *b)
+{
+    int j;
+
+    if(*n >= MAX_SACK_BLKS)
+        return;
+    for(j = 0; j < *n; j++)
+        if(nb[j].start == b->start)
+            return;
+    nb[(*n)++] = *b;
+}
+
+/*
+ * The SACK blocks to send (RFC 2018 section 4), once the reassembly queue
+ * has changed and rcv_nxt moved past what it could: first the run that
+ * holds the segment [s, s + 1) just queued (have), if it is still out of
+ * order - the first block MUST hold the segment that triggered the ACK;
+ * then the blocks sent before, most recent first, as they stand now; then
+ * the other runs. tcp_output() sends as many as fit, the first ones. All
+ * are above rcv_nxt: a block below the ACK would read as a D-SACK (RFC
+ * 2883), a segment received twice. It walks the queue at most once per
+ * block (MAX_SACK_BLKS) and once more, however long the queue is.
+ */
+static void
+tcp_sack_rcvblocks(struct tcpcb *tp, int have, tcp_seq s)
+{
+    struct sackblk nb[MAX_SACK_BLKS] = { { 0, 0 } }, b;
+    struct mbuf *q;
+    int n = 0, i;
+
+    if(have && SEQ_GEQ(s, tp->rcv_nxt) && tcp_sack_run(tp, s, &b))
+        tcp_sack_addblk(nb, &n, &b);
+    for(i = 0; i < tp->t_num_dsack_blks; i++) {
+        tcp_seq from = tp->t_dsack_blks[i].start;
+
+        if(SEQ_LT(from, tp->rcv_nxt))
+            from = tp->rcv_nxt;
+        if(SEQ_LT(from, tp->t_dsack_blks[i].end) && tcp_sack_run(tp, from, &b))
+            tcp_sack_addblk(nb, &n, &b);
+    }
+    /* the other runs, one walk of the queue, until nb is full */
+    for(q = tp->t_segq; q && n < MAX_SACK_BLKS; ) {
+        const tcp_ahdr_t *th = (const tcp_ahdr_t *)q->m_pkthdr.header;
+
+        b.start = th->th_seq;
+        b.end = th->th_seq + th->th_qlen;
+        for(q = q->m_nextpkt; q; q = q->m_nextpkt) {
+            th = (const tcp_ahdr_t *)q->m_pkthdr.header;
+            if(th->th_seq != b.end)
+                break;
+            b.end = th->th_seq + th->th_qlen;
+        }
+        tcp_sack_addblk(nb, &n, &b);
+    }
+    for(i = 0; i < n; i++)
+        tp->t_dsack_blks[i] = nb[i];
+    tp->t_num_dsack_blks = n;
+    if(n > 0)
+        tp->t_flagsext |= TF_SACK_GENERATE;
 }
 
 /*
@@ -138,51 +306,70 @@ struct inpcbinfo tcbinfo;
  */
 #define TCP_REASS_MAXQLEN 100
 
+/*
+ * th: the segment's TCP header, tlen: the length of its data, which is
+ * what m holds. A segment in the queue is found by its header
+ * (m_pkthdr.header), which carries the length of what is left of its data
+ * in th_qlen.
+ */
 int
-tcp_reass(tp, ti, m)
+tcp_reass(tp, th, tlen, m)
 struct tcpcb *tp;
-struct tcpiphdr *ti;
+tcp_ahdr_t *th;
+int tlen;
 struct mbuf *m;
 {
     struct mbuf *q;
     struct mbuf *p;
     struct mbuf *nq;
     struct socket *so = tp->t_inpcb->inp_socket;
-    int flags;
+    int flags = 0;
     int qlen;
+    int queued = 0;         /* a segment went into the queue */
+    tcp_seq qseq = 0;       /* where it starts */
 
-#define GETTCP(m)       ((struct tcpiphdr *)m->m_pkthdr.header)
+#define GETTCP(m)       ((tcp_ahdr_t *)m->m_pkthdr.header)
 
     /*
-     * Call with ti==0 after become established to
+     * Call with th==0 after become established to
      * force pre-ESTABLISHED data up to user socket.
      */
-    if(ti == 0)
+    if(th == 0)
         goto present;
 
-    m->m_pkthdr.header = (caddr_t)ti;
+    m->m_pkthdr.header = (caddr_t)th;
+    th->th_qlen = tlen;
 
     /*
-     * If the queue already holds the maximum number of segments,
-     * refuse the incoming one rather than letting an out-of-order
-     * stream grow it without limit.  The sender will retransmit once
+     * If the queue already holds the maximum number of segments - a
+     * receive window of full-sized ones (of at least the default MSS: a
+     * peer that offers a tiny MSS would otherwise have thousands of
+     * segments queued, each in a 2 KB cluster), at least
+     * TCP_REASS_MAXQLEN - refuse the incoming one rather than letting
+     * an out-of-order stream grow it without limit.  The sender will retransmit once
      * the gap is filled.  Count the whole queue (not just up to the
      * insertion point) so a stream of ever-decreasing sequence
-     * numbers cannot slip past the bound.
+     * numbers cannot slip past the bound.  The segment that fills the
+     * gap (at rcv_nxt) is always taken, as FreeBSD's tcp_reass() does:
+     * refused, the queue would never drain and the connection would
+     * stall for good.
      */
-    qlen = 0;
-    for(q = tp->t_segq; q; q = q->m_nextpkt)
-        qlen++;
-    if(qlen >= TCP_REASS_MAXQLEN) {
-        m_freem(m);
-        return (0);
+    if(th->th_seq != tp->rcv_nxt) {
+        qlen = 0;
+        for(q = tp->t_segq; q; q = q->m_nextpkt)
+            qlen++;
+        if(qlen >= MAX(TCP_REASS_MAXQLEN,
+                       so->so_rcv.sb_hiwat / MAX(tp->t_maxseg, *tp->t_inpcb->inp_family->inf_mssdflt))) {
+            m_freem(m);
+            return (0);
+        }
     }
 
     /*
      * Find a segment which begins after this one does.
      */
     for(q = tp->t_segq, p = NULL; q; p = q, q = q->m_nextpkt)
-        if(SEQ_GT(GETTCP(q)->ti_seq, ti->ti_seq))
+        if(SEQ_GT(GETTCP(q)->th_seq, th->th_seq))
             break;
 
     /*
@@ -193,11 +380,11 @@ struct mbuf *m;
     if(p != NULL) {
         register int i;
         /* conversion to int (in i) handles seq wraparound */
-        i = GETTCP(p)->ti_seq + GETTCP(p)->ti_len - ti->ti_seq;
+        i = GETTCP(p)->th_seq + GETTCP(p)->th_qlen - th->th_seq;
         if(i > 0) {
-            if(i >= ti->ti_len) {
+            if(i >= th->th_qlen) {
                 tcpstat.tcps_rcvduppack++;
-                tcpstat.tcps_rcvdupbyte += ti->ti_len;
+                tcpstat.tcps_rcvdupbyte += th->th_qlen;
                 m_freem(m);
                 /*
                  * Try to present any queued data
@@ -208,24 +395,24 @@ struct mbuf *m;
                 goto present;   /* ??? */
             }
             m_adj(m, i);
-            ti->ti_len -= i;
-            ti->ti_seq += i;
+            th->th_qlen -= i;
+            th->th_seq += i;
         }
     }
     tcpstat.tcps_rcvoopack++;
-    tcpstat.tcps_rcvoobyte += ti->ti_len;
+    tcpstat.tcps_rcvoobyte += th->th_qlen;
 
     /*
      * While we overlap succeeding segments trim them or,
      * if they are completely covered, dequeue them.
      */
     while(q) {
-        register int i = (ti->ti_seq + ti->ti_len) - GETTCP(q)->ti_seq;
+        register int i = (th->th_seq + th->th_qlen) - GETTCP(q)->th_seq;
         if(i <= 0)
             break;
-        if(i < GETTCP(q)->ti_len) {
-            GETTCP(q)->ti_seq += i;
-            GETTCP(q)->ti_len -= i;
+        if(i < GETTCP(q)->th_qlen) {
+            GETTCP(q)->th_seq += i;
+            GETTCP(q)->th_qlen -= i;
             m_adj(q, i);
             break;
         }
@@ -247,42 +434,8 @@ struct mbuf *m;
         p->m_nextpkt = m;
     }
 
-    /*
-     * SACK (RFC 2018): Build SACK blocks from the reassembly
-     * queue to report to the sender what we have received.
-     * Only generate blocks when SACK is negotiated and we
-     * have OOO data (segments beyond rcv_nxt).
-     */
-    if(tp->t_flags & TF_SACK_PERMIT) {
-        struct mbuf *sq;
-        int n = 0;
-        for(sq = tp->t_segq; sq && n < MAX_SACK_BLKS;
-                sq = sq->m_nextpkt) {
-            struct tcpiphdr *stip = GETTCP(sq);
-            tcp_seq sblk_end = stip->ti_seq + stip->ti_len;
-            /* Merge with next contiguous segments */
-            while(sq->m_nextpkt) {
-                struct tcpiphdr *ntip = GETTCP(sq->m_nextpkt);
-                if(ntip->ti_seq == sblk_end) {
-                    sblk_end = ntip->ti_seq + ntip->ti_len;
-                    sq = sq->m_nextpkt;
-                } else
-                    break;
-            }
-            /* Only report blocks beyond rcv_nxt (OOO data) */
-            if(SEQ_GT(sblk_end, tp->rcv_nxt)) {
-                tcp_seq sblk_start = stip->ti_seq;
-                if(SEQ_LT(sblk_start, tp->rcv_nxt))
-                    sblk_start = tp->rcv_nxt;
-                tp->t_dsack_blks[n].start = sblk_start;
-                tp->t_dsack_blks[n].end = sblk_end;
-                n++;
-            }
-        }
-        tp->t_num_dsack_blks = n;
-        if(n > 0)
-            tp->t_flagsext |= TF_SACK_GENERATE;
-    }
+    queued = 1;
+    qseq = th->th_seq;
 
 present:
     /*
@@ -290,13 +443,13 @@ present:
      * completed sequence space.
      */
     if(!TCPS_HAVEESTABLISHED(tp->t_state))
-        return (0);
+        goto out;
     q = tp->t_segq;
-    if(!q || GETTCP(q)->ti_seq != tp->rcv_nxt)
-        return (0);
+    if(!q || GETTCP(q)->th_seq != tp->rcv_nxt)
+        goto out;
     do {
-        tp->rcv_nxt += GETTCP(q)->ti_len;
-        flags = GETTCP(q)->ti_flags & TH_FIN;
+        tp->rcv_nxt += GETTCP(q)->th_qlen;
+        flags = GETTCP(q)->th_flags & TH_FIN;
         nq = q->m_nextpkt;
         tp->t_segq = nq;
         q->m_nextpkt = NULL;
@@ -305,8 +458,11 @@ present:
         else
             sbappend(&so->so_rcv, q);
         q = nq;
-    } while(q && GETTCP(q)->ti_seq == tp->rcv_nxt);
+    } while(q && GETTCP(q)->th_seq == tp->rcv_nxt);
     sorwakeup(so);
+out:
+    if(tp->t_flags & TF_SACK_PERMIT)
+        tcp_sack_rcvblocks(tp, queued, qseq);
     return (flags);
 
 #undef GETTCP
@@ -325,13 +481,15 @@ present:
  * ------------------------------------------------------------------
  */
 
+static long tcp_prr_sndcnt(struct tcpcb *, u_long);
+
 /*
  * Insert the SACKed range [start, end) into the connection scoreboard
  * (tp->t_sack_blks), keeping the array sorted by starting sequence and
- * coalescing overlapping or adjacent ranges.  The board is bounded to
- * MAX_SACK_BLKS entries; on overflow the lowest range is dropped, as it
- * is the least useful for selecting the next retransmission.  Ranges at
- * or below snd_una are ignored (already cumulatively acknowledged).
+ * coalescing overlapping or adjacent ranges. The board holds
+ * TCP_SACK_BOARD ranges; when it is full the highest goes, as the holes
+ * below the lower ones are the ones to repair first. Ranges at or below
+ * snd_una are ignored (already cumulatively acknowledged).
  */
 static void
 tcp_sack_insert(struct tcpcb *tp, tcp_seq start, tcp_seq end)
@@ -347,7 +505,7 @@ tcp_sack_insert(struct tcpcb *tp, tcp_seq start, tcp_seq end)
      * Absorb every existing block that overlaps or touches the new
      * range, widening [start, end) to cover them and removing them.
      * Restart after each absorption so the widened range is retested
-     * against all remaining blocks (the board is tiny, so this is cheap).
+     * against all remaining blocks.
      */
 restart:
     for(i = 0; i < tp->t_num_sack_blks; i++) {
@@ -369,18 +527,11 @@ restart:
         if(SEQ_LT(start, tp->t_sack_blks[i].start))
             break;
 
-    if(tp->t_num_sack_blks >= MAX_SACK_BLKS) {
-        /*
-         * Board full.  Drop the current lowest block to make room,
-         * unless the new range is itself the lowest, in which case
-         * simply discard it.
-         */
-        if(i == 0)
+    if(tp->t_num_sack_blks >= TCP_SACK_BOARD) {
+        /* Full: the highest range goes - the new one, if it is it. */
+        if(i == tp->t_num_sack_blks)
             return;
-        for(j = 0; j < tp->t_num_sack_blks - 1; j++)
-            tp->t_sack_blks[j] = tp->t_sack_blks[j + 1];
         tp->t_num_sack_blks--;
-        i--;
     }
     for(j = tp->t_num_sack_blks; j > i; j--)
         tp->t_sack_blks[j] = tp->t_sack_blks[j - 1];
@@ -442,66 +593,260 @@ tcp_sack_prune(struct tcpcb *tp)
     tp->snd_sacked = sacked;
     if(SEQ_LT(tp->snd_fack, tp->snd_una))
         tp->snd_fack = tp->snd_una;
+    if(SEQ_LT(tp->snd_highrxt, tp->snd_una))
+        tp->snd_highrxt = tp->snd_una;
 }
 
 /*
- * A simplified RFC 6675 NextSeg().  Return, via *seq, the lowest
- * sequence number at or above snd_una that has not been SACKed and lies
- * below the highest SACKed sequence (snd_fack) -- i.e. the first hole in
- * the scoreboard, the best candidate to retransmit.  Returns 1 if such a
- * hole exists, 0 otherwise (in which case the caller should send new
- * data instead of retransmitting).
+ * RFC 6675 IsLost(): a hole is lost when more than (DupThresh - 1) * SMSS
+ * bytes are SACKed above it. The holes below the returned sequence number
+ * are lost; snd_una if none is.
  */
-static int
-tcp_sack_nextseg(struct tcpcb *tp, tcp_seq *seq)
+static tcp_seq
+tcp_sack_lostbound(struct tcpcb *tp)
 {
-    tcp_seq hole = tp->snd_una;
+    u_long above = 0;
     int i;
 
-    /* Blocks are sorted; walk past every block contiguous with 'hole'. */
-    for(i = 0; i < tp->t_num_sack_blks; i++) {
-        if(SEQ_LEQ(tp->t_sack_blks[i].start, hole)) {
-            if(SEQ_GT(tp->t_sack_blks[i].end, hole))
-                hole = tp->t_sack_blks[i].end;
-        } else
-            break;			/* gap found at 'hole' */
+    if(tcp_rack_on(tp))                 /* RACK: by time (tcp_rack.c) */
+        return SEQ_GT(tp->t_rack_lost, tp->snd_una) ? tp->t_rack_lost : tp->snd_una;
+
+    for(i = tp->t_num_sack_blks - 1; i >= 0; i--) {
+        above += tp->t_sack_blks[i].end - tp->t_sack_blks[i].start;
+        if(above > (u_long)(tcprexmtthresh - 1) * tp->t_maxseg)
+            return tp->t_sack_blks[i].start;
     }
-    if(SEQ_LT(hole, tp->snd_fack)) {
-        *seq = hole;
-        return 1;
+    return tp->snd_una;
+}
+
+/*
+ * RFC 6675 SetPipe(): the bytes in flight. Each byte between snd_una and
+ * snd_max that is not SACKed counts once unless it is lost, and once more
+ * if it has been retransmitted (below snd_highrxt).
+ */
+static u_long
+tcp_compute_pipe(struct tcpcb *tp)
+{
+    tcp_seq lost = tcp_sack_lostbound(tp), seq = tp->snd_una;
+    u_long pipe = 0;
+    int i;
+
+    for(i = 0; i <= tp->t_num_sack_blks; i++) {
+        tcp_seq end = (i < tp->t_num_sack_blks) ? tp->t_sack_blks[i].start : tp->snd_max;
+
+        if(SEQ_GT(end, seq)) {
+            /* the hole [seq, end) */
+            if(SEQ_LT(seq, lost))
+                pipe += SEQ_GT(end, lost) ? end - lost : 0;
+            else
+                pipe += end - seq;
+            if(SEQ_LT(seq, tp->snd_highrxt))
+                pipe += (SEQ_LT(end, tp->snd_highrxt) ? end : tp->snd_highrxt) - seq;
+        }
+        if(i < tp->t_num_sack_blks && SEQ_GT(tp->t_sack_blks[i].end, seq))
+            seq = tp->t_sack_blks[i].end;
+    }
+    return pipe;
+}
+
+/*
+ * RFC 6675 NextSeg(): what to send next in loss recovery. 1, with *seq and
+ * *len: retransmit that part of a hole - the first lost one at or above
+ * snd_highrxt (rule 1), else, with no new data to send, the first hole
+ * there at all (rule 3). 2: send new data (rule 2). 0: nothing.
+ */
+static int
+tcp_sack_nextseg(struct tcpcb *tp, tcp_seq *seq, u_long *len)
+{
+    tcp_seq lost = tcp_sack_lostbound(tp), from, end;
+    const struct socket *so = tp->t_inpcb->inp_socket;
+    int i, rule;
+
+    for(rule = 1; rule <= 3; rule++) {
+        if(rule == 2) {
+            if(so->so_snd.sb_cc > (u_long)(tp->snd_max - tp->snd_una) &&
+                    SEQ_LT(tp->snd_max, tp->snd_una + tp->snd_wnd))
+                return 2;
+            continue;
+        }
+        from = SEQ_GT(tp->snd_highrxt, tp->snd_una) ? tp->snd_highrxt : tp->snd_una;
+        for(i = 0; i < tp->t_num_sack_blks; i++) {
+            end = tp->t_sack_blks[i].start;
+            if(SEQ_GEQ(from, end)) {
+                if(SEQ_LT(from, tp->t_sack_blks[i].end))
+                    from = tp->t_sack_blks[i].end;
+                continue;
+            }
+            /* the hole [from, end) */
+            if(rule == 1) {
+                if(SEQ_GEQ(from, lost))
+                    break;
+                if(SEQ_GT(end, lost))
+                    end = lost;
+            }
+            *seq = from;
+            *len = end - from;
+            if(*len > tp->t_maxseg)
+                *len = tp->t_maxseg;
+            return 1;
+        }
     }
     return 0;
 }
 
 /*
- * Estimate the number of bytes currently in flight ("pipe", RFC 6675).
- * With SACK we subtract the bytes known to have been SACKed; without
- * SACK snd_sacked is zero and this reduces to the classic FlightSize
- * (snd_max - snd_una).
+ * Send len bytes at seq - a retransmission, or new data at snd_max - and
+ * nothing else; the bytes sent.
  */
 static u_long
-tcp_compute_pipe(struct tcpcb *tp)
+tcp_sack_send(struct tcpcb *tp, tcp_seq seq, u_long len)
 {
-    u_long flight = tp->snd_max - tp->snd_una;
+    tcp_seq onxt = tp->snd_nxt;
+    u_long ocwnd = tp->snd_cwnd, sent;
 
-    if(tp->snd_sacked >= flight)
-        return 0;
-    return flight - tp->snd_sacked;
+    tp->snd_nxt = seq;
+    tp->snd_cwnd = (seq - tp->snd_una) + len;
+    (void) tcp_output(tp);
+    sent = tp->snd_nxt - seq;
+    if(SEQ_GT(onxt, tp->snd_nxt))
+        tp->snd_nxt = onxt;
+    tp->snd_cwnd = ocwnd;
+    return sent;
 }
 
 /*
- * Proportional Rate Reduction (RFC 6937), applied on each ACK received
- * while in fast recovery with PRR engaged.  'delivered' is the number of
- * bytes newly delivered to the peer by this ACK.  snd_cwnd is expressed
- * the way the rest of this stack expects it -- FlightSize plus the number
- * of bytes we are now allowed to inject -- because tcp_output() derives
- * the sendable amount as snd_cwnd - (snd_nxt - snd_una).  Over a full
- * recovery episode the total injected converges to snd_ssthresh.
+ * Loss recovery with SACK (RFC 6675 section 5), on each ACK while in it:
+ * send up to budget bytes as NextSeg() says - holes once each, then new
+ * data. The budget is cwnd - pipe (cwnd is ssthresh in recovery), or what
+ * PRR allows (RFC 6937). snd_cwnd stays at what is in flight, so that no
+ * other tcp_output() call sends beyond it.
  */
 static void
-tcp_prr_ack(struct tcpcb *tp, u_long delivered)
+tcp_sack_recover(struct tcpcb *tp, u_long delivered)
 {
-    u_long pipe, sndcnt, ssthresh, recover_fs, flight;
+    long budget;
+    tcp_seq seq;
+    u_long len;
+
+    if(tp->t_flagsext & TF_PRR)
+        budget = tcp_prr_sndcnt(tp, delivered);
+    else
+        budget = (long)tp->snd_ssthresh - (long)tcp_compute_pipe(tp);
+    while(budget >= (long)tp->t_maxseg ||
+            ((tp->t_flagsext & TF_PRR) && budget > 0)) {
+        int r = tcp_sack_nextseg(tp, &seq, &len);
+        u_long sent;
+
+        if(r == 0)
+            break;
+        if(r == 2) {
+            seq = tp->snd_max;
+            len = tp->t_maxseg;
+        }
+        sent = tcp_sack_send(tp, seq, len);
+        if(sent == 0)
+            break;
+        if(r == 1) {
+            if(SEQ_GT(seq + sent, tp->snd_highrxt))
+                tp->snd_highrxt = seq + sent;
+            tcpstat.tcps_sack_rexmits++;
+        }
+        budget -= sent;
+    }
+    tp->snd_cwnd = tp->snd_max - tp->snd_una;
+    if(tp->snd_cwnd < tp->t_maxseg)
+        tp->snd_cwnd = tp->t_maxseg;
+}
+
+/*
+ * A D-SACK (RFC 2883 section 4): the first SACK block of an ACK reports a
+ * segment that arrived twice when it lies below the cumulative ACK or
+ * within the second block. 1, and the block in *b if b.
+ */
+int
+tcp_dsack_block(const struct tcpopt *to, tcp_seq ack, struct sackblk *b)
+{
+    if(!(to->to_flag & TOF_SACK) || to->to_nsacks < 1)
+        return 0;
+    if(!SEQ_LEQ(to->to_sacks[0].end, ack) &&
+            !(to->to_nsacks > 1 && SEQ_GEQ(to->to_sacks[0].start, to->to_sacks[1].start) &&
+              SEQ_LEQ(to->to_sacks[0].end, to->to_sacks[1].end)))
+        return 0;
+    if(b)
+        *b = to->to_sacks[0];
+    return 1;
+}
+
+/*
+ * Undo a needless recovery (RFC 3708 section 3.2 with D-SACK, as Linux's
+ * tcp_try_undo_dsack()): once D-SACKs have reported every byte the
+ * recovery retransmitted, nothing had been lost - the segments were
+ * reordered or delayed - and cwnd and ssthresh go back to what they were
+ * before it; a recovery still running ends.
+ */
+static void
+tcp_undo_dsack(struct tcpcb *tp, const struct tcpopt *to, tcp_seq ack)
+{
+    struct sackblk b;
+
+    if(!(tp->t_flagsext & TF_UNDO) || !tcp_dsack_block(to, ack, &b))
+        return;
+    tp->t_undo_bytes -= (long)(b.end - b.start);
+    if(tp->t_undo_bytes > 0)
+        return;
+    tp->t_flagsext &= ~(TF_UNDO | TF_IN_FASTRECOV | TF_PRR);
+    if(tp->snd_cwnd < tp->t_undo_cwnd)
+        tp->snd_cwnd = tp->t_undo_cwnd;
+    if(tp->snd_ssthresh < tp->t_undo_ssthresh)
+        tp->snd_ssthresh = tp->t_undo_ssthresh;
+    tp->t_dupacks = 0;
+}
+
+/*
+ * Loss recovery with SACK starts (RFC 6675 section 5): DupThresh duplicate
+ * ACKs, or RACK finding a hole lost (tcp_rack.c), on any ACK. Retransmit
+ * the first segment, then send as NextSeg() says, within cwnd - pipe, or
+ * what PRR (RFC 6937) allows when it is on.
+ */
+static void
+tcp_sack_enter(struct tcpcb *tp, u_long delivered)
+{
+    u_long sent;
+
+    tp->t_undo_cwnd = tp->snd_cwnd;     /* for tcp_undo_dsack() */
+    tp->t_undo_ssthresh = tp->snd_ssthresh;
+    tp->t_undo_bytes = 0;
+    tp->t_flagsext |= TF_UNDO;
+    CC_ON_LOSS(tp);
+    tp->t_timer[TCPT_REXMT] = 0;
+    tp->t_rtttime = 0;
+    tp->snd_recover = tp->snd_max;      /* recovery until this is acknowledged */
+    tp->t_flagsext |= TF_IN_FASTRECOV;
+    tp->snd_highrxt = tp->snd_una;
+    if(tcp_do_prr) {
+        tp->t_flagsext |= TF_PRR;
+        tp->snd_prr_out = 0;
+        tp->snd_prr_delivered = 0;
+        tp->snd_prr_recover_fs = tp->snd_max - tp->snd_una;
+    }
+    sent = tcp_sack_send(tp, tp->snd_una, tp->t_maxseg);
+    if(sent) {
+        tp->snd_highrxt = tp->snd_una + sent;
+        tcpstat.tcps_sack_rexmits++;
+    }
+    tcp_sack_recover(tp, delivered);
+}
+
+/*
+ * Proportional Rate Reduction (RFC 6937), on each ACK in recovery with
+ * PRR: delivered is DeliveredData, the bytes this ACK newly acknowledged,
+ * cumulatively or by SACK. Returns sndcnt, the bytes that may be sent.
+ */
+static long
+tcp_prr_sndcnt(struct tcpcb *tp, u_long delivered)
+{
+    u_long pipe, ssthresh, recover_fs;
+    long sndcnt;
 
     ssthresh = tp->snd_ssthresh;
     recover_fs = tp->snd_prr_recover_fs;
@@ -513,46 +858,80 @@ tcp_prr_ack(struct tcpcb *tp, u_long delivered)
 
     if(pipe > ssthresh) {
         /* Proportional phase: CEIL(prr_delivered * ssthresh / RecoverFS). */
-        sndcnt = (u_long)(((unsigned long long)tp->snd_prr_delivered *
-                           ssthresh + recover_fs - 1) / recover_fs);
-        if(sndcnt > tp->snd_prr_out)
-            sndcnt -= tp->snd_prr_out;
-        else
-            sndcnt = 0;
+        sndcnt = (long)(((unsigned long long)tp->snd_prr_delivered *
+                         ssthresh + recover_fs - 1) / recover_fs) -
+                 (long)tp->snd_prr_out;
     } else {
         /* Slow-start reduction bound (PRR-SSRB). */
-        u_long limit;
-        limit = (tp->snd_prr_delivered > tp->snd_prr_out) ?
-                (tp->snd_prr_delivered - tp->snd_prr_out) : 0;
-        if(delivered > limit)
+        long limit = (long)tp->snd_prr_delivered - (long)tp->snd_prr_out;
+
+        if((long)delivered > limit)
             limit = delivered;
         limit += tp->t_maxseg;
-        sndcnt = (ssthresh > pipe) ? (ssthresh - pipe) : 0;
+        sndcnt = (long)ssthresh - (long)pipe;
         if(sndcnt > limit)
             sndcnt = limit;
     }
+    return sndcnt > 0 ? sndcnt : 0;
+}
 
-    flight = tp->snd_max - tp->snd_una;
-    tp->snd_cwnd = flight + sndcnt;
-    if(tp->snd_cwnd < tp->t_maxseg)
-        tp->snd_cwnd = tp->t_maxseg;
+/*
+ * Whether a challenge ACK may go (RFC 5961 section 7): at most
+ * TCP_CHALLENGE_MAX a second on each connection, as FreeBSD (5 a second). A
+ * limit shared by all connections would let an attacker count the ones the
+ * stack sends, and learn from that whether a guess was in the window.
+ */
+#define TCP_CHALLENGE_MAX   5
+
+static int
+tcp_challenge_ok(struct tcpcb *tp)
+{
+    if(tcp_now - tp->t_challenge_time >= PR_SLOWHZ) {
+        tp->t_challenge_time = tcp_now;
+        tp->t_challenge_cnt = 0;
+    }
+    return tp->t_challenge_cnt++ < TCP_CHALLENGE_MAX;
+}
+
+/*
+ * Whether an ACK for a dropped segment may go (dropafterack): at most
+ * TCP_ACKWAR_MAX a second on each connection, as FreeBSD's
+ * net.inet.tcp.ack_war_cnt (5 in its ack_war_timewindow, 1 s). Two ends out
+ * of step - one acknowledging data the other never sent, the other's ACKs
+ * below its window - would otherwise answer each other at once, for ever,
+ * and keep the stack busy.
+ */
+#define TCP_ACKWAR_MAX      5
+
+static int
+tcp_ackwar_ok(struct tcpcb *tp)
+{
+    if(tcp_now - tp->t_ackwar_time >= PR_SLOWHZ) {
+        tp->t_ackwar_time = tcp_now;
+        tp->t_ackwar_cnt = 0;
+    }
+    return tp->t_ackwar_cnt++ < TCP_ACKWAR_MAX;
 }
 
 /*
  * TCP input routine, follows pages 65-76 of the
  * protocol specification dated September, 1981 very closely.
  */
-void tcp_input(void *arg, ...)
+/*
+ * m: the segment as it arrived, the network header (nhlen bytes, options or
+ * extension headers included) still in front; inf: the family it arrived
+ * by, which is asked for everything that depends on it.
+ */
+void
+tcp_input(struct mbuf *m, int nhlen, const struct inetfamily *inf)
 {
-    register struct mbuf *m = arg;
-    int iphlen;
-    register struct tcpiphdr *ti;
+    register tcp_ahdr_t *th = NULL;
     register struct inpcb *inp;
     caddr_t optp = NULL;
     int optlen = 0;
-    int len, tlen, off;
+    int tlen, off;
     register struct tcpcb *tp = 0;
-    register int tiflags;
+    register int tiflags = 0;
     struct socket *so = 0;
     int todrop, acked, ourfinisacked, needoutput = 0;
     int dropsocket = 0;
@@ -560,139 +939,90 @@ void tcp_input(void *arg, ...)
     struct tcpopt to;		/* options in this segment */
     struct rmxp_tao *taop;		/* pointer to our TAO cache entry */
     struct rmxp_tao	tao_noncached;	/* in case there's no cached entry */
-    int isipv6 = 0;			/* this segment arrived over IPv6 */
-    struct in6_addr src6, dst6;		/* IPv6 peer/local addresses */
-#ifdef TCPDEBUG
-    short ostate = 0;
-#endif
-    va_list va;
-
-    va_start(va, arg);
-    iphlen = va_arg(va, int);
-    va_end(va);
-
-    u_char iptos = 0;		/* saved IP TOS for ECN */
+    /* the segment's source and destination, in inf's form: inf_addrlen
+     * bytes of each are set */
+    union inp_addr src, dst;
+    const void *srcp, *dstp;
+    int sacknew;            /* this ACK SACKs data not SACKed before */
+    u_long osacked = 0;     /* snd_sacked before this ACK */
+    int sackrecover = 0;    /* a partial ACK in SACK recovery: send after it */
+    int iptos = 0;		/* TOS/traffic class it came with, for ECN */
+    int hlim;
 
     bzero((char *)&to, sizeof(to));
 
     tcpstat.tcps_rcvtotal++;
 
-    D(bug("[AROSTCP:TCP] %s: mbuf=0x%p m_len=%d iphlen=%d\n",
-          __func__, m, m->m_len, iphlen));
+    D(bug("[AROSTCP:TCP] %s: mbuf=0x%p m_len=%d nhlen=%d\n",
+          __func__, m, m->m_len, nhlen));
 
     /*
-     * Get IP and TCP header together in first mbuf.
-     * Note: IP leaves IP header in first mbuf.
-     *
-     * The packet may have arrived over IPv4 or IPv6 (ip_input / ip6_input both
-     * dispatch here with the IP header still at the front of the mbuf).  The IP
-     * version nibble of the leading byte tells which.  The IPv6 path verifies
-     * the checksum over the IPv6 pseudo-header, saves the v6 addresses, then
-     * normalises the mbuf to the IPv4 struct tcpiphdr layout the rest of the
-     * engine is written around (strip the 40-byte IPv6 header, leaving a
-     * 20-byte ipovly overlay in front of the TCP header).  Address-dependent
-     * steps (PCB lookup, RST/responses, the SYN cache) branch on isipv6 and use
-     * src6/dst6 instead of the (unused) overlay addresses.
+     * Get network and TCP header together in first mbuf.
+     * Note: the family leaves its header in first mbuf.
      */
-    isipv6 = (mtod(m, struct ip *)->ip_v == 6);
-
-#if INET6
-    if(isipv6) {
-        struct ip6_hdr *ip6;
-
-        if(m->m_len < sizeof(struct ip6_hdr) + sizeof(struct tcphdr)) {
-            if((m = m_pullup(m,
-                    sizeof(struct ip6_hdr) + sizeof(struct tcphdr))) == 0) {
-                tcpstat.tcps_rcvshort++;
-                return;
-            }
-        }
-        ip6 = mtod(m, struct ip6_hdr *);
-        src6 = ip6->ip6_src;
-        dst6 = ip6->ip6_dst;
-        /* IPv6 traffic class -> TOS byte, for ECN detection. */
-        iptos = (u_char)((ntohl(ip6->ip6_flow) >> 20) & 0xff);
-        tlen = ntohs(ip6->ip6_plen);	/* TCP length (no ext. headers) */
-
-        if(in6_cksum(m, IPPROTO_TCP, sizeof(struct ip6_hdr),
-                     (u_int32_t)tlen)) {
-            D(bug("[AROSTCP:TCP] %s: BAD IPv6 CHECKSUM, dropping\n", __func__));
-            tcpstat.tcps_rcvbadsum++;
-            goto drop;
-        }
-
-        /* Strip 40-byte IPv6 header, leave 20-byte ipovly overlay (net +20). */
-        m->m_data       += sizeof(struct ip6_hdr) - sizeof(struct ipovly);
-        m->m_len        -= sizeof(struct ip6_hdr) - sizeof(struct ipovly);
-        m->m_pkthdr.len -= sizeof(struct ip6_hdr) - sizeof(struct ipovly);
-        ti = mtod(m, struct tcpiphdr *);
-        bzero(ti->ti_x1, sizeof(ti->ti_x1));
-        ti->ti_len = (u_short)tlen;
-        HTONS(ti->ti_len);
-        ti->ti_sum = 0;			/* already verified by in6_cksum */
-    } else
-#endif
-    {
-        ti = mtod(m, struct tcpiphdr *);
-        if(iphlen > sizeof(struct ip))
-            ip_stripoptions(m, (struct mbuf *)0);
-        if(m->m_len < sizeof(struct tcpiphdr)) {
-            if((m = m_pullup(m, sizeof(struct tcpiphdr))) == 0) {
-                tcpstat.tcps_rcvshort++;
-                return;
-            }
-            ti = mtod(m, struct tcpiphdr *);
-        }
-
-        /*
-         * Checksum extended TCP header and data.
-         */
-        tlen = ((struct ip *)ti)->ip_len;
-        len = sizeof(struct ip) + tlen;
-        /* Save IP TOS for ECN detection before pseudo-header overwrites it */
-        iptos = ((struct ip *)ti)->ip_tos;
-        bzero(ti->ti_x1, sizeof(ti->ti_x1));
-        ti->ti_len = (u_short)tlen;
-        HTONS(ti->ti_len);
-        ti->ti_sum = in_cksum(m, len);
-        if(ti->ti_sum) {
-            D(bug("[AROSTCP:TCP] %s: BAD CHECKSUM, dropping\n", __func__));
-            tcpstat.tcps_rcvbadsum++;
-            goto drop;
+    if(m->m_len < nhlen + sizeof(struct tcphdr)) {
+        if((m = m_pullup(m, nhlen + sizeof(struct tcphdr))) == 0) {
+            tcpstat.tcps_rcvshort++;
+            return;
         }
     }
+
+    /*
+     * What the network header says: who it is from and to, the TOS, the
+     * length from the TCP header on. The addresses are copied: the family
+     * may use its header's room for the checksum, and the headers may be
+     * moved below (m_pullup()); the reset path needs them at the very end.
+     */
+    if((*inf->inf_rcvinfo)(m, nhlen, &srcp, &dstp, &iptos, &hlim, &tlen) != 0) {
+        tcpstat.tcps_rcvshort++;
+        goto drop;
+    }
+    /* a word at a time: a network header is even-aligned in its mbuf */
+    inpcb_addrcopy(&src, srcp, inf->inf_addrlen);
+    inpcb_addrcopy(&dst, dstp, inf->inf_addrlen);
+
+    /*
+     * Checksum TCP header and data, with the family's pseudo-header.
+     */
+    if((*inf->inf_cksum)(m, IPPROTO_TCP, nhlen, tlen, &src, &dst)) {
+        D(bug("[AROSTCP:TCP] %s: BAD CHECKSUM, dropping\n", __func__));
+        tcpstat.tcps_rcvbadsum++;
+        goto drop;
+    }
+    th = (tcp_ahdr_t *)(mtod(m, caddr_t) + nhlen);
 
     /*
      * Check that TCP offset makes sense,
      * pull out TCP options and adjust length.		XXX
      */
-    off = ti->ti_off << 2;
+    off = th->th_off << 2;
     if(off < sizeof(struct tcphdr) || off > tlen) {
         tcpstat.tcps_rcvbadoff++;
         goto drop;
     }
     tlen -= off;
-    ti->ti_len = tlen;
     /*
-     * ti_len is a signed 16-bit field.  A segment carrying more than
-     * 32767 data bytes would store as a negative value and corrupt the
-     * window-trim and reassembly comparisons that treat it as an int,
-     * so reject it here before it is used in any arithmetic.
+     * The length of a queued segment is kept in a 16-bit field, and the
+     * window-trim and reassembly comparisons treat it as a signed one: a
+     * segment carrying more than 32767 data bytes is rejected here, before
+     * its length is used in any arithmetic.
      */
-    if(ti->ti_len < 0) {
+    if(tlen > 0x7fff) {
         tcpstat.tcps_rcvbadoff++;
         goto drop;
     }
     if(off > sizeof(struct tcphdr)) {
-        if(m->m_len < sizeof(struct ip) + off) {
-            if((m = m_pullup(m, sizeof(struct ip) + off)) == 0) {
+        /* the network header stays in front of the TCP header: an answer
+         * built from this segment puts its own there (tcp_respond()) */
+        if(m->m_len < nhlen + off) {
+            if((m = m_pullup(m, nhlen + off)) == 0) {
                 tcpstat.tcps_rcvshort++;
                 return;
             }
-            ti = mtod(m, struct tcpiphdr *);
+            th = (tcp_ahdr_t *)(mtod(m, caddr_t) + nhlen);
         }
         optlen = off - sizeof(struct tcphdr);
-        optp = mtod(m, caddr_t) + sizeof(struct tcpiphdr);
+        optp = (caddr_t)(th + 1);
         /*
          * Do quick retrieval of timestamp options ("options
          * prediction?").  If timestamp is the only option and it's
@@ -704,77 +1034,47 @@ void tcp_input(void *arg, ...)
                 (optlen > TCPOLEN_TSTAMP_APPA &&
                  optp[TCPOLEN_TSTAMP_APPA] == TCPOPT_EOL)) &&
                 *(u_int32_t *)optp == htonl(TCPOPT_TSTAMP_HDR) &&
-                (ti->ti_flags & TH_SYN) == 0) {
+                (th->th_flags & TH_SYN) == 0) {
             to.to_flag |= TOF_TS;
             to.to_tsval = ntohl(*(u_int32_t *)(optp + 4));
             to.to_tsecr = ntohl(*(u_int32_t *)(optp + 8));
             optp = NULL;	/* we've parsed the options */
         }
     }
-    tiflags = ti->ti_flags;
+    tiflags = th->th_flags;
 
     /*
      * Convert TCP protocol specific fields to host format.
      */
-    NTOHL(ti->ti_seq);
-    NTOHL(ti->ti_ack);
-    NTOHS(ti->ti_win);
-    NTOHS(ti->ti_urp);
+    NTOHL(th->th_seq);
+    NTOHL(th->th_ack);
+    NTOHS(th->th_win);
+    NTOHS(th->th_urp);
 
-    D({
-        if(isipv6) {
-            bug("[AROSTCP:TCP] %s: RECV6 [v6]:%u -> [v6]:%u "
-                "flags=0x%02x seq=%lu ack=%lu win=%u tlen=%d off=%d\n",
-                __func__, ntohs(ti->ti_sport), ntohs(ti->ti_dport),
-                tiflags, (unsigned long)ti->ti_seq, (unsigned long)ti->ti_ack,
-                ti->ti_win, tlen, off);
-        } else {
-            u_char *sa = (u_char *)&ti->ti_src.s_addr;
-            u_char *da = (u_char *)&ti->ti_dst.s_addr;
-            bug("[AROSTCP:TCP] %s: RECV %u.%u.%u.%u:%u -> %u.%u.%u.%u:%u "
-                "flags=0x%02x seq=%lu ack=%lu win=%u tlen=%d off=%d\n",
-                __func__,
-                sa[0], sa[1], sa[2], sa[3], ntohs(ti->ti_sport),
-                da[0], da[1], da[2], da[3], ntohs(ti->ti_dport),
-                tiflags, (unsigned long)ti->ti_seq, (unsigned long)ti->ti_ack,
-                ti->ti_win, tlen, off);
-        }
-    });
+    D(bug("[AROSTCP:TCP] %s: RECV af=%d :%u -> :%u "
+          "flags=0x%02x seq=%lu ack=%lu win=%u tlen=%d off=%d\n",
+          __func__, inf->inf_family, ntohs(th->th_sport), ntohs(th->th_dport),
+          tiflags, (unsigned long)th->th_seq, (unsigned long)th->th_ack,
+          th->th_win, tlen, off));
 
     /*
-     * Drop TCP, IP headers and TCP options.
+     * Drop network and TCP headers and TCP options.
      */
-    m->m_data += sizeof(struct tcpiphdr) + off - sizeof(struct tcphdr);
-    m->m_len  -= sizeof(struct tcpiphdr) + off - sizeof(struct tcphdr);
+    m->m_data += nhlen + off;
+    m->m_len  -= nhlen + off;
 
     /*
      * Locate pcb for segment.
      */
 findpcb:
-#if INET6
-    if(isipv6) {
-        /*
-         * in6_pcblookup() handles both the connected (exact) and the
-         * wildcard/listen cases in a single priority-ordered pass.
-         */
-        inp = in6_pcblookup(&tcb, &src6, ti->ti_sport,
-                            &dst6, ti->ti_dport);
-    } else
-#endif
-    {
     /*
-     * First look for an exact match.
+     * The connection itself, else the best socket listening on the port,
+     * among those that hear the interface the segment came in by
+     * (SO_BINDTODEVICE, a zone).
      */
-    inp = in_pcblookuphash(&tcbinfo, ti->ti_src, ti->ti_sport,
-                           ti->ti_dst, ti->ti_dport);
-    /*
-     * ...and if that fails, do a wildcard search.
-     */
-    if(inp == NULL) {
-        inp = in_pcblookup(&tcb, ti->ti_src, ti->ti_sport,
-                           ti->ti_dst, ti->ti_dport, INPLOOKUP_WILDCARD);
-    }
-    }
+    inp = inpcb_lookup(&tcbinfo, inf, &src, th->th_sport, &dst, th->th_dport,
+                       m->m_pkthdr.rcvif,
+                       INPLOOKUP_WILDCARD | INPLOOKUP_ATSPLNET);
 
     /*
      * If the state is CLOSED (i.e., TCB does not exist) then
@@ -791,23 +1091,26 @@ findpcb:
         D(bug("[AROSTCP:TCP] %s: no tcpcb, dropwithreset\n", __func__));
         goto dropwithreset;
     }
-    if(tp->t_state == TCPS_CLOSED)
-        goto drop;
+    /*
+     * A socket that is bound but neither listens nor connects: the segment
+     * is answered as if there were no socket at all - a reset (RFC 793
+     * p.65, RFC 9293 3.10.7.1), so that the peer is refused at once
+     * instead of retrying its SYN until it gives up. (4.4BSD dropped it
+     * silently.)
+     */
+    if(tp->t_state == TCPS_CLOSED) {
+        tp = 0;
+        goto dropwithreset;
+    }
 
     /* Unscale the window into a 32-bit value. */
     if((tiflags & TH_SYN) == 0)
-        tiwin = ti->ti_win << tp->snd_scale;
+        tiwin = th->th_win << tp->snd_scale;
     else
-        tiwin = ti->ti_win;
+        tiwin = th->th_win;
 
     so = inp->inp_socket;
     if(so->so_options & (SO_DEBUG | SO_ACCEPTCONN)) {
-#ifdef TCPDEBUG
-        if(so->so_options & SO_DEBUG) {
-            ostate = tp->t_state;
-            tcp_saveti = *ti;
-        }
-#endif
         if(so->so_options & SO_ACCEPTCONN) {
             /*
              * Incoming segment for a listening socket.
@@ -818,21 +1121,21 @@ findpcb:
              * overflow fallback, so a SYN flood cannot exhaust socket
              * or accept-queue resources.
              *
-             * AmiTCP/IP access-control hook (IPv4 address list only; IPv6
-             * peers are not filtered here).
+             * The family's access control (IPv4: the AmiTCP/IP
+             * access-control list; IPv6 has none yet and lets all in).
              */
-            if(!isipv6 && controlaccess(ti->ti_src, ti->ti_dport) == 0)
+            if(!(*inf->inf_acceptok)(&src, th->th_dport))
                 goto dropwithreset;
 
             if(tiflags & TH_RST) {
-                syncache_chkrst(ti, isipv6, &src6, &dst6);
+                syncache_chkrst(inf, &src, &dst, th);
                 goto drop;
             }
             if(tiflags & TH_SYN) {
                 /* A SYN|ACK to a listening socket is invalid. */
                 if(tiflags & TH_ACK)
                     goto dropwithreset;
-                syncache_add(so, ti, optp, optlen, m, isipv6, &src6, &dst6);
+                syncache_add(so, inf, &src, &dst, th, optp, optlen, m);
                 goto drop;
             }
             if(tiflags & TH_ACK) {
@@ -842,17 +1145,32 @@ findpcb:
                  * Final ACK of a handshake: complete it from the SYN
                  * cache (or a valid cookie), creating the established
                  * socket, then run normal segment processing on this
-                 * ACK via step6.
+                 * ACK via step6.  An ACK that completes nothing - no
+                 * entry and no valid cookie, as when the peer goes on
+                 * with a connection this side no longer has - gets a
+                 * reset (RFC 9293 section 3.10.7.2), so that the peer
+                 * learns at once rather than by retransmitting until it
+                 * times out.
                  */
-                if(syncache_expand(so, ti, optp, optlen, m, &nso,
-                                   isipv6, &src6, &dst6)) {
+                switch(syncache_expand(so, inf, &src, &dst, th, optp, optlen,
+                                       m, &nso)) {
+                case 1:
                     so = nso;
                     inp = (struct inpcb *)so->so_pcb;
                     tp = intotcpcb(inp);
-                    tiwin = ti->ti_win << tp->snd_scale;
+                    tiwin = th->th_win << tp->snd_scale;
+                    /* the handshake's RTT, from the timestamp our SYN-ACK
+                     * carried (as FreeBSD's tcp_input()): else the
+                     * connection has none until it sends data */
+                    if(optp)
+                        tcp_dooptions(tp, optp, optlen, th, &to);
+                    tcp_ack_rtt(tp, &to, th->th_ack);
                     goto step6;
+                case 0:
+                    goto dropwithreset;
+                default:
+                    goto drop;
                 }
-                goto drop;
             }
             /* Stray segment to a listening socket: ignore. */
             goto drop;
@@ -864,15 +1182,44 @@ findpcb:
      * Reset idle time and keep-alive timer.
      */
     tp->t_idle = 0;
-    tp->t_timer[TCPT_KEEP] = tcp_keepidle;
+    tp->t_timer[TCPT_KEEP] = TP_KEEPIDLE(tp);
 
     /*
      * Process options if not in LISTEN state,
      * else do it below (after getting remote address).
      */
     if(optp && tp->t_state != TCPS_LISTEN)
-        tcp_dooptions(tp, optp, optlen, ti,
+        tcp_dooptions(tp, optp, optlen, th,
                       &to);
+
+    /*
+     * ECN (RFC 3168 section 6.1), for every segment of a connection that
+     * agreed to it - before header prediction, which in-sequence data and
+     * pure ACKs take, as FreeBSD's tcp_input() does:
+     * - receiving: a CE mark is echoed with ECE on our ACKs until the peer
+     *   says CWR;
+     * - sending: an ECE is congestion, as a loss would be: cwnd is reduced
+     *   at most once per window of data (not in fast recovery, and only
+     *   once the ACK passes the point of the last reduction), and the
+     *   first new data after the reduction carries CWR (section 6.1.2).
+     *   snd_ecn_recover is 0 until the first reduction.
+     */
+    if((tp->t_flagsext & TF_ECN_PERMIT) && !(tiflags & TH_SYN)) {
+        if(tiflags & TH_CWR)
+            tp->t_flagsext &= ~TF_ECN_SND_ECE;
+        if((iptos & IPTOS_ECN_MASK) == IPTOS_ECN_CE)
+            tp->t_flagsext |= TF_ECN_SND_ECE;
+        if((tiflags & (TH_ECE | TH_ACK)) == (TH_ECE | TH_ACK)) {
+            tcpstat.tcps_ecn_ce++;
+            if(!(tp->t_flagsext & TF_IN_FASTRECOV) &&
+                    (tp->snd_ecn_recover == 0 ||
+                     SEQ_GT(th->th_ack, tp->snd_ecn_recover))) {
+                CC_ON_ECN(tp);
+                tp->snd_ecn_recover = tp->snd_max;
+                tp->t_flagsext |= TF_ECN_SND_CWR;
+            }
+        }
+    }
 
     /*
      * Header prediction: check for the two common cases
@@ -903,7 +1250,7 @@ findpcb:
              */
             ((tp->t_flags & (TF_REQ_CC | TF_RCVD_CC)) != (TF_REQ_CC | TF_RCVD_CC) ||
              (to.to_flag & TOF_CC) != 0 && to.to_cc == tp->cc_recv) &&
-            ti->ti_seq == tp->rcv_nxt &&
+            th->th_seq == tp->rcv_nxt &&
             tiwin && tiwin == tp->snd_wnd &&
             tp->snd_nxt == tp->snd_max) {
 
@@ -914,30 +1261,28 @@ findpcb:
          * proposal of the tcplw@cray.com list (Braden 1993/04/26).
          */
         if((to.to_flag & TOF_TS) != 0 &&
-                SEQ_LEQ(ti->ti_seq, tp->last_ack_sent)) {
+                SEQ_LEQ(th->th_seq, tp->last_ack_sent)) {
             tp->ts_recent_age = tcp_now;
             tp->ts_recent = to.to_tsval;
         }
 
-        if(ti->ti_len == 0) {
-            if(SEQ_GT(ti->ti_ack, tp->snd_una) &&
-                    SEQ_LEQ(ti->ti_ack, tp->snd_max) &&
+        if(tlen == 0) {
+            if(SEQ_GT(th->th_ack, tp->snd_una) &&
+                    SEQ_LEQ(th->th_ack, tp->snd_max) &&
                     tp->snd_cwnd >= tp->snd_wnd) {
                 /*
                  * this is a pure ack for outstanding data.
                  */
                 ++tcpstat.tcps_predack;
-                if((to.to_flag & TOF_TS) != 0)
-                    tcp_xmit_timer(tp,
-                                   tcp_now - to.to_tsecr + 1);
-                else if(tp->t_rtt &&
-                        SEQ_GT(ti->ti_ack, tp->t_rtseq))
-                    tcp_xmit_timer(tp, tp->t_rtt);
-                acked = ti->ti_ack - tp->snd_una;
+                tcp_tlp_ack(tp, &to, th->th_ack, 0);
+                tcp_rack_ack(tp, &to, th->th_ack);
+                tcp_ack_rtt(tp, &to, th->th_ack);
+                acked = th->th_ack - tp->snd_una;
                 tcpstat.tcps_rcvackpack++;
                 tcpstat.tcps_rcvackbyte += acked;
                 sbdrop(&so->so_snd, acked);
-                tp->snd_una = ti->ti_ack;
+                tp->snd_una = th->th_ack;
+                TCP_UTO_PROGRESS(tp);
                 m_freem(m);
 
                 /*
@@ -951,8 +1296,10 @@ findpcb:
                  */
                 if(tp->snd_una == tp->snd_max)
                     tp->t_timer[TCPT_REXMT] = 0;
-                else if(tp->t_timer[TCPT_PERSIST] == 0)
-                    tp->t_timer[TCPT_REXMT] = tp->t_rxtcur;
+                else if(tp->t_timer[TCPT_PERSIST] == 0) {
+                    tp->t_timer[TCPT_REXMT] = TCPT_REXMT_ARM(tp);
+                    tcp_tlp_arm(tp);
+                }
 
                 if(so->so_snd.sb_flags & SB_NOTIFY)
                     sowwakeup(so);
@@ -960,18 +1307,19 @@ findpcb:
                     (void) tcp_output(tp);
                 return;
             }
-        } else if(ti->ti_ack == tp->snd_una &&
+        } else if(th->th_ack == tp->snd_una &&
                   tp->t_segq == NULL &&
-                  ti->ti_len <= sbspace(&so->so_rcv)) {
+                  tlen <= sbspace(&so->so_rcv)) {
             /*
              * this is a pure, in-sequence data packet
              * with nothing on the reassembly queue and
              * we have enough buffer space to take it.
              */
             ++tcpstat.tcps_preddat;
-            tp->rcv_nxt += ti->ti_len;
+            tp->rcv_nxt += tlen;
             tcpstat.tcps_rcvpack++;
-            tcpstat.tcps_rcvbyte += ti->ti_len;
+            tcpstat.tcps_rcvbyte += tlen;
+            tcp_autorcvbuf(tp, so, tlen);
             /*
              * Add data to socket buffer.
              */
@@ -983,15 +1331,15 @@ findpcb:
              *	congestion avoidance sender won't send more until
              *	he gets an ACK.
              */
-            if(tiflags & TH_PUSH) {
+            if(tiflags & TH_PUSH)
                 tp->t_flags |= TF_ACKNOW;
-                tcp_output(tp);
-            } else {
-                tp->t_flags |= TF_DELACK;
-            }
+            else
+                TCP_DELAY_ACK(tp);
 #else
-            tp->t_flags |= TF_DELACK;
+            TCP_DELAY_ACK(tp);
 #endif
+            if(tp->t_flags & TF_ACKNOW)
+                (void) tcp_output(tp);  /* the second segment: ACK now */
             return;
         }
     }
@@ -1035,7 +1383,7 @@ findpcb:
      */
     case TCPS_SYN_SENT:
         D(bug("[AROSTCP:TCP] %s: SYN_SENT: tiflags=0x%02x ack=%lu iss=%lu snd_max=%lu\n",
-              __func__, tiflags, (unsigned long)ti->ti_ack,
+              __func__, tiflags, (unsigned long)th->th_ack,
               (unsigned long)tp->iss, (unsigned long)tp->snd_max));
         if((taop = tcp_gettaocache(inp)) == NULL) {
             taop = &tao_noncached;
@@ -1043,8 +1391,8 @@ findpcb:
         }
 
         if((tiflags & TH_ACK) &&
-                (SEQ_LEQ(ti->ti_ack, tp->iss) ||
-                 SEQ_GT(ti->ti_ack, tp->snd_max))) {
+                (SEQ_LEQ(th->th_ack, tp->iss) ||
+                 SEQ_GT(th->th_ack, tp->snd_max))) {
             /*
              * If we have a cached CCsent for the remote host,
              * hence we haven't just crashed and restarted,
@@ -1065,12 +1413,12 @@ findpcb:
         }
         if((tiflags & TH_SYN) == 0)
             goto drop;
-        tp->snd_wnd = ti->ti_win;	/* initial send window */
+        tp->snd_wnd = th->th_win;	/* initial send window */
         tp->cc_recv = to.to_cc;		/* foreign CC */
 
-        tp->irs = ti->ti_seq;
+        tp->irs = th->th_seq;
         tcp_rcvseqinit(tp);
-        if(tiflags & TH_ACK && SEQ_GT(ti->ti_ack, tp->iss)) {
+        if(tiflags & TH_ACK && SEQ_GT(th->th_ack, tp->iss)) {
             D(bug("[AROSTCP:TCP] %s: SYN_SENT->ESTABLISHED: SYN-ACK received\n", __func__));
             tcpstat.tcps_connects++;
             soisconnected(so);
@@ -1083,12 +1431,14 @@ findpcb:
             /* Enable SACK if both sides agree */
             if(!(to.to_flag & TOF_SACK_PERMITTED))
                 tp->t_flags &= ~TF_SACK_PERMIT;
+            else if(tp->t_flags & TF_SACK_PERMIT)
+                tcp_rack_attach(tp);
             /*
-             * ECN negotiation (RFC 3168):
-             * We sent SYN with ECE+CWR. If the SYN-ACK has ECE
-             * (without CWR), ECN is negotiated.
+             * ECN negotiation (RFC 3168 section 6.1.1): if our SYN asked
+             * with ECE+CWR and the SYN-ACK has ECE without CWR, ECN is
+             * negotiated.
              */
-            if(tcp_do_ecn &&
+            if((tp->t_flagsext & TF_ECN_SYN) &&
                     (tiflags & (TH_ECE | TH_CWR)) == TH_ECE)
                 tp->t_flagsext |= TF_ECN_PERMIT;
             else
@@ -1111,13 +1461,25 @@ findpcb:
             if(taop->tao_ccsent == 0)
                 taop->tao_ccsent = to.to_ccecho;
 
-            tp->rcv_adv += tp->rcv_wnd;
+            /*
+             * What the peer may send is what the window field can say: no
+             * more than TCP_MAXWIN << rcv_scale (65535 bytes with a peer
+             * that did not take window scaling), however large the receive
+             * buffer. Past that, tcp_output()'s "do not shrink the window"
+             * raised the window above the field, which then carried its
+             * low 16 bits: a few hundred bytes, then zero (FreeBSD's
+             * tcp_do_segment() has the same bound).
+             */
+            tp->rcv_adv += MIN(tp->rcv_wnd, (u_long)TCP_MAXWIN << tp->rcv_scale);
             tp->snd_una++;		/* SYN is acked */
+            TCP_UTO_PROGRESS(tp);   /* the SYN no longer waits */
+            tcp_ack_rtt(tp, &to, th->th_ack);   /* the SYN's RTT */
+            tcp_rto_after_syn(tp);
             /*
              * If there's data, delay ACK; if there's also a FIN
              * ACKNOW will be turned on later.
              */
-            if(ti->ti_len != 0)
+            if(tlen != 0)
                 tp->t_flags |= TF_DELACK;
             else
                 tp->t_flags |= TF_ACKNOW;
@@ -1172,21 +1534,21 @@ findpcb:
 
 trimthenstep6:
         /*
-         * Advance ti->ti_seq to correspond to first data byte.
+         * Advance th->th_seq to correspond to first data byte.
          * If data, trim to stay within window,
          * dropping FIN if necessary.
          */
-        ti->ti_seq++;
-        if(ti->ti_len > tp->rcv_wnd) {
-            todrop = ti->ti_len - tp->rcv_wnd;
+        th->th_seq++;
+        if(tlen > tp->rcv_wnd) {
+            todrop = tlen - tp->rcv_wnd;
             m_adj(m, -todrop);
-            ti->ti_len = tp->rcv_wnd;
+            tlen = tp->rcv_wnd;
             tiflags &= ~TH_FIN;
             tcpstat.tcps_rcvpackafterwin++;
             tcpstat.tcps_rcvbyteafterwin += todrop;
         }
-        tp->snd_wl1 = ti->ti_seq - 1;
-        tp->rcv_up = ti->ti_seq;
+        tp->snd_wl1 = th->th_seq - 1;
+        tp->rcv_up = th->th_seq;
         /*
          *  Client side of transaction: already sent SYN and data.
          *  If the remote host used T/TCP to validate the SYN,
@@ -1229,6 +1591,54 @@ trimthenstep6:
     }
 
     /*
+     * A reset first (RFC 9293 section 3.10.7.4, RFC 5961 section 3): one
+     * outside the window is dropped. One at exactly RCV.NXT closes the
+     * connection; any other in the window gets a challenge ACK - a peer
+     * that lost the connection answers it with a reset at the number it
+     * gives, one that cannot see the connection cannot. Before the trimming
+     * below, which would move one before the window into it.
+     *    SYN_RECEIVED STATE:
+     *	If passive open, return to LISTEN state.
+     *	If active open, inform user that connection was refused.
+     *    ESTABLISHED, FIN_WAIT_1, FIN_WAIT2, CLOSE_WAIT STATES:
+     *	Inform user that connection was reset, and close tcb.
+     *    CLOSING, LAST_ACK, TIME_WAIT STATES
+     *	Close the tcb.
+     */
+    if(tiflags & TH_RST) {
+        if(!(SEQ_GEQ(th->th_seq, tp->rcv_nxt) &&
+                SEQ_LT(th->th_seq, tp->rcv_nxt + tp->rcv_wnd)) &&
+                !(tp->rcv_wnd == 0 && th->th_seq == tp->rcv_nxt))
+            goto drop;
+        if(th->th_seq != tp->rcv_nxt)
+            goto challengeack;
+        switch(tp->t_state) {
+
+        case TCPS_SYN_RECEIVED:
+            so->so_error = ECONNREFUSED;
+            goto close;
+
+        case TCPS_ESTABLISHED:
+        case TCPS_FIN_WAIT_1:
+        case TCPS_FIN_WAIT_2:
+        case TCPS_CLOSE_WAIT:
+            so->so_error = ECONNRESET;
+close:
+            tp->t_state = TCPS_CLOSED;
+            tcpstat.tcps_drops++;
+            tp = tcp_close(tp);
+            goto drop;
+
+        case TCPS_CLOSING:
+        case TCPS_LAST_ACK:
+        case TCPS_TIME_WAIT:
+            tp = tcp_close(tp);
+            goto drop;
+        }
+        goto drop;
+    }
+
+    /*
      * States other than LISTEN or SYN_SENT.
      * First check timestamp, if present.
      * Then check the connection count, if present.
@@ -1258,7 +1668,7 @@ trimthenstep6:
             tp->ts_recent = 0;
         } else {
             tcpstat.tcps_rcvduppack++;
-            tcpstat.tcps_rcvdupbyte += ti->ti_len;
+            tcpstat.tcps_rcvdupbyte += tlen;
             tcpstat.tcps_pawsdrop++;
             D(bug("[AROSTCP:TCP] tcp_input: PAWS drop: tsval=%lu ts_recent=%lu age=%ld\n",
                   (unsigned long)to.to_tsval, (unsigned long)tp->ts_recent,
@@ -1280,13 +1690,13 @@ trimthenstep6:
         goto dropafterack;
     }
 
-    todrop = tp->rcv_nxt - ti->ti_seq;
+    todrop = tp->rcv_nxt - th->th_seq;
     if(todrop > 0) {
         if(tiflags & TH_SYN) {
             tiflags &= ~TH_SYN;
-            ti->ti_seq++;
-            if(ti->ti_urp > 1)
-                ti->ti_urp--;
+            th->th_seq++;
+            if(th->th_urp > 1)
+                th->th_urp--;
             else
                 tiflags &= ~TH_URG;
             todrop--;
@@ -1294,8 +1704,8 @@ trimthenstep6:
         /*
          * Following if statement from Stevens, vol. 2, p. 960.
          */
-        if(todrop > ti->ti_len
-                || (todrop == ti->ti_len && (tiflags & TH_FIN) == 0)) {
+        if(todrop > tlen
+                || (todrop == tlen && (tiflags & TH_FIN) == 0)) {
             /*
              * Any valid FIN must be to the left of the window.
              * At this point the FIN must be a duplicate or out
@@ -1308,7 +1718,7 @@ trimthenstep6:
              * But keep on processing for RST or ACK.
              */
             tp->t_flags |= TF_ACKNOW;
-            todrop = ti->ti_len;
+            todrop = tlen;
             tcpstat.tcps_rcvduppack++;
             tcpstat.tcps_rcvdupbyte += todrop;
         } else {
@@ -1316,13 +1726,13 @@ trimthenstep6:
             tcpstat.tcps_rcvpartdupbyte += todrop;
         }
         m_adj(m, todrop);
-        ti->ti_seq += todrop;
-        ti->ti_len -= todrop;
-        if(ti->ti_urp > todrop)
-            ti->ti_urp -= todrop;
+        th->th_seq += todrop;
+        tlen -= todrop;
+        if(th->th_urp > todrop)
+            th->th_urp -= todrop;
         else {
             tiflags &= ~TH_URG;
-            ti->ti_urp = 0;
+            th->th_urp = 0;
         }
     }
 
@@ -1331,7 +1741,7 @@ trimthenstep6:
      * user processes are gone, then RST the other end.
      */
     if((so->so_state & SS_NOFDREF) &&
-            tp->t_state > TCPS_CLOSE_WAIT && ti->ti_len) {
+            tp->t_state > TCPS_CLOSE_WAIT && tlen) {
         tp = tcp_close(tp);
         tcpstat.tcps_rcvafterclose++;
         goto dropwithreset;
@@ -1341,11 +1751,11 @@ trimthenstep6:
      * If segment ends after window, drop trailing data
      * (and PUSH and FIN); if nothing left, just ACK.
      */
-    todrop = (ti->ti_seq + ti->ti_len) - (tp->rcv_nxt + tp->rcv_wnd);
+    todrop = (th->th_seq + tlen) - (tp->rcv_nxt + tp->rcv_wnd);
     if(todrop > 0) {
         tcpstat.tcps_rcvpackafterwin++;
-        if(todrop >= ti->ti_len) {
-            tcpstat.tcps_rcvbyteafterwin += ti->ti_len;
+        if(todrop >= tlen) {
+            tcpstat.tcps_rcvbyteafterwin += tlen;
             /*
              * If a new connection request is received
              * while in TIME_WAIT, drop the old connection
@@ -1354,7 +1764,7 @@ trimthenstep6:
              */
             if(tiflags & TH_SYN &&
                     tp->t_state == TCPS_TIME_WAIT &&
-                    SEQ_GT(ti->ti_seq, tp->rcv_nxt)) {
+                    SEQ_GT(th->th_seq, tp->rcv_nxt)) {
                 /*
                  * A fresh initial sequence number is chosen by the
                  * SYN cache when the reprocessed SYN is handled.
@@ -1369,19 +1779,19 @@ trimthenstep6:
              * remember to ack.  Otherwise, drop segment
              * and ack.
              */
-            if(tp->rcv_wnd == 0 && ti->ti_seq == tp->rcv_nxt) {
+            if(tp->rcv_wnd == 0 && th->th_seq == tp->rcv_nxt) {
                 tp->t_flags |= TF_ACKNOW;
                 tcpstat.tcps_rcvwinprobe++;
             } else {
                 D(bug("[AROSTCP:TCP] tcp_input: window drop: rcv_wnd=%lu seq=%lu rcv_nxt=%lu todrop=%ld tlen=%u\n",
-                      (unsigned long)tp->rcv_wnd, (unsigned long)ti->ti_seq,
-                      (unsigned long)tp->rcv_nxt, (long)todrop, ti->ti_len));
+                      (unsigned long)tp->rcv_wnd, (unsigned long)th->th_seq,
+                      (unsigned long)tp->rcv_nxt, (long)todrop, tlen));
                 goto dropafterack;
             }
         } else
             tcpstat.tcps_rcvbyteafterwin += todrop;
         m_adj(m, -todrop);
-        ti->ti_len -= todrop;
+        tlen -= todrop;
         tiflags &= ~(TH_PUSH | TH_FIN);
     }
 
@@ -1392,50 +1802,20 @@ trimthenstep6:
      * proposal of the tcplw@cray.com list (Braden 1993/04/26).
      */
     if((to.to_flag & TOF_TS) != 0 &&
-            SEQ_LEQ(ti->ti_seq, tp->last_ack_sent)) {
+            SEQ_LEQ(th->th_seq, tp->last_ack_sent)) {
         tp->ts_recent_age = tcp_now;
         tp->ts_recent = to.to_tsval;
     }
 
     /*
-     * If the RST bit is set examine the state:
-     *    SYN_RECEIVED STATE:
-     *	If passive open, return to LISTEN state.
-     *	If active open, inform user that connection was refused.
-     *    ESTABLISHED, FIN_WAIT_1, FIN_WAIT2, CLOSE_WAIT STATES:
-     *	Inform user that connection was reset, and close tcb.
-     *    CLOSING, LAST_ACK, TIME_WAIT STATES
-     *	Close the tcb.
-     */
-    if(tiflags & TH_RST) switch(tp->t_state) {
-
-        case TCPS_SYN_RECEIVED:
-            so->so_error = ECONNREFUSED;
-            goto close;
-
-        case TCPS_ESTABLISHED:
-        case TCPS_FIN_WAIT_1:
-        case TCPS_FIN_WAIT_2:
-        case TCPS_CLOSE_WAIT:
-            so->so_error = ECONNRESET;
-close:
-            tp->t_state = TCPS_CLOSED;
-            tcpstat.tcps_drops++;
-            tp = tcp_close(tp);
-            goto drop;
-
-        case TCPS_CLOSING:
-        case TCPS_LAST_ACK:
-        case TCPS_TIME_WAIT:
-            tp = tcp_close(tp);
-            goto drop;
-        }
-
-    /*
-     * If a SYN is in the window, then this is an
-     * error and we send an RST and drop the connection.
+     * A SYN in the window (one before it has lost its SYN in the trimming,
+     * one after it was dropped). In SYN_RECEIVED, an error: a reset, and
+     * the connection is dropped. In a synchronized state (RFC 5961 section
+     * 4), a challenge ACK: a peer that restarted answers it with a reset.
      */
     if(tiflags & TH_SYN) {
+        if(tp->t_state != TCPS_SYN_RECEIVED)
+            goto challengeack;
         tp = tcp_drop(tp, ECONNRESET);
         goto dropwithreset;
     }
@@ -1464,8 +1844,8 @@ close:
      * send an RST.
      */
     case TCPS_SYN_RECEIVED:
-        if(SEQ_GT(tp->snd_una, ti->ti_ack) ||
-                SEQ_GT(ti->ti_ack, tp->snd_max))
+        if(SEQ_GT(tp->snd_una, th->th_ack) ||
+                SEQ_GT(th->th_ack, tp->snd_max))
             goto dropwithreset;
 
         tcpstat.tcps_connects++;
@@ -1485,6 +1865,7 @@ close:
                 taop->tao_cc == 0)
             taop->tao_cc = tp->cc_recv;
 
+        tcp_rto_after_syn(tp);
         /*
          * Make transitions:
          *      SYN-RECEIVED  -> ESTABLISHED
@@ -1499,17 +1880,17 @@ close:
          * If segment contains data or ACK, will call tcp_reass()
          * later; if not, do so now to pass queued data to user.
          */
-        if(ti->ti_len == 0 && (tiflags & TH_FIN) == 0)
-            (void) tcp_reass(tp, (struct tcpiphdr *)0,
+        if(tlen == 0 && (tiflags & TH_FIN) == 0)
+            (void) tcp_reass(tp, (tcp_ahdr_t *)0, 0,
                              (struct mbuf *)0);
-        tp->snd_wl1 = ti->ti_seq - 1;
+        tp->snd_wl1 = th->th_seq - 1;
     /* fall into ... */
 
     /*
      * In ESTABLISHED state: drop duplicate ACKs; ACK out of range
      * ACKs.  If the ack is in the range
-     *	tp->snd_una < ti->ti_ack <= tp->snd_max
-     * then advance tp->snd_una to ti->ti_ack and drop
+     *	tp->snd_una < th->th_ack <= tp->snd_max
+     * then advance tp->snd_una to th->th_ack and drop
      * data from the retransmission queue.  If this ACK reflects
      * more up to date window information we update our window information.
      */
@@ -1522,22 +1903,12 @@ close:
     case TCPS_TIME_WAIT:
 
         /*
-         * ECN (RFC 3168): If this connection is ECN-capable
-         * and the incoming IP packet has the CE codepoint set,
-         * the network is experiencing congestion. Signal the
-         * sender by setting ECE in our next ACK.
+         * An ACK of what was sent more than the peer's largest window
+         * before SND.UNA (RFC 5961 section 5.2) is not from the peer, and
+         * would carry its data in: dropped, with a challenge ACK.
          */
-        if((tp->t_flagsext & TF_ECN_PERMIT) &&
-                (iptos & IPTOS_ECN_MASK) == IPTOS_ECN_CE) {
-            tp->t_flagsext |= TF_ECN_SND_ECE;
-        }
-        /*
-         * ECN (RFC 3168): The data sender reduces its window on the
-         * congestion signal and sets CWR on its next data segment.
-         * Once we (the data receiver) see CWR we stop echoing ECE.
-         */
-        if((tp->t_flagsext & TF_ECN_PERMIT) && (tiflags & TH_CWR))
-            tp->t_flagsext &= ~TF_ECN_SND_ECE;
+        if(SEQ_LT(th->th_ack, tp->snd_una - tp->max_sndwnd))
+            goto challengeack;
 
         /*
          * SACK (RFC 6675): Fold any SACK blocks carried by this ACK
@@ -1545,11 +1916,31 @@ close:
          * only influences transmission when PRR/SACK recovery is
          * engaged -- so it is safe on every SACK-permitted connection.
          */
-        if((tp->t_flags & TF_SACK_PERMIT) && (to.to_flag & TOF_SACK))
+        sacknew = 0;
+        osacked = tp->snd_sacked;
+        if((tp->t_flags & TF_SACK_PERMIT) && (to.to_flag & TOF_SACK)) {
             tcp_sack_update(tp, &to);
+            sacknew = tp->snd_sacked > osacked;
+        }
+        tcp_tlp_ack(tp, &to, th->th_ack,
+                    th->th_ack == tp->snd_una && tlen == 0 && !sacknew);
+        if(SEQ_LEQ(th->th_ack, tp->snd_max))
+            tcp_rack_ack(tp, &to, th->th_ack);
+        tcp_undo_dsack(tp, &to, th->th_ack);
 
-        if(SEQ_LEQ(ti->ti_ack, tp->snd_una)) {
-            if(ti->ti_len == 0 && tiwin == tp->snd_wnd) {
+        if(SEQ_LEQ(th->th_ack, tp->snd_una)) {
+            /*
+             * A duplicate ACK: no data, and the window it offers is the
+             * one before (RFC 5681 section 2). With SACK blocks in it, it
+             * is one if it SACKs data not SACKed before (RFC 6675 section
+             * 2), whatever its window - a receiver that grows its window
+             * as it reads, as Linux does, changes it in every ACK - and
+             * only then: one that reports a duplicate (a D-SACK, RFC
+             * 2883) says nothing is missing.
+             */
+            if(tlen == 0 &&
+                    ((to.to_flag & TOF_SACK) && (tp->t_flags & TF_SACK_PERMIT) ?
+                     sacknew : tiwin == tp->snd_wnd)) {
                 tcpstat.tcps_rcvdupack++;
                 /*
                  * If we have outstanding data (other than
@@ -1576,48 +1967,37 @@ close:
                  * network.
                  */
                 if(tp->t_timer[TCPT_REXMT] == 0 ||
-                        ti->ti_ack != tp->snd_una)
+                        th->th_ack != tp->snd_una)
                     tp->t_dupacks = 0;
-                else if(++tp->t_dupacks == tcprexmtthresh &&
+                else if((tcp_rack_on(tp) ?
+                         (++tp->t_dupacks, SEQ_GT(tp->t_rack_lost, tp->snd_una)) :
+                         ++tp->t_dupacks == tcprexmtthresh) &&
                         !(tp->t_flagsext & TF_IN_FASTRECOV)) {
-                    tcp_seq onxt = tp->snd_nxt;
-
+                    if(tp->t_flags & TF_SACK_PERMIT) {
+                        tcp_sack_enter(tp, tp->snd_sacked > osacked ?
+                                       tp->snd_sacked - osacked : 0);
+                        goto drop;
+                    }
                     CC_ON_LOSS(tp);
                     tp->t_timer[TCPT_REXMT] = 0;
-                    tp->t_rtt = 0;
-                    tp->snd_nxt = ti->ti_ack;
-                    tp->snd_cwnd = tp->t_maxseg;
+                    tp->t_rtttime = 0;
                     /*
-                     * NewReno (RFC 3782): record recovery point.
+                     * NewReno (RFC 6582): record recovery point.
                      * We stay in fast recovery until all data
                      * up to snd_recover is acknowledged.
                      */
                     tp->snd_recover = tp->snd_max;
                     tp->t_flagsext |= TF_IN_FASTRECOV;
-                    if(tcp_do_prr) {
+                    {
                         /*
-                         * PRR (RFC 6937): initialise proportional
-                         * rate reduction for this recovery episode.
-                         * Retransmit the first hole (== snd_una for
-                         * a single loss), restore snd_nxt, then let
-                         * PRR drive the effective cwnd.
+                         * Without SACK: retransmit snd_una, then
+                         * inflate cwnd by the segments the receiver
+                         * holds (RFC 5681 section 3.2).
                          */
-                        tp->t_flagsext |= TF_PRR;
-                        tp->snd_prr_out = 0;
-                        tp->snd_prr_delivered = 0;
-                        tp->snd_prr_recover_fs =
-                            tp->snd_max - tp->snd_una;
-                        tp->snd_prr_hiack = tp->snd_una;
-                        if(tp->t_flags & TF_SACK_PERMIT) {
-                            tcp_seq rxt;
-                            if(tcp_sack_nextseg(tp, &rxt))
-                                tp->snd_nxt = rxt;
-                        }
-                        (void) tcp_output(tp);
-                        if(SEQ_GT(onxt, tp->snd_nxt))
-                            tp->snd_nxt = onxt;
-                        tcp_prr_ack(tp, tp->t_maxseg);
-                    } else {
+                        tcp_seq onxt = tp->snd_nxt;
+
+                        tp->snd_nxt = th->th_ack;
+                        tp->snd_cwnd = tp->t_maxseg;
                         (void) tcp_output(tp);
                         tp->snd_cwnd = tp->snd_ssthresh +
                                        tp->t_maxseg * tp->t_dupacks;
@@ -1625,33 +2005,15 @@ close:
                             tp->snd_nxt = onxt;
                     }
                     goto drop;
+                } else if((tp->t_flagsext & TF_IN_FASTRECOV) &&
+                          (tp->t_flags & TF_SACK_PERMIT)) {
+                    /* in SACK recovery, every duplicate ACK */
+                    tcp_sack_recover(tp, tp->snd_sacked > osacked ?
+                                     tp->snd_sacked - osacked : 0);
+                    goto drop;
                 } else if(tp->t_dupacks > tcprexmtthresh) {
-                    if(tp->t_flagsext & TF_PRR) {
-                        /*
-                         * PRR (RFC 6937): one segment left the
-                         * network.  Recompute the allowed window;
-                         * if SACK reveals a hole below snd_fack,
-                         * retransmit it, otherwise let tcp_output()
-                         * clock out PRR-permitted new data.
-                         */
-                        tcp_prr_ack(tp, tp->t_maxseg);
-                        if(tp->t_flags & TF_SACK_PERMIT) {
-                            tcp_seq rxt, onxt2 = tp->snd_nxt;
-                            if(tcp_sack_nextseg(tp, &rxt) &&
-                                    SEQ_LT(rxt, tp->snd_max)) {
-                                tp->snd_nxt = rxt;
-                                (void) tcp_output(tp);
-                                if(SEQ_GT(onxt2, tp->snd_nxt))
-                                    tp->snd_nxt = onxt2;
-                                tcpstat.tcps_sack_rexmits++;
-                            } else
-                                (void) tcp_output(tp);
-                        } else
-                            (void) tcp_output(tp);
-                    } else {
-                        tp->snd_cwnd += tp->t_maxseg;
-                        (void) tcp_output(tp);
-                    }
+                    tp->snd_cwnd += tp->t_maxseg;
+                    (void) tcp_output(tp);
                     goto drop;
                 }
             } else
@@ -1668,63 +2030,60 @@ close:
          * the next unacknowledged segment and deflate cwnd.
          */
         if(tp->t_flagsext & TF_IN_FASTRECOV) {
-            if(SEQ_LT(ti->ti_ack, tp->snd_recover)) {
+            if(SEQ_LT(th->th_ack, tp->snd_recover) &&
+                    (tp->t_flags & TF_SACK_PERMIT)) {
                 /*
-                 * Partial ACK (RFC 3782 step 3):
-                 * - Retransmit first unacked segment
-                 * - Deflate cwnd by amount ACKed, add back 1 MSS
-                 * - Do not exit fast recovery
+                 * A partial ACK in SACK recovery is one more ACK in
+                 * it: what to send is decided once it is processed
+                 * (below), from the scoreboard - not snd_una again, as
+                 * NewReno does, which is likely on its way.
+                 */
+                sackrecover = 1;
+            } else if(SEQ_LT(th->th_ack, tp->snd_recover)) {
+                /*
+                 * Partial ACK (RFC 6582 section 3.2, step 3): retransmit
+                 * the first unacknowledged segment, deflate cwnd, stay in
+                 * fast recovery - and then process the ACK as any other
+                 * (below), so that snd_una advances, the acknowledged data
+                 * leaves the send buffer and the retransmit timer runs
+                 * again. snd_una has not advanced yet when the segment is
+                 * sent, so cwnd must cover the bytes this ACK acknowledges
+                 * as well as the segment, as in FreeBSD's
+                 * tcp_newreno_partial_ack(); with one segment's worth,
+                 * tcp_output() found no room and sent nothing.
                  */
                 tcp_seq old_snd_nxt = tp->snd_nxt;
+                u_long ocwnd = tp->snd_cwnd;
+                u_long acked_now = th->th_ack - tp->snd_una;
+
                 tcpstat.tcps_newreno_partial++;
                 tp->t_timer[TCPT_REXMT] = 0;
-                if(tp->t_flagsext & TF_PRR) {
-                    /*
-                     * PRR (RFC 6937) partial ACK: account the
-                     * bytes newly delivered (measured against
-                     * snd_prr_hiack, since the classic path below
-                     * does not advance snd_una on a partial ACK),
-                     * retransmit the first hole and let PRR
-                     * recompute the effective cwnd.
-                     */
-                    u_long delivered = 0;
-                    tcp_seq rxt = ti->ti_ack;
-                    if(SEQ_GT(ti->ti_ack, tp->snd_prr_hiack)) {
-                        delivered = ti->ti_ack - tp->snd_prr_hiack;
-                        tp->snd_prr_hiack = ti->ti_ack;
-                    }
-                    if(tp->t_flags & TF_SACK_PERMIT)
-                        (void) tcp_sack_nextseg(tp, &rxt);
-                    tp->snd_nxt = rxt;
-                    tp->snd_cwnd = tp->t_maxseg;
-                    (void) tcp_output(tp);
-                    if(SEQ_GT(old_snd_nxt, tp->snd_nxt))
-                        tp->snd_nxt = old_snd_nxt;
-                    tcp_prr_ack(tp, delivered);
-                    tp->t_dupacks = 0;
-                    goto drop;
-                }
-                tp->snd_nxt = ti->ti_ack;
-                tp->snd_cwnd = tp->t_maxseg;
+                tp->t_rtttime = 0;
+                tp->snd_nxt = th->th_ack;
+                tp->snd_cwnd = tp->t_maxseg + acked_now;
+                tp->t_flags |= TF_ACKNOW;
                 (void) tcp_output(tp);
-                /* Deflate: partial_ack bytes left the pipe */
-                tp->snd_cwnd = tp->snd_ssthresh +
-                    tp->t_maxseg * (tp->t_dupacks - tcprexmtthresh);
-                if(tp->snd_cwnd < tp->t_maxseg)
-                    tp->snd_cwnd = tp->t_maxseg;
                 if(SEQ_GT(old_snd_nxt, tp->snd_nxt))
                     tp->snd_nxt = old_snd_nxt;
+                /* deflate by what was acknowledged, add back one
+                 * segment (RFC 6582) */
+                tp->snd_cwnd = ocwnd;
+                if(tp->snd_cwnd > acked_now)
+                    tp->snd_cwnd -= acked_now;
+                else
+                    tp->snd_cwnd = 0;
+                tp->snd_cwnd += tp->t_maxseg;
                 tp->t_dupacks = 0;
-                goto drop;
             } else {
                 /*
-                 * Full ACK (RFC 3782 step 3):
-                 * Recovery is complete. Deflate cwnd to
-                 * min(ssthresh, FlightSize + MSS).
+                 * Full ACK: recovery is complete. cwnd is ssthresh
+                 * (RFC 6675, RFC 6937); without SACK, no more than it
+                 * (RFC 6582: min(ssthresh, FlightSize + MSS)).
                  */
                 tp->t_flagsext &= ~TF_IN_FASTRECOV;
                 tp->t_flagsext &= ~TF_PRR;
-                if(tp->snd_cwnd > tp->snd_ssthresh)
+                if((tp->t_flags & TF_SACK_PERMIT) ||
+                        tp->snd_cwnd > tp->snd_ssthresh)
                     tp->snd_cwnd = tp->snd_ssthresh;
                 tp->t_dupacks = 0;
             }
@@ -1739,10 +2098,10 @@ close:
                 tp->snd_cwnd = tp->snd_ssthresh;
             tp->t_dupacks = 0;
         }
-        if(SEQ_GT(ti->ti_ack, tp->snd_max)) {
+        if(SEQ_GT(th->th_ack, tp->snd_max)) {
             tcpstat.tcps_rcvacktoomuch++;
             D(bug("[AROSTCP:TCP] tcp_input: ACK too high: ack=%lu snd_max=%lu\n",
-                  (unsigned long)ti->ti_ack, (unsigned long)tp->snd_max));
+                  (unsigned long)th->th_ack, (unsigned long)tp->snd_max));
             goto dropafterack;
         }
         /*
@@ -1758,10 +2117,11 @@ close:
              */
             tp->t_flags &= ~TF_NEEDSYN;
             tp->snd_una++;
+            TCP_UTO_PROGRESS(tp);
         }
 
 process_ACK:
-        acked = ti->ti_ack - tp->snd_una;
+        acked = th->th_ack - tp->snd_una;
         tcpstat.tcps_rcvackpack++;
         tcpstat.tcps_rcvackbyte += acked;
 
@@ -1774,10 +2134,7 @@ process_ACK:
          * timer backoff (cf., Phil Karn's retransmit alg.).
          * Recompute the initial retransmit timer.
          */
-        if(to.to_flag & TOF_TS)
-            tcp_xmit_timer(tp, tcp_now - to.to_tsecr + 1);
-        else if(tp->t_rtt && SEQ_GT(ti->ti_ack, tp->t_rtseq))
-            tcp_xmit_timer(tp, tp->t_rtt);
+        tcp_ack_rtt(tp, &to, th->th_ack);
 
         /*
          * If all outstanding data is acked, stop retransmit
@@ -1785,11 +2142,13 @@ process_ACK:
          * If there is more data to be acked, restart retransmit
          * timer, using current (possibly backed-off) value.
          */
-        if(ti->ti_ack == tp->snd_max) {
+        if(th->th_ack == tp->snd_max) {
             tp->t_timer[TCPT_REXMT] = 0;
             needoutput = 1;
-        } else if(tp->t_timer[TCPT_PERSIST] == 0)
-            tp->t_timer[TCPT_REXMT] = tp->t_rxtcur;
+        } else if(tp->t_timer[TCPT_PERSIST] == 0) {
+            tp->t_timer[TCPT_REXMT] = TCPT_REXMT_ARM(tp);
+            tcp_tlp_arm(tp);
+        }
 
         /*
          * If no data (only SYN) was ACK'd,
@@ -1799,40 +2158,21 @@ process_ACK:
             goto step6;
 
         /*
-         * ECN (RFC 3168): If the peer sent ECE, it received a
-         * CE-marked packet from the network. Reduce cwnd once
-         * per RTT (like a single loss), and send CWR.
-         */
-        if((tp->t_flagsext & TF_ECN_PERMIT) &&
-                (tiflags & TH_ECE)) {
-            tcpstat.tcps_ecn_ce++;
-            /*
-             * Reduce at most once per window of data: only when we
-             * are not already in fast recovery and this ACK has
-             * advanced past the point recorded at the previous ECN
-             * reduction (snd_ecn_recover).  This prevents repeated
-             * cuts from the burst of ECEs the peer sends in the RTT
-             * before it sees our CWR.  snd_ecn_recover is zero until
-             * the first reduction, so a zero value always permits the
-             * initial reaction regardless of sequence sign.
-             */
-            if(!(tp->t_flagsext & TF_IN_FASTRECOV) &&
-                    (tp->snd_ecn_recover == 0 ||
-                     SEQ_GT(ti->ti_ack, tp->snd_ecn_recover))) {
-                CC_ON_ECN(tp);
-                tp->snd_ecn_recover = tp->snd_max;
-            }
-            tp->t_flagsext |= TF_ECN_SND_CWR;
-        }
-
-        /*
          * When new data is acked, open the congestion window.
          * Delegate to the pluggable congestion control algorithm
          * which handles both slow start and congestion avoidance.
          *
-         * Do NOT grow cwnd during fast recovery (NewReno/CUBIC).
+         * Do NOT grow cwnd during fast recovery (NewReno/CUBIC), nor while
+         * the connection does not use it (RFC 7661, as Linux's
+         * tcp_is_cwnd_limited() and FreeBSD's CCF_CWND_LIMITED with
+         * newcwv): cwnd above the peer's window, or twice what was in
+         * flight before this ACK, would only grow by ACKs that never tested
+         * it - an application that sends little, or a send buffer that
+         * holds the window back - and a later burst would take all of it.
          */
-        if(!(tp->t_flagsext & TF_IN_FASTRECOV)) {
+        if(!(tp->t_flagsext & TF_IN_FASTRECOV) &&
+                tp->snd_cwnd <= tp->snd_wnd &&
+                tp->snd_cwnd < 2 * (tp->snd_max - tp->snd_una)) {
             CC_ON_ACK(tp, acked);
         }
         if(acked > so->so_snd.sb_cc) {
@@ -1846,7 +2186,8 @@ process_ACK:
         }
         if(so->so_snd.sb_flags & SB_NOTIFY)
             sowwakeup(so);
-        tp->snd_una = ti->ti_ack;
+        tp->snd_una = th->th_ack;
+        TCP_UTO_PROGRESS(tp);
         if(SEQ_LT(tp->snd_nxt, tp->snd_una))
             tp->snd_nxt = tp->snd_una;
         /*
@@ -1855,6 +2196,19 @@ process_ACK:
          */
         if(tp->t_flags & TF_SACK_PERMIT)
             tcp_sack_prune(tp);
+        if(sackrecover) {
+            /* DeliveredData (RFC 6937): acknowledged, cumulatively or
+             * by SACK, by this ACK */
+            long delivered = (long)acked + (long)tp->snd_sacked - (long)osacked;
+
+            tcp_sack_recover(tp, delivered > 0 ? (u_long)delivered : 0);
+        } else if(tcp_rack_on(tp) && !(tp->t_flagsext & TF_IN_FASTRECOV) &&
+                  SEQ_GT(tp->t_rack_lost, tp->snd_una)) {
+            /* RACK found a hole lost: recovery starts on this ACK */
+            long delivered = (long)acked + (long)tp->snd_sacked - (long)osacked;
+
+            tcp_sack_enter(tp, delivered > 0 ? (u_long)delivered : 0);
+        }
 
         switch(tp->t_state) {
 
@@ -1874,7 +2228,7 @@ process_ACK:
                  */
                 if(so->so_state & SS_CANTRCVMORE) {
                     soisdisconnected(so);
-                    tp->t_timer[TCPT_2MSL] = tcp_maxidle;
+                    tp->t_timer[TCPT_2MSL] = TP_MAXIDLE(tp);
                 }
                 tp->t_state = TCPS_FIN_WAIT_2;
             }
@@ -1890,11 +2244,12 @@ process_ACK:
             if(ourfinisacked) {
                 tp->t_state = TCPS_TIME_WAIT;
                 tcp_canceltimers(tp);
+                tcp_autobuf_release(tp);
                 /* Shorten TIME_WAIT [RFC-1644, p.28] */
                 if(tp->cc_recv != 0 &&
                         tp->t_duration < TCPTV_MSL)
                     tp->t_timer[TCPT_2MSL] =
-                        tp->t_rxtcur * TCPTV_TWTRUNC;
+                        TCP_MS_TO_STICKS(tp->t_rxtcur * TCPTV_TWTRUNC);
                 else
                     tp->t_timer[TCPT_2MSL] = 2 * TCPTV_MSL;
                 soisdisconnected(so);
@@ -1932,16 +2287,16 @@ step6:
      * Don't look at window if no ACK: TAC's send garbage on first SYN.
      */
     if((tiflags & TH_ACK) &&
-            (SEQ_LT(tp->snd_wl1, ti->ti_seq) ||
-             (tp->snd_wl1 == ti->ti_seq && (SEQ_LT(tp->snd_wl2, ti->ti_ack) ||
-                                            (tp->snd_wl2 == ti->ti_ack && tiwin > tp->snd_wnd))))) {
+            (SEQ_LT(tp->snd_wl1, th->th_seq) ||
+             (tp->snd_wl1 == th->th_seq && (SEQ_LT(tp->snd_wl2, th->th_ack) ||
+                                            (tp->snd_wl2 == th->th_ack && tiwin > tp->snd_wnd))))) {
         /* keep track of pure window updates */
-        if(ti->ti_len == 0 &&
-                tp->snd_wl2 == ti->ti_ack && tiwin > tp->snd_wnd)
+        if(tlen == 0 &&
+                tp->snd_wl2 == th->th_ack && tiwin > tp->snd_wnd)
             tcpstat.tcps_rcvwinupd++;
         tp->snd_wnd = tiwin;
-        tp->snd_wl1 = ti->ti_seq;
-        tp->snd_wl2 = ti->ti_ack;
+        tp->snd_wl1 = th->th_seq;
+        tp->snd_wl2 = th->th_ack;
         if(tp->snd_wnd > tp->max_sndwnd)
             tp->max_sndwnd = tp->snd_wnd;
         needoutput = 1;
@@ -1950,7 +2305,7 @@ step6:
     /*
      * Process segments with URG.
      */
-    if((tiflags & TH_URG) && ti->ti_urp &&
+    if((tiflags & TH_URG) && th->th_urp &&
             TCPS_HAVERCVDFIN(tp->t_state) == 0) {
         /*
          * This is a kludge, but if we receive and accept
@@ -1958,8 +2313,8 @@ step6:
          * soreceive.  It's hard to imagine someone
          * actually wanting to send this much urgent data.
          */
-        if(ti->ti_urp + so->so_rcv.sb_cc > sb_max) {
-            ti->ti_urp = 0;			/* XXX */
+        if(th->th_urp + so->so_rcv.sb_cc > sb_max) {
+            th->th_urp = 0;			/* XXX */
             tiflags &= ~TH_URG;		/* XXX */
             goto dodata;			/* XXX */
         }
@@ -1977,8 +2332,8 @@ step6:
          * of data past the urgent section as the original
          * spec states (in one of two places).
          */
-        if(SEQ_GT(ti->ti_seq + ti->ti_urp, tp->rcv_up)) {
-            tp->rcv_up = ti->ti_seq + ti->ti_urp;
+        if(SEQ_GT(th->th_seq + th->th_urp, tp->rcv_up)) {
+            tp->rcv_up = th->th_seq + th->th_urp;
             so->so_oobmark = so->so_rcv.sb_cc +
                              (tp->rcv_up - tp->rcv_nxt) - 1;
             if(so->so_oobmark == 0)
@@ -1992,12 +2347,12 @@ step6:
          * but if two URG's are pending at once, some out-of-band
          * data may creep in... ick.
          */
-        if(ti->ti_urp <= (u_long)ti->ti_len
+        if(th->th_urp <= (u_long)tlen
 #ifdef SO_OOBINLINE
                 && (so->so_options & SO_OOBINLINE) == 0
 #endif
           )
-            tcp_pulloutofband(so, ti, m);
+            tcp_pulloutofband(so, th, m);
     } else
         /*
          * If no out of band data is expected,
@@ -2016,9 +2371,9 @@ dodata:							/* XXX */
      * case PRU_RCVD).  If a FIN has already been received on this
      * connection then we just ignore the text.
      */
-    if((ti->ti_len || (tiflags & TH_FIN)) &&
+    if((tlen || (tiflags & TH_FIN)) &&
             TCPS_HAVERCVDFIN(tp->t_state) == 0) {
-        TCP_REASS(tp, ti, m, so, tiflags);
+        TCP_REASS(tp, th, tlen, m, so, tiflags);
     } else {
         m_freem(m);
         tiflags &= ~TH_FIN;
@@ -2071,11 +2426,12 @@ dodata:							/* XXX */
         case TCPS_FIN_WAIT_2:
             tp->t_state = TCPS_TIME_WAIT;
             tcp_canceltimers(tp);
+            tcp_autobuf_release(tp);
             /* Shorten TIME_WAIT [RFC-1644, p.28] */
             if(tp->cc_recv != 0 &&
                     tp->t_duration < TCPTV_MSL) {
                 tp->t_timer[TCPT_2MSL] =
-                    tp->t_rxtcur * TCPTV_TWTRUNC;
+                    TCP_MS_TO_STICKS(tp->t_rxtcur * TCPTV_TWTRUNC);
                 /* For transaction client, force ACK now. */
                 tp->t_flags |= TF_ACKNOW;
             } else
@@ -2091,10 +2447,6 @@ dodata:							/* XXX */
             break;
         }
     }
-#ifdef TCPDEBUG
-    if(so->so_options & SO_DEBUG)
-        tcp_trace(TA_INPUT, ostate, tp, &tcp_saveti, 0);
-#endif
 
     /*
      * Return any desired output.
@@ -2111,10 +2463,22 @@ dropafterack:
     D(bug("[AROSTCP:TCP] %s: dropafterack: flags=0x%02x\n", __func__, tiflags));
     if(tiflags & TH_RST)
         goto drop;
-#ifdef TCPDEBUG
-    if(so->so_options & SO_DEBUG)
-        tcp_trace(TA_DROP, ostate, tp, &tcp_saveti, 0);
-#endif
+    if(!tcp_ackwar_ok(tp)) {
+        tcpstat.tcps_rcvackwar++;
+        goto drop;
+    }
+    m_freem(m);
+    tp->t_flags |= TF_ACKNOW;
+    (void) tcp_output(tp);
+    return;
+
+challengeack:
+    /*
+     * A challenge ACK (RFC 5961): an ACK of RCV.NXT, the segment dropped;
+     * none beyond the rate limit.
+     */
+    if(!tcp_challenge_ok(tp))
+        goto drop;
     m_freem(m);
     tp->t_flags |= TF_ACKNOW;
     (void) tcp_output(tp);
@@ -2129,30 +2493,19 @@ dropwithreset:
     D(bug("[AROSTCP:TCP] %s: dropwithreset: flags=0x%02x\n", __func__, tiflags));
     if((tiflags & TH_RST) || m->m_flags & (M_BCAST | M_MCAST))
         goto drop;
-#if INET6
-    if(isipv6) {
-        if(IN6_IS_ADDR_MULTICAST(&dst6))
-            goto drop;
-    } else
-#endif
-        if(IN_MULTICAST(ntohl(ti->ti_dst.s_addr)))
-            goto drop;
-#ifdef TCPDEBUG
-    if(tp == 0 || (tp->t_inpcb->inp_socket->so_options & SO_DEBUG))
-        tcp_trace(TA_DROP, ostate, tp, &tcp_saveti, 0);
-#endif
+    if((*inf->inf_addr_multicast)(&dst))
+        goto drop;
     /*
-     * For IPv6 the reply source/destination are the segment's destination and
-     * source (dst6/src6); tcp_respond() swaps the ports itself.
+     * The answer goes from the segment's destination to its source;
+     * tcp_respond() swaps the ports itself.
      */
     if(tiflags & TH_ACK)
-        tcp_respond(tp, ti, m, (tcp_seq)0, ti->ti_ack, TH_RST,
-                    isipv6, &dst6, &src6);
+        tcp_respond(tp, inf, &dst, &src, th, m, (tcp_seq)0, th->th_ack, TH_RST);
     else {
         if(tiflags & TH_SYN)
-            ti->ti_len++;
-        tcp_respond(tp, ti, m, ti->ti_seq + ti->ti_len, (tcp_seq)0,
-                    TH_RST | TH_ACK, isipv6, &dst6, &src6);
+            tlen++;
+        tcp_respond(tp, inf, &dst, &src, th, m, th->th_seq + tlen, (tcp_seq)0,
+                    TH_RST | TH_ACK);
     }
     /* destroy temporarily created socket */
     if(dropsocket)
@@ -2164,10 +2517,6 @@ drop:
      * Drop space held by incoming segment and return.
      */
     D(bug("[AROSTCP:TCP] %s: drop: flags=0x%02x mbuf=0x%p\n", __func__, tiflags, m));
-#ifdef TCPDEBUG
-    if(tp == 0 || (tp->t_inpcb->inp_socket->so_options & SO_DEBUG))
-        tcp_trace(TA_DROP, ostate, tp, &tcp_saveti, 0);
-#endif
     m_freem(m);
     /* destroy temporarily created socket */
     if(dropsocket)
@@ -2177,11 +2526,11 @@ drop:
 }
 
 void
-tcp_dooptions(tp, cp, cnt, ti, to)
+tcp_dooptions(tp, cp, cnt, th, to)
 struct tcpcb *tp;
 u_char *cp;
 int cnt;
-struct tcpiphdr *ti;
+struct tcphdr *th;
 struct tcpopt *to;
 {
     u_short mss = 0;
@@ -2216,7 +2565,7 @@ struct tcpopt *to;
         case TCPOPT_MAXSEG:
             if(optlen != TCPOLEN_MAXSEG)
                 continue;
-            if(!(ti->ti_flags & TH_SYN))
+            if(!(th->th_flags & TH_SYN))
                 continue;
             bcopy((char *) cp + 2, (char *) &mss, sizeof(mss));
             NTOHS(mss);
@@ -2225,7 +2574,7 @@ struct tcpopt *to;
         case TCPOPT_WINDOW:
             if(optlen != TCPOLEN_WINDOW)
                 continue;
-            if(!(ti->ti_flags & TH_SYN))
+            if(!(th->th_flags & TH_SYN))
                 continue;
             tp->t_flags |= TF_RCVD_SCALE;
             tp->requested_s_scale = MIN(cp[2], TCP_MAX_WINSHIFT);
@@ -2246,7 +2595,7 @@ struct tcpopt *to;
              * A timestamp received in a SYN makes
              * it ok to send timestamp requests and replies.
              */
-            if(ti->ti_flags & TH_SYN) {
+            if(th->th_flags & TH_SYN) {
                 tp->t_flags |= TF_RCVD_TSTMP;
                 tp->ts_recent = to->to_tsval;
                 tp->ts_recent_age = tcp_now;
@@ -2263,13 +2612,13 @@ struct tcpopt *to;
              * A CC or CC.new option received in a SYN makes
              * it ok to send CC in subsequent segments.
              */
-            if(ti->ti_flags & TH_SYN)
+            if(th->th_flags & TH_SYN)
                 tp->t_flags |= TF_RCVD_CC;
             break;
         case TCPOPT_CCNEW:
             if(optlen != TCPOLEN_CC)
                 continue;
-            if(!(ti->ti_flags & TH_SYN))
+            if(!(th->th_flags & TH_SYN))
                 continue;
             to->to_flag |= TOF_CCNEW;
             bcopy((char *)cp + 2,
@@ -2284,7 +2633,7 @@ struct tcpopt *to;
         case TCPOPT_CCECHO:
             if(optlen != TCPOLEN_CC)
                 continue;
-            if(!(ti->ti_flags & TH_SYN))
+            if(!(th->th_flags & TH_SYN))
                 continue;
             to->to_flag |= TOF_CCECHO;
             bcopy((char *)cp + 2,
@@ -2295,7 +2644,7 @@ struct tcpopt *to;
         case TCPOPT_SACK_PERMITTED:
             if(optlen != TCPOLEN_SACK_PERMITTED)
                 continue;
-            if(!(ti->ti_flags & TH_SYN))
+            if(!(th->th_flags & TH_SYN))
                 continue;
             to->to_flag |= TOF_SACK_PERMITTED;
             break;
@@ -2325,7 +2674,7 @@ struct tcpopt *to;
             break;
         }
     }
-    if(ti->ti_flags & TH_SYN)
+    if(th->th_flags & TH_SYN)
         tcp_mss(tp, mss);	/* sets t_maxseg */
 }
 
@@ -2336,12 +2685,12 @@ struct tcpopt *to;
  * sequencing purposes.
  */
 void
-tcp_pulloutofband(so, ti, m)
+tcp_pulloutofband(so, th, m)
 struct socket *so;
-struct tcpiphdr *ti;
+tcp_ahdr_t *th;
 register struct mbuf *m;
 {
-    int cnt = ti->ti_urp - 1;
+    int cnt = th->th_urp - 1;
 
     while(cnt >= 0) {
         if(m->m_len > cnt) {
@@ -2369,67 +2718,80 @@ register struct mbuf *m;
 }
 
 /*
- * Collect new round-trip time estimate
- * and update averages and current timeout.
+ * The RTT sample an ACK that takes snd_una forward gives, in ms: from the
+ * timestamp it echoes (RFC 7323 section 4: any such ACK, retransmitted
+ * data included, as the echo names the segment), or else from the timed
+ * segment once it is acknowledged (never a retransmitted one: Karn).
+ */
+static void
+tcp_ack_rtt(struct tcpcb *tp, const struct tcpopt *to, tcp_seq ack)
+{
+    int rtt = -1;
+
+    if((to->to_flag & TOF_TS) && to->to_tsecr != 0) {
+        rtt = (int)(tcp_ms() + tp->t_ts_offset - to->to_tsecr);
+        if(rtt > TCPTV_REXMTMAX_MS)
+            rtt = -1;
+    }
+    if(rtt < 0 && tp->t_rtttime && SEQ_GT(ack, tp->t_rtseq))
+        rtt = (int)(tcp_ms() - tp->t_rtttime);
+    /* HyStart++ (RFC 9406) takes this ACK's sample, in the congestion
+     * control's on_ack() right after */
+    tp->t_hystart.curr_rtt = rtt >= 0 ? (u_int32_t)MAX(rtt, 1) : 0;
+    if(rtt >= 0)
+        tcp_xmit_timer(tp, rtt);
+}
+
+/*
+ * A connection becomes established with no RTT measured after its SYN or
+ * SYN-ACK was retransmitted: its RTO is 3 s, not 1 s (RFC 6298 section
+ * 5.7), and no backoff carries over to its data.
  */
 void
-tcp_xmit_timer(tp, rtt)
-register struct tcpcb *tp;
-short rtt;
+tcp_rto_after_syn(struct tcpcb *tp)
 {
+    if(tp->t_srtt != 0 || tp->t_rxtshift == 0)
+        return;
+    tp->t_rttvar = (TCPTV_RTOSYN_MS << TCP_RTTVAR_SHIFT) / 4;
+    tp->t_rxtshift = 0;
+    TCPT_RANGESET(tp->t_rxtcur, TCP_REXMTVAL(tp),
+                  tp->t_rttmin, TCPTV_REXMTMAX_MS);
+}
+
+/*
+ * Collect new round-trip time estimate (rtt, ms) and update averages and
+ * current timeout, as RFC 6298 section 2 and FreeBSD's tcp_xmit_timer():
+ * srtt and rttvar are scaled (TCP_RTT_SHIFT, TCP_RTTVAR_SHIFT); the
+ * difference keeps TCP_DELTA_SHIFT bits of fraction.
+ */
+void
+tcp_xmit_timer(struct tcpcb *tp, int rtt)
+{
+    if(rtt < 1)
+        rtt = 1;
     tcpstat.tcps_rttupdated++;
     if(tp->t_srtt != 0) {
-        register short delta;
-        /*
-         * srtt is stored as fixed point with 3 bits after the
-         * binary point (i.e., scaled by 8).  The following magic
-         * is equivalent to the smoothing algorithm in rfc793 with
-         * an alpha of .875 (srtt = rtt/8 + srtt*7/8 in fixed
-         * point).  Adjust rtt to origin 0.
-         */
-        delta = rtt - 1 - (tp->t_srtt >> TCP_RTT_SHIFT);
+        /* srtt += (rtt - srtt) / 8 */
+        int delta = (rtt << TCP_DELTA_SHIFT)
+                - (tp->t_srtt >> (TCP_RTT_SHIFT - TCP_DELTA_SHIFT));
         if((tp->t_srtt += delta) <= 0)
             tp->t_srtt = 1;
-        /*
-         * We accumulate a smoothed rtt variance (actually, a
-         * smoothed mean difference), then set the retransmit
-         * timer to smoothed rtt + 4 times the smoothed variance.
-         * rttvar is stored as fixed point with 2 bits after the
-         * binary point (scaled by 4).  The following is
-         * equivalent to rfc793 smoothing with an alpha of .75
-         * (rttvar = rttvar*3/4 + |delta| / 4).  This replaces
-         * rfc793's wired-in beta.
-         */
+        /* rttvar += (|rtt - srtt| - rttvar) / 4 */
         if(delta < 0)
             delta = -delta;
-        delta -= (tp->t_rttvar >> TCP_RTTVAR_SHIFT);
+        delta -= tp->t_rttvar >> (TCP_RTTVAR_SHIFT - TCP_DELTA_SHIFT);
         if((tp->t_rttvar += delta) <= 0)
             tp->t_rttvar = 1;
     } else {
-        /*
-         * No rtt measurement yet - use the unsmoothed rtt.
-         * Set the variance to half the rtt (so our first
-         * retransmit happens at 3*rtt).
-         */
+        /* the first measurement: srtt = rtt, rttvar = rtt / 2 */
         tp->t_srtt = rtt << TCP_RTT_SHIFT;
         tp->t_rttvar = rtt << (TCP_RTTVAR_SHIFT - 1);
     }
-    tp->t_rtt = 0;
+    tp->t_rtttime = 0;
     tp->t_rxtshift = 0;
 
-    /*
-     * the retransmit should happen at rtt + 4 * rttvar.
-     * Because of the way we do the smoothing, srtt and rttvar
-     * will each average +1/2 tick of bias.  When we compute
-     * the retransmit timer, we want 1/2 tick of rounding and
-     * 1 extra tick because of +-1/2 tick uncertainty in the
-     * firing of the timer.  The bias will give us exactly the
-     * 1.5 tick we need.  But, because the bias is
-     * statistical, we have to test that we don't drop below
-     * the minimum feasible timer (which is 2 ticks).
-     */
     TCPT_RANGESET(tp->t_rxtcur, TCP_REXMTVAL(tp),
-                  tp->t_rttmin, TCPTV_REXMTMAX);
+                  tp->t_rttmin, TCPTV_REXMTMAX_MS);
 
     /*
      * We received an ack for a packet that wasn't retransmitted;
@@ -2445,14 +2807,16 @@ short rtt;
  * Determine a reasonable value for maxseg size.
  * If the route is known, check route for mtu.
  * If none, use an mss that can be handled on the outgoing
- * interface without forcing IP to fragment; if bigger than
- * an mbuf cluster (mbconf.mclbytes), round down to nearest multiple of mbconf.mclbytes
- * to utilize large mbufs.  If no route is found, route has no mtu,
+ * interface without forcing IP to fragment - the whole of it: 4.4BSD
+ * rounded it down to a multiple of the mbuf cluster (8948 to 8192 on a
+ * 9000-byte path) to fill whole clusters, which FreeBSD has dropped and
+ * Linux never did; tcp_setmtu() (path MTU) never rounded either.  If no
+ * route is found, route has no mtu,
  * or the destination isn't local, use a default, hopefully conservative
  * size (usually 512 or the default IP max size, but no more than the mtu
  * of the interface), as we can't discover anything about intervening
  * gateways or networks.  We also initialize the congestion/slow start
- * window to be a single segment if the destination isn't local.
+ * window (RFC 6928's initial window, whatever the destination).
  * While looking at the routing entry, we also initialize other path-dependent
  * parameters from pre-set or cached values in the routing entry.
  *
@@ -2482,13 +2846,34 @@ int offer;
     struct socket *so;
     struct rmxp_tao *taop;
     int origoffer = offer;
+    /*
+     * The headers in front of the data and the MSS to fall back on are the
+     * family's: an IPv6 header is 40 bytes, not 20 (RFC 6691), and the
+     * IPv6 default is 1220 (RFC 9293 section 3.7.1). So is the route: a
+     * family that cannot keep it in the PCB looks it up here, and it is
+     * released at the end (INF_RTREF).
+     */
+    const struct inetfamily *inf;
+    int local, min_protoh, mssdflt;
 
     inp = tp->t_inpcb;
-    if((rt = tcp_rtlookup(inp)) == NULL) {
-        tp->t_maxopd = tp->t_maxseg = tcp_mssdflt;
+    inf = inp->inp_family;
+    min_protoh = inf->inf_hdrlen + sizeof(struct tcphdr);
+    mssdflt = *inf->inf_mssdflt;
+    rt = (*inf->inf_pcbroute)(inp);
+    if(rt == NULL) {
+        /* still never more than the peer said it takes */
+        mss = mssdflt;
+        if(offer > 0)
+            mss = MIN(mss, MAX(offer, TCP_MSS_FLOOR));
+        tp->t_maxopd = tp->t_maxseg = mss;
         return;
     }
     ifp = rt->rt_ifp;
+    /* a link-local peer is on the link of the connection's zone (RFC 4007) */
+    if((inf->inf_flags & INF_ZONES) && inp->inp_boundif)
+        ifp = inp->inp_boundif;
+    local = (*inp->inp_family->inf_peer_local)(inp);
     so = inp->inp_socket;
 
     taop = rmx_taop(rt->rt_rmx);
@@ -2500,25 +2885,27 @@ int offer;
         offer = taop->tao_mssopt;
     /*
      * Offer == 0 means that there was no MSS on the SYN segment,
-     * in this case we use tcp_mssdflt.
+     * in this case we use the family's default.
      */
     if(offer == 0)
-        offer = tcp_mssdflt;
+        offer = mssdflt;
     else
         /*
          * Sanity check: make sure that maxopd will be large
          * enough to allow some data on segments even is the
          * all the option space is used (40bytes).  Otherwise
-         * funny things may happen in tcp_output.
+         * funny things may happen in tcp_output.  And never
+         * below tcp_minmss (TCP_MINMSS), so that a peer cannot
+         * have us send tiny segments.
          */
-        offer = MAX(offer, 64);
+        offer = MAX(offer, TCP_MSS_FLOOR);
     taop->tao_mssopt = offer;
 
 #ifdef RTV_MTU	/* if route characteristics exist ... */
     /*
      * While we're here, check if there's an initial rtt
      * or rttvar.  Convert from the route-table units
-     * to scaled multiples of the slow timeout timer.
+     * (microseconds) to scaled milliseconds.
      */
     if(tp->t_srtt == 0 && (rtt = rt->rt_rmx.rmx_rtt)) {
         /*
@@ -2526,32 +2913,38 @@ int offer;
          * is also a minimum value; this is subject to time.
          */
         if(rt->rt_rmx.rmx_locks & RTV_RTT)
-            tp->t_rttmin = rtt / (RTM_RTTUNIT / PR_SLOWHZ);
-        tp->t_srtt = rtt / (RTM_RTTUNIT / (PR_SLOWHZ * TCP_RTT_SCALE));
+            tp->t_rttmin = rtt / (RTM_RTTUNIT / 1000);
+        tp->t_srtt = rtt * TCP_RTT_SCALE / (RTM_RTTUNIT / 1000);
         if(rt->rt_rmx.rmx_rttvar)
-            tp->t_rttvar = rt->rt_rmx.rmx_rttvar /
-                           (RTM_RTTUNIT / (PR_SLOWHZ * TCP_RTTVAR_SCALE));
+            tp->t_rttvar = rt->rt_rmx.rmx_rttvar * TCP_RTTVAR_SCALE /
+                           (RTM_RTTUNIT / 1000);
         else
             /* default variation is +- 1 rtt */
             tp->t_rttvar =
                 tp->t_srtt * TCP_RTTVAR_SCALE / TCP_RTT_SCALE;
-        TCPT_RANGESET(tp->t_rxtcur,
-                      ((tp->t_srtt >> 2) + tp->t_rttvar) >> 1,
-                      tp->t_rttmin, TCPTV_REXMTMAX);
+        TCPT_RANGESET(tp->t_rxtcur, TCP_REXMTVAL(tp),
+                      tp->t_rttmin, TCPTV_REXMTMAX_MS);
     }
     /*
      * if there's an mtu associated with the route, use it
      */
     if(rt->rt_rmx.rmx_mtu)
-        mss = rt->rt_rmx.rmx_mtu - sizeof(struct tcpiphdr);
+        mss = rt->rt_rmx.rmx_mtu - min_protoh;
     else
 #endif /* RTV_MTU */
     {
-        mss = ifp->if_mtu - sizeof(struct tcpiphdr);
-        if(!in_localaddr(inp->inp_faddr))
-            mss = MIN(mss, tcp_mssdflt);
+        mss = ifp->if_mtu - min_protoh;
+        if(!local)
+            mss = MIN(mss, mssdflt);
     }
     mss = MIN(mss, offer);
+    if(mss < TCP_MSS_FLOOR) {
+        /* a route's MTU below the floor: the floor, and no DF where there
+         * is one, as tcp_setmtu() does for path MTU discovery */
+        mss = TCP_MSS_FLOOR;
+        if(inf->inf_flags & INF_HASDF)
+            tp->t_flagsext |= TF_PMTUD_NODF;
+    }
     /*
      * maxopd stores the maximum length of data AND options
      * in a segment; maxseg is the amount of data in a normal
@@ -2575,17 +2968,6 @@ int offer;
              (tp->t_flags & TF_RCVD_CC) == TF_RCVD_CC))
         mss -= TCPOLEN_CC_APPA;
 
-    if((mbconf.mclbytes & (mbconf.mclbytes - 1)) == 0) {
-        if(mss > mbconf.mclbytes)
-            mss &= ~(mbconf.mclbytes - 1);
-    } else {
-        if(mss > mbconf.mclbytes)
-            /*
-            * DO NOT REMOVE THIS! A side effect is rounding.
-            * Read the function description for more info
-            */
-            mss = mss / mbconf.mclbytes * mbconf.mclbytes;
-    }
     /*
      * If there's a pipesize, change the socket buffer
      * to that size.  Make the socket buffers an integral
@@ -2617,12 +2999,13 @@ int offer;
         (void)sbreserve(&so->so_rcv, bufsize);
     }
     /*
-     * Set initial congestion window.  Use RFC 6928 IW10
-     * (10 segments) for non-local destinations instead of
-     * the original 1-segment slow start.
+     * Set initial congestion window: RFC 6928's IW10, for every
+     * destination. 4.4BSD left a destination on a local network with
+     * no slow start at all (snd_cwnd stayed at its maximum, 1 GB);
+     * RFC 5681 section 3.1 has every connection start with it, as
+     * FreeBSD and Linux do.
      */
-    if(!in_localaddr(inp->inp_faddr))
-        tp->snd_cwnd = MIN(10 * mss, MAX(2 * mss, 14600));
+    tp->snd_cwnd = MIN(10 * mss, MAX(2 * mss, 14600));
 
 #ifdef RTV_SSTHRESH
     if(rt->rt_rmx.rmx_ssthresh) {
@@ -2635,27 +3018,37 @@ int offer;
         tp->snd_ssthresh = MAX(2 * mss, rt->rt_rmx.rmx_ssthresh);
     }
 #endif
+    if(inf->inf_flags & INF_RTREF)
+        rtfree(rt);
 }
 
 /*
- * Determine the MSS option to send on an outgoing SYN.
+ * Determine the MSS option to send on an outgoing SYN: what the path MTU
+ * of the route to the peer leaves behind the family's header and TCP's
+ * (RFC 6691); with none known, the MTU of the link the peer is on - the
+ * connection's zone where addresses have one, else the route's interface.
+ * Without a route or a link, the family's default.
  */
 int
 tcp_mssopt(tp)
 struct tcpcb *tp;
 {
-    struct rtentry *rt;
+    struct inpcb *inp = tp->t_inpcb;
+    const struct inetfamily *inf = inp->inp_family;
+    const struct ifnet *ifp = (inf->inf_flags & INF_ZONES) ? inp->inp_boundif : NULL;
+    struct rtentry *rt = (*inf->inf_pcbroute)(inp);
+    int mss;
 
-    rt = tcp_rtlookup(tp->t_inpcb);
-    if(rt == NULL)
-        return tcp_mssdflt;
-
-    /*
-     * if there's an mtu associated with the route, use it
-     */
-    if(rt->rt_rmx.rmx_mtu)
-        return rt->rt_rmx.rmx_mtu - sizeof(struct tcpiphdr);
-
-    return rt->rt_ifp->if_mtu - sizeof(struct tcpiphdr);
+    if(rt != NULL && rt->rt_rmx.rmx_mtu)
+        mss = rt->rt_rmx.rmx_mtu - (inf->inf_hdrlen + sizeof(struct tcphdr));
+    else if(ifp != NULL)
+        mss = ifp->if_mtu - (inf->inf_hdrlen + sizeof(struct tcphdr));
+    else if(rt != NULL)
+        mss = rt->rt_ifp->if_mtu - (inf->inf_hdrlen + sizeof(struct tcphdr));
+    else
+        mss = *inf->inf_mssdflt;
+    if(rt != NULL && (inf->inf_flags & INF_RTREF))
+        rtfree(rt);
+    return mss;
 }
 #endif /* TUBA_INCLUDE */

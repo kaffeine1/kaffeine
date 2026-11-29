@@ -834,6 +834,7 @@ aros_cflags_loop_block
 aros_cflags_whole_program
 aros_cflags_nolto
 aros_cflags_lto
+aros_cflags_no_tree_loop_distribute_patterns
 aros_cflags_no_vectorize
 aros_cflags_tree_vectorize
 aros_cflags_no_float_store
@@ -866,6 +867,8 @@ aros_cxxflags_gnu03
 aros_cxxflags_cxx03
 aros_cxxflags_gnu98
 aros_cxxflags_cxx98
+aros_cflags_no_outline_atomics
+aros_cflags_strict_align
 aros_cflags_no_jump_tables
 aros_cflags_gnu17
 aros_cflags_c17
@@ -3752,6 +3755,7 @@ printf "%s\n" "$aros_targetcfg_dir" >&6; }
 #  -fno-trapping-math
 #  -ffloat-store
 #  -ftree-vectorize
+#  -fno-tree-loop-distribute-patterns
 #  -flto
 #  -fwhole-program
 #  -floop-block
@@ -4026,6 +4030,62 @@ if test "x-$aros_cgnu17" = "x-yes" ; then
     aros_cflags_gnu17=-std=gnu17
 fi
 
+{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking whether ${CC} supports -mstrict-align" >&5
+printf %s "checking whether ${CC} supports -mstrict-align... " >&6; }
+CFLAGS=-mstrict-align
+cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+int
+main (void)
+{
+
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_compile "$LINENO"
+then :
+  aros_strict_align="yes"
+else case e in #(
+  e) aros_strict_align="no" ;;
+esac
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
+{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: $aros_strict_align" >&5
+printf "%s\n" "$aros_strict_align" >&6; }
+if test "x-$aros_strict_align" = "x-yes" ; then
+    aros_cflags_strict_align=-mstrict-align
+fi
+
+{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking whether ${CC} supports -mno-outline-atomics" >&5
+printf %s "checking whether ${CC} supports -mno-outline-atomics... " >&6; }
+CFLAGS=-mno-outline-atomics
+cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+int
+main (void)
+{
+
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_compile "$LINENO"
+then :
+  aros_no_outline_atomics="yes"
+else case e in #(
+  e) aros_no_outline_atomics="no" ;;
+esac
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
+{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: $aros_no_outline_atomics" >&5
+printf "%s\n" "$aros_no_outline_atomics" >&6; }
+if test "x-$aros_no_outline_atomics" = "x-yes" ; then
+    aros_cflags_no_outline_atomics=-mno-outline-atomics
+fi
+
 { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking whether ${CC} supports -fno-jump-tables" >&5
 printf %s "checking whether ${CC} supports -fno-jump-tables... " >&6; }
 CFLAGS=-fno-jump-tables
@@ -4281,6 +4341,34 @@ printf "%s\n" "$aros_cflags_no_vectorize" >&6; }
 else
     { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: no" >&5
 printf "%s\n" "no" >&6; }
+fi
+
+{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking whether ${CC} accepts -fno-tree-loop-distribute-patterns" >&5
+printf %s "checking whether ${CC} accepts -fno-tree-loop-distribute-patterns... " >&6; }
+CFLAGS="-fno-tree-loop-distribute-patterns -Werror"
+cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+int
+main (void)
+{
+
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_compile "$LINENO"
+then :
+  aros_no_tree_loop_distribute_patterns="yes"
+else case e in #(
+  e) aros_no_tree_loop_distribute_patterns="no" ;;
+esac
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
+{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: $aros_no_tree_loop_distribute_patterns" >&5
+printf "%s\n" "$aros_no_tree_loop_distribute_patterns" >&6; }
+if test "x-$aros_no_tree_loop_distribute_patterns" = "x-yes" ; then
+    aros_cflags_no_tree_loop_distribute_patterns=-fno-tree-loop-distribute-patterns
 fi
 
 { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking whether ${CC} accepts -flto" >&5
@@ -9190,9 +9278,12 @@ rm -f $AROS_DEVELOPER/include/__testsincdir.h
 
 
 
+
+
 #
 # export the feature flags...
 #
+
 
 
 

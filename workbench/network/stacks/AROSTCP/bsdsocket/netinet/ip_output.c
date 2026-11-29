@@ -51,7 +51,9 @@
 #include <net/if.h>
 #include <net/if_protos.h>
 #include <net/pfil.h>
-#include "../net/ipfilter.h"
+
+/* IPv4's packet hook point (netinet/in_proto.c) */
+extern struct pfil_point ip_pfil;
 
 #include <netinet/in.h>
 #include <netinet/in_systm.h>
@@ -62,38 +64,31 @@
 
 #include <kern/amiga_subr.h>
 #include <kern/amiga_includes.h>
+#include <protos/kern/kern_random_protos.h>
+#include <protos/netinet/in_protos.h>
+#include <protos/netinet/in_cksum_protos.h>
+#include <protos/netinet/ip_output_protos.h>
+#include <protos/net/if_loop_protos.h>
+#include <protos/net/route_protos.h>
+#include <net/netcore_map.h>        /* always the last include */
 
 /*
- * Randomized IP ID generation (xorshift32 PRNG).
- * Prevents IP ID prediction attacks / idle scanning.
+ * Random IP IDs, against ID prediction (idle scans, blind fragment
+ * injection; RFC 7739 section 5), from the C runtime's arc4random_buf()
+ * through kern_random.c. A xorshift generator here gave its state away in a
+ * few IDs.
  */
-static u_int32_t ip_prng_state = 1;
-
 static u_int16_t
 ip_randomid(void)
 {
-	u_int32_t x = ip_prng_state;
-	if(x <= 1) {
-		/* Seed from available entropy on first call */
-		struct timeval tv;
-		GetSysTime(&tv);
-		x = (u_int32_t)tv.tv_secs ^ ((u_int32_t)tv.tv_micro << 16)
-		    ^ (u_int32_t)(IPTR)FindTask(NULL);
-		if(x == 0) x = 0xdeadbeef;
-	}
-	x ^= x << 13;
-	x ^= x >> 17;
-	x ^= x << 5;
-	ip_prng_state = x;
-	return (u_int16_t)(x & 0xffff);
+	u_int16_t id;
+
+	kern_random(&id, sizeof(id));
+	return id;
 }
 
 #ifdef vax
 #include <machine/mtpr.h>
-#endif
-
-#ifndef IP_RAWOUTPUT
-#define IP_RAWOUTPUT 0
 #endif
 
 static struct mbuf *ip_insertoptions __P((struct mbuf *, struct mbuf *, int *));
@@ -145,7 +140,7 @@ int	STKARGFUN ip_output(void *args, ...)
     register struct ifnet *ifp;
     register struct mbuf *m = m0;
     register int hlen = sizeof(struct ip);
-    int len, off, error = 0;
+    int len, off, error = 0, mtu;
     struct route iproute;
     struct sockaddr_in *dst;
     struct in_ifaddr *ia;
@@ -290,10 +285,19 @@ int	STKARGFUN ip_output(void *args, ...)
         if(ro->ro_rt->rt_flags & RTF_GATEWAY)
             dst = (struct sockaddr_in *)ro->ro_rt->rt_gateway;
     }
+    /*
+     * M_MCAST tells how a frame was received. A packet made from one - the
+     * echo reply icmp_reflect() makes of a request sent to a group, in the
+     * request's own mbuf - must not leave as one: the interface would send
+     * it to its unicast destination as a multicast (S2_MULTICAST), which
+     * the device refuses. As in ip6_output(); M_BCAST is set or cleared
+     * below, by what the destination is.
+     */
+    if(!IN_MULTICAST(ntohl(ip->ip_dst.s_addr)))
+        m->m_flags &= ~M_MCAST;
 #ifdef ENABLE_MULTICAST
     if(IN_MULTICAST(ntohl(ip->ip_dst.s_addr))) {
         struct in_multi *inm;
-        extern struct ifnet loif;
 
         m->m_flags |= M_MCAST;
         /*
@@ -307,7 +311,8 @@ int	STKARGFUN ip_output(void *args, ...)
          */
         if(imo != NULL) {
             ip->ip_ttl = imo->imo_multicast_ttl;
-            if(imo->imo_multicast_ifp != NULL)
+            /* an interface the packet is bound to wins */
+            if(imo->imo_multicast_ifp != NULL && boundifp == NULL)
                 ifp = imo->imo_multicast_ifp;
         } else
             ip->ip_ttl = IP_DEFAULT_MULTICAST_TTL;
@@ -388,7 +393,7 @@ int	STKARGFUN ip_output(void *args, ...)
      * of outgoing interface.
      */
     if(ip->ip_src.s_addr == INADDR_ANY && ia != NULL)
-        ip->ip_src = IA_SIN(ia)->sin_addr;
+        ip->ip_src = IA_SIN(in_readyia(ia))->sin_addr;  /* one that is ready */
 #endif
     /*
      * Look for broadcast address and
@@ -421,18 +426,55 @@ int	STKARGFUN ip_output(void *args, ...)
 #ifdef ENABLE_MULTICAST
 sendit:
 #endif
-    /* Run through list of hooks and IP filter engine */
-    if(pfil_run_hooks(m, ifp, MIAMIPFBPT_IP, IPF_OUT)) {
-        DIPF(log(LOG_DEBUG, "ipfilter: dropped outgoing packet on %s%d\n",
-                 ifp->if_name, ifp->if_unit);)
-        error = EHOSTUNREACH;
-        goto bad;
+    /*
+     * Only from an address that is ready (RFC 5227, as NetBSD's
+     * ip_ifaddrvalid()): from a tentative one the packet is dropped - a
+     * TCP SYN is sent again once it is ready - from a duplicated one the
+     * sender gets EADDRNOTAVAIL. A forwarded packet is not ours.
+     */
+    if(!(flags & IP_FORWARDING) && ip->ip_src.s_addr != INADDR_ANY) {
+        register struct in_ifaddr *sia;
+
+        for(sia = in_ifaddr; sia; sia = sia->ia_next)
+            if(IA_SIN(sia)->sin_addr.s_addr == ip->ip_src.s_addr)
+                break;
+        if(sia && (sia->ia4_flags & IN_IFF_NOTREADY)) {
+            ipstat.ips_odropped++;
+            error = (sia->ia4_flags & IN_IFF_DUPLICATED) ? EADDRNOTAVAIL : 0;
+            goto bad;
+        }
     }
 
     /*
-     * If small enough for interface, can just send directly.
+     * The packet hooks (the filter engine, Miami hooks): one word tested
+     * while nothing is hooked (net/pfil.h). A dropped packet is freed
+     * already, and the send fails with what the hook said (the filter
+     * engine: EHOSTUNREACH). A hook may have replaced the chain.
      */
-    if((u_short)ip->ip_len <= ifp->if_mtu) {
+    if(PFIL_HOOKED(&ip_pfil, PFIL_OUT)) {
+        struct mbuf *hm = m;    /* m itself stays a register for the paths without hooks */
+
+        if((error = pfil_run(&ip_pfil, &hm, ifp, PFIL_OUT)) != 0) {
+            DIPF(log(LOG_DEBUG, "ipfilter: dropped an outgoing packet\n");)
+            goto done;
+        }
+        m0 = m = hm;
+        ip = mtod(m, struct ip *);
+    }
+
+    /*
+     * The MTU: the interface's, or the path MTU the route has learned
+     * (RFC 1191) if that is smaller, as in ip6_output().
+     */
+    mtu = ifp->if_mtu;
+    if(ro->ro_rt != NULL && ro->ro_rt->rt_rmx.rmx_mtu != 0 &&
+            ro->ro_rt->rt_rmx.rmx_mtu < (u_long)mtu)
+        mtu = (int)ro->ro_rt->rt_rmx.rmx_mtu;
+
+    /*
+     * If small enough for the path, can just send directly.
+     */
+    if((u_short)ip->ip_len <= mtu) {
         ip->ip_len = htons((u_short)ip->ip_len);
         ip->ip_off = htons((u_short)ip->ip_off);
         ip->ip_sum = 0;
@@ -450,7 +492,7 @@ sendit:
         ipstat.ips_cantfrag++;
         goto bad;
     }
-    len = (ifp->if_mtu - hlen) & ~ 7;
+    len = (mtu - hlen) & ~ 7;
     if(len < 8) {
         error = EMSGSIZE;
         goto bad;
@@ -659,6 +701,11 @@ struct mbuf **mp;
             case IP_RECVOPTS:
             case IP_RECVRETOPTS:
             case IP_RECVDSTADDR:
+            case IP_DONTFRAG:
+            case IP_RECVTOS:
+            case IP_RECVTTL:
+            case IP_RECVIF:
+            case IP_PKTINFO:
                 if(m->m_len != sizeof(int))
                     error = EINVAL;
                 else {
@@ -688,6 +735,26 @@ struct mbuf **mp;
 
                     case IP_RECVDSTADDR:
                         OPTSET(INP_RECVDSTADDR);
+                        break;
+
+                    case IP_DONTFRAG:
+                        OPTSET(INP_DONTFRAG);
+                        break;
+
+                    case IP_RECVTOS:
+                        OPTSET(INP_RECVTOS);
+                        break;
+
+                    case IP_RECVTTL:
+                        OPTSET(INP_RECVTTL);
+                        break;
+
+                    case IP_RECVIF:
+                        OPTSET(INP_RECVIF);
+                        break;
+
+                    case IP_PKTINFO:
+                        OPTSET(INP_RECVPKTINFO);
                         break;
                     }
                 }
@@ -732,6 +799,11 @@ struct mbuf **mp;
             case IP_RECVOPTS:
             case IP_RECVRETOPTS:
             case IP_RECVDSTADDR:
+            case IP_DONTFRAG:
+            case IP_RECVTOS:
+            case IP_RECVTTL:
+            case IP_RECVIF:
+            case IP_PKTINFO:
                 *mp = m = m_get(M_WAIT, MT_SOOPTS);
                 if(m == NULL) {		/* allocator may fail here */
                     error = ENOBUFS;
@@ -760,6 +832,26 @@ struct mbuf **mp;
 
                 case IP_RECVDSTADDR:
                     optval = OPTBIT(INP_RECVDSTADDR);
+                    break;
+
+                case IP_DONTFRAG:
+                    optval = OPTBIT(INP_DONTFRAG);
+                    break;
+
+                case IP_RECVTOS:
+                    optval = OPTBIT(INP_RECVTOS);
+                    break;
+
+                case IP_RECVTTL:
+                    optval = OPTBIT(INP_RECVTTL);
+                    break;
+
+                case IP_RECVIF:
+                    optval = OPTBIT(INP_RECVIF);
+                    break;
+
+                case IP_PKTINFO:
+                    optval = OPTBIT(INP_RECVPKTINFO);
                     break;
                 }
                 *mtod(m, int *) = optval;

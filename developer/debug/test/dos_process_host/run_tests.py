@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026, The AROS Development Team. All rights reserved.
-# Author: Michele Dipace (@kaffeine1)
-"""
-Run the production DOS process entry and cleanup with controlled collaborators.
-"""
+"""Run the production DOS process entry and cleanup with controlled collaborators."""
 import argparse
 import os
 from pathlib import Path
 import re
 import shlex
-import subprocess
+import subprocess  # nosec B404 - this developer test runs a selected compiler
 import sys
 
 
@@ -24,7 +21,7 @@ def masked(text):
 
 
 def extract(path, name):
-    text = path.read_text()
+    text = path.read_text(encoding='latin1')
     code = masked(text)
     pattern = re.compile(r'(?m)^[ \t]*static\s+[^;{}]*?\b' + re.escape(name) + r'\s*\([^;{}]*\)\s*\{')
     matches = [m for m in pattern.finditer(code)
@@ -58,26 +55,26 @@ def main():
         extract(source, 'streamSane') + extract(source, 'DosEntry'))
     names = {'RETURN_FAIL', 'ERROR_INVALID_RESIDENT_LIBRARY', 'DOS_CLI', 'GSLI_Dummy', 'GSLI_68KHUNK'}
     constants = []
-    for path in (root / 'compiler/include/dos').glob('*.h'):
+    for path in sorted((root / 'compiler/include/dos').glob('*.h')):
         for line in path.read_text(encoding='latin1').splitlines():
             match = re.match(r'#define\s+(\w+)\b', line)
             if match and (match[1] in names or match[1].startswith(('PRB_', 'PRF_'))):
                 constants.append(line)
     (build / 'production_constants.h').write_text('\n'.join(constants) + '\n')
-    command = shlex.split(args.cc) + ['-std=gnu11', '-Wall', '-Wextra', '-Werror',
+    command = shlex.split(args.cc) + ['-std=c99', '-Wall', '-Wextra', '-Werror',
         '-Wno-unused-parameter', '-g', '-O1', '-I' + str(build)]
     if args.sanitize:
         command += ['-fno-omit-frame-pointer', '-fsanitize=address,undefined']
     executable = build / 'test_dosentry'
     command += [str(Path(__file__).with_name('test_dosentry.c')), '-o', str(executable)]
     print('+', shlex.join(command), flush=True)
-    subprocess.run(command, check=True)
+    subprocess.run(command, check=True)  # nosec B603 - explicit argument list
     env = os.environ.copy()
     if args.sanitize:
         env.setdefault('ASAN_OPTIONS', 'detect_leaks=0' if sys.platform == 'darwin' else 'detect_leaks=1')
         env.setdefault('UBSAN_OPTIONS', 'halt_on_error=1')
     print('+', str(executable), flush=True)
-    subprocess.run([str(executable)], check=True, env=env)
+    subprocess.run([str(executable)], check=True, env=env)  # nosec B603 - explicit argument list
 
 
 if __name__ == '__main__':

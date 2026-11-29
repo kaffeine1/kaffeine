@@ -43,6 +43,7 @@ AC_MSG_RESULT($aros_targetcfg_dir)
 #  -fno-trapping-math
 #  -ffloat-store
 #  -ftree-vectorize
+#  -fno-tree-loop-distribute-patterns
 #  -flto
 #  -fwhole-program
 #  -floop-block
@@ -151,6 +152,22 @@ if test "x-$aros_cgnu17" = "x-yes" ; then
     aros_cflags_gnu17=-std=gnu17
 fi
 
+AC_MSG_CHECKING([whether ${CC} supports -mstrict-align])
+CFLAGS=-mstrict-align
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[]], [[]])],[aros_strict_align="yes"],[aros_strict_align="no"])
+AC_MSG_RESULT($aros_strict_align)
+if test "x-$aros_strict_align" = "x-yes" ; then
+    aros_cflags_strict_align=-mstrict-align
+fi
+
+AC_MSG_CHECKING([whether ${CC} supports -mno-outline-atomics])
+CFLAGS=-mno-outline-atomics
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[]], [[]])],[aros_no_outline_atomics="yes"],[aros_no_outline_atomics="no"])
+AC_MSG_RESULT($aros_no_outline_atomics)
+if test "x-$aros_no_outline_atomics" = "x-yes" ; then
+    aros_cflags_no_outline_atomics=-mno-outline-atomics
+fi
+
 AC_MSG_CHECKING([whether ${CC} supports -fno-jump-tables])
 CFLAGS=-fno-jump-tables
 AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[]], [[]])],[aros_no_jump_tables="yes"],[aros_no_jump_tables="no"])
@@ -228,6 +245,16 @@ if test -n "$aros_cflags_no_vectorize" ; then
     AC_MSG_RESULT([$aros_cflags_no_vectorize])
 else
     AC_MSG_RESULT([no])
+fi
+
+dnl gcc turns loops that fill or copy memory into memset/memcpy calls; code built
+dnl without a C runtime (security.library's plugins, for one) must keep the loops.
+AC_MSG_CHECKING([whether ${CC} accepts -fno-tree-loop-distribute-patterns])
+CFLAGS="-fno-tree-loop-distribute-patterns -Werror"
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[]], [[]])],[aros_no_tree_loop_distribute_patterns="yes"],[aros_no_tree_loop_distribute_patterns="no"])
+AC_MSG_RESULT($aros_no_tree_loop_distribute_patterns)
+if test "x-$aros_no_tree_loop_distribute_patterns" = "x-yes" ; then
+    aros_cflags_no_tree_loop_distribute_patterns=-fno-tree-loop-distribute-patterns
 fi
 
 AC_MSG_CHECKING([whether ${CC} accepts -flto])
@@ -1738,6 +1765,8 @@ AC_SUBST(aros_cflags_gnu11)
 AC_SUBST(aros_cflags_c17)
 AC_SUBST(aros_cflags_gnu17)
 AC_SUBST(aros_cflags_no_jump_tables)
+AC_SUBST(aros_cflags_strict_align)
+AC_SUBST(aros_cflags_no_outline_atomics)
 
 AC_SUBST(aros_cxxflags_cxx98)
 AC_SUBST(aros_cxxflags_gnu98)
@@ -1776,6 +1805,7 @@ AC_SUBST(aros_cflags_float_store)
 AC_SUBST(aros_cflags_no_float_store)
 AC_SUBST(aros_cflags_tree_vectorize)
 AC_SUBST(aros_cflags_no_vectorize)
+AC_SUBST(aros_cflags_no_tree_loop_distribute_patterns)
 AC_SUBST(aros_cflags_lto)
 AC_SUBST(aros_cflags_nolto)
 AC_SUBST(aros_cflags_whole_program)

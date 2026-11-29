@@ -45,14 +45,33 @@
 #include <netinet6/in6_var.h>
 #include <netinet6/nd6.h>
 
-/* Forward declarations */
-struct rtentry *rtalloc1(struct sockaddr *, int);
-int ip6_output(void *, ...);
-
 #include <protos/netinet/in_cksum_protos.h>
+#include <protos/net/rtsock_protos.h>
+#include <protos/net/route_protos.h>
+#include <net/netcore_map.h>        /* always the last include */
 
 /* DAD queue - singly-linked list */
 static struct dadq *dadq_head = NULL;
+
+/*
+ * net.inet6.ip6.dad_count: the Neighbor Solicitations duplicate address
+ * detection sends for a new address (RFC 4862 DupAddrDetectTransmits, 1),
+ * taken when its DAD starts; 0 turns DAD off (FreeBSD, KAME).
+ */
+int ip6_dad_count = ND6_DAD_COUNT;
+
+/*
+ * Duplicate address detection has ended for ia, passed or duplicated: say
+ * so as when the address was added (RTM_NEWADDR, and the
+ * SBTC_SIG_ADDRESS_CHANGE_MASK signal), as Linux does, so that a program
+ * woken by it finds the address usable - or IN6_IFF_DUPLICATED - with
+ * SIOCGIFAFLAG_IN6. The flags are changed first.
+ */
+static void
+nd6_dad_announce(struct in6_ifaddr *ia)
+{
+    rt_newaddrmsg(RTM_NEWADDR, &ia->ia_ifa, 0, NULL);
+}
 
 /* ------------------------------------------------------------------
  * nd6_ns_output - send a Neighbor Solicitation.
@@ -64,7 +83,7 @@ static struct dadq *dadq_head = NULL;
  * ------------------------------------------------------------------ */
 void
 nd6_ns_output(struct ifnet *ifp, struct in6_addr *src,
-              struct in6_addr *tgt, struct llinfo_nd6 *ln, int dad)
+              struct in6_addr *tgt, const struct llinfo_nd6 *ln, int dad)
 {
     struct mbuf *m;
     struct ip6_hdr *ip6;
@@ -113,15 +132,23 @@ nd6_ns_output(struct ifnet *ifp, struct in6_addr *src,
     ip6->ip6_hlim = 255;			/* required by RFC 4861 */
     ip6->ip6_plen = htons(icmp6len + optlen);
 
-    /* destination: solicited-node multicast ff02::1:ffXX:XXXX */
-    bzero(&ip6->ip6_dst, sizeof(ip6->ip6_dst));
-    ip6->ip6_dst.s6_addr[0]  = 0xff;
-    ip6->ip6_dst.s6_addr[1]  = 0x02;
-    ip6->ip6_dst.s6_addr[11] = 0x01;
-    ip6->ip6_dst.s6_addr[12] = 0xff;
-    ip6->ip6_dst.s6_addr[13] = tgt->s6_addr[13];
-    ip6->ip6_dst.s6_addr[14] = tgt->s6_addr[14];
-    ip6->ip6_dst.s6_addr[15] = tgt->s6_addr[15];
+    /*
+     * destination: the solicited-node group ff02::1:ffXX:XXXX, to resolve
+     * an address; the neighbour itself, at the link-layer address cached,
+     * to probe its reachability (RFC 4861 section 7.3.3)
+     */
+    if(ln != NULL && ln->ln_state == ND6_LLINFO_PROBE && !dad) {
+        ip6->ip6_dst = *tgt;
+    } else {
+        bzero(&ip6->ip6_dst, sizeof(ip6->ip6_dst));
+        ip6->ip6_dst.s6_addr[0]  = 0xff;
+        ip6->ip6_dst.s6_addr[1]  = 0x02;
+        ip6->ip6_dst.s6_addr[11] = 0x01;
+        ip6->ip6_dst.s6_addr[12] = 0xff;
+        ip6->ip6_dst.s6_addr[13] = tgt->s6_addr[13];
+        ip6->ip6_dst.s6_addr[14] = tgt->s6_addr[14];
+        ip6->ip6_dst.s6_addr[15] = tgt->s6_addr[15];
+    }
 
     /* source address */
     if(dad) {
@@ -232,9 +259,16 @@ nd6_ns_input(struct mbuf *m, int off, int icmp6len)
     goto bad;
 
 found:
-    /* if target address is tentative, this is a DAD conflict */
+    /*
+     * A solicitation for an address still under DAD is never answered. Only
+     * one from the unspecified address - another node probing for the same
+     * address - is a conflict; one from a real source is address resolution
+     * by a node that already took the address as ours, and is silently
+     * discarded (RFC 4862 section 5.4.3, as KAME's nd6_ns_input()).
+     */
     if(ia->ia6_ifaflags & IN6_IFF_TENTATIVE) {
-        nd6_dad_ns_input(ia);
+        if(is_dad)
+            nd6_dad_ns_input(ia);
         goto bad;
     }
 
@@ -339,7 +373,7 @@ nd6_na_output(struct ifnet *ifp, struct in6_addr *dst,
     /* ICMPv6 NA */
     bzero(nd_na, sizeof(*nd_na));
     nd_na->nd_na_type = ND_NEIGHBOR_ADVERT;
-    nd_na->nd_na_flags_reserved = htonl(flags);
+    nd_na->nd_na_flags_reserved = flags;      /* ND_NA_FLAG_* are in network order */
     nd_na->nd_na_target = *tgt;
 
     /* Target Link-Layer Address option */
@@ -376,9 +410,7 @@ nd6_na_input(struct mbuf *m, int off, int icmp6len)
     struct ip6_hdr *ip6 = mtod(m, struct ip6_hdr *);
     struct nd_neighbor_advert *nd_na;
     struct in6_addr tgt;
-    struct rtentry *rt = NULL;
     struct llinfo_nd6 *ln;
-    struct sockaddr_dl *sdl;
     struct ifnet *ifp = m->m_pkthdr.rcvif;
     union nd_opts ndopts;
     char *lladdr = NULL;
@@ -405,7 +437,7 @@ nd6_na_input(struct mbuf *m, int off, int icmp6len)
 
     nd_na = (struct nd_neighbor_advert *)(mtod(m, u_int8_t *) + off);
     tgt = nd_na->nd_na_target;
-    flags = ntohl(nd_na->nd_na_flags_reserved);
+    flags = nd_na->nd_na_flags_reserved;      /* ND_NA_FLAG_* are in network order */
 
     is_solicited = (flags & ND_NA_FLAG_SOLICITED) != 0;
     is_override  = (flags & ND_NA_FLAG_OVERRIDE) != 0;
@@ -434,6 +466,7 @@ nd6_na_input(struct mbuf *m, int off, int icmp6len)
                 ia->ia6_ifaflags |= IN6_IFF_DUPLICATED;
                 ia->ia6_ifaflags &= ~IN6_IFF_TENTATIVE;
                 nd6_dad_stop(ia);
+                nd6_dad_announce(ia);
                 nd6stat.nd6s_dad_dup++;
                 __log(LOG_ERR,
                       "nd6_na_input: DAD duplicate for %s on %s%d\n",
@@ -451,148 +484,109 @@ nd6_na_input(struct mbuf *m, int off, int icmp6len)
         goto bad;
     }
 
-    if(ndopts.nd_opts_tgt_lladdr) {
+    if(ndopts.nd_opts_tgt_lladdr && ifp->if_addrlen <= ND6_LLADDRLEN) {
         lladdr = (char *)(ndopts.nd_opts_tgt_lladdr + 1);
         lladdrlen = ifp->if_addrlen;
     }
 
-    /* look up neighbor cache entry */
-    rt = nd6_lookup(&tgt, 0, ifp);
-    if(rt == NULL || (ln = (struct llinfo_nd6 *)rt->rt_llinfo) == NULL) {
+    /* look up neighbor cache entry, the target's on this link */
+    ln = nd6_nbr_lookup(ifp, &tgt, 0);
+    if(ln == NULL) {
         /* no existing entry — if this is a router, create one */
-        if(is_router) {
-            if(rt)
-                rtfree(rt);         /* release ref before re-lookup */
-            rt = nd6_lookup(&tgt, 1, ifp);
-            if(rt && rt->rt_llinfo == NULL) {
-                MALLOC(ln, struct llinfo_nd6 *, sizeof(*ln),
-                       M_PCB, M_NOWAIT);
-                if(ln) {
-                    bzero(ln, sizeof(*ln));
-                    rt->rt_llinfo = (caddr_t)ln;
-                    ln->ln_rt = rt;
-                    ln->ln_state = ND6_LLINFO_STALE;
-                    ln->ln_router = 1;
-                    ln->ln_next = llinfo_nd6.ln_next;
-                    ln->ln_prev = &llinfo_nd6;
-                    llinfo_nd6.ln_next->ln_prev = ln;
-                    llinfo_nd6.ln_next = ln;
-                    /* cache TLLA if present */
-                    if(lladdr && lladdrlen > 0) {
-                        if(rt->rt_gateway &&
-                                rt->rt_gateway->sa_family
-                                != AF_LINK)
-                            nd6_storelladdr(rt);
-                        sdl = (rt->rt_gateway &&
-                               rt->rt_gateway->sa_family
-                               == AF_LINK)
-                              ? (struct sockaddr_dl *)
-                              rt->rt_gateway : NULL;
-                        if(sdl) {
-                            bcopy(lladdr,
-                                  LLADDR(sdl),
-                                  lladdrlen);
-                            sdl->sdl_alen =
-                                lladdrlen;
-                        }
-                    }
-                }
+        if(is_router && (ln = nd6_nbr_lookup(ifp, &tgt, 1)) != NULL) {
+            ln->ln_router = 1;
+            /* cache TLLA if present: STALE, as an unsolicited NA makes it */
+            if(lladdr && lladdrlen > 0) {
+                bcopy(lladdr, ln->ln_lladdr, lladdrlen);
+                ln->ln_alen = lladdrlen;
+                nd6_nbr_stale(ln);
             }
         }
         goto bad;
     }
-
-    /*
-     * RFC 4861 §7.2.5 — update neighbor cache based on NA.
-     * Ensure gateway is AF_LINK for MAC storage.
-     */
-    if(rt->rt_gateway && rt->rt_gateway->sa_family != AF_LINK)
-        nd6_storelladdr(rt);
-    sdl = (rt->rt_gateway && rt->rt_gateway->sa_family == AF_LINK)
-          ? (struct sockaddr_dl *)rt->rt_gateway : NULL;
-
-    if(ln->ln_state == ND6_LLINFO_INCOMPLETE) {
-        struct mbuf *held;
-
+    /* RFC 4861 §7.2.5 — update neighbor cache based on NA; an entry set
+     * by hand, or one of ours, keeps its address and state, and only the
+     * Router flag is heeded (the second branch) */
+    if(ln->ln_state == ND6_LLINFO_INCOMPLETE && !(ln->ln_flags & ND6_LNF_KEEP)) {
         /* entry was waiting for address resolution */
         if(lladdr == NULL)
             goto bad;	/* need TLLA for INCOMPLETE */
 
-        if(sdl && lladdrlen > 0) {
-            bcopy(lladdr, LLADDR(sdl), lladdrlen);
-            sdl->sdl_alen = lladdrlen;
-        }
-        if(is_solicited)
-            ln->ln_state = ND6_LLINFO_REACHABLE;
-        else
-            ln->ln_state = ND6_LLINFO_STALE;
-
-        {
+        bcopy(lladdr, ln->ln_lladdr, lladdrlen);
+        ln->ln_alen = lladdrlen;
+        if(is_solicited) {
             struct timeval _tv;
-            GetSysTime(&_tv);
+
+            GetUpTime(&_tv);
+            ln->ln_state  = ND6_LLINFO_REACHABLE;
             ln->ln_expire = _tv.tv_sec + ND6_REACHABLE_TIME / 1000;
-        }
+        } else
+            nd6_nbr_stale(ln);
+
+        if(ln->ln_router && !is_router)
+            defrouter_notrouter(&tgt, ifp);
         ln->ln_router = is_router;
 
-        /* send queued packet */
-        held = ln->ln_hold;
-        ln->ln_hold = NULL;
-        if(held && sdl && sdl->sdl_alen > 0) {
+        /* send the queued packets */
+        if(ln->ln_hold) {
             struct sockaddr_in6 dst_sa;
             bzero(&dst_sa, sizeof(dst_sa));
             dst_sa.sin6_family = AF_INET6;
             dst_sa.sin6_len    = sizeof(dst_sa);
             dst_sa.sin6_addr   = tgt;
-            (*ifp->if_output)(ifp, held,
-                              (struct sockaddr *)&dst_sa, rt);
-        } else if(held) {
-            m_freem(held);
+            nd6_hold_send(ln, ifp, (struct sockaddr *)&dst_sa);
         }
+
+        /* if it is a router not in use, it may be the better one now (this
+         * may make or take over other entries, but frees none: ln is not
+         * used after it) */
+        defrouter_reachable(&tgt, ifp);
     } else {
         /* existing entry in REACHABLE/STALE/DELAY/PROBE */
         int llchange = 0;
 
-        if(lladdr && sdl && sdl->sdl_alen > 0)
-            llchange = bcmp(lladdr, LLADDR(sdl), lladdrlen);
+        if(lladdr && ln->ln_alen > 0)
+            llchange = bcmp(lladdr, ln->ln_lladdr, lladdrlen);
 
-        if(is_override || !llchange) {
+        if(ln->ln_flags & ND6_LNF_KEEP) {
+            /* left as it is */
+        } else if(is_override || !llchange) {
             /* update link-layer address */
-            if(lladdr && sdl && lladdrlen > 0) {
-                bcopy(lladdr, LLADDR(sdl), lladdrlen);
-                sdl->sdl_alen = lladdrlen;
+            if(lladdr) {
+                bcopy(lladdr, ln->ln_lladdr, lladdrlen);
+                ln->ln_alen = lladdrlen;
             }
             if(is_solicited) {
-                ln->ln_state = ND6_LLINFO_REACHABLE;
                 struct timeval _tv;
-                GetSysTime(&_tv);
+
+                GetUpTime(&_tv);
+                ln->ln_state = ND6_LLINFO_REACHABLE;
                 ln->ln_expire = _tv.tv_sec +
                                 ND6_REACHABLE_TIME / 1000;
             } else if(llchange) {
-                ln->ln_state = ND6_LLINFO_STALE;
+                nd6_nbr_stale(ln);
             }
         } else {
             /* not override and address changed */
             if(is_solicited && ln->ln_state == ND6_LLINFO_REACHABLE)
-                ln->ln_state = ND6_LLINFO_STALE;
+                nd6_nbr_stale(ln);
         }
 
         /* router flag change handling (RFC 4861 §7.2.5 last para) */
         if(ln->ln_router && !is_router) {
-            /* neighbor is no longer a router */
+            /* neighbor is no longer a router: it leaves the default
+             * router list, and its routes with it */
             ln->ln_router = 0;
+            defrouter_notrouter(&tgt, ifp);
         } else {
             ln->ln_router = is_router;
         }
     }
 
-    if(rt)
-        rtfree(rt);             /* release the ref held by nd6_lookup */
     m_freem(m);
     return;
 
 bad:
-    if(rt)
-        rtfree(rt);             /* release the ref held by nd6_lookup */
     m_freem(m);
 }
 
@@ -632,6 +626,19 @@ nd6_dad_start(struct in6_ifaddr *ia)
         }
     }
 
+    /*
+     * No DAD (dad_count 0): the address is ready at once, and ends its DAD
+     * as one that passed - announced, and the link-local followed by the
+     * interface's Router Solicitation.
+     */
+    if(ip6_dad_count == 0) {
+        ia->ia6_ifaflags &= ~IN6_IFF_TENTATIVE;
+        nd6_dad_announce(ia);
+        if(IN6_IS_ADDR_LINKLOCAL(&ia->ia_addr.sin6_addr))
+            nd6_rs_output(ifp);
+        return;
+    }
+
     /* allocate DAD queue entry */
     MALLOC(dp, struct dadq *, sizeof(*dp), M_PCB, M_NOWAIT);
     if(dp == NULL) {
@@ -644,11 +651,12 @@ nd6_dad_start(struct in6_ifaddr *ia)
     dp->ia  = ia;
     dp->ifp = ifp;
     dp->count = 0;
+    dp->dad_count = ip6_dad_count;
     dp->ns_icount = 0;
     dp->ns_ocount = 0;
 
     /* schedule first probe after a random delay (0-1s) */
-    GetSysTime(&_tv);
+    GetUpTime(&_tv);
     dp->timer = _tv.tv_sec + 1;	/* 1 second delay */
 
     /* insert into DAD queue */
@@ -677,6 +685,23 @@ nd6_dad_stop(struct in6_ifaddr *ia)
 }
 
 /* ------------------------------------------------------------------
+ * nd6_dad_flush - IPv6 stops: no address is being probed for any more.
+ * Each address took its entry with it when it was removed
+ * (in6_purgeaddr() -> nd6_dad_stop()); an entry found here has lost its
+ * address, and holds a pointer to nothing.
+ * ------------------------------------------------------------------ */
+void
+nd6_dad_flush(void)
+{
+    struct dadq *dp;
+
+    while((dp = dadq_head) != NULL) {
+        dadq_head = dp->next;
+        FREE(dp, M_PCB);
+    }
+}
+
+/* ------------------------------------------------------------------
  * nd6_dad_timer - called from nd6_timer() to drive DAD state machine.
  *
  * For each entry: send NS probe, check for completion.
@@ -688,7 +713,7 @@ nd6_dad_timer(void)
     struct timeval _tv;
     long now;
 
-    GetSysTime(&_tv);
+    GetUpTime(&_tv);
     now = _tv.tv_sec;
 
     pp = &dadq_head;
@@ -706,6 +731,7 @@ nd6_dad_timer(void)
             /* received NS for our tentative addr = duplicate */
             dp->ia->ia6_ifaflags |= IN6_IFF_DUPLICATED;
             dp->ia->ia6_ifaflags &= ~IN6_IFF_TENTATIVE;
+            nd6_dad_announce(dp->ia);
             nd6stat.nd6s_dad_dup++;
             __log(LOG_ERR,
                   "nd6_dad_timer: DAD duplicate detected on %s%d\n",
@@ -716,13 +742,19 @@ nd6_dad_timer(void)
             continue;
         }
 
-        if(dp->count >= ND6_MAX_DAD_NS) {
+        if(dp->count >= dp->dad_count) {
             /* DAD complete — no duplicates detected */
             D(bug("[AROSTCP:ND6] %s: DAD complete for %s%d, sending RS\n",
                   __func__, dp->ifp->if_name, dp->ifp->if_unit));
             dp->ia->ia6_ifaflags &= ~IN6_IFF_TENTATIVE;
-            /* send initial Router Solicitation now that addr is valid */
-            nd6_rs_output(dp->ifp);
+            nd6_dad_announce(dp->ia);
+            /*
+             * The interface can ask for routers once its link-local address
+             * is valid (RFC 4861 section 6.3.7); other addresses, checked
+             * later, do not start that again.
+             */
+            if(IN6_IS_ADDR_LINKLOCAL(&dp->ia->ia_addr.sin6_addr))
+                nd6_rs_output(dp->ifp);
             /* remove from queue */
             *pp = dp->next;
             FREE(dp, M_PCB);

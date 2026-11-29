@@ -7,24 +7,26 @@ Author: Michele Dipace (@kaffeine1)
 
 [Transition status](TRANSITION.md) | [Manifesto](MANIFESTO.md) | [Current implementation](../../README.KAFFEINE.md)
 
-Last updated: 22 November 2026.
+Last updated: 28 November 2026.
 
 This page records the 68k JIT in the form it is meant to have: an optional
 engine library beside AROS's `m68kemu.library`. It says what is written,
 what has been reviewed, what has run and what has not. A review of source
 is not a run. The source is in
 [`experimental/kaffeine-jit68`](../../experimental/kaffeine-jit68/README.md).
-As of 22 November 2026, the optional-engine interface is merged in
-[AROS PR #2359](https://github.com/aros-development-team/AROS/pull/2359).
-The AArch64 engine is proposed in the still-open
-[PR #2360](https://github.com/aros-development-team/AROS/pull/2360), under
-the neutral name `m68kjit.library`. Its reported host checks pass in two
-configurations; a selected AROS build and native probe pass under QEMU,
-and small 68k programs and `test_m68kemu` run with the proposed pair.
-No real application has run with that pair, and no physical-hardware or
-multiprocessor result is claimed. The
+As of 28 November 2026, the optional-engine interface
+([AROS PR #2359](https://github.com/aros-development-team/AROS/pull/2359))
+and the AArch64 engine, under the neutral name `m68kjit.library`
+([PR #2360](https://github.com/aros-development-team/AROS/pull/2360), merged
+on 24 November 2026), are in AROS mainline. Its reported host checks pass in
+two configurations; a selected AROS build and native probe pass under QEMU,
+and small 68k programs and `test_m68kemu` run with the pair. One application
+test has run with it: on 28 November 2026 the GUI test of a diagnostic build
+of Amigram, to its end, under QEMU (see the [transition page](TRANSITION.md)).
+No physical-hardware or multiprocessor result is claimed. The
 [technical case study](jit-case-study.md) summarizes the current evidence.
-The local source and historical runs below retain the
+The [mainline engine source](../../workbench/libs/m68kjit/README.md) also
+contains x86-64 and RISC-V 64 code generators. The local source and historical runs below retain the
 `kaffeine-jit68.library` name where that was the file actually tested.
 
 ## Two libraries
@@ -292,18 +294,20 @@ not been tried: applications and hardware.
 | Host checks of the engine | Pass on an AArch64 Mac, 17 November 2026: 26 groups, 40861 checks, 0 failures, at `-O1` with sanitizers and at `-O2`, each configuration in a run of its own; again on 20 November 2026 with the published Makefile; on 21 November 2026, with the two changes of the AROS review, 27 groups, 46010 checks, 0 failures; after its second review 28 groups, 71636 checks, 0 failures, and no reported differences in two million randomized instruction comparisons after the documented division normalization; declined cases were not executed |
 | Engine library for AROS AArch64 | Built outside an AROS tree, 20 November 2026; a native probe through the interface passes under QEMU: 20 checks, 0 failures. On 21 November 2026 a real build of an AROS tree for raspi-aarch64 built it, as `m68kjit.library`, at the head of AROS pull request 2360, and its probe then passed under QEMU with 23 checks |
 | Review of the behavior outside the JIT | In progress; its results are published once they are checked |
-| Host side in `m68kemu.library` | Merged upstream in PR #2359; the tests with the engine use the branch of still-open PR #2360 |
+| Host side in `m68kemu.library` | Merged upstream in PR #2359; the engine itself merged in PR #2360 on 24 November 2026 |
 | `m68kemu.library` with the engine under QEMU | The first outside-tree build passed 23 cases on 20 November. The selected real AROS build at the head of PR #2360 passed the native probe (23 checks), `test_m68kemu` with all 14 sub-tests, and small 68k programs with the interpreter and engine; no application or physical-hardware run |
-| Applications | None run with this engine |
+| Applications | One: the GUI test of a diagnostic build of Amigram ran to its end under QEMU on 28 November 2026, with `m68kemu.library` of AROS master plus one open fix; see the [transition page](TRANSITION.md) |
 | Multiprocessor systems | Not qualified; version 1 claims one processor |
 | Performance | One 20-million-instruction loop under QEMU took 165 ticks of 1/50 s with Moira and 17 with the engine in the reported run; other runs ranged from 147–200 and 17–34 ticks respectively. No application or physical-hardware benchmark |
 
 ## Next steps
 
-1. Follow the review of [AROS PR #2360](https://github.com/aros-development-team/AROS/pull/2360);
-   the interface in #2359 and host-test repair in #2358 are merged.
-2. Test real 68k applications with the proposed upstream pair, starting
-   from IBrowse and Amigram, while recording the exact library builds.
+1. [AROS PR #2360](https://github.com/aros-development-team/AROS/pull/2360)
+   merged on 24 November 2026, after the interface in #2359 and the
+   host-test repair in #2358 on 21 November 2026.
+2. Test more real 68k applications with the upstream pair, after the one
+   Amigram GUI test of 28 November 2026, starting from IBrowse, while
+   recording the exact library builds.
 3. Build and measure on physical AArch64 hardware, with a reproducible
    interpreter baseline and application-level correctness checks.
 4. Give the engine an FPU, and after it an MMU. Neither the engine nor the

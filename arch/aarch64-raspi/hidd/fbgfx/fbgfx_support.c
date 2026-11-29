@@ -22,12 +22,14 @@
 
 #include "fbgfx_intern.h"
 #include "fbgfx_hidd.h"
-#include "fbgfx_refresh.h"
+#include "fbgfx_validation.h"
 
 BOOL initFBGfxHW(struct HWData *data)
 {
     struct KernelBase *KernelBase = OpenResource("kernel.resource");
     IPTR fb = KernelBase ? (IPTR)KrnGetSystemAttr(KATTR_FrameBuffer) : 0;
+    IPTR width, height, pitch, depth;
+    uint32_t bytes;
 
     /* KrnGetSystemAttr() answers -1 for anything it does not know, so a
        kernel without the framebuffer attributes hands back a pointer that
@@ -35,6 +37,17 @@ BOOL initFBGfxHW(struct HWData *data)
     if (fb == 0 || fb == (IPTR)-1)
     {
         D(bug("[FBGfx] HwInit: framebuffer not available\n"));
+        return FALSE;
+    }
+
+    width = KrnGetSystemAttr(KATTR_FrameBufferWidth);
+    height = KrnGetSystemAttr(KATTR_FrameBufferHeight);
+    pitch = KrnGetSystemAttr(KATTR_FrameBufferPitch);
+    depth = KrnGetSystemAttr(KATTR_FrameBufferDepth);
+    if (depth != 32 || !fbgfx_buffer_size(width, height, pitch, 4, &bytes) ||
+        !fbgfx_buffer_span(fb, bytes))
+    {
+        bug("[FBGfx] HwInit: invalid framebuffer geometry\n");
         return FALSE;
     }
 
@@ -50,9 +63,9 @@ BOOL initFBGfxHW(struct HWData *data)
 #endif
 
     data->framebuffer  = (APTR)fb;
-    data->width        = KrnGetSystemAttr(KATTR_FrameBufferWidth);
-    data->height       = KrnGetSystemAttr(KATTR_FrameBufferHeight);
-    data->bytesperline = KrnGetSystemAttr(KATTR_FrameBufferPitch);
+    data->width        = width;
+    data->height       = height;
+    data->bytesperline = pitch;
     data->depth        = 32;
     data->bitsperpixel = 32;
     data->bytesperpixel = 4;
@@ -67,7 +80,7 @@ BOOL initFBGfxHW(struct HWData *data)
     data->greenmask = 0x0000FF00; data->greenshift = 16;
     data->bluemask  = 0x00FF0000; data->blueshift  = 8;
     data->palettewidth = 8;
-    data->fbsize = data->height * data->bytesperline;
+    data->fbsize = bytes;
 
     D(bug("[FBGfx] HwInit: %ux%ux%u linear FB @ 0x%p, pitch %u\n",
           data->width, data->height, data->depth,
@@ -77,58 +90,52 @@ BOOL initFBGfxHW(struct HWData *data)
     return TRUE;
 }
 
-/*
- * Copy the (possibly partial) bitmap area [x1, x2) x [y1, y2), in bitmap
- * coordinates, to the visible framebuffer. Truecolor bitmaps are copied
- * as is, LUT8 bitmaps are expanded through their software palette.
- */
+/* Copy the (possibly partial) bitmap buffer to the visible framebuffer. */
 void fbDoRefreshArea(struct HWData *hwdata, struct FBGfxBitMapData *data,
                        LONG x1, LONG y1, LONG x2, LONG y2)
 {
-    FBGfxSurface src, dst;
-    ULONG dst_width, dst_height;
+    UBYTE *src, *dst;
+    ULONG srcmod, dstmod;
+    LONG y, w, h, sx, sy;
 
-    if (!hwdata || !data)
+    x1 += data->xoffset; y1 += data->yoffset;
+    x2 += data->xoffset; y2 += data->yoffset;
+
+    if ((x1 >= data->disp_width) || (x2 < 1) ||
+        (y1 >= data->disp_height) || (y2 < 1))
         return;
-    if ((data->width <= 0) || (data->height <= 0) ||
-        (data->disp_width <= 0) || (data->disp_height <= 0))
-        return;
-    /* The framebuffer is RGBX, which is all the helper writes */
-    if (hwdata->bytesperpixel != 4)
-        return;
-    if ((size_t)data->bytesperline > SIZE_MAX / (size_t)data->height)
-        return;
+    if (x1 < 0) x1 = 0;
+    if (y1 < 0) y1 = 0;
+    if (x2 > data->disp_width)  x2 = data->disp_width;
+    if (y2 > data->disp_height) y2 = data->disp_height;
 
-    src.pixels          = data->VideoData;
-    src.bytes           = (size_t)data->bytesperline * (size_t)data->height;
-    src.width           = (uint32_t)data->width;
-    src.height          = (uint32_t)data->height;
-    src.pitch           = data->bytesperline;
-    src.bytes_per_pixel = data->bytesperpix;
+    w = x2 - x1;
+    h = y2 - y1;
+    sx = x1 - data->xoffset;
+    sy = y1 - data->yoffset;
+    w *= data->bytesperpix;
 
-    /* Never draw outside either the physical surface or the display mode */
-    dst_width  = hwdata->width;
-    dst_height = hwdata->height;
-    if ((ULONG)data->disp_width < dst_width)
-        dst_width = data->disp_width;
-    if ((ULONG)data->disp_height < dst_height)
-        dst_height = data->disp_height;
+    srcmod = data->bytesperline;
+    dstmod = hwdata->bytesperline;
+    src = data->VideoData + sy * data->bytesperline + sx * data->bytesperpix;
+    dst = (UBYTE *)hwdata->framebuffer + y1 * hwdata->bytesperline + x1 * hwdata->bytesperpixel;
 
-    dst.pixels          = hwdata->framebuffer;
-    dst.bytes           = hwdata->fbsize;
-    dst.width           = dst_width;
-    dst.height          = dst_height;
-    dst.pitch           = hwdata->bytesperline;
-    dst.bytes_per_pixel = 4;
-
-    fbgfx_refresh_rect(&src, &dst, data->DAC, data->xoffset, data->yoffset,
-                       x1, y1, x2, y2);
+    if ((srcmod != dstmod) || (srcmod != (ULONG)w))
+    {
+        for (y = 0; y < h; y++)
+        {
+            CopyMem(src, dst, w);
+            src += srcmod;
+            dst += dstmod;
+        }
+    }
+    else
+    {
+        CopyMem(src, dst, w * h);
+    }
 }
 
-/*
- * The hardware is truecolor only: there is no palette to load. LUT8
- * bitmaps are converted in software by fbDoRefreshArea().
- */
+/* Truecolor only: no hardware palette to load. */
 void DACLoad(struct FBGfx_staticdata *xsd, UBYTE *DAC, unsigned char first, int num)
 {
     (void)xsd; (void)DAC; (void)first; (void)num;
@@ -137,5 +144,5 @@ void DACLoad(struct FBGfx_staticdata *xsd, UBYTE *DAC, unsigned char first, int 
 void ClearBuffer(struct HWData *data)
 {
     if (data->framebuffer)
-        memset(data->framebuffer, 0, data->height * data->bytesperline);
+        memset(data->framebuffer, 0, data->fbsize);
 }

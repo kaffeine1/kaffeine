@@ -24,34 +24,25 @@
 
 #include <sys/param.h>
 #include <sys/socket.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <arpa/nameser.h>
 #include <kern/amiga_includes.h>
 #include <kern/amiga_netdb.h>
 #include <api/resolv.h>
+#include <api/resolver_ops.h>
+
+#include <net/netcore_map.h>        /* always the last include */
 
 #ifndef AMITCP /* AmiTCP has this in the SocketBase */
 struct state _res;
 #endif
 
-void res_cleanup_db(struct state *state)
-{
-#if defined(__AROS__)
-    D(bug("[AROSTCP](res_init.c) res_cleanup_db()\n"));
-#endif
-
-    if(state->dnsrch) {
-        char **domain;
-
-        for(domain = state->dnsrch; *domain; domain++)
-            bsd_free(*domain, NULL);
-        bsd_free(state->dnsrch, NULL);
-        state->dnsrch = NULL;
-    }
-    if(state->nsaddr_list)
-        bsd_free(state->nsaddr_list, NULL);
-    state->options = 0;
-}
+/*
+ * res_cleanup_db(), which frees what res_update_db() allocates, is the
+ * core's (api/resolver_stubs.c): a base's state must be freed at its close
+ * also when this module has been unloaded.
+ */
 
 /*
  * Fill one nsaddr_list slot from a nameserver node as a fully-formed sockaddr
@@ -67,6 +58,9 @@ static void res_fill_ns(struct sockaddr_storage *ss, struct NameserventNode *ns)
         s6->sin6_family = AF_INET6;
         s6->sin6_port   = htons(NAMESERVER_PORT);
         s6->sin6_addr   = ns->nsn_Addr6;
+        /* a link-local server is on the link it was given for */
+        if(IN6_IS_ADDR_LINKLOCAL(&ns->nsn_Addr6))
+            s6->sin6_scope_id = ns->nsn_OwnerIndex;
     } else {
         struct sockaddr_in *s4 = (struct sockaddr_in *)ss;
         s4->sin_len         = sizeof(*s4);

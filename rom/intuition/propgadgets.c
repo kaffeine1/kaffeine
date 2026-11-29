@@ -1,5 +1,5 @@
 /*
-    Copyright (C) 1995-2025, The AROS Development Team. All rights reserved.
+    Copyright (C) 1995-2026, The AROS Development Team. All rights reserved.
     Copyright (C) 2001-2003, The MorphOS Development Team. All Rights Reserved.
 */
 
@@ -30,6 +30,22 @@
 
 BOOL isonborder(struct Gadget *gadget,struct Window *window);
 
+/* The display hook of a BOOPSI prop gadget, NULL for any other gadget */
+static struct Hook *PropDisplayHook(struct Gadget *gad, struct IntuitionBase *IntuitionBase)
+{
+    struct Hook *dhook = NULL;
+
+    if ((gad->Flags & GFLG_EXTENDED) != 0)
+    {
+        if ((((struct ExtGadget *) gad)->MoreFlags & GMORE_BOOPSIGADGET) != 0)
+        {
+            GetAttr(PGA_DisplayHook, (Object *) gad, (IPTR *)&dhook);
+        }
+    }
+
+    return dhook;
+}
+
 static void RenderPropBackground(struct Gadget *gad, struct Window *win, struct DrawInfo *dri,
                                  struct Rectangle *rect, struct Rectangle *proprect,
                                  struct Rectangle *knobrect, struct PropInfo *pi,
@@ -38,17 +54,23 @@ static void RenderPropBackground(struct Gadget *gad, struct Window *win, struct 
 {
     struct GfxBase *GfxBase = GetPrivIBase(IntuitionBase)->GfxBase;
     struct Library *UtilityBase = GetPrivIBase(IntuitionBase)->UtilityBase;
+    struct Hook *dhook = NULL;
 
-    if (onborder)
+    /* A gadget in the window border is drawn by the window decorator, any
+       other one by its display hook, if it has one. Both get the same message. */
+    if (!onborder)
+    {
+        dhook = PropDisplayHook(gad, IntuitionBase);
+    }
+
+    if (onborder || dhook)
     {
         struct wdpDrawBorderPropBack msg;
 
         msg.MethodID        = WDM_DRAW_BORDERPROPBACK;
 
         msg.wdp_Window      = win;
-    msg.wdp_TrueColor   = (((struct IntScreen *)win->WScreen)->DInfo.dri_Flags & DRIF_DIRECTCOLOR) ? TRUE : FALSE;
-    msg.wdp_UserBuffer  = ((struct IntWindow *)win)->DecorUserBuffer;
-
+        msg.wdp_TrueColor   = (((struct IntScreen *)win->WScreen)->DInfo.dri_Flags & DRIF_DIRECTCOLOR) ? TRUE : FALSE;
         msg.wdp_RPort       = rp;
         msg.wdp_Gadget      = gad;
         msg.wdp_RenderRect  = rect;
@@ -57,120 +79,38 @@ static void RenderPropBackground(struct Gadget *gad, struct Window *win, struct 
         msg.wdp_Flags       = 0;
         msg.wdp_Dri         = dri;
 
-        DoMethodA(((struct IntScreen *)(win->WScreen))->WinDecorObj, (Msg)&msg);
+        if (onborder)
+        {
+            msg.wdp_UserBuffer  = ((struct IntWindow *)win)->DecorUserBuffer;
+
+            DoMethodA(((struct IntScreen *)(win->WScreen))->WinDecorObj, (Msg)&msg);
+        }
+        else
+        {
+            CallHookPkt(dhook, (Object *) gad, (Msg)&msg);
+        }
     }
     else
     {
         static CONST UWORD pattern[] = {0x5555,0xAAAA};
-        struct Hook *dhook = NULL;
 
-        if ((gad->Flags & GFLG_EXTENDED) != 0)
+        SetDrMd(rp, JAM2);
+
+        if (pi->Flags & PROPNEWLOOK)
         {
-            if ((((struct ExtGadget *) gad)->MoreFlags & GMORE_BOOPSIGADGET) != 0)
-            {
-                GetAttr(PGA_DisplayHook, (Object *) gad, (IPTR *)&dhook);
-            }
-        }
-        if (dhook) {
+            SetAfPt(rp, pattern, 1);
+            SetAPen(rp, dri->dri_Pens[SHADOWPEN]);
+            SetBPen(rp, dri->dri_Pens[BACKGROUNDPEN]);
 
-            struct wdpDrawBorderPropBack msg;
-
-            msg.MethodID            = WDM_DRAW_BORDERPROPBACK;
-
-            msg.wdp_Window      = win;
-            msg.wdp_TrueColor   = (((struct IntScreen *)win->WScreen)->DInfo.dri_Flags & DRIF_DIRECTCOLOR) ? TRUE : FALSE;
-            msg.wdp_RPort           = rp;
-            msg.wdp_Gadget      = gad;
-            msg.wdp_RenderRect  = rect;
-            msg.wdp_PropRect    = proprect;
-            msg.wdp_KnobRect    = knobrect;
-            msg.wdp_Flags           = 0;
-            msg.wdp_Dri         = dri;
-
-            CallHookPkt(dhook, (Object *) gad, (Msg)&msg);
+            RectFill(rp, rect->MinX, rect->MinY, rect->MaxX, rect->MaxY);
+            SetAfPt(rp, NULL, 0);
         }
         else
         {
-            SetDrMd(rp, JAM2);
-
-            if (pi->Flags & PROPNEWLOOK)
-            {
-                SetAfPt(rp, pattern, 1);
-                SetAPen(rp, dri->dri_Pens[SHADOWPEN]);
-                SetBPen(rp, dri->dri_Pens[BACKGROUNDPEN]);
-
-                RectFill(rp, rect->MinX, rect->MinY, rect->MaxX, rect->MaxY);
-                SetAfPt(rp, NULL, 0);
-            }
-            else
-            {
-                SetAPen(rp, dri->dri_Pens[BACKGROUNDPEN]);
-                RectFill(rp, rect->MinX, rect->MinY, rect->MaxX, rect->MaxY);
-            }
+            SetAPen(rp, dri->dri_Pens[BACKGROUNDPEN]);
+            RectFill(rp, rect->MinX, rect->MinY, rect->MaxX, rect->MaxY);
         }
     }
-}
-
-
-/* The arithmetic of AmigaOS 3.2.3, which programs read back from the
-   PropInfo and the knob Image. An AUTOKNOB on an axis that moves takes its
-   body's share of the interior, rounded up, at least min pixels and at most
-   the interior. */
-static WORD knob_share(WORD size, UWORD body, WORD min)
-{
-    LONG share = ((LONG)size * body + MAXBODY - 1) / MAXBODY;
-
-    if (share < min)
-        share = min;
-    if (share > size)
-        share = size;
-    return (WORD)share;
-}
-
-/* The place of the knob within the interior for pot, in room pixels of
-   travel: (pot + 1) times room divided by 65536, rounded down, a room
-   below 0 included */
-static WORD knob_offset(UWORD pot, LONG room)
-{
-    QUAD q = ((QUAD)pot + 1) * room;
-
-    return (WORD)(q >= 0 ? q >> 16 : -((-q + 0xFFFF) >> 16));
-}
-
-/* The pot of a knob place pixels from where it starts, of room pixels to
-   travel; MAXPOT where it cannot travel */
-static UWORD knob_pot(LONG place, LONG room)
-{
-    if (room <= 0 || place >= room)
-        return MAXPOT;
-    if (place <= 0)
-        return 0;
-    return (UWORD)((ULONG)place * MAXPOT / (ULONG)room);
-}
-
-/* A rectangle cut to the box of its gadget */
-static void clip_box(struct BBox *r, const struct BBox *box)
-{
-    LONG right = r->Left + r->Width, bottom = r->Top + r->Height;
-
-    if (r->Left < box->Left)
-        r->Left = box->Left;
-    if (r->Top < box->Top)
-        r->Top = box->Top;
-    if (right > box->Left + box->Width)
-        right = box->Left + box->Width;
-    if (bottom > box->Top + box->Height)
-        bottom = box->Top + box->Height;
-    r->Width = right - r->Left;
-    r->Height = bottom - r->Top;
-}
-
-/* The step of a page for a body, 0 for 0 */
-static UWORD pot_res(UWORD body)
-{
-    if (body > MAXBODY / 2)
-        return MAXPOT;
-    return (UWORD)(((ULONG)body << 16) / (MAXBODY - body));
 }
 
 VOID HandlePropSelectDown(struct Gadget *gadget, struct Window *w, struct Requester *req,
@@ -192,8 +132,7 @@ VOID HandlePropSelectDown(struct Gadget *gadget, struct Window *w, struct Reques
     mouse_x += knob.Left;
     mouse_y += knob.Top;
 
-    if (!CalcKnobSize (gadget, &knob))
-        return;
+    CalcKnobSize (gadget, &knob);
 
     GetPrivIBase(IntuitionBase)->prop_clickoffset_x = mouse_x - knob.Left;
     GetPrivIBase(IntuitionBase)->prop_clickoffset_y = mouse_y - knob.Top;
@@ -242,21 +181,13 @@ VOID HandlePropSelectDown(struct Gadget *gadget, struct Window *w, struct Reques
     /* jDc: when clicked on frame, prop gadget also gets activated! */
     if (!(flags & PROPBORDERLESS))
     {
-        /* across the axis that does not move, as far as the borders reach,
-           which the frame lies in; a pixel aside for a knob that moves both
-           ways */
-        if ((pi->Flags & FREEVERT) && (pi->Flags & FREEHORIZ))
+        if (pi->Flags & FREEVERT)
         {
             knob.Left --;
             knob.Width += 2;
-        }
-        else if (pi->Flags & FREEVERT)
-        {
-            knob.Left -= pi->LeftBorder;
-            knob.Width += 2 * pi->LeftBorder;
         } else {
-            knob.Top -= pi->TopBorder;
-            knob.Height += 2 * pi->TopBorder;
+            knob.Top ++;
+            knob.Height += 2;
         }
     }
 
@@ -288,10 +219,8 @@ VOID HandlePropSelectUp(struct Gadget *gadget, struct Window *w,
 
     pi = (struct PropInfo *)gadget->SpecialInfo;
 
-    /* KNOBHIT stays, as on AmigaOS 3.2.3, where a program reads it after
-       the GADGETUP to tell a drag of the knob from a click beside it; the
-       knob looks pressed only while the gadget is selected. */
     gadget->Flags &= ~GFLG_SELECTED;
+    if (pi) pi->Flags &= ~KNOBHIT;
 
     if (pi) RefreshPropGadget (gadget, w, req, IntuitionBase);
 
@@ -315,8 +244,6 @@ VOID HandlePropMouseMove(struct Gadget *gadget, struct Window *w,struct Requeste
 {
     struct BBox      knob;
     struct PropInfo *pi;
-    LONG             hroom, vroom;
-    UWORD            hpot, vpot;
 
     pi = (struct PropInfo *)gadget->SpecialInfo;
 
@@ -325,8 +252,7 @@ VOID HandlePropMouseMove(struct Gadget *gadget, struct Window *w,struct Requeste
     {
         CalcBBox (w, req, gadget, &knob);
 
-        if (!CalcKnobSize (gadget, &knob))
-            return;
+        CalcKnobSize (gadget, &knob);
 
         /* Move the knob the same amount, ie.
         knob.Left += dx; knob.Top += dy;
@@ -348,20 +274,46 @@ VOID HandlePropMouseMove(struct Gadget *gadget, struct Window *w,struct Requeste
                 anymore but relative to gadget
                 box */
 
-        /* the place of the knob within the interior, and the pot of each
-           axis the share of the room that it has there, as on AmigaOS 3.2.3:
-           on an axis that does not move the knob stays at the start, and an
-           axis without room, as that of an AUTOKNOB, gives MAXPOT */
-        dx = dx - GetPrivIBase(IntuitionBase)->prop_clickoffset_x - pi->LeftBorder;
-        dy = dy - GetPrivIBase(IntuitionBase)->prop_clickoffset_y - pi->TopBorder;
-        hroom = pi->CWidth - 2 * pi->LeftBorder - knob.Width;
-        vroom = pi->CHeight - 2 * pi->TopBorder - knob.Height;
-        hpot = knob_pot((pi->Flags & FREEHORIZ) ? dx : 0, hroom);
-        vpot = knob_pot((pi->Flags & FREEVERT) ? dy : 0, vroom);
+        dx = dx - GetPrivIBase(IntuitionBase)->prop_clickoffset_x;
+        dy = dy - GetPrivIBase(IntuitionBase)->prop_clickoffset_y;
 
-        if (hpot != pi->HorizPot || vpot != pi->VertPot)
+        if (pi->Flags & FREEHORIZ
+                && pi->CWidth != knob.Width)
         {
-            NewModifyProp (gadget, w, req, pi->Flags, hpot, vpot, pi->HorizBody, pi->VertBody, 1);
+
+            dx = (dx * MAXPOT) / (pi->CWidth - knob.Width);
+            if (dx < 0)
+            {
+                dx = 0;
+            }
+            else if (dx > MAXPOT)
+            {
+                dx = MAXPOT;
+            }
+
+        } /* FREEHORIZ */
+
+        if (pi->Flags & FREEVERT
+                && pi->CHeight != knob.Height)
+        {
+            dy = (dy * MAXPOT) / (pi->CHeight - knob.Height);
+
+            if (dy < 0)
+            {
+                dy = 0;
+            }
+            else if (dy > MAXPOT)
+            {
+                dy = MAXPOT;
+            }
+
+        } /* FREEVERT */
+
+        if ( ((pi->Flags & FREEHORIZ) && (dx != pi->HorizPot)) ||
+                ((pi->Flags & FREEVERT)  && (dy != pi->VertPot)) )
+
+        {
+            NewModifyProp (gadget, w, req, pi->Flags, dx, dy, pi->HorizBody, pi->VertBody, 1);
         }
 
     } /* Has PropInfo and Mouse is over knob */
@@ -369,81 +321,90 @@ VOID HandlePropMouseMove(struct Gadget *gadget, struct Window *w,struct Requeste
     return;
 }
 
-int CalcKnobSize (struct Gadget * propGadget, struct BBox * knobbox)
+void CalcKnobSize (struct Gadget * propGadget, struct BBox * knobbox)
 {
     struct PropInfo *pi;
-    struct Image    *im;
-    WORD             bx, by, left, top, width, height, kw, kh;
-
+    WORD             x, y;
+    
     pi = (struct PropInfo *)propGadget->SpecialInfo;
-    im = (struct Image *)propGadget->GadgetRender;
 
-    /* As AmigaOS 3.2.3 lays the gadget out: the container is its box, and
-       the knob moves within it less the borders, none for PROPBORDERLESS, a
-       pixel for PROPNEWLOOK and 4 by 2 for the old look */
+    //dprintf("CalcKnobSize(%lx,%d,%d,%d,%d)\n", propGadget,
+    //      propGadget->LeftEdge, propGadget->TopEdge, propGadget->Width, propGadget->Height);
+    //dprintf("knob(%d,%d,%d,%d)\n", knobbox->Left, knobbox->Top, knobbox->Width, knobbox->Height);
+
     if (pi->Flags & PROPBORDERLESS)
-        bx = by = 0;
-    else if (pi->Flags & PROPNEWLOOK)
-        bx = by = 1;
+    {
+        pi->LeftBorder = 0;
+        pi->TopBorder  = 0;
+    }
     else
     {
-        bx = 4;
-        by = 2;
+        x = y = 1;
+
+        knobbox->Left += x;
+        knobbox->Top += y;
+        knobbox->Width -= x * 2;
+        knobbox->Height -= y * 2;
+        pi->LeftBorder = x;
+        pi->TopBorder  = y;
     }
-    pi->LeftBorder = bx;
-    pi->TopBorder  = by;
+    //dprintf("knob(%d,%d,%d,%d)\n", knobbox->Left, knobbox->Top, knobbox->Width, knobbox->Height);
+
     pi->CWidth     = knobbox->Width;
     pi->CHeight    = knobbox->Height;
-    left   = knobbox->Left + bx;
-    top    = knobbox->Top + by;
-    width  = knobbox->Width - 2 * bx;
-    height = knobbox->Height - 2 * by;
 
-    /* A knob image of the program's own keeps its size; an AUTOKNOB fills
-       the interior on an axis that does not move, and takes its body's
-       share of it on one that does; a pixel at least */
-    if (!(pi->Flags & AUTOKNOB) && im)
+    if ((!(pi->Flags & AUTOKNOB)) && propGadget->GadgetRender)
     {
-        kw = im->Width;
-        kh = im->Height;
+        struct Image *im = propGadget->GadgetRender;
+
+        knobbox->Width = im->Width;
+        knobbox->Height = im->Height;
     }
-    else
-    {
-        kw = (pi->Flags & FREEHORIZ) ? knob_share(width, pi->HorizBody, KNOBHMIN) : width;
-        kh = (pi->Flags & FREEVERT) ? knob_share(height, pi->VertBody, KNOBVMIN) : height;
-        if (kw < 1)
-            kw = 1;
-        if (kh < 1)
-            kh = 1;
-    }
-    knobbox->Left   = left;
-    knobbox->Top    = top;
-    knobbox->Width  = kw;
-    knobbox->Height = kh;
+
     if (pi->Flags & FREEHORIZ)
-        knobbox->Left += knob_offset(pi->HorizPot, (LONG)width - kw);
-    if (pi->Flags & FREEVERT)
-        knobbox->Top += knob_offset(pi->VertPot, (LONG)height - kh);
-
-    pi->HPotRes = pot_res(pi->HorizBody);
-    pi->VPotRes = pot_res(pi->VertBody);
-
-    /* AmigaOS 3.2.3 keeps the knob of a classic gadget in its Image, where
-       programs read it: the place within the borders, and the size of an
-       AUTOKNOB */
-    if (im && !((propGadget->Flags & GFLG_EXTENDED) &&
-                (((struct ExtGadget *)propGadget)->MoreFlags & GMORE_BOOPSIGADGET)))
     {
-        im->LeftEdge = knobbox->Left - left;
-        im->TopEdge  = knobbox->Top - top;
         if (pi->Flags & AUTOKNOB)
         {
-            im->Width  = kw;
-            im->Height = kh;
+            knobbox->Width = pi->CWidth * pi->HorizBody / MAXBODY;
+            if (knobbox->Width < KNOBHMIN) knobbox->Width = KNOBHMIN;
         }
+
+        knobbox->Left = knobbox->Left + (pi->CWidth - knobbox->Width)
+                        * pi->HorizPot / MAXPOT;
+
+        if (pi->HorizBody)
+        {
+            if (pi->HorizBody < MAXBODY/2)
+                pi->HPotRes = MAXPOT * 32768 / ((MAXBODY * 32768 / pi->HorizBody) - 32768);
+            else
+                pi->HPotRes = MAXPOT;
+        }
+        else
+            pi->HPotRes = 1;
     }
 
-    return TRUE;
+    if (pi->Flags & FREEVERT)
+    {
+        if (pi->Flags & AUTOKNOB)
+        {
+            knobbox->Height = pi->CHeight * pi->VertBody / MAXBODY;
+            if (knobbox->Height < KNOBVMIN) knobbox->Height = KNOBVMIN;
+        }
+
+        knobbox->Top = knobbox->Top + (pi->CHeight - knobbox->Height)
+                       * pi->VertPot / MAXPOT;
+
+        if (pi->VertBody)
+        {
+            if (pi->VertBody < MAXBODY/2)
+                pi->VPotRes = MAXPOT * 32768 / ((MAXBODY * 32768 / pi->VertBody) - 32768);
+            else
+                pi->VPotRes = MAXPOT;
+        }
+        else
+            pi->VPotRes = 1;
+    }
+    //dprintf("knob(%d,%d,%d,%d)\n", knobbox->Left, knobbox->Top, knobbox->Width, knobbox->Height);
 } /* CalcKnobSize */
 
 
@@ -456,11 +417,8 @@ void RefreshPropGadget (struct Gadget * gadget, struct Window * window,
     struct GadgetInfo    gi;
     struct RastPort     *rp = 0;
     struct BBox          bbox, kbox;
-    BOOL                 onborder;
 
     D(bug("RefreshPropGadget(gad=%p, win=%s, req=%p)\n", gadget, window->Title, req));
-
-    onborder = (IS_BORDER_GADGET(gadget) || isonborder(gadget,window));
 
     if ((dri = GetScreenDrawInfo(window->WScreen)))
     {
@@ -471,8 +429,6 @@ void RefreshPropGadget (struct Gadget * gadget, struct Window * window,
         {
             for (;;)
             {
-                BOOL umn;
-
                 CalcBBox (window, req, gadget, &bbox);
                 kbox = bbox;
 
@@ -483,7 +439,7 @@ void RefreshPropGadget (struct Gadget * gadget, struct Window * window,
                 if (!pi)
                     break;
 
-                umn = CalcKnobSize (gadget, &kbox);
+                CalcKnobSize (gadget, &kbox);
 
                 SetDrMd (rp, JAM2);
                 if (!(pi->Flags & PROPBORDERLESS))
@@ -499,22 +455,7 @@ void RefreshPropGadget (struct Gadget * gadget, struct Window * window,
                     bbox.Width -= 2; bbox.Height -= 2;
                 }
 
-                if (umn)
-                {
-                    RefreshPropGadgetKnob (gadget, &bbox, &kbox, window, req, IntuitionBase);
-                }
-                else
-                {
-                    struct Rectangle tmprect;
-                    
-                    tmprect.MinX = bbox.Left;
-                    tmprect.MaxX = bbox.Left + bbox.Width - 1;
-                    tmprect.MinY = bbox.Top;
-                    tmprect.MaxY = bbox.Top + bbox.Height - 1;
-
-                    RenderPropBackground(gadget, window, dri, &tmprect, &tmprect, NULL,
-                                         pi, rp, onborder, IntuitionBase);
-                } // if (CalcKnob
+                RefreshPropGadgetKnob (gadget, &bbox, &kbox, window, req, IntuitionBase);
                 break;
             }
 
@@ -551,49 +492,18 @@ void RefreshPropGadgetKnob (struct Gadget * gadget, struct BBox * clear,
     struct RastPort     *rp;
     struct PropInfo     *pi;
     struct GadgetInfo    gi;
-    struct BBox          box, kclip, cclip;
     UWORD                flags;
-    BOOL                 onborder, empty;
+    BOOL                 onborder;
 
     D(bug("RefresPropGadgetKnob(flags=%d, clear=%p, knob = %p, win=%s)\n",
           flags, clear, knob, window->Title));
 
-    pi = (struct PropInfo *)gadget->SpecialInfo;
-    flags = pi->Flags;
+    if ((knob->Width < 1) || (knob->Height < 1)) return;
+    
     onborder = (IS_BORDER_GADGET(gadget) || isonborder(gadget,window));
 
-    /* A gadget smaller than its borders may have its knob partly or wholly
-       outside: only what lies within its frame is drawn or cleared, and an
-       image of the program's own only when all of it lies there; a knob
-       that is not drawn hides nothing of the background that its old place
-       leaves. */
-    CalcBBox (window, req, gadget, &box);
-    if (!(flags & PROPBORDERLESS))
-    {
-        box.Left++;
-        box.Top++;
-        box.Width -= 2;
-        box.Height -= 2;
-    }
-    kclip = *knob;
-    clip_box(&kclip, &box);
-    empty = kclip.Width < 1 || kclip.Height < 1 ||
-            (!(flags & AUTOKNOB) &&
-             (kclip.Left != knob->Left || kclip.Top != knob->Top ||
-              kclip.Width != knob->Width || kclip.Height != knob->Height));
-    if (empty)
-        kclip.Width = kclip.Height = 0;
-    knob = &kclip;
-    if (clear)
-    {
-        cclip = *clear;
-        clip_box(&cclip, &box);
-        clear = &cclip;
-    }
-
-    /* a window decorator draws the background with the knob: none for no
-       knob, as before */
-    if (empty && (!clear || onborder)) return;
+    pi = (struct PropInfo *)gadget->SpecialInfo;
+    flags = pi->Flags;
 
     if ((dri = GetScreenDrawInfo(window->WScreen)))
     {
@@ -678,13 +588,7 @@ void RefreshPropGadgetKnob (struct Gadget * gadget, struct BBox * clear,
                       b.MaxY));
             #endif
             
-                if (empty)
-                {
-                    clearrects[0] = a;
-                    nrects = 1;
-                }
-                else
-                    nrects = SubtractRectFromRect(&a, &b, clearrects);
+                nrects = SubtractRectFromRect(&a, &b, clearrects);
 
                 D(bug("RefresPropGadgetKnob: nrects %d\n",
                       nrects));
@@ -732,14 +636,10 @@ void RefreshPropGadgetKnob (struct Gadget * gadget, struct BBox * clear,
 
             } /* if (clear) */
 
-            if (empty)
+            if (flags & AUTOKNOB)
             {
-                /* no knob to draw */
-            }
-            else if (flags & AUTOKNOB)
-            {
-                /* KNOBHIT stays after the drag: pressed only while selected */
-                int hit = ((flags & KNOBHIT) != 0) && (gadget->Flags & GFLG_SELECTED);
+                int hit = ((flags & KNOBHIT) != 0);
+                struct Hook *dhook = NULL;
 
                 D(bug("RefresPropGadgetKnob: draw knob Left %d Top %d Width %d Height %d\n",
                       knob->Left,
@@ -747,7 +647,12 @@ void RefreshPropGadgetKnob (struct Gadget * gadget, struct BBox * clear,
                       knob->Width,
                       knob->Height));
 
-                if (onborder)
+                if (!onborder)
+                {
+                    dhook = PropDisplayHook(gadget, IntuitionBase);
+                }
+
+                if (onborder || dhook)
                 {
                     struct wdpDrawBorderPropKnob msg;
                     struct Rectangle             knobrect;
@@ -758,7 +663,6 @@ void RefreshPropGadgetKnob (struct Gadget * gadget, struct BBox * clear,
 
                     msg.MethodID        = WDM_DRAW_BORDERPROPKNOB;
                     msg.wdp_TrueColor   = (((struct IntScreen *)window->WScreen)->DInfo.dri_Flags & DRIF_DIRECTCOLOR) ? TRUE : FALSE;
-                    msg.wdp_UserBuffer  = ((struct IntWindow *)window)->DecorUserBuffer;
                     msg.wdp_Window      = window;
                     msg.wdp_RPort       = rp;
                     msg.wdp_Gadget      = gadget;
@@ -767,122 +671,100 @@ void RefreshPropGadgetKnob (struct Gadget * gadget, struct BBox * clear,
                     msg.wdp_Flags       = hit ? WDF_DBPK_HIT : 0;
                     msg.wdp_Dri         = dri;
 
-                    DoMethodA(((struct IntScreen *)(window->WScreen))->WinDecorObj, (Msg)&msg);
-
-                } /* gadget inside window border */
-                else
-                {
-                    struct Hook *dhook = NULL;
-
-                    if ((gadget->Flags & GFLG_EXTENDED) != 0)
+                    if (onborder)
                     {
-                        if ((((struct ExtGadget *) gadget)->MoreFlags & GMORE_BOOPSIGADGET) != 0)
-                        {
-                            GetAttr(PGA_DisplayHook, (Object *) gadget, (IPTR *)&dhook);
-                        }
-                    }
-                    if (dhook) {
-                        struct wdpDrawBorderPropKnob msg;
-                        struct Rectangle                 knobrect;
-                        knobrect.MinX = knob->Left;
-                        knobrect.MinY = knob->Top;
-                        knobrect.MaxX = knob->Left + knob->Width - 1;
-                        knobrect.MaxY = knob->Top + knob->Height - 1;
-                        msg.MethodID            = WDM_DRAW_BORDERPROPKNOB;
-                        msg.wdp_TrueColor   = (((struct IntScreen *)window->WScreen)->DInfo.dri_Flags & DRIF_DIRECTCOLOR) ? TRUE : FALSE;
-                        msg.wdp_Window          = window;
-                        msg.wdp_RPort           = rp;
-                        msg.wdp_Gadget          = gadget;
-                        msg.wdp_RenderRect  = &knobrect;
-                        msg.wdp_PropRect        = &brect;
-                        msg.wdp_Flags           = hit ? WDF_DBPK_HIT : 0;
-                        msg.wdp_Dri         = dri;
+                        /* gadget inside window border */
+                        msg.wdp_UserBuffer  = ((struct IntWindow *)window)->DecorUserBuffer;
 
-                        CallHookPkt(dhook, (Object *) gadget, (Msg)&msg);
+                        DoMethodA(((struct IntScreen *)(window->WScreen))->WinDecorObj, (Msg)&msg);
                     }
                     else
                     {
+                        CallHookPkt(dhook, (Object *) gadget, (Msg)&msg);
+                    }
+                }
+                else
+                {
+                    /* gadget not inside window border and without display (render) hook */
+                    BOOL stdlook = TRUE;
 
-                        BOOL stdlook = TRUE;
+                    #ifdef SKINS
+                    stdlook = RenderPropKnob(window,dri,rp,pi,knob,hit,IntuitionBase);
+                    #endif
 
-                        #ifdef SKINS
-                        stdlook = RenderPropKnob(window,dri,rp,pi,knob,hit,IntuitionBase);
-                        #endif
-
-                        if (stdlook)
+                    if (stdlook)
+                    {
+                        if (flags & PROPBORDERLESS)
                         {
-                            if (flags & PROPBORDERLESS)
-                            {
-                                SetAPen(rp,dri->dri_Pens[SHADOWPEN]);
+                            SetAPen(rp,dri->dri_Pens[SHADOWPEN]);
 
-                                /* paint black right and bottom edges */
+                            /* paint black right and bottom edges */
+
+                            RectFill(rp,knob->Left + knob->Width - 1,
+                                     knob->Top,
+                                     knob->Left + knob->Width - 1,
+                                     knob->Top + knob->Height - 1);
+
+                            RectFill(rp,knob->Left,
+                                     knob->Top + knob->Height - 1,
+                                     knob->Left + knob->Width - 2,
+                                     knob->Top + knob->Height - 1);
+
+                            knob->Width--;
+                            knob->Height--;
+
+                        } /* propborderless */
+                        else
+                        {
+                            SetAPen(rp,dri->dri_Pens[SHADOWPEN]);
+
+                            if (flags & FREEHORIZ)
+                            {
+                                /* black line at the left and at the right */
+
+                                RectFill(rp,knob->Left,
+                                         knob->Top,
+                                         knob->Left,
+                                         knob->Top + knob->Height - 1);
 
                                 RectFill(rp,knob->Left + knob->Width - 1,
                                          knob->Top,
                                          knob->Left + knob->Width - 1,
                                          knob->Top + knob->Height - 1);
 
+                                knob->Left++,
+                                knob->Width -= 2;
+                            }
+                            if (flags & FREEVERT)
+                            {
+                                /* black line at the top and at the bottom */
+
+                                RectFill(rp,knob->Left,
+                                         knob->Top,
+                                         knob->Left + knob->Width - 1,
+                                         knob->Top);
+
                                 RectFill(rp,knob->Left,
                                          knob->Top + knob->Height - 1,
-                                         knob->Left + knob->Width - 2,
+                                         knob->Left + knob->Width - 1,
                                          knob->Top + knob->Height - 1);
 
-                                knob->Width--;
-                                knob->Height--;
+                                knob->Top++;
+                                knob->Height -= 2;
+                            }
 
-                            } /* propborderless */
-                            else
-                            {
-                                SetAPen(rp,dri->dri_Pens[SHADOWPEN]);
-
-                                if (flags & FREEHORIZ)
-                                {
-                                    /* black line at the left and at the right */
-
-                                    RectFill(rp,knob->Left,
-                                             knob->Top,
-                                             knob->Left,
-                                             knob->Top + knob->Height - 1);
-
-                                    RectFill(rp,knob->Left + knob->Width - 1,
-                                             knob->Top,
-                                             knob->Left + knob->Width - 1,
-                                             knob->Top + knob->Height - 1);
-
-                                    knob->Left++,
-                                    knob->Width -= 2;
-                                }
-                                if (flags & FREEVERT)
-                                {
-                                    /* black line at the top and at the bottom */
-
-                                    RectFill(rp,knob->Left,
-                                             knob->Top,
-                                             knob->Left + knob->Width - 1,
-                                             knob->Top);
-
-                                    RectFill(rp,knob->Left,
-                                             knob->Top + knob->Height - 1,
-                                             knob->Left + knob->Width - 1,
-                                             knob->Top + knob->Height - 1);
-
-                                    knob->Top++;
-                                    knob->Height -= 2;
-                                }
-
-                            } /* not propborderless */
+                        } /* not propborderless */
 
 
-                            SetAPen(rp, dri->dri_Pens[SHINEPEN]);
+                        SetAPen(rp, dri->dri_Pens[SHINEPEN]);
 
-                            /* interior */
-                            RectFill(rp,knob->Left,
-                                     knob->Top,
-                                     knob->Left + knob->Width - 1,
-                                     knob->Top + knob->Height - 1);
-                        } /* stdlook */
-                    } /* gadget has no display (render) hook */
-                } /* gadget not inside window border */
+                        /* interior */
+                        RectFill(rp,knob->Left,
+                                 knob->Top,
+                                 knob->Left + knob->Width - 1,
+                                 knob->Top + knob->Height - 1);
+                    } /* stdlook */
+                }
 
             } /* if (flags & AUTOKNOB) */
             else
@@ -895,19 +777,15 @@ void RefreshPropGadgetKnob (struct Gadget * gadget, struct BBox * clear,
             #endif
                 {
                 #if 1
-                    /* The place within the borders, as CalcKnobSize() keeps
-                       it for a classic gadget */
-                    WORD x = bbox.Left + pi->LeftBorder, y = bbox.Top + pi->TopBorder;
-
-                    image->LeftEdge = knob->Left - x;
-                    image->TopEdge = knob->Top - y;
+                    image->LeftEdge = knob->Left - bbox.Left;
+                    image->TopEdge = knob->Top - bbox.Top;
                     // image->Width = knob->Width;
                     // image->Height = knob->Height;
                     
                     DrawImageState(rp,
                                    image,
-                                   x,
-                                   y,
+                                   bbox.Left,
+                                   bbox.Top,
                                    IDS_NORMAL,
                                    (struct DrawInfo *)dri);
                 #else

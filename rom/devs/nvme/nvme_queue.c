@@ -3,6 +3,7 @@
 */
 
 #include <proto/exec.h>
+#include <dos/dos.h>
 
 #include <asm/io.h>
 #include <hidd/pci.h>
@@ -102,6 +103,21 @@ struct nvme_queue *nvme_alloc_queue(device_t dev, int qid, int depth, int vector
     return nvmeq;
 }
 
+void nvme_stop_iotask(struct nvme_queue *nvmeq)
+{
+    /* The IO task polls this queue, so it has to be gone first */
+    if (nvmeq->q_IOTask) {
+        ULONG oldsig = SetSignal(0, SIGF_SINGLE) & SIGF_SINGLE;
+
+        nvmeq->q_IOStopper = FindTask(NULL);
+        Signal(nvmeq->q_IOTask, SIGBREAKF_CTRL_C);
+        Wait(SIGF_SINGLE);
+        SetSignal(oldsig, oldsig);
+        nvmeq->q_IOTask = NULL;
+    }
+
+}
+
 void nvme_free_queue(struct nvme_queue *nvmeq)
 {
     struct NVMEBase *NVMEBase = (nvmeq && nvmeq->dev) ? nvmeq->dev->dev_NVMEBase : NULL;
@@ -111,6 +127,8 @@ void nvme_free_queue(struct nvme_queue *nvmeq)
     }
 
     (void)NVMEBase;
+
+    nvme_stop_iotask(nvmeq);
 
     if (nvmeq->sqba) {
         if (nvmeq->dev && nvmeq->dev->dev_PCIDriverObject && NVMEBase) {

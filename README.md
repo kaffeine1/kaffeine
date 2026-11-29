@@ -8,17 +8,16 @@ mainline on 24 November 2026 in [PR #2360](https://github.com/aros-development-t
 ([merge commit](https://github.com/aros-development-team/AROS/commit/6dd961775f6dbd26ba2e3ef599208953160a0b62)).
 
 AROS's `m68kemu.library` owns 68k compatibility and keeps Moira as the
-default interpreter. It can use the JIT on AArch64 through the
-[optional engine interface](https://github.com/aros-development-team/AROS/pull/2359).
+default interpreter. The [optional engine interface](https://github.com/aros-development-team/AROS/pull/2359)
+loads [m68kjit.library](workbench/libs/m68kjit/README.md) when selected through
+`M68KEMU_CPU`. AROS ships code generators for AArch64, x86-64 and RISC-V 64.
 This repository keeps the historical `kaffeine-jit68` name for its
 [standalone engine source and host checks](experimental/kaffeine-jit68/README.md).
 See the [technical case study](docs/kaffeine/jit-case-study.md) for the
 architecture and validation, and [Licenses and provenance](docs/kaffeine/LICENSING.md#kaffeine-jit-provenance)
 for attribution and contribution guidance.
 
-**ARM64 is the first host. The 68k is the guest.** Other hosts and guest
-environments are long-term directions for AROS, with their own CPU, ABI and
-platform requirements. They are not promised here. A JIT for PowerPC code,
+**ARM64 is the first host used for the application demonstrations. The 68k is the guest.** A JIT for PowerPC code,
 `kaffeine-ppc.library`, is a separate future goal that depends on whether it
 proves feasible; nothing of it exists.
 
@@ -65,6 +64,12 @@ If you prefer a one-time contribution, you can [support my work on Ko-fi](https:
 <!-- patreon-support:end -->
 
 ## Current implementation
+
+The active compatibility library and optional JIT are the AROS versions in
+[`rom/m68kemu`](rom/m68kemu/README.md) and
+[`workbench/libs/m68kjit`](workbench/libs/m68kjit/README.md).
+The [transition record](docs/kaffeine/TRANSITION.md) lists the imported
+AROS changes and distinguishes them from earlier application results.
 
 Each entry in this section names what it ran on. Unless it says otherwise,
 that is the legacy library, `kaffeine.library` from `rom/kaffeine`. The
@@ -185,14 +190,15 @@ mine that are not submitted upstream yet. It did not use
 
 - [Community preview download, portable launcher and local test reports](tools/kaffeine-preview/README.md).
 - [Upstream m68kemu comparison and contribution candidates](docs/kaffeine/upstream-pr1905-comparison.md).
-- [Patches for `m68kemu.library`: HUNK and 68k library loading, and the lifetime of a child's seglist copy, with host regression results](docs/kaffeine/hunk-host/README.md). Host tests only; not built on AROS or submitted upstream yet.
+- [Patches for `m68kemu.library`: HUNK and 68k library loading, and the lifetime of a child's seglist copy, with host regression results](docs/kaffeine/hunk-host/README.md). The original bundle is historical. AROS merged the loader changes in [PR #2342](https://github.com/aros-development-team/AROS/pull/2342).
 - [Personal Paint demonstration and downloadable media](docs/kaffeine/personal-paint-demo.md).
 - [TurboText 68k demonstration with the Kaffeine JIT](docs/kaffeine/turbotext-jit-demo.md).
 - [AmiPixelShop 68k demonstration with the Kaffeine JIT](docs/kaffeine/media/amipixelshop-jit-2026-11-02/README.md).
 - [IBrowse 68k local pages and normal Quit on a local development build](docs/kaffeine/media/ibrowse-local-2026-11-14/README.md).
 - [Amigram 0.1 sample screen on a locally patched AROS m68kemu.library](docs/kaffeine/media/amigram-m68kemu-2026-11-14/README.md).
 - [Current behavior, architecture and verified limits](README.KAFFEINE.md) and the [status of the transition to `m68kemu.library`](docs/kaffeine/TRANSITION.md).
-- [Host regression tests](developer/debug/test/kaffeine_host/README.md).
+- [AROS compatibility host regressions](developer/debug/test/m68kemu_host/regressions/README.md) and [JIT host checks](developer/debug/test/m68kjit_host/README.md).
+- [Legacy Kaffeine host tests](developer/debug/test/kaffeine_host/README.md).
 - [Bounded native backfill hooks](docs/kaffeine/native-backfill.md).
 - [Tracked window refresh](docs/kaffeine/window-refresh.md) and [typed keyboard mapping](docs/kaffeine/keymap.md).
 - [Standalone AROS AArch64 JIT probe](developer/debug/test/kaffeine_native/README.md).
@@ -369,20 +375,34 @@ nightlies and CI services describe the upstream project.
     <td style="text-align:center"> --- </td>
   </tr>
   <tr>
-    <td>opensbi-riscv64</td>
+    <td>sbi-riscv64</td>
     <td style="text-align:center"> --- </td>
     <td style="text-align:center"> --- </td>
     <td style="text-align:center"> --- </td>
     <td style="text-align:center"> --- </td>
     <td style="text-align:center"> --- </td>
     <td style="text-align:center">
-      <a href="https://dev.azure.com/aros-development-team/AROS/_build/latest?definitionId=45&branchName=master"><img alt="Build Status" src="https://dev.azure.com/aros-development-team/AROS/_apis/build/status/aros-development-team.AROS-opensbi-riscv64?branchName=master"></a>
+      <a href="https://dev.azure.com/aros-development-team/AROS/_build/latest?definitionId=45&branchName=master"><img alt="Build Status" src="https://dev.azure.com/aros-development-team/AROS/_apis/build/status/aros-development-team.AROS-sbi-riscv64?branchName=master"></a>
     </td>
     <td style="text-align:center"> --- </td>
     <td style="text-align:center"> --- </td>
     <td style="text-align:center">
-      <a href="https://dev.azure.com/aros-development-team/AROS/_build/latest?definitionId=46&branchName=master"><img alt="Build Status" src="https://dev.azure.com/aros-development-team/AROS/_apis/build/status/aros-development-team.AROS-opensbi-riscv64-llvm?branchName=master"></a>
+      <a href="https://dev.azure.com/aros-development-team/AROS/_build/latest?definitionId=46&branchName=master"><img alt="Build Status" src="https://dev.azure.com/aros-development-team/AROS/_apis/build/status/aros-development-team.AROS-sbi-riscv64-llvm?branchName=master"></a>
     </td>
+  </tr>
+    <tr>
+    <td>sbi-riscv64-smp</td>
+    <td style="text-align:center"> --- </td>
+    <td style="text-align:center"> --- </td>
+    <td style="text-align:center"> --- </td>
+    <td style="text-align:center"> --- </td>
+    <td style="text-align:center"> --- </td>
+    <td style="text-align:center">
+      <a href="https://dev.azure.com/aros-development-team/AROS/_build/latest?definitionId=48&branchName=master"><img alt="Build Status" src="https://dev.azure.com/aros-development-team/AROS/_apis/build/status/aros-development-team.AROS-sbi-riscv64-smp?branchName=master"></a>
+    </td>
+    <td style="text-align:center"> --- </td>
+    <td style="text-align:center"> --- </td>
+    <td style="text-align:center"> --- </td>
   </tr>
   <tr>
     <td>linux-i386</td>

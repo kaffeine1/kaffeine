@@ -1,5 +1,5 @@
 /*
-    Copyright (C) 1995-2020, The AROS Development Team. All rights reserved.
+    Copyright (C) 1995-2026, The AROS Development Team. All rights reserved.
     Copyright (C) 2001-2003, The MorphOS Development Team. All Rights Reserved.
 */
 
@@ -28,40 +28,33 @@
 #define SFLG_WORKBUF_ALLOCATED  (1 << 3)
 #define SFLG_UNDOBUF_ALLOCATED  (1 << 4)
 
-/* Copy up to len bytes of text into the buffer of a StringInfo, which has
-   MaxChars bytes: no more than MaxChars - 1, and a NUL. */
-static void set_buffer_bytes(struct StringInfo *StrInfo, CONST_STRPTR text, ULONG len)
+/* Copy a text into the edit buffer. MaxChars is the buffer's size including
+   the terminating NUL, so a longer text is cut to MaxChars - 1 characters. */
+static void set_buffer_text(struct StringInfo *StrInfo, CONST_STRPTR text)
 {
-    if (StrInfo->MaxChars < 1)
+    LONG len = strlen(text);
+
+    if (StrInfo->MaxChars <= 0)
         return;
-    if (len > (ULONG)StrInfo->MaxChars - 1)
-        len = (ULONG)StrInfo->MaxChars - 1;
-    memcpy(StrInfo->Buffer, text, len);
+    if (len >= StrInfo->MaxChars)
+        len = StrInfo->MaxChars - 1;
+
+    memmove(StrInfo->Buffer, text, len);
     StrInfo->Buffer[len] = '\0';
 }
 
-/* A text into the buffer, read no further than the buffer takes */
-static void set_buffer_text(struct StringInfo *StrInfo, CONST_STRPTR text)
-{
-    ULONG len = 0;
-
-    if (StrInfo->MaxChars < 1)
-        return;
-    while (len < (ULONG)StrInfo->MaxChars - 1 && text[len])
-        len++;
-    set_buffer_bytes(StrInfo, text, len);
-}
-
-/* The LongInt of a StringInfo as decimal digits in its buffer; unsigned
-   arithmetic also gives the lowest LONG its digits. */
 static void set_buffer_str(struct StringInfo *StrInfo)
 {
     char  buf[64];
     char *ptr = buf + sizeof(buf);
-    ULONG value = (ULONG)StrInfo->LongInt;
+    LONG  value = StrInfo->LongInt;
+    int   len;
 
-    if (StrInfo->LongInt < 0)
-        value = 0 - value;
+    if (StrInfo->MaxChars <= 0)
+        return;
+
+    if (value < 0)
+        value = -value;
 
     do
     {
@@ -73,7 +66,13 @@ static void set_buffer_str(struct StringInfo *StrInfo)
     if (StrInfo->LongInt < 0)
         *--ptr = '-';
 
-    set_buffer_bytes(StrInfo, ptr, buf + sizeof(buf) - ptr);
+    len = buf + sizeof(buf) - ptr;
+
+    if (len >= StrInfo->MaxChars)
+        len = StrInfo->MaxChars - 1;
+
+    StrInfo->Buffer[len] = '\0';
+    memcpy(StrInfo->Buffer, ptr, len);
 }
 
 /*****************
@@ -124,33 +123,27 @@ STATIC IPTR strg_set(Class *cl, struct Gadget * g, struct opSet *msg)
                 {
                     /* OM_NEW STRINGA_TextVal is handled in strg_new! */
 
-                    set_buffer_text(&data->StrInfo, tidata ? (CONST_STRPTR)tidata : (CONST_STRPTR)"");
+                    set_buffer_text(&data->StrInfo, (STRPTR)tidata ? (STRPTR)tidata : (STRPTR)"");
                     g->Activation &= ~GACT_LONGINT;
                     retval = 1UL;
                     notify = TRUE;
                 }
                 break;
 
-            /* Only at creation: the buffers have the size of MaxChars,
-               and the class frees those that it allocated itself. */
             case STRINGA_MaxChars:      /* [I] */
-                if (msg->MethodID == OM_NEW)
-                    data->StrInfo.MaxChars = (WORD)tidata;
+                data->StrInfo.MaxChars = (WORD)tidata;
                 break;
 
             case STRINGA_Buffer:        /* [I] */
-                if (msg->MethodID == OM_NEW)
-                    data->StrInfo.Buffer = (STRPTR)tidata;
+                data->StrInfo.Buffer = (STRPTR)tidata;
                 break;
 
             case STRINGA_UndoBuffer:    /* [I] */
-                if (msg->MethodID == OM_NEW)
-                    data->StrInfo.UndoBuffer = (STRPTR)tidata;
+                data->StrInfo.UndoBuffer = (STRPTR)tidata;
                 break;
 
             case STRINGA_WorkBuffer:    /* [I] */
-                if (msg->MethodID == OM_NEW)
-                    data->StrExtend.WorkBuffer = (STRPTR)tidata;
+                data->StrExtend.WorkBuffer = (STRPTR)tidata;
                 break;
 
             case STRINGA_BufferPos:     /* [ISU] */
@@ -164,12 +157,7 @@ STATIC IPTR strg_set(Class *cl, struct Gadget * g, struct opSet *msg)
                 break;
 
             case STRINGA_AltKeyMap:     /* [IS] */
-                /* Intuition uses it only with GACT_ALTKEYMAP */
                 data->StrInfo.AltKeyMap = (struct KeyMap *)tidata;
-                if (tidata)
-                    g->Activation |= GACT_ALTKEYMAP;
-                else
-                    g->Activation &= ~GACT_ALTKEYMAP;
                 break;
 
             case STRINGA_Font:      /* [IS] */
@@ -500,7 +488,6 @@ IPTR StrGClass__GM_HANDLEINPUT(Class *cl, struct Gadget *g, struct gpInput *msg)
 IPTR StrGClass__GM_GOINACTIVE(Class *cl, struct Gadget *g, struct gpGoInactive *msg)
 {
     struct IntuitionBase *IntuitionBase = (struct IntuitionBase *)cl->cl_UserData;
-    struct RastPort *rp;
     struct opUpdate  nmsg;
     struct TagItem   tags[3];
     struct StrGData *data = INST_DATA(cl, g);
@@ -508,19 +495,7 @@ IPTR StrGClass__GM_GOINACTIVE(Class *cl, struct Gadget *g, struct gpGoInactive *
     g->Flags &= ~GFLG_SELECTED;
 
     /* Rerender gadget in inactive state */
-    rp = ObtainGIRPort(msg->gpgi_GInfo);
-    if (rp)
-    {
-        struct gpRender method;
-        
-        method.MethodID   = GM_RENDER;
-        method.gpr_GInfo  = msg->gpgi_GInfo;
-        method.gpr_RPort  = rp;
-        method.gpr_Redraw = GREDRAW_REDRAW;
-        DoMethodA((Object *)g, (Msg)&method);
-
-        ReleaseGIRPort(rp);
-    }
+    DoGadgetRender(g, msg->gpgi_GInfo, GREDRAW_REDRAW, IntuitionBase);
 
     /* Notify evt. change of string gadget contents */
 
@@ -567,29 +542,15 @@ IPTR StrGClass__GM_GOACTIVE(Class *cl, struct Gadget *g, struct gpInput *msg)
     else
     {
         struct StrGData   *data = INST_DATA(cl, g);
-        struct RastPort   *rp;
         struct GadgetInfo *gi = msg->gpi_GInfo;
         
         g->Flags |= GFLG_SELECTED;
         if (data->StrInfo.UndoBuffer)
         {
-            CopyStrGadText(data->StrInfo.UndoBuffer, data->StrInfo.Buffer,
-                           data->StrInfo.MaxChars);
+            strcpy(data->StrInfo.UndoBuffer, data->StrInfo.Buffer);
         }
 
-        if ((rp = ObtainGIRPort(gi)))
-        {
-            struct gpRender method;
-                    
-            method.MethodID   = GM_RENDER;
-            method.gpr_GInfo  = gi;
-            method.gpr_RPort  = rp;
-            method.gpr_Redraw = GREDRAW_REDRAW;
-                    
-            DoMethodA((Object *)g, (Msg)&method);
-                    
-            ReleaseGIRPort(rp);
-        }
+        DoGadgetRender(g, gi, GREDRAW_REDRAW, IntuitionBase);
     }
     return (IPTR)GMR_MEACTIVE;
 }
@@ -616,21 +577,7 @@ IPTR StrGClass__OM_SET(Class *cl, struct Gadget *g, struct opSet *msg)
         
         if (gi)
         {
-            struct RastPort *rp = ObtainGIRPort(gi);
-                    
-            if (rp)
-            {
-                struct gpRender method;
-                        
-                method.MethodID   = GM_RENDER;
-                method.gpr_GInfo  = gi;
-                method.gpr_RPort  = rp;
-                method.gpr_Redraw = GREDRAW_REDRAW;
-                        
-                DoMethodA((Object *)g, (Msg)&method);
-                        
-                ReleaseGIRPort(rp);
-            } /* if */
+            DoGadgetRender(g, gi, GREDRAW_REDRAW, IntuitionBase);
         } /* if */
     } /* if */
 

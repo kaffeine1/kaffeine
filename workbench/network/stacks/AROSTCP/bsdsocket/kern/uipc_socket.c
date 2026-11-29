@@ -120,6 +120,21 @@ extern struct ifnet *ifunit(register char *);
 #endif
 
 /*
+ * Lock a socket buffer for a send or a receive. It is held by another call
+ * - one that sleeps holding it, as a receive with MSG_WAITALL does - only
+ * when tasks share the socket. A call that may not block (SS_NBIO, or this
+ * call's MSG_DONTWAIT) does not wait for it: EWOULDBLOCK, as FreeBSD's
+ * SBLOCKWAIT(flags). Any other waits, as before.
+ */
+static int
+sblock_call(struct sockbuf *sb, struct SocketBase *p, int nowait)
+{
+    if((sb->sb_flags & SB_LOCK) && nowait)
+        return EWOULDBLOCK;
+    return sblock(sb, p);
+}
+
+/*
  * Socket operation routines.
  * These routines are called by the routines in
  * sys_socket.c or from a system process, and
@@ -158,6 +173,7 @@ int proto;
 #endif /* AMITCP */
         so->so_state = SS_PRIV; /* all sockets have the force  now */
     so->so_proto = prp;
+    prp->pr_domain->dom_refs++;     /* dropped in sofree() */
     error =
         (*prp->pr_usrreq)(so, PRU_ATTACH,
                           (struct mbuf *)0, (struct mbuf *)(long)proto, (struct mbuf *)0);
@@ -222,6 +238,7 @@ register struct socket *so;
     }
     sbrelease(&so->so_snd);
     sorflush(so);
+    so->so_proto->pr_domain->dom_refs--;
     FREE(so, M_SOCKET);
 }
 
@@ -472,7 +489,8 @@ int flags;
 
 restart:
     s = splnet();       /* sowakeup() changes sb_flags at splnet */
-    error = sblock(&so->so_snd, uio->uio_procp);
+    error = sblock_call(&so->so_snd, uio->uio_procp,
+                        (so->so_state & SS_NBIO) || (flags & MSG_DONTWAIT));
     splx(s);
     if(error)
         goto out;
@@ -498,7 +516,8 @@ restart:
             if((atomic && resid > so->so_snd.sb_hiwat) ||
                     clen > so->so_snd.sb_hiwat)
                 snderr(EMSGSIZE);
-            if(so->so_state & SS_NBIO)
+            /* a non-blocking socket, or this call only (MSG_DONTWAIT) */
+            if((so->so_state & SS_NBIO) || (flags & MSG_DONTWAIT))
                 snderr(EWOULDBLOCK);
             sbunlock(&so->so_snd);
             error = sbwait(&so->so_snd, uio->uio_procp);
@@ -588,6 +607,10 @@ nopages:
 #endif
             if(dontroute)
                 so->so_options |= SO_DONTROUTE;
+            /* more of this write follows at once (FreeBSD's
+             * PRUS_MORETOCOME): TCP sends no part of a segment meanwhile */
+            if(!atomic && resid > 0 && space > 0)
+                so->so_snd.sb_flags |= SB_MORETOCOME;
             s = splnet();				/* XXX */
             error = (*so->so_proto->pr_usrreq)(so,
                                                (flags & MSG_OOB) ? PRU_SENDOOB : //PRU_SEND,
@@ -602,6 +625,7 @@ nopages:
                                                PRU_SEND_EOF : PRU_SEND,
                                                top, addr, control);
             splx(s);
+            so->so_snd.sb_flags &= ~SB_MORETOCOME;
             if(dontroute)
                 so->so_options &= ~SO_DONTROUTE;
             clen = 0;
@@ -734,7 +758,8 @@ bad:
 
 restart:
     s = splnet();       /* sowakeup() changes sb_flags at splnet */
-    if(error = sblock(&so->so_rcv, uio->uio_procp)) {
+    if(error = sblock_call(&so->so_rcv, uio->uio_procp,
+                           (so->so_state & SS_NBIO) || (flags & MSG_DONTWAIT))) {
         splx(s);
         return (error);
     }
@@ -792,7 +817,8 @@ restart:
         if(uio->uio_resid == 0)
             goto release;
 
-        if(so->so_state & SS_NBIO) {
+        /* a non-blocking socket, or this call only (MSG_DONTWAIT) */
+        if((so->so_state & SS_NBIO) || (flags & MSG_DONTWAIT)) {
             error = EWOULDBLOCK;
             goto release;
         }
@@ -1109,6 +1135,50 @@ struct mbuf *m0;
                 so->so_options &= ~optname;
             break;
 
+        /*
+         * The receive time of each datagram (FreeBSD's SO_TIMESTAMP and
+         * SO_TS_CLOCK): SO_TS_REALTIME_MICRO (the default) gives
+         * SCM_TIMESTAMP, a struct timeval of the time gettimeofday() gives;
+         * SO_TS_MONOTONIC gives SCM_MONOTONIC, a struct timespec of
+         * CLOCK_MONOTONIC's. The other clocks are not implemented
+         * (EOPNOTSUPP, an AROS choice). The daemon reads both when a
+         * datagram comes in, so they change at splnet.
+         */
+        case SO_TIMESTAMP:
+            if(m == NULL || m->m_len < sizeof(int)) {
+                error = EINVAL;
+                goto bad;
+            }
+            {
+                spl_t s = splnet();
+
+                if(*mtod(m, int *))
+                    so->so_options |= SO_TIMESTAMP;
+                else
+                    so->so_options &= ~SO_TIMESTAMP;
+                splx(s);
+            }
+            break;
+
+        case SO_TS_CLOCK:
+            if(m == NULL || m->m_len < sizeof(int) ||
+                    *mtod(m, int *) < 0 || *mtod(m, int *) > SO_TS_CLOCK_MAX) {
+                error = EINVAL;
+                goto bad;
+            }
+            if(*mtod(m, int *) != SO_TS_REALTIME_MICRO &&
+                    *mtod(m, int *) != SO_TS_MONOTONIC) {
+                error = EOPNOTSUPP;
+                goto bad;
+            }
+            {
+                spl_t s = splnet();
+
+                so->so_ts_clock = *mtod(m, int *);
+                splx(s);
+            }
+            break;
+
         case SO_BINDTODEVICE:
             /*
              * Tie the socket to one interface: what it sends leaves there
@@ -1122,8 +1192,12 @@ struct mbuf *m0;
             struct ifnet *ifp = NULL;
             int n;
 
+            /* IPv4 and IPv6 sockets share struct inpcb, and its inp_boundif
+             * is also an IPv6 socket's zone (netinet6/in6_pcb.c) */
             if(so->so_proto == NULL || so->so_proto->pr_domain == NULL ||
-                    so->so_proto->pr_domain->dom_family != AF_INET || so->so_pcb == NULL) {
+                    (so->so_proto->pr_domain->dom_family != AF_INET &&
+                     so->so_proto->pr_domain->dom_family != AF_INET6) ||
+                    so->so_pcb == NULL) {
                 error = ENOPROTOOPT;
                 goto bad;
             }
@@ -1138,6 +1212,7 @@ struct mbuf *m0;
                 goto bad;
             }
             sotoinpcb(so)->inp_boundif = ifp;
+            sotoinpcb(so)->inp_flags &= ~INP_BOUNDGONE;
             break;
         }
 
@@ -1160,6 +1235,8 @@ struct mbuf *m0;
                     error = ENOBUFS;
                     goto bad;
                 }
+                /* the application's size: no autosizing */
+                (optname == SO_SNDBUF ? &so->so_snd : &so->so_rcv)->sb_flags &= ~SB_AUTOSIZE;
                 break;
 
             case SO_SNDLOWAT:
@@ -1265,7 +1342,12 @@ struct mbuf **mp;
         case SO_BROADCAST:
         case SO_OOBINLINE:
         case SO_NOSIGPIPE:
+        case SO_TIMESTAMP:
             *mtod(m, int *) = so->so_options & optname;
+            break;
+
+        case SO_TS_CLOCK:
+            *mtod(m, int *) = so->so_ts_clock;
             break;
 
         case SO_TYPE:
@@ -1323,8 +1405,9 @@ sohasoutofband(so)
 register struct socket *so;
 {
 #ifdef AMITCP
-    if(so->so_pgid)
-        Signal(so->so_pgid->thisTask, so->so_pgid->sigUrgMask);
+    /* a shared base has no task to signal until one sets the mask */
+    if(so->so_pgid && so->so_pgid->sigUrgMask)
+        Signal(so->so_pgid->sigUrgTask, so->so_pgid->sigUrgMask);
     soevent(so, FD_OOB);
 #else
     struct proc *p;

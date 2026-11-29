@@ -34,21 +34,25 @@
 #include <kern/amiga_includes.h>
 
 #include <net/if.h>
-#include <net/bpf.h>
+#include "bpf.h"
 #include <net/if_sana.h>
+#include <net/packet_ops.h>
 
 #include <string.h>
-#include <stdio.h>
-#include <syslog.h>
 
-extern struct ifnet *ifnet;
+#include <net/netcore_map.h>        /* always the last include */
 
 /* Global descriptor table */
 static struct bpf_d bpf_dtab[BPF_MAXDEVICES];
 static int bpf_initialized = 0;
 
 /*
- * Initialize the BPF subsystem.
+ * Initialize the BPF subsystem. On first use, by bpf_allocate(): capture
+ * is part of the packet services module, loaded on demand (net/packet_ops.h),
+ * and is not set up when the stack starts, nor taken down when it ends -
+ * what a capture holds besides this table is memory of the core's pool,
+ * freed in one piece then. The module cannot be stopped while a handle is
+ * open (bpf_busy()).
  */
 void
 bpf_init(void)
@@ -78,6 +82,18 @@ bpf_cleanup(void)
         }
     }
     bpf_initialized = 0;
+}
+
+/* how many capture handles are open */
+int
+bpf_busy(void)
+{
+    int i, n = 0;
+
+    for(i = 0; bpf_initialized && i < BPF_MAXDEVICES; i++)
+        if(bpf_dtab[i].bd_inuse)
+            n++;
+    return n;
 }
 
 /*
@@ -217,25 +233,25 @@ bpf_rotate(struct bpf_d *d)
 }
 
 /*
- * Determine the DLT type for an interface based on its hardware type.
+ * The link type of what an interface's taps capture (if_sana.c), or -1 for
+ * an interface that has no taps.
+ *
+ * A SANA-II driver adds and strips the link header itself, so the stack
+ * never holds a whole frame. On Ethernet the taps rebuild the header from
+ * the request's addresses and packet type, and the capture is DLT_EN10MB,
+ * as bpf_write() expects too. Other wire types have no header the stack can
+ * rebuild in general: their taps give the bare IPv4 and IPv6 packets, which
+ * is DLT_RAW. The loopback and tunnels are not SANA-II interfaces and have
+ * no taps.
  */
-static int
+int
 bpf_dlt_for_ifp(struct ifnet *ifp)
 {
-    struct sana_softc *ssc = (struct sana_softc *)ifp;
+    struct sana_softc *ssc = sana_softc_of(ifp);
 
-    switch(ssc->ss_hwtype) {
-    case 1:		/* IFT_ETHER */
-        return DLT_EN10MB;
-    case 24:	/* IFT_LOOP / loopback */
-        return DLT_NULL;
-    case 23:	/* IFT_PPP */
-        return DLT_PPP;
-    case 28:	/* IFT_SLIP */
-        return DLT_SLIP;
-    default:
-        return DLT_EN10MB;	/* default to Ethernet */
-    }
+    if(ssc == NULL)
+        return -1;
+    return ssc->ss_hwtype == S2WireType_Ethernet ? DLT_EN10MB : DLT_RAW;
 }
 
 /*
@@ -246,16 +262,21 @@ int
 bpf_setif(struct bpf_d *d, const char *ifname)
 {
     struct ifnet *ifp;
+    int dlt;
     spl_t s;
 
     /* Find the interface by name */
-    for(ifp = ifnet; ifp != NULL; ifp = ifp->if_next) {
+    for(ifp = ifnet_list; ifp != NULL; ifp = ifp->if_next) {
         char name[IFNAMSIZ];
-        snprintf(name, sizeof(name), "%s%d", ifp->if_name, ifp->if_unit);
-        if(strcmp(name, ifname) == 0)
+
+        if_fullname(ifp, name, sizeof(name));
+        if(strncmp(name, ifname, sizeof(name)) == 0)
             break;
     }
     if(ifp == NULL)
+        return ENXIO;
+    /* nothing would ever be captured on an interface without taps */
+    if((dlt = bpf_dlt_for_ifp(ifp)) < 0)
         return ENXIO;
 
     s = splnet();
@@ -283,7 +304,7 @@ bpf_setif(struct bpf_d *d, const char *ifname)
 
     /* Attach to new interface */
     d->bd_ifp = ifp;
-    d->bd_dlt = bpf_dlt_for_ifp(ifp);
+    d->bd_dlt = dlt;
 
     /*
      * Set if_bpf to point to us.  In a full BSD BPF this would be
@@ -443,8 +464,9 @@ bpf_tap(struct ifnet *ifp, u_char *pkt, u_int pktlen, int direction)
  * m         — mbuf chain
  * direction — BPF_D_IN or BPF_D_OUT
  */
-void
-bpf_mtap(struct ifnet *ifp, struct mbuf *m, int direction)
+static void
+bpf_mtap_common(struct ifnet *ifp, const void *hdr, u_int hlen,
+                struct mbuf *m, int direction)
 {
     struct bpf_d *d;
     u_int pktlen, slen;
@@ -463,31 +485,53 @@ bpf_mtap(struct ifnet *ifp, struct mbuf *m, int direction)
 
     d->bd_rcount++;
 
-    pktlen = m->m_pkthdr.len;
-    if(pktlen == 0)
+    if(m->m_pkthdr.len == 0)
         return;
+    pktlen = hlen + m->m_pkthdr.len;
 
     s = splnet();
 
     /*
-     * If the mbuf is contiguous (single mbuf or data fits in first),
-     * filter directly.  Otherwise, linearize into a temporary buffer.
+     * A single mbuf with nothing in front of it is filtered where it is.
+     * Otherwise the header and the chain are put together in a temporary
+     * buffer, so the filter sees one contiguous frame.
      */
-    if(m->m_next == NULL) {
+    if(hlen == 0 && m->m_next == NULL) {
         buf = mtod(m, u_char *);
         slen = bpf_filter(d->bd_filter, buf, pktlen, m->m_len);
         if(slen != 0)
             catchpacket(d, buf, pktlen, slen);
     } else {
-        /* Linearize: copy mbuf chain into contiguous buffer */
         buf = bsd_malloc(pktlen, NULL, NULL);
         if(buf != NULL) {
-            m_copydata(m, 0, (int)pktlen, (caddr_t)buf);
+            if(hlen != 0)
+                bcopy(hdr, buf, hlen);
+            m_copydata(m, 0, (int)m->m_pkthdr.len, (caddr_t)(buf + hlen));
             slen = bpf_filter(d->bd_filter, buf, pktlen, pktlen);
             if(slen != 0)
                 catchpacket(d, buf, pktlen, slen);
             bsd_free(buf, NULL);
+        } else {
+            d->bd_dcount++;
         }
     }
     splx(s);
+}
+
+void
+bpf_mtap(struct ifnet *ifp, struct mbuf *m, int direction)
+{
+    bpf_mtap_common(ifp, NULL, 0, m, direction);
+}
+
+/*
+ * bpf_mtap2: the same, for a packet whose link header is not in the mbuf
+ * chain: hdr (hlen bytes) is captured in front of it. The chain itself is
+ * not changed.
+ */
+void
+bpf_mtap2(struct ifnet *ifp, const void *hdr, u_int hlen, struct mbuf *m,
+          int direction)
+{
+    bpf_mtap_common(ifp, hdr, hlen, m, direction);
 }

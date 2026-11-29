@@ -1,4 +1,8 @@
 /*
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright 2026 amigazen project
+ * Copyright 2026 Jaime Dias
+ *
  * mdns_dns.h - DNS wire format helpers (RFC 1035 / mDNS)
  */
 
@@ -9,6 +13,7 @@
 
 #define MDNS_DNS_PORT           5353
 #define MDNS_MCAST_ADDR         "224.0.0.251"
+#define MDNS_MCAST_ADDR6        "ff02::fb"
 #define MDNS_MAX_PACKET         8972
 #define MDNS_DEFAULT_TTL        120
 /* RFC 6762 section 10: records that name a host live two minutes, the
@@ -19,6 +24,7 @@
 #define DNS_TYPE_A              1
 #define DNS_TYPE_PTR            12
 #define DNS_TYPE_TXT            16
+#define DNS_TYPE_AAAA           28
 #define DNS_TYPE_SRV            33
 #define DNS_TYPE_ANY            255
 #define DNS_CLASS_IN            1
@@ -40,14 +46,16 @@ struct MDNSHeader
 
 struct MDNSQuestion
 {
-    char  qname[256];
+    char  qname[256];   /* as text, for presentation */
+    UBYTE qwire[256];   /* as wire labels, uncompressed: what is compared */
     UWORD qtype;
     UWORD qclass;
 };
 
 struct MDNSRecord
 {
-    char  name[256];
+    char  name[256];    /* as text, for presentation */
+    UBYTE wire[256];    /* as wire labels, uncompressed: what is compared */
     UWORD type;
     UWORD rclass;
     ULONG ttl;
@@ -56,10 +64,15 @@ struct MDNSRecord
                          * required to resolve DNS name-compression pointers in
                          * PTR/SRV targets, which reference earlier packet bytes
                          * that are not present in the rdata[] copy below */
-    UBYTE rdata[512];
+    UBYTE rdata[512];   /* the first 512 bytes of rdata: a longer record's
+                         * whole data is at rdoffset in the packet */
 };
 
 LONG mdnsNameToWire(const char *name, UBYTE *buf, LONG buflen, LONG *used);
+/* wire names (mdns_dns.c) */
+LONG mdnsWireNameLength(const UBYTE *name);
+BOOL mdnsWireNameEqual(const UBYTE *a, const UBYTE *b);
+LONG mdnsWireNameRead(const UBYTE *pkt, LONG length, LONG offset, UBYTE *name);
 LONG mdnsWireToName(const UBYTE *wire, LONG wirelen, LONG offset,
     const UBYTE *pkt, LONG pktlen, char *name, LONG namelen);
 LONG mdnsSkipName(const UBYTE *pkt, LONG pktlen, LONG offset);
@@ -69,6 +82,11 @@ LONG mdnsParseQuestion(const UBYTE *pkt, LONG pktlen, LONG offset,
     struct MDNSQuestion *q, LONG *consumed);
 LONG mdnsParseRecord(const UBYTE *pkt, LONG pktlen, LONG offset,
     struct MDNSRecord *r, LONG *consumed);
+LONG mdnsAppendRecordWire(UBYTE *pkt, LONG pktmax, LONG *pos, UWORD *ancount,
+    const UBYTE *name, UWORD type, UWORD rclass, ULONG ttl,
+    const UBYTE *rdata, UWORD rdlength);
+LONG mdnsBuildQueryWire(UBYTE *pkt, LONG pktmax, UWORD id, const UBYTE *qname,
+    UWORD qtype, UWORD qclass, LONG *pktlen);
 LONG mdnsAppendRecord(UBYTE *pkt, LONG pktmax, LONG *pos, UWORD *ancount,
     const char *name, UWORD type, UWORD rclass, ULONG ttl,
     const UBYTE *rdata, UWORD rdlength);

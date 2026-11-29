@@ -10,7 +10,7 @@ runs. That patch loads the locally named `kaffeine-jit68.library` through the
 [engine interface](../../../experimental/kaffeine-jit68/include/ENGINE.md).
 The adapter merged into AROS in
 [PR #2359](https://github.com/aros-development-team/AROS/pull/2359) opens the
-neutral `m68kjit.library` proposed in the still-open
+neutral `m68kjit.library` merged in
 [PR #2360](https://github.com/aros-development-team/AROS/pull/2360). The test
 strings below belong to the local patch and should be read under that name.
 The [technical case study](../jit-case-study.md) separates those runs from
@@ -24,7 +24,7 @@ vertical blank server, one has divisions the engine declines, one is a
 BOOPSI class whose dispatcher intuition calls back, and two use a CIA
 timer. It has not run an application and has not run on
 hardware. The corresponding adapter was merged upstream on 21 November 2026
-([pull request 2359](https://github.com/aros-development-team/AROS/pull/2359)); the engine library is proposed as
+([pull request 2359](https://github.com/aros-development-team/AROS/pull/2359)); the engine library merged on 24 November in
 [pull request 2360](https://github.com/aros-development-team/AROS/pull/2360).
 
 ## What it does

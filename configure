@@ -641,10 +641,10 @@ KERNEL_DBUS_INCLUDES
 KERNEL_DBUS_KOBJ
 DBUS_LIBFLAGS
 DBUS_CFLAGS
-jpegxl_toolchainsupport
 nouveau_toolchainsupport
-aros_enable_rust
+jpegxl_toolchainsupport
 target_rust_version
+aros_enable_rust
 java_target
 objc_target
 llvm_target_cpu
@@ -1024,10 +1024,10 @@ with_aros_toolchain_install
 with_binutils_version
 with_gcc_version
 with_llvm_version
-with_rust_version
 enable_objc
 enable_java
 enable_rust
+with_rust_version
 with_cpu
 with_fpu
 with_float
@@ -1822,7 +1822,8 @@ Optional Packages:
   --with-llvm-version=VERSION
                           Compile llvm-VERSION for AROS
   --with-rust-version=VERSION
-                          Compile rust-VERSION for AROS (default=1.98.1)
+                          Compile rust-VERSION for AROS
+                          (default=$default_rust_version)
   --with-cpu=<spec>       Specify minumum CPU (default=$gcc_default_cpu).
   --with-fpu=<spec>       Specify minumum FPU (default=$gcc_float_fpu).
   --with-float=<spec>     Specify floating point ABI
@@ -1831,8 +1832,8 @@ Optional Packages:
   --with-bootloader=NAME  Use a specific bootloader
   --with-iconset=NAME     Use a specific Icon-set (default=Gorilla).
   --with-theme=NAME       Use a specific GUI Theme
-  --with-mesagl=family    Which version of MesaGL to build (defaults to
-                          26.0.0)
+  --with-mesagl=family    Which version of MesaGL to build
+                          (default=$default_mesagl_version)
   --with-resolution=XRESxYRESxDEPTH
                           Default resolution of the initial WorkbenchScreen
   --with-serial-debug     Enable serial debug output in native (default=no)
@@ -3510,6 +3511,7 @@ exp_gcc_version=`cat ${srcdir}/config/gcc_exp`
 default_llvm_version=`cat ${srcdir}/config/llvm_def`
 exp_binutils_version=`cat ${srcdir}/config/binutils_exp`
 default_grub2_version=`cat ${srcdir}/arch/all-pc/boot/grub2_def`
+default_mesagl_version=`cat ${srcdir}/workbench/libs/mesa/mesa_def`
 
 # The AROS target is slightly different to the normal GNU style
 # format. We don't have the middle part, and we reverse the order
@@ -3538,21 +3540,27 @@ fi
 { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: $target" >&5
 printf '%s\n' "$target" >&6; }
 
+# Record the build and source directories by their real paths, symlinks
+# resolved: TOP prefixes every target in the .d dependency files, and make
+# matches targets as strings, so a directory configured once through a
+# symlink and once directly would leave the old rules matching nothing.
 if test "$host_os" = "mingw32" ; then
     PWDCMD="pwd -W"
+else
+    PWDCMD="pwd -P"
 fi
 
 # Don't know where else to put this...
 { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking building AROS in" >&5
 printf %s "checking building AROS in... " >&6; }
-AROS_BUILDDIR=`${PWDCMD-pwd}`
-AROS_BUILDDIR_UNIX=${PWD}
+AROS_BUILDDIR=`${PWDCMD}`
+AROS_BUILDDIR_UNIX=`pwd -P`
 { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: $AROS_BUILDDIR" >&5
 printf '%s\n' "$AROS_BUILDDIR" >&6; }
 
 { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking AROS source in" >&5
 printf %s "checking AROS source in... " >&6; }
-srcpwd=`cd ${srcdir} ; ${PWDCMD-pwd}`
+srcpwd=`cd -P ${srcdir} ; ${PWDCMD}`
 SRCDIR=${srcpwd}
 { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: $SRCDIR" >&5
 printf '%s\n' "$SRCDIR" >&6; }
@@ -5195,12 +5203,15 @@ if test "$IS_SUN_COMPILER" -ne "0"; then
     HOST_TOOLCHAIN_FAMILY=sun
 fi
 IS_LLVM_COMPILER=`echo $HOST_COMPILER_VERSION | grep -i -c -E 'LLVM|clang'`
+# $CC may carry extra options (newer autoconf appends e.g. -std=gnu23), so
+# only look at the compiler command itself when deriving the tool names.
+CC_BASE_CMD=`echo "$CC_BASE" | sed -e 's| .*||'`
 if test "$IS_LLVM_COMPILER" -ne "0"; then
-    if test "$CC_BASE" != "gcc"; then
+    if test "$CC_BASE_CMD" != "gcc"; then
         HOST_TOOLCHAIN_CC=clang
         HOST_TOOLCHAIN_CXX=clang++
         HOST_TOOLCHAIN_PREFIX=llvm-
-        HOST_TOOLCHAIN_SUFFIX="`echo $CC_BASE | sed -e \"s|clang||g\"`"
+        HOST_TOOLCHAIN_SUFFIX="`echo $CC_BASE_CMD | sed -e \"s|clang||g\"`"
         HOST_TOOLCHAIN_FAMILY=llvm
     else
         IS_GNU_COMPILER=1
@@ -10501,7 +10512,7 @@ case "$target_cpu" in
                 aarch64_isa_extra+="--target=aarch64-unknown-aros -fno-pic -fno-pie "
             ;;
         esac
-        aarch64_isa_extra+="-mcmodel=large"
+        aarch64_isa_extra+="-mcmodel=large $""(CFLAGS_NO_OUTLINE_ATOMICS)"
         ;;
     *armhf*)
         if test "$gcc_default_endian" = ""; then
@@ -10987,6 +10998,9 @@ printf '%s\n' "$darwin_sdk_path" >&6; }
                 aros_nominal_depth=8
                 aros_kernel_rs="$toolchain_ar"
                 aros_kernel_ar_flags="-cr"
+                # mklib_q passes the object list to ar in a response file (@file), which
+                # Apple's ar does not understand. Use the toolchain's ar, like aros_kernel_rs.
+                aros_kernel_ar="$toolchain_ar"
                 aros_kernel_ld="$toolchain_ld -arch arm64"
                 aros_kernel_as="$toolchain_as -arch arm64"
                 aros_kernel_ranlib="ranlib"
@@ -11359,9 +11373,9 @@ printf '%s\n' "$darwin_sdk_path" >&6; }
         esac
         ;;
 
-    opensbi)
+    sbi|opensbi)
         aros_flavour="standalone"
-        aros_target_arch="opensbi"
+        aros_target_arch="sbi"
         aros_isa_flags="$""(ISA_RISCV_FLAGS)"
         aros_shared_default="no"
         llvm_target_cpu="RISCV"
@@ -11376,13 +11390,18 @@ printf '%s\n' "$darwin_sdk_path" >&6; }
                 PLATFORM_EXECSMP="#define __AROSPLATFORM_SMP__"
                 aros_target_cpu="riscv64"
                 aros_object_format="riscv64elf_aros"
+                case "$aros_target_variant" in
+                    smp)
+                        ENABLE_EXECSMP="#define __AROSEXEC_SMP__"
+                    ;;
+                esac
                 ;;
             *riscv*)
                 aros_target_cpu="riscv"
                 aros_object_format="riscvelf_aros"
                 ;;
             *)
-                as_fn_error $? "\"Unsupported CPU '$target_cpu' for OpenSBI\"" "$LINENO" 5
+                as_fn_error $? "\"Unsupported CPU '$target_cpu' for SBI\"" "$LINENO" 5
                 ;;
         esac
         ;;
@@ -12840,11 +12859,11 @@ printf '%s\n' "$aros_target_cpu_mode" >&6; }
             aros_isa_extra="$aros_isa_extra$export_newline"
         fi
 
-        aros_config_cflags="$aros_config_cflags $""(CFLAGS_NO_UNWIND_TABLES) $""(CFLAGS_NO_ASYNCHRONOUS_UNWIND_TABLES) $""(CFLAGS_NO_EXCEPTIONS)"
-        aros_config_cxxflags="$aros_config_cxxflags $""(CFLAGS_NO_UNWIND_TABLES) $""(CFLAGS_NO_ASYNCHRONOUS_UNWIND_TABLES) $""(CFLAGS_NO_EXCEPTIONS)"
-        aros_config_aflags="$aros_config_aflags $""(CFLAGS_NO_UNWIND_TABLES) $""(CFLAGS_NO_ASYNCHRONOUS_UNWIND_TABLES) $""(CFLAGS_NO_EXCEPTIONS)"
+        aros_config_cflags="$aros_config_cflags $""(CFLAGS_NO_UNWIND_TABLES) $""(CFLAGS_NO_ASYNCHRONOUS_UNWIND_TABLES)"
+        aros_config_cxxflags="$aros_config_cxxflags $""(CFLAGS_NO_UNWIND_TABLES) $""(CFLAGS_NO_ASYNCHRONOUS_UNWIND_TABLES)"
+        aros_config_aflags="$aros_config_aflags $""(CFLAGS_NO_UNWIND_TABLES) $""(CFLAGS_NO_ASYNCHRONOUS_UNWIND_TABLES)"
         aros_kernel_cflags="$aros_kernel_cflags"
-        aros_kernel_export_cflags="$aros_kernel_export_cflags $""(CFLAGS_NO_UNWIND_TABLES) $""(CFLAGS_NO_ASYNCHRONOUS_UNWIND_TABLES) $""(CFLAGS_NO_EXCEPTIONS)"
+        aros_kernel_export_cflags="$aros_kernel_export_cflags $""(CFLAGS_NO_UNWIND_TABLES) $""(CFLAGS_NO_ASYNCHRONOUS_UNWIND_TABLES)"
         ;;
     i386)
         aros_isa_extra="$x86_isa_extra$export_newline$x86_64_isa_extra$export_newline"
@@ -12957,7 +12976,7 @@ if test ${with_mesagl+y}
 then :
   withval=$with_mesagl; aros_mesagl="$withval"
 else case e in #(
-  e) aros_mesagl="26.0.0" ;;
+  e) aros_mesagl="$default_mesagl_version" ;;
 esac
 fi
 
@@ -19875,12 +19894,23 @@ aros_kernel_cflags="$aros_kernel_cflags $aros_kernel_export_cflags"
 if test "$aros_target_variant" = ""; then
     aros_target_platform="$aros_target_arch-$aros_target_cpu"
 else
-    case "$target_os" in
-        pc)
+    case "$aros_target_variant" in
+        smp)
+            # SMP is a build flavour of the platform, not a platform of its
+            # own: keep the real platform name so that distfiles-$(platform)
+            # and AROS_ARCHITECTURE resolve exactly as for the non-SMP build
+            # (e.g. raspi-aarch64, not smp-aarch64).
             aros_target_platform="$aros_target_arch-$aros_target_cpu"
             ;;
         *)
-            aros_target_platform="$aros_target_variant-$aros_target_cpu"
+            case "$target_os" in
+                pc)
+                    aros_target_platform="$aros_target_arch-$aros_target_cpu"
+                    ;;
+                *)
+                    aros_target_platform="$aros_target_variant-$aros_target_cpu"
+                    ;;
+            esac
             ;;
     esac
 fi
@@ -20194,7 +20224,9 @@ host_has_libelf=$have_libelf
 #Rust related
 
 
+
 # jpegxl.datatype toolchain support (libjxl requires gcc >= 8)
+
 
 
 # DBUS related
@@ -21774,3 +21806,4 @@ if test -n "$aros_shared_cflags" ; then
     echo "SHARED_CFLAGS := $aros_shared_cflags" >> ${aros_hostcfg_dir}/host.cfg
     echo "SHARED_AR := $aros_shared_ar" >> ${aros_hostcfg_dir}/host.cfg
 fi
+
