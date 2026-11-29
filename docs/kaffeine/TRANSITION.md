@@ -25,9 +25,10 @@ BOOPSI class storage (#2384), Task and Process shadow layouts (#2385),
 preservation of the caller's `IoErr()` (#2386), Commodities (#2406 and
 #2419), MakeLibrary and MakeFunctions (#2407), DeleteMsgPort (#2408),
 screen layer routing (#2413), fonts (#2414), FormatString (#2415),
-68k library init and A0 (#2418), and generated thunk return values (#2422). The imported tree also contains
-the canonical seglist host fixtures (#2405), and fixes in graphics
-(#2352), Commodities (#2343) and the genmodule host tool (#2412).
+68k library init and A0 (#2418), and generated thunk return values (#2422).
+The imported tree also contains the canonical seglist host fixtures (#2405)
+and fixes in graphics (#2352), Commodities (#2343) and the genmodule host
+tool (#2412).
 Open AROS pull requests remain candidates for future imports.
 
 The matching legacy source and preview material are still available.
@@ -41,9 +42,10 @@ modules. The current tree takes those shared modules from AROS master.
 In separate offline ARM64 QEMU runs on 28 November, a diagnostic build of
 Amigram 68k opened, changed conversation and exited with both Moira and the
 optional JIT. The JIT ran 7,365,662 instructions and the interpreter and
-JIT runs agreed on the observed GUI steps and exit status. These runs used
-the native 8-bit guest display, AROS `28fbd1d6` with #2406 applied and,
-for the JIT run, an AArch64 engine built from #2360 on 21 November.
+JIT runs agreed on the observed GUI steps and exit status (0). These runs
+used the native 8-bit display of the QEMU Raspberry Pi 3B guest and AROS
+`28fbd1d6` with #2406 applied. The test did not exercise `CX_CUSTOM`.
+The JIT run used an AArch64 engine built from #2360 on 21 November.
 
 The following sections describe the historical 20 November checkpoint.
 

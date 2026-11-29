@@ -13,12 +13,15 @@ JIT work and is selected through `M68KEMU_CPU`. AROS merged its
 [engine interface](https://github.com/aros-development-team/AROS/pull/2359)
 and [original AArch64 engine](https://github.com/aros-development-team/AROS/pull/2360).
 The imported AROS tree also contains the x86-64 and RISC-V 64 code
-generators. See the [transition record](docs/kaffeine/TRANSITION.md) for
-the source baseline and the scope of the application checks.
+generators. A diagnostic Amigram build completed its GUI test on AArch64
+under QEMU on 28 November 2026. The
+[transition record](docs/kaffeine/TRANSITION.md) lists the exact builds and
+the steps tested. The [technical case study](docs/kaffeine/jit-case-study.md)
+and [engine page](docs/kaffeine/jit68-engine.md) describe the JIT.
 
 The results below mostly concern the earlier `kaffeine.library`, built
 from `rom/kaffeine` of this repository. Its application demonstrations
-do not establish compatibility for the proposed upstream engine. Host
+do not establish compatibility for the upstream engine. Host
 tests and standalone translation probes identify their own environments.
 
 ## How it works
@@ -121,8 +124,9 @@ unsupported within the current contracts.
 The legacy library selects its CPU through `struct KaffeineCPUOps`
 ([BACKENDS.md](rom/kaffeine/BACKENDS.md)). Moira is the operational 68k
 interpreter and the reference for extending the execution engine. In AROS mainline Moira remains the default interpreter. The optional
-engine interface is merged; the `m68kjit.library` engine is proposed in
-[PR #2360](https://github.com/aros-development-team/AROS/pull/2360).
+engine interface and `m68kjit.library` engine are both in mainline,
+in [PR #2359](https://github.com/aros-development-team/AROS/pull/2359)
+and [PR #2360](https://github.com/aros-development-team/AROS/pull/2360).
 Its host checks and small AROS/QEMU programs are documented on the
 [engine page](docs/kaffeine/jit68-engine.md) and in the
 [case study](docs/kaffeine/jit-case-study.md).
