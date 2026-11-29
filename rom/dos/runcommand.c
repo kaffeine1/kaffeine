@@ -8,8 +8,8 @@
 
 #include <proto/exec.h>
 #include <proto/dos.h>
-#define __KAFFEINE_NOLIBBASE__
-#include <proto/kaffeine.h>
+#define __M68KEMU_NOLIBBASE__
+#include <proto/m68kemu.h>
 
 #include <exec/memory.h>
 #include <utility/tagitem.h>
@@ -93,6 +93,7 @@
 #endif
     D(BOOL injected;)
     APTR seccookie = NULL;
+    struct Library *M68KEmuBase = NULL;
 
     ASSERT_VALID_PROCESS(me);
 
@@ -104,34 +105,10 @@
         if (!elfinfo)
         {
 #if !defined(__mc68000__)
-            /* Route m68k hunk binaries through emulator */
-            if (hunkinfo) {
-                struct Library *KaffeineBase = OpenLibrary("kaffeine.library", 0);
-                if (KaffeineBase) {
-                    LONG m68k_ret;
-
-                    /* Give the 68k program its arguments as a native command
-                       gets them below: in pr_Arguments, and injected into
-                       Input(), where ReadArgs() reads them. */
-                    oldargs = me->pr_Arguments;
-                    me->pr_Arguments = (STRPTR)argptr;
-                    vbuf_inject(Input(), argptr, argsize);
-
-                    m68k_ret = RunHunk(segList, stacksize, argptr, argsize);
-
-                    me->pr_Arguments = oldargs;
-                    if (Input())
-                    {
-                        struct FileHandle *in = (struct FileHandle *)BADDR(Input());
-                        if (in->fh_Func3 != -1)
-                            Flush(Input());
-                    }
-                    CloseLibrary(KaffeineBase);
-                    return m68k_ret;
-                }
-            }
+            if (hunkinfo)
+                M68KEmuBase = OpenLibrary("m68kemu.library", 0);
+            if (!M68KEmuBase)
 #endif
-
             /* Segment is tracked by LoadSeg but is not ELF.
              * Reject unsupported formats (e.g. 68k HUNK without emulator). */
             return -1;
@@ -141,21 +118,21 @@
      * (e.g. internal/ROM resident command) - allow execution. */
 #endif
 
-    if(stacksize < PROC_STACKSIZE)
-        stacksize = PROC_STACKSIZE;
+    if (M68KEmuBase)
+        stack = NULL;
+    else
+    {
+        if(stacksize < PROC_STACKSIZE)
+            stacksize = PROC_STACKSIZE;
 
-#ifdef __mc68000
-    /* Keep temporary command stacks out of the low-address free region. */
-    stack=(UBYTE *)AllocMem(stacksize,MEMF_ANY | MEMF_REVERSE);
-#else
-    stack=(UBYTE *)AllocMem(stacksize,MEMF_ANY);
-#endif
-    if(stack==NULL)
-        return -1;
+        stack=(UBYTE *)AllocMem(stacksize,MEMF_ANY);
+        if(stack==NULL)
+            return -1;
 
-    sss.stk_Lower=stack;
-    sss.stk_Upper=stack+stacksize;
-    sss.stk_Pointer = sss.stk_Upper;
+        sss.stk_Lower=stack;
+        sss.stk_Upper=stack+stacksize;
+        sss.stk_Pointer = sss.stk_Upper;
+    }
 
     oldargs=me->pr_Arguments;
     me->pr_Arguments=(STRPTR)argptr;
@@ -173,13 +150,21 @@
 
     args.Args[0] = (IPTR)argptr;
     args.Args[1] = argsize;
-    args.Args[2] = (IPTR)BADDR(segList) + sizeof(BPTR);
+    args.Args[2] = (IPTR)AROS_SEG_DATA(segList);
     args.Args[3] = (IPTR)me;
 
     /* Multi-user: a setuid executable runs with the owner of its file */
     if (SECURITY_ACTIVE)
         seccookie = secSetUIDBegin(segList);
 
+#if !defined(__mc68000__)
+    if (M68KEmuBase)
+    {
+        ret = RunHunk(segList, stacksize, argptr, argsize);
+        CloseLibrary(M68KEmuBase);
+    }
+    else
+#endif
     ret = NewStackSwap(&sss, CallEntry, &args);
 
     if (seccookie)
@@ -196,10 +181,20 @@
     {
         struct FileHandle *in = (struct FileHandle *)BADDR(Input());
         if (in->fh_Func3 != -1)
+        {
+            /* IoErr() is the command's secondary result. The flush seeks
+             * back over arguments the command did not read, and on a
+             * stream that cannot seek it fails with an error of its own.
+             */
+            LONG result2 = IoErr();
+
             Flush(Input());
+            SetIoErr(result2);
+        }
     }
 
-    FreeMem(stack,stacksize);
+    if (stack)
+        FreeMem(stack,stacksize);
     
     return ret;
     

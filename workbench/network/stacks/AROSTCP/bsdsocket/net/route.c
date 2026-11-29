@@ -101,16 +101,22 @@
 
 #include <netinet/in.h>
 #include <netinet/in_var.h>
+#if INET6
+#include <netinet6/in6_var.h>
+#endif
 
 #if NS
 #include <netns/ns.h>
 #endif
 #include <net/netisr.h>
+#include <net/netmodule.h>
 
 #include <net/rtsock_protos.h>
 #include <net/radix_protos.h>
 #include <net/route_protos.h>
 #include <netinet/in_protos.h>
+
+#include <time.h>               /* timespec_get() */
 
 #define	SA(p) ((struct sockaddr *)(p))
 
@@ -137,7 +143,6 @@ struct radix_node_head *ns_rnhead = 0, *in_rnhead = 0;
 #if INET6
 struct radix_node_head *in6_rnhead = 0;
 #endif
-struct radix_node *rn_match(), *rn_delete(), *rn_addroute();
 
 void
 rtinitheads()
@@ -367,26 +372,17 @@ caddr_t data;
         entry->rt_gateway.sa_len = sizeof(struct sockaddr);
     if((entry->rt_flags & RTF_HOST) == 0)
         switch(entry->rt_dst.sa_family) {
-#if INET
-        case AF_INET: {
-#if 0
+        default:
             /*
-             * Should not use icmpmask, since it is accessed from
-             * different tasks!
+             * This old request names no mask: the destination's family
+             * gives the one of its network (IPv4: by address class and the
+             * subnets of the interfaces). A family that is not part of the
+             * running stack, or has no such rule, cannot have the route.
              */
-            extern struct sockaddr_in icmpmask;
-            struct sockaddr_in *dst_in =
-                (struct sockaddr_in *)&entry->rt_dst;
-
-            in_sockmaskof(dst_in->sin_addr, &icmpmask);
-            netmask = (struct sockaddr *)&icmpmask;
-#else
-            struct sockaddr_in *dst_saddr = (struct sockaddr_in *)&entry->rt_dst;
-            in_sockmaskof(dst_saddr->sin_addr, (struct sockaddr_in *)&netmask);
-#endif
-        }
-        break;
-#endif
+            if(netfamily_addrquery(entry->rt_dst.sa_family, NFQ_NETMASK,
+                                   &entry->rt_dst, &netmask) <= 0)
+                return (EAFNOSUPPORT);
+            break;
 #if NS
         case AF_NS: {
             extern struct sockaddr_ns ns_netmask;
@@ -416,6 +412,38 @@ struct sockaddr	*dst, *gateway;
        dereferencing a hole where one should have been */
     if(gateway == NULL)
         return ((struct ifaddr *)0);
+
+    /*
+     * A gateway address that names its link itself (an IPv6 link-local
+     * address with a zone, RFC 4007 section 6) is on that link: the route
+     * takes that interface and the address this host has on it - not
+     * whichever interface's network the address happens to match first
+     * (ifa_ifwithnet()), which sent the traffic of a route through
+     * fe80::1%eth1 out by eth0, to another neighbour. Which addresses do
+     * so is the family's to say (NFQ_GATEWAYLINK).
+     */
+    if(gateway->sa_family == dst->sa_family) {
+        struct sockaddr_storage own;
+        int idx;
+
+        idx = netfamily_addrquery(gateway->sa_family, NFQ_GATEWAYLINK, gateway,
+                                  (struct sockaddr *)&own);
+        if(idx > 0) {
+            struct ifnet *ifp;
+
+            for(ifp = ifnet; ifp; ifp = ifp->if_next)
+                if(ifp->if_index == idx)
+                    break;
+            if(ifp == NULL || own.ss_len == 0)
+                return ((struct ifaddr *)0);
+            for(ifa = ifp->if_addrlist; ifa; ifa = ifa->ifa_next)
+                if(ifa->ifa_addr->sa_family == own.ss_family &&
+                        ifa->ifa_addr->sa_len == own.ss_len &&
+                        bcmp((caddr_t)ifa->ifa_addr, (caddr_t)&own, own.ss_len) == 0)
+                    return (ifa);
+            return ((struct ifaddr *)0);
+        }
+    }
 
     if((flags & RTF_GATEWAY) == 0) {
         /*
@@ -449,7 +477,7 @@ struct sockaddr	*dst, *gateway;
             return (0);
     }
     if(ifa->ifa_addr->sa_family != dst->sa_family) {
-        struct ifaddr *oifa = ifa, *ifaof_ifpforaddr();
+        struct ifaddr *oifa = ifa;
         ifa = ifaof_ifpforaddr(dst, ifa->ifa_ifp);
         if(ifa == 0)
             ifa = oifa;
@@ -470,7 +498,7 @@ struct rtentry **ret_nrt;
     register struct rtentry *rt;
     register struct radix_node *rn;
     register struct radix_node_head *rnh;
-    struct ifaddr *ifa, *ifa_ifwithdstaddr();
+    struct ifaddr *ifa;
     struct sockaddr *ndst;
     u_char af = dst->sa_family;
 #define senderr(x) { error = x ; goto bad; }
@@ -632,17 +660,19 @@ int cmd, flags;
 /*
  * rt_find_ifroute - return the first route in this radix tree (descending
  * through its subtrees and each leaf's duplicate-key chain) that resolves
- * through ifp.  Pure lookup: it never mutates the tree, so rt_purgeif() can
- * find a route, delete it, then rescan from the top.
+ * through ifp, or, with ifp NULL, that uses the address ifa.  Pure lookup: it
+ * never mutates the tree, so rt_purgeif() can find a route, delete it, then
+ * rescan from the top.
  *
  * Every non-ROOT leaf's radix node is rtentry.rt_nodes[0] (rn_addroute() is
  * handed rt->rt_nodes and rn_match() results are cast straight to rtentry *
  * elsewhere in this file), so the cast below is the same idiom.
  */
 static struct rtentry *
-rt_find_ifroute(rn, ifp)
+rt_find_ifroute(rn, ifp, ifa)
 register struct radix_node *rn;
 struct ifnet *ifp;
+struct ifaddr *ifa;
 {
     struct rtentry *rt;
 
@@ -650,38 +680,40 @@ struct ifnet *ifp;
         return (0);
     if(rn->rn_b >= 0) {
         /* interior node: descend both progeny */
-        if((rt = rt_find_ifroute(rn->rn_l, ifp)))
+        if((rt = rt_find_ifroute(rn->rn_l, ifp, ifa)))
             return (rt);
-        return (rt_find_ifroute(rn->rn_r, ifp));
+        return (rt_find_ifroute(rn->rn_r, ifp, ifa));
     }
     /* leaf: scan this key's duplicate chain */
     for(; rn; rn = rn->rn_dupedkey) {
         if(rn->rn_flags & RNF_ROOT)
             continue;
         rt = (struct rtentry *)rn;
-        if(rt->rt_ifp == ifp)
+        if(ifp ? rt->rt_ifp == ifp : rt->rt_ifa == ifa)
             return (rt);
     }
     return (0);
 }
 
 /*
- * rt_purgeif - delete every route that resolves through ifp, across all
- * address families.  Because it matches on rt_ifp it catches cloning prefix
- * routes, their cloned host children and ARP/NDP llinfo entries alike - each
- * carries rt_ifp == ifp - so no stale route is left pointing at an interface
- * whose addresses are about to be removed (such a dangling route otherwise
- * makes re-adding the prefix fail EEXIST, or leaves rt_ifa pointing at freed
- * ifaddr storage).
+ * rt_purgeif - delete every route that resolves through ifp, in family af
+ * (AF_UNSPEC: all families).  Because it matches on rt_ifp it catches cloning
+ * prefix routes, their cloned host children and ARP/NDP llinfo entries alike -
+ * each carries rt_ifp == ifp - so no stale route is left pointing at an
+ * interface whose addresses are about to be removed (such a dangling route
+ * otherwise makes re-adding the prefix fail EEXIST, or leaves rt_ifa pointing
+ * at freed ifaddr storage).
  *
  * One route is removed per radix-tree scan and the tree is then rescanned, so
  * it is never walked while rtrequest()/rn_delete() is mutating it.  The work
  * is bounded by the number of routes on the interface; the last-pointer guard
  * stops the loop if a route cannot be removed rather than spinning on it.
  */
-void
-rt_purgeif(ifp)
+static void
+rt_purge(ifp, ifa, af)
 struct ifnet *ifp;
+struct ifaddr *ifa;
+int af;
 {
     register struct radix_node_head *rnh;
     spl_t s = splnet();
@@ -691,7 +723,9 @@ struct ifnet *ifp;
     for(rnh = radix_node_head; rnh; rnh = rnh->rnh_next) {
         struct rtentry *rt, *last = 0;
 
-        while((rt = rt_find_ifroute(rnh->rnh_treetop, ifp)) != 0
+        if(af != AF_UNSPEC && rnh->rnh_af != af)
+            continue;
+        while((rt = rt_find_ifroute(rnh->rnh_treetop, ifp, ifa)) != 0
                 && rt != last) {
             last = rt;
             /*
@@ -706,4 +740,326 @@ struct ifnet *ifp;
         }
     }
     splx(s);
+}
+
+void
+rt_purgeif(ifp, af)
+struct ifnet *ifp;
+int af;
+{
+    rt_purge(ifp, (struct ifaddr *)0, af);
+}
+
+/*
+ * rt_purgeifa - delete every route that uses ifa, which is about to be freed.
+ * Routes hold no reference on their rt_ifa: a gateway route or ARP entry left
+ * behind would call ifa_rtrequest on freed memory when it is deleted.
+ */
+void
+rt_purgeifa(ifa)
+struct ifaddr *ifa;
+{
+    rt_purge((struct ifnet *)0, ifa, AF_UNSPEC);
+}
+
+/* ------------------------------------------------------------------
+ * Path MTU (RFC 1191 for IPv4, RFC 8201 for IPv6).
+ *
+ * An ICMP "fragmentation needed" or ICMPv6 Packet Too Big lowers the MTU
+ * of the route to the destination of the packet it quotes, and ip_output()
+ * / ip6_output() then size what they send there to fit.
+ * That route must be the destination's own: on the link it is the
+ * neighbour's host route, which neighbour discovery clones; through a
+ * router the table only has the router's route (a prefix, or the default
+ * one), so - as in KAME (icmp6_mtudisc_clone()) - a host route through the
+ * same router is added for the destination, and the MTU put on it, so it
+ * does not apply to every other destination behind that router.
+ *
+ * A lowered MTU is kept PMTU_EXPIRE seconds, then the larger one is tried
+ * again (RFC 8201 section 4: no sooner than 5 minutes, 10 recommended): a
+ * host route added for it is deleted, another one gets its MTU back. The
+ * routes are kept, with a reference, in pmtu_routes[]; with the table full,
+ * the entry closest to expiring gives way.
+ * ------------------------------------------------------------------ */
+#define PMTU_EXPIRE     600     /* seconds */
+#define PMTU_ROUTES     32
+
+static struct {
+    struct rtentry *rt;         /* NULL: free */
+    u_long expire;              /* seconds (GetUpTime()) */
+    u_long old_mtu;             /* the route's MTU before */
+    int added;                  /* the host route was added for the MTU */
+} pmtu_routes[PMTU_ROUTES];
+
+static u_long
+pmtu_now(void)
+{
+    struct timeval tv;
+
+    GetUpTime(&tv);
+    return tv.tv_sec;
+}
+
+/*
+ * A route's rmx_expire is kept on the monotonic clock, GetUpTime(), so
+ * that setting the system time does not end it early or keep it longer,
+ * as FreeBSD keeps it on time_uptime. Applications see and give it as in
+ * BSD, as a time of day: seconds since 1970 in UTC, what time() returns.
+ * rt_expire_out() and rt_expire_in() convert at the routing socket and
+ * GetRouteInfo(); 0, no expiry, stays 0.
+ */
+static long
+rt_clock_offset(void)           /* time of day minus uptime, in seconds */
+{
+    struct timespec ts;
+    struct timeval up;
+
+    GetUpTime(&up);
+    if(timespec_get(&ts, TIME_UTC) != TIME_UTC)
+        return 0;
+    return (long)ts.tv_sec - (long)up.tv_sec;
+}
+
+u_long
+rt_expire_out(u_long expire)
+{
+    return expire ? expire + rt_clock_offset() : 0;
+}
+
+u_long
+rt_expire_in(u_long expire)
+{
+    long up;
+
+    if(expire == 0)
+        return 0;
+    up = (long)expire - rt_clock_offset();
+    return up > 0 ? (u_long)up : 1;     /* already past: expired */
+}
+
+/* Give the route back its MTU, or delete it if it was added for it. */
+static void
+pmtu_restore(int i)
+{
+    struct rtentry *rt = pmtu_routes[i].rt;
+
+    if(rt->rt_flags & RTF_UP) {
+        if(pmtu_routes[i].added)
+            rtrequest(RTM_DELETE, rt_key(rt), rt->rt_gateway, rt_mask(rt),
+                      rt->rt_flags, NULL);
+        else {
+            rt->rt_rmx.rmx_mtu = pmtu_routes[i].old_mtu;
+            rt->rt_rmx.rmx_expire = 0;
+        }
+    }
+    rtfree(rt);
+    pmtu_routes[i].rt = NULL;
+}
+
+/* Keep rt (whose reference this takes) for PMTU_EXPIRE seconds. */
+static void
+pmtu_keep(struct rtentry *rt, u_long old_mtu, int added)
+{
+    int i, slot = -1;
+
+    for(i = 0; i < PMTU_ROUTES; i++) {
+        if(pmtu_routes[i].rt == rt) {
+            rtfree(rt);                 /* kept already: the new reference goes */
+            slot = i;
+            break;
+        }
+        if(pmtu_routes[i].rt == NULL && slot < 0)
+            slot = i;
+    }
+    if(slot < 0) {
+        slot = 0;
+        for(i = 1; i < PMTU_ROUTES; i++)
+            if(pmtu_routes[i].expire < pmtu_routes[slot].expire)
+                slot = i;
+        pmtu_restore(slot);
+    }
+    if(pmtu_routes[slot].rt == NULL) {
+        pmtu_routes[slot].rt = rt;
+        pmtu_routes[slot].old_mtu = old_mtu;
+        pmtu_routes[slot].added = added;
+    }
+    pmtu_routes[slot].expire = pmtu_now() + PMTU_EXPIRE;
+    rt->rt_rmx.rmx_expire = pmtu_routes[slot].expire;
+}
+
+/*
+ * rt_flushfamily - address family af is leaving the running stack: every
+ * route of its table goes, and the path MTU slots that hold one of them.
+ *
+ * The family has taken its addresses off the interfaces before (each with
+ * the routes that used it: rt_purgeifa()); what is left are routes that
+ * name no address of the family's own - through the loopback, through a
+ * gateway on an interface whose address is another family's, added by an
+ * application - and the PMTU slots, each of which holds a reference.
+ * Deleting a route calls its address's ifa_rtrequest one last time, which
+ * frees the link information the family hung on it (rt_llinfo); a route
+ * somebody still holds a reference to leaves the table now and is freed by
+ * the last rtfree(), which calls nothing. So when this returns, no route of
+ * the table can lead back into the family's code.
+ *
+ * The table itself (its radix head) stays: the core made it and the core
+ * keeps it, empty, for the next start of the family. One route for each
+ * scan, as rt_purge() does; a route that will not go ends the loop.
+ */
+static struct rtentry *
+rt_find_first(struct radix_node *rn)
+{
+    struct rtentry *rt;
+
+    if(rn == 0)
+        return (0);
+    if(rn->rn_b >= 0) {
+        if((rt = rt_find_first(rn->rn_l)))
+            return (rt);
+        return (rt_find_first(rn->rn_r));
+    }
+    for(; rn; rn = rn->rn_dupedkey)
+        if(!(rn->rn_flags & RNF_ROOT))
+            return ((struct rtentry *)rn);
+    return (0);
+}
+
+void
+rt_flushfamily(int af)
+{
+    register struct radix_node_head *rnh;
+    spl_t s;
+    int i;
+
+    if(af == AF_UNSPEC)
+        return;
+    s = splnet();
+    for(i = 0; i < PMTU_ROUTES; i++)
+        if(pmtu_routes[i].rt != NULL &&
+                rt_key(pmtu_routes[i].rt)->sa_family == af)
+            pmtu_restore(i);
+    for(rnh = radix_node_head; rnh; rnh = rnh->rnh_next) {
+        struct rtentry *rt, *last = 0;
+
+        if(rnh->rnh_af != af)
+            continue;
+        while((rt = rt_find_first(rnh->rnh_treetop)) != 0 && rt != last) {
+            last = rt;
+            (void)rtrequest(RTM_DELETE, rt_key(rt), rt->rt_gateway,
+                            rt_mask(rt), (int)rt->rt_flags,
+                            (struct rtentry **)0);
+        }
+        if(rt != 0)
+            log(LOG_ERR, "rt_flushfamily: a route of family %ld could not be deleted\n",
+                (long)af);
+    }
+    splx(s);
+}
+
+/* From ip_slowtimo(): give back the path MTUs whose time is up. */
+void
+rt_pmtu_timer(void)
+{
+    u_long now = pmtu_now();
+    int i;
+
+    for(i = 0; i < PMTU_ROUTES; i++)
+        if(pmtu_routes[i].rt != NULL &&
+                (pmtu_routes[i].expire <= now || !(pmtu_routes[i].rt->rt_flags & RTF_UP)))
+            pmtu_restore(i);
+}
+
+/*
+ * rt_pmtu_update - the path to dst takes packets of at most mtu bytes (the
+ * caller has clamped it): put that on dst's own route, only ever lowered.
+ * ifp is the interface the report came in by (NULL if unknown): the zone of
+ * an IPv6 link-local dst.
+ *
+ * A destination with no host route of its own gets one, as KAME's
+ * icmp6_mtudisc_clone() does, so that the routes others share are left
+ * alone: through the same router, or for an IPv6 destination on the link
+ * (whose neighbour is in the neighbour cache, not a route) on the link's
+ * interface. The routing table holds fe80::/64 once and keys a host route
+ * by address alone, so a link-local dst's route is put on ifp and only used
+ * there (ip6_output()); a report from another link about the same address
+ * is not recorded meanwhile.
+ */
+void
+rt_pmtu_update_if(struct sockaddr *dst, u_long mtu, struct ifnet *ifp)
+{
+    struct rtentry *rt;
+    u_long old_mtu;
+    int added = 0, linklocal = 0;
+
+#if INET6
+    linklocal = dst->sa_family == AF_INET6 &&
+                IN6_IS_ADDR_LINKLOCAL(&((struct sockaddr_in6 *)dst)->sin6_addr);
+    if(linklocal && (ifp == NULL || (ifp->if_flags & IFF_LOOPBACK)))
+        return;                         /* no zone */
+#endif
+    rt = rtalloc1(dst, 0);
+    if(rt == NULL)
+        return;
+    if((linklocal && (rt->rt_flags & RTF_HOST) && rt->rt_ifp != ifp) ||
+            (rt->rt_rmx.rmx_mtu != 0 && mtu >= rt->rt_rmx.rmx_mtu)) {
+        rtfree(rt);                     /* another zone's, or not lower */
+        return;
+    }
+    if(!(rt->rt_flags & RTF_HOST)) {
+        struct rtentry *nrt = NULL;
+        struct sockaddr *gate = NULL;
+        struct sockaddr_storage own;
+
+        if(rt->rt_flags & RTF_GATEWAY) {
+            if(!linklocal)
+                gate = rt->rt_gateway;  /* the same router */
+        }
+#if INET6
+        else if(dst->sa_family == AF_INET6) {
+            /*
+             * On the link: our address there, as an interface route has it
+             * - for a link-local dst the one of ifp's link, which IPv6 says
+             * (NFQ_GATEWAYLINK, asked with the dst's zone set), else the
+             * address of the prefix's route.
+             */
+            if(linklocal) {
+                struct sockaddr_in6 zoned = *(struct sockaddr_in6 *)dst;
+
+                zoned.sin6_scope_id = ifp->if_index;
+                if(netfamily_addrquery(AF_INET6, NFQ_GATEWAYLINK,
+                        (struct sockaddr *)&zoned, (struct sockaddr *)&own) > 0 &&
+                        own.ss_len != 0) {
+                    /* with its zone: ifa_ifwithroute() then takes ifp and its
+                     * address, not the first interface whose address or
+                     * network matches fe80::/64 */
+                    ((struct sockaddr_in6 *)&own)->sin6_scope_id = ifp->if_index;
+                    gate = (struct sockaddr *)&own;
+                }
+            } else if(rt->rt_ifa != NULL)
+                gate = rt->rt_ifa->ifa_addr;
+        }
+#endif
+        if(gate == NULL ||
+                rtrequest(RTM_ADD, dst, gate, NULL,
+                          RTF_HOST | RTF_DYNAMIC | (rt->rt_flags & RTF_GATEWAY),
+                          &nrt) != 0 ||
+                nrt == NULL) {
+            rtfree(rt);
+            return;
+        }
+        nrt->rt_rmx = rt->rt_rmx;       /* the shared route's metrics */
+        rtfree(rt);
+        rt = nrt;
+        added = 1;
+    }
+    old_mtu = rt->rt_rmx.rmx_mtu;
+    rt->rt_rmx.rmx_mtu = mtu;
+    pmtu_keep(rt, old_mtu, added);
+}
+
+/* rt_pmtu_update_if() for a report whose interface is not known (IPv4). */
+void
+rt_pmtu_update(struct sockaddr *dst, u_long mtu)
+{
+    rt_pmtu_update_if(dst, mtu, NULL);
 }

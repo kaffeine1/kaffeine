@@ -27,6 +27,7 @@
 #include <sys/errno.h>
 #include <sys/uio.h>
 #include <sys/ioctl.h>
+#include <limits.h>
 
 #include <aros/libcall.h>
 #include <exec/types.h>
@@ -61,8 +62,8 @@ struct Library *FDBase = NULL;
  *
  * A blocking socket operation sleeps (tsleep) on the base passed as its
  * process context, and the matching wakeup() signals that base's owner task.
- * Each base carries a single sleeper's worth of state (p_wchan, p_sleep_link,
- * timer), so two tasks must never sleep on one base at the same time.
+ * Each base carries a single sleeper's worth of state for its opener (its
+ * waiter); only a shared base lends other tasks waiters of their own.
  *
  * The task issuing the operation may have no base of its own - a posixc
  * worker thread reading an inherited socket descriptor reaches us through
@@ -99,7 +100,6 @@ static BOOL fdh_valid(LONG fd, struct socket *so)
 /* The base whose table holds fd; so_pgid need not be it (FIOSETOWN) */
 static struct SocketBase *fdh_fd_base(LONG fd, struct socket *so)
 {
-    extern struct List socketBaseList;
     struct Node *n;
     struct SocketBase *p = NULL;
 
@@ -129,7 +129,8 @@ static SIPTR fdh_sock_read(APTR data, LONG fd, APTR buf, IPTR nbytes, LONG *perr
     BOOL temp;
 
     if (so == NULL) { *perror = EBADF; return -1; }  /* fd without a socket */
-    if (nbytes < 0) { *perror = EINVAL; return -1; }
+    /* nbytes is unsigned; the uio count and the result are int */
+    if (nbytes > INT_MAX) { *perror = EINVAL; return -1; }
     if ((p = fdh_task_base(&temp)) == NULL) { *perror = ENOMEM; return -1; }
 
     aiov.iov_base = buf;
@@ -174,7 +175,8 @@ static SIPTR fdh_sock_write(APTR data, LONG fd, CONST_APTR buf, IPTR nbytes, LON
     BOOL temp;
 
     if (so == NULL) { *perror = EBADF; return -1; }  /* fd without a socket */
-    if (nbytes < 0) { *perror = EINVAL; return -1; }
+    /* nbytes is unsigned; the uio count and the result are int */
+    if (nbytes > INT_MAX) { *perror = EINVAL; return -1; }
     if ((p = fdh_task_base(&temp)) == NULL) { *perror = ENOMEM; return -1; }
 
     aiov.iov_base = (caddr_t)buf;
@@ -329,7 +331,12 @@ BOOL fdhooks_setup(void)
     if (FDBase == NULL)
         return FALSE;
 
-    FD_SetOwnerHooks(FD_OWNER_BSDSOCKET, &bsdsocket_fd_hooks);
+    if (FD_SetOwnerHooks(FD_OWNER_BSDSOCKET, &bsdsocket_fd_hooks) != 0)
+    {
+        CloseLibrary(FDBase);
+        FDBase = NULL;
+        return FALSE;
+    }
     return TRUE;
 }
 

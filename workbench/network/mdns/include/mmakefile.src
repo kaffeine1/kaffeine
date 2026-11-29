@@ -1,0 +1,9 @@
+include $(SRCDIR)/config/aros.cfg
+
+# dnssd.library's public header, <dnssd/dnssd.h>, is one of the network's
+# common includes (workbench/network/common/include): a client outside mDNS
+# - the stack's resolver among them - uses it without depending on mDNS.
+
+#MM- workbench-network-mdns-includes : network-includes-copy
+
+%common

@@ -1,8 +1,8 @@
 # m68kemu: HUNK and 68k library loading, and the lifetime of a child's seglist copy
 
 A local patch series for `rom/m68kemu` and its host regressions, against AROS
-`10ff84d828ff9a074b7d74fb753e3bd731a421a5` (module tree `d91f7a57`). It has not
-been submitted.
+`10ff84d828ff9a074b7d74fb753e3bd731a421a5` (module tree `d91f7a57`). The bundle preserves the local preparation. The loader and seglist
+changes reached AROS in [PR #2342](https://github.com/aros-development-team/AROS/pull/2342).
 
 ## What it changes
 

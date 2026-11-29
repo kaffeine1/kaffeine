@@ -11,6 +11,9 @@
 
 #include <dos/dos.h>
 #include <exec/semaphores.h>
+#include <exec/lists.h>
+
+struct __flock_file;
 
 /* file control block - one per file handle */
 typedef struct _fcb
@@ -27,6 +30,20 @@ typedef struct _fcb
        state and are not safe for concurrent use, so read/write serialise
        on this. Initialised at fcb creation. */
     struct SignalSemaphore io_lock;
+    /* flock(): an advisory lock belongs to the open file description, so it
+       is kept here and released when the last descriptor is closed. Guarded
+       by the flock registry lock (flock.c), not by io_lock. */
+    struct MinNode flock_node;          /* in the file's list of holders */
+    struct __flock_file *flock_file;    /* NULL when no lock is held */
+    struct Task *flock_task;            /* Task that obtained the lock */
+    int flock_mode;                     /* LOCK_SH or LOCK_EX */
+    /* Position set by lseek() beyond the end of the file, 0 when none (a
+       position past EOF is never 0). POSIX lseek() does not change the
+       file, so the DOS handle stays where it was and the gap is only
+       zero-filled when data is written there; reads at the position see
+       EOF. Maintained by the __dos64 helpers under io_lock. */
+    QUAD seekpastend;
+
 } fcb;
 
 #include <proto/exec.h>
@@ -76,6 +93,9 @@ int __getfdslot(int wanted_fd);
 /* wanted_fd for __getfdslot()/__open(): the lowest free fd, picked and
    reserved under the table lock so two Tasks cannot get the same one */
 #define __FD_FIRSTFREE (-2)
+/* The same for the lowest free fd that is not below startfd */
+int __getfreefdslot(int startfd);
+int __dupfd_from(int oldfd, int minimum);
 int __getfirstfd(register int startfd);
 int __open(int wanted_fd, const char *pathname, int flags, int mode);
 void __updatestdio(void);
@@ -83,6 +103,9 @@ LONG __oflags2amode(int flags);
 fdesc *__alloc_fdesc(void);
 void __free_fdesc(fdesc *fdesc);
 void __close_on_exec_fdescs(void);
+/* Release the flock() lock of a description whose last descriptor is
+   being closed (flock.c). */
+void __flock_release(fcb *f);
 
 /* Resolve the operation hooks for a descriptor owned by another subsystem
    (e.g. a bsdsocket.library socket) through fd.library.  Returns the hooks

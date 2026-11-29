@@ -73,6 +73,20 @@ extern ULONG ndb_Serial;
 struct ifnet;
 void ifnet_set_dns(struct ifnet *ifp, const UBYTE *v4csv, const UBYTE *v6csv);
 void ifnet_clear_dns(struct ifnet *ifp);
+void ifnet_forget_dns(struct ifnet *ifp);     /* the learned ones alone (link lost) */
+
+/* DNS servers and search domains learned from Router Advertisements
+ * (RDNSS and DNSSL options, RFC 8106), each for its lifetime in seconds. */
+struct in6_addr;
+void ndb_ra_server(struct ifnet *ifp, const struct in6_addr *addr, ULONG lifetime);
+void ndb_ra_domain(struct ifnet *ifp, const char *name, ULONG lifetime);
+void ndb_ra_timer(void);
+/* ... and all of them at once, when the module that hears the advertisements
+ * stops; EBUSY (nothing done) while an application holds the database */
+int ndb_ra_flush(void);
+/* Apply what the stack task queued for the dynamic database (call with
+ * DynDB.dyn_Lock held, before changing it). */
+int ndb_ops_locked(void);
 
 /* Locking macros for NDB */
 #define LOCK_W_NDB(ndb) (ObtainSemaphore(&ndb_Lock))
@@ -105,10 +119,17 @@ struct NameserventNode {
   struct nameservent {
     struct in_addr ns_addr;	/* IPv4 server (nsn_Family == AF_INET) */
   } nsn_Ent;
-  struct ifnet   *nsn_Owner;	/* owning interface for per-interface DNS, else NULL */
+  ULONG           nsn_OwnerIndex; /* if_index of the interface it is for, else 0:
+				 * an index is never reused, so it outlives the
+				 * interface, as a pointer would not */
   UBYTE           nsn_Family;	/* AF_INET or AF_INET6 (0 == AF_INET for old creators) */
   struct in6_addr nsn_Addr6;	/* IPv6 server (nsn_Family == AF_INET6) */
+  ULONG           nsn_Expire;	/* learned from a Router Advertisement: when it
+				 * ends (system time, s), NDB_RA_FOREVER never;
+				 * 0 otherwise */
 };
+
+#define NDB_RA_FOREVER 0xffffffffUL
 
 struct DomainentNode {
   struct MinNode  dn_Node;
@@ -116,6 +137,8 @@ struct DomainentNode {
   struct domainent {
     char *d_name;
   } dn_Ent;
+  ULONG           dn_OwnerIndex;	/* as nsn_OwnerIndex */
+  ULONG           dn_Expire;	/* as nsn_Expire */
 };
 
 /* NetDataBase Nodes */
@@ -156,7 +179,8 @@ struct ServentNode * findServentNode(struct NetDataBase * ndb,
 				     const char * name, const char * proto);
 
 /*
- * Read NetDB...
+ * Read NetDB... The readers are the module "netconfig" (kern/netconfig_ops.h);
+ * the names below are the core's, and call it.
  */
 /*
  * Stack-private flags for the netdb parsers, above the public NETDB_IFF_*
@@ -172,6 +196,6 @@ void netdb_deinit(void);
 LONG netdb_reload(void);        /* re-read config in place (reload): swap NDB, re-apply interfaces */
 void dyndb_flush(void);         /* drop all dynamic nameservers/domains (reload) */
 #define NETDB_DEFER_SECS 5      /* how often a DEFER interface is tried again */
-void netdb_defer_timer(void);   /* periodic retry of DEFER interfaces */
+void netdb_defer_timer(void);   /* periodic retry of DEFER interfaces (kern/netconfig_stubs.c) */
      
 #endif /* AMIGA_NETDB_H */

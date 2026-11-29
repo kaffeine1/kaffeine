@@ -3,7 +3,7 @@
 */
 
 /****************************************************************************************/
-/* Compile the out-of-line m68k GetDriverData() here, see graphics_inline.h */
+/* Compile the out-of-line m68k helpers of graphics_inline.h here */
 #define GFX_GETDRIVERDATA_IMPL
 
 #include <aros/debug.h>
@@ -67,19 +67,140 @@ VOID release_planarbm_object(OOP_Object *pbm_obj, struct GfxBase *GfxBase)
 
 /****************************************************************************************/
 
-static ULONG CallRenderFunc(RENDERFUNC render_func, APTR funcdata, WORD srcx, WORD srcy,
-                            struct BitMap *bm, OOP_Object *gc, struct Rectangle *rect, BOOL do_update,
-                            struct GfxBase *GfxBase)
+/*
+ * A layer's ClipRect bitmap may render pens from a colormap of its own
+ * (HIDD_BMF_OWN_PIXTAB: a bitmap in another pixel layout than the screen,
+ * such as a composited layer's alpha surface on a screen without an alpha
+ * channel, see AllocBitMap()). The GC was prepared with the
+ * RastPort bitmap's pixel values, which carry no alpha, so for such a
+ * destination the GC colours are mapped again for the destination: pens
+ * through its colormap, explicit RPTAG_FgColor/RPTAG_BgColor colours
+ * (RPF_NO_PENS) from the ARGB values kept in the RastPort's driver data.
+ */
+static inline BOOL alpha_pixtab_dest(struct RastPort *rp, struct BitMap *bm)
 {
-    OOP_Object *bm_obj = OBTAIN_HIDD_BM(bm);
+    return rp && rp->BitMap && bm != rp->BitMap && IS_HIDD_BM(rp->BitMap) && IS_HIDD_BM(bm) &&
+           (HIDD_BM_FLAGS(bm) & HIDD_BMF_OWN_PIXTAB);
+}
+
+static HIDDT_Pixel pen_pixel_for(struct RastPort *rp, struct BitMap *bm, HIDDT_Pixel pix, struct GfxBase *GfxBase)
+{
+    UBYTE pens[3] = { rp->FgPen & PEN_MASK, rp->BgPen & PEN_MASK, rp->AOlPen & PEN_MASK };
+    ULONG i;
+
+    for (i = 0; i < 3; i++)
+    {
+        if (pix == BM_PIXEL(rp->BitMap, pens[i]))
+            return BM_PIXEL(bm, pens[i]);
+    }
+    return pix;
+}
+
+HIDDT_Pixel argb_pixel_for(OOP_Object *bm_obj, ULONG argb, struct GfxBase *GfxBase)
+{
+    HIDDT_Color col;
+
+    /* HIDDT_ColComp are 16 Bit, as SetRPAttrsA() maps them */
+    col.alpha = (HIDDT_ColComp)((argb >> 16) & 0x0000FF00);
+    col.red   = (HIDDT_ColComp)((argb >> 8) & 0x0000FF00);
+    col.green = (HIDDT_ColComp)(argb & 0x0000FF00);
+    col.blue  = (HIDDT_ColComp)((argb << 8) & 0x0000FF00);
+
+    return HIDD_BM_MapColor(bm_obj, &col);
+}
+
+static inline BOOL remap_gc_pens(struct RastPort *rp, struct BitMap *bm, OOP_Object *bm_obj, OOP_Object *gc,
+                                 HIDDT_Pixel saved[2], struct GfxBase *GfxBase)
+{
+    if (!gc || !alpha_pixtab_dest(rp, bm))
+        return FALSE;
+
+    saved[0] = GC_FG(gc);
+    saved[1] = GC_BG(gc);
+
+    if (!(rp->Flags & RPF_NO_PENS))
+    {
+        GC_FG(gc) = pen_pixel_for(rp, bm, saved[0], GfxBase);
+        GC_BG(gc) = pen_pixel_for(rp, bm, saved[1], GfxBase);
+    }
+    else
+    {
+        struct gfx_driverdata *dd = ObtainDriverData(rp);
+
+        /* Only colours still in the GC as set: a caller may have put its own pixel there */
+        if (!dd || !(dd->dd_ColorFlags & (DDCF_FGCOLOR | DDCF_BGCOLOR)))
+            return FALSE;
+        if ((dd->dd_ColorFlags & DDCF_FGCOLOR) && (saved[0] == dd->dd_FgPixel))
+            GC_FG(gc) = argb_pixel_for(bm_obj, dd->dd_FgColor, GfxBase);
+        if ((dd->dd_ColorFlags & DDCF_BGCOLOR) && (saved[1] == dd->dd_BgPixel))
+            GC_BG(gc) = argb_pixel_for(bm_obj, dd->dd_BgColor, GfxBase);
+    }
+    return TRUE;
+}
+
+/*
+ * The pixel table for a LUT render (WritePixelArray8(), Text(), BltPattern())
+ * into the HIDD bitmap dstbm_obj: the destination's own table when the
+ * destination renders pens from a colormap of its own and lut is the RastPort
+ * bitmap's table, otherwise lut itself.
+ */
+HIDDT_PixelLUT *alpha_pixtab_lut(OOP_Object *dstbm_obj, struct RastPort *rp, HIDDT_PixelLUT *lut,
+                                 HIDDT_PixelLUT *store, struct GfxBase *GfxBase)
+{
+    struct BitMap *bm = NULL;
+
+    if (!lut || !rp || !rp->BitMap || !IS_HIDD_BM(rp->BitMap) || lut->pixels != HIDD_BM_PIXTAB(rp->BitMap))
+        return lut;
+
+    OOP_GetAttr(dstbm_obj, aHidd_BitMap_BMStruct, (IPTR *)&bm);
+    if (!bm || bm == rp->BitMap || !IS_HIDD_BM(bm) || !(HIDD_BM_FLAGS(bm) & HIDD_BMF_OWN_PIXTAB) ||
+        !HIDD_BM_PIXTAB(bm))
+        return lut;
+
+    store->entries = lut->entries;
+    store->pixels  = HIDD_BM_PIXTAB(bm);
+    return store;
+}
+
+/* What stays the same for every piece of one render operation */
+struct render_call {
+    struct RastPort *rp;            /* NULL: no pen remapping (outside a superbitmap layer) */
+    RENDERFUNC       render_func;
+    APTR             funcdata;
+    OOP_Object      *gc;
+    struct GfxBase  *GfxBase;
+    BOOL             do_update;
+    BOOL             get_special_info;
+};
+
+static ULONG CallRenderFunc(struct render_call *rc, WORD srcx, WORD srcy,
+                            struct BitMap *bm, struct Rectangle *rect)
+{
+    struct GfxBase *GfxBase = rc->GfxBase;
+    OOP_Object *gc = rc->gc;
+    OOP_Object *bm_obj;
+    HIDDT_Pixel saved[2];
+    BOOL remapped;
     ULONG pixwritten;
 
+    if(rc->get_special_info) {
+        RSI(rc->funcdata)->curbm = bm;
+    }
+
+    bm_obj = OBTAIN_HIDD_BM(bm);
     if(!bm_obj)
         return 0;
 
-    pixwritten = render_func(funcdata, srcx, srcy, bm_obj, gc, rect, GfxBase);
+    remapped = remap_gc_pens(rc->rp, bm, bm_obj, gc, saved, GfxBase);
 
-    if(do_update)
+    pixwritten = rc->render_func(rc->funcdata, srcx, srcy, bm_obj, gc, rect, GfxBase);
+
+    if(remapped) {
+        GC_FG(gc) = saved[0];
+        GC_BG(gc) = saved[1];
+    }
+
+    if(rc->do_update)
         update_bitmap(bm, bm_obj, rect->MinX, rect->MinY,
                       rect->MaxX - rect->MinX + 1, rect->MaxY - rect->MinY + 1,
                       GfxBase);
@@ -108,10 +229,9 @@ ULONG do_render_func(struct RastPort *rp, Point *src, struct Rectangle *rr,
  * are rendered at superbitmap coordinates (rastport coordinates).
  */
 static ULONG render_outside_super(struct Layer *L, struct Rectangle *torender, struct Rectangle *rpclip,
-                                  RENDERFUNC render_func, APTR funcdata, WORD srcx, WORD srcy,
-                                  OOP_Object *gc, BOOL do_update, BOOL get_special_info,
-                                  struct GfxBase *GfxBase)
+                                  struct render_call *rc, WORD srcx, WORD srcy)
 {
+    struct GfxBase *GfxBase = rc->GfxBase;
     struct Rectangle parts[4];
     ULONG pixwritten = 0, n = 0, i;
     LONG  sbw = GetBitMapAttr(L->SuperBitMap, BMA_WIDTH);
@@ -169,11 +289,7 @@ static ULONG render_outside_super(struct Layer *L, struct Rectangle *torender, s
         xoffset = (sb.MinX - L->Scroll_X + L->bounds.MinX) - torender->MinX;
         yoffset = (sb.MinY - L->Scroll_Y + L->bounds.MinY) - torender->MinY;
 
-        if(get_special_info) {
-            RSI(funcdata)->curbm = L->SuperBitMap;
-        }
-        pixwritten += CallRenderFunc(render_func, funcdata, srcx + xoffset, srcy + yoffset,
-                                     L->SuperBitMap, gc, &sb, do_update, GfxBase);
+        pixwritten += CallRenderFunc(rc, srcx + xoffset, srcy + yoffset, L->SuperBitMap, &sb);
     }
 
     return pixwritten;
@@ -190,8 +306,17 @@ ULONG do_render_with_gc(struct RastPort *rp, Point *src, struct Rectangle *rr,
     BOOL                 have_rp_cliprectangle;
     WORD                 srcx, srcy;
     LONG                 pixwritten = 0;
+    struct render_call   rc;
 
     if((rr->MaxX < rr->MinX) || (rr->MaxY < rr->MinY)) return 0;
+
+    rc.rp               = rp;
+    rc.render_func      = render_func;
+    rc.funcdata         = funcdata;
+    rc.gc               = gc;
+    rc.GfxBase          = GfxBase;
+    rc.do_update        = do_update;
+    rc.get_special_info = get_special_info;
 
     if(NULL != src) {
         srcx = src->x;
@@ -213,12 +338,7 @@ ULONG do_render_with_gc(struct RastPort *rp, Point *src, struct Rectangle *rr,
         srcx += (torender.MinX - rr->MinX);
         srcy += (torender.MinY - rr->MinY);
 
-        if(get_special_info) {
-            RSI(funcdata)->curbm = rp->BitMap;
-        }
-
-        pixwritten = CallRenderFunc(render_func, funcdata, srcx, srcy,
-                                    bm, gc, &torender, do_update, GfxBase);
+        pixwritten = CallRenderFunc(&rc, srcx, srcy, bm, &torender);
     } else {
         struct ClipRect *CR;
         WORD xrel;
@@ -226,6 +346,8 @@ ULONG do_render_with_gc(struct RastPort *rp, Point *src, struct Rectangle *rr,
         struct Rectangle torender, intersect;
 
         LockLayerRom(L);
+        /* the RastPort's BitMap is read under the layer lock, nothing may change it now */
+        bm = rp->BitMap;
 
         have_rp_cliprectangle = GetRPClipRectangleForLayer(rp, L, &rp_clip_rectangle, GfxBase);
 
@@ -253,12 +375,7 @@ ULONG do_render_with_gc(struct RastPort *rp, Point *src, struct Rectangle *rr,
                     yoffset = intersect.MinY - torender.MinY;
 
                     if(NULL == CR->lobs) {
-                        if(get_special_info) {
-                            RSI(funcdata)->curbm = bm;
-                        }
-
-                        pixwritten += CallRenderFunc(render_func, funcdata, srcx + xoffset, srcy + yoffset,
-                                                     bm, gc, &intersect, do_update, GfxBase);
+                        pixwritten += CallRenderFunc(&rc, srcx + xoffset, srcy + yoffset, bm, &intersect);
                     } else {
                         /* Render into offscreen cliprect bitmap */
                         if(L->Flags & LAYERSIMPLE)
@@ -267,28 +384,19 @@ ULONG do_render_with_gc(struct RastPort *rp, Point *src, struct Rectangle *rr,
                             /* Render into the superbitmap. RastPort coordinates are
                                superbitmap coordinates; the layer shows the superbitmap
                                from (Scroll_X, Scroll_Y). */
-                            if(get_special_info) {
-                                RSI(funcdata)->curbm = L->SuperBitMap;
-                            }
                             intersect.MinX = intersect.MinX - L->bounds.MinX + L->Scroll_X;
                             intersect.MinY = intersect.MinY - L->bounds.MinY + L->Scroll_Y;
                             intersect.MaxX = intersect.MaxX - L->bounds.MinX + L->Scroll_X;
                             intersect.MaxY = intersect.MaxY - L->bounds.MinY + L->Scroll_Y;
-                            pixwritten += CallRenderFunc(render_func, funcdata, srcx + xoffset, srcy + yoffset,
-                                                         L->SuperBitMap, gc, &intersect, do_update, GfxBase);
+                            pixwritten += CallRenderFunc(&rc, srcx + xoffset, srcy + yoffset, L->SuperBitMap, &intersect);
                         } else {
-
-                            if(get_special_info) {
-                                RSI(funcdata)->curbm = CR->BitMap;
-                            }
 
                             intersect.MinX = intersect.MinX - CR->bounds.MinX + CR_BMOFFX(CR);
                             intersect.MinY = intersect.MinY - CR->bounds.MinY + CR_BMOFFY(CR);
                             intersect.MaxX = intersect.MaxX - CR->bounds.MinX + CR_BMOFFX(CR);
                             intersect.MaxY = intersect.MaxY - CR->bounds.MinY + CR_BMOFFY(CR);
 
-                            pixwritten += CallRenderFunc(render_func, funcdata, srcx + xoffset, srcy + yoffset,
-                                                         CR->BitMap, gc, &intersect, do_update, GfxBase);
+                            pixwritten += CallRenderFunc(&rc, srcx + xoffset, srcy + yoffset, CR->BitMap, &intersect);
                         }
 
                     } /* if (CR->lobs == NULL) */
@@ -300,9 +408,9 @@ ULONG do_render_with_gc(struct RastPort *rp, Point *src, struct Rectangle *rr,
         } /* for (each cliprect in the layer) */
 
         if(L->Flags & LAYERSUPER) {
+            rc.rp = NULL;
             pixwritten += render_outside_super(L, &torender, have_rp_cliprectangle ? &rp_clip_rectangle : NULL,
-                                               render_func, funcdata, srcx, srcy, gc, do_update,
-                                               get_special_info, GfxBase);
+                                               &rc, srcx, srcy);
         }
 
         UnlockLayerRom(L);
@@ -313,16 +421,25 @@ ULONG do_render_with_gc(struct RastPort *rp, Point *src, struct Rectangle *rr,
 
 /****************************************************************************************/
 
-static LONG CallPixelFunc(PIXELFUNC render_func, APTR funcdata, struct BitMap *bm, OOP_Object *gc,
-                          WORD x, WORD y, BOOL do_update, struct GfxBase *GfxBase)
+static LONG CallPixelFunc(struct RastPort *rp, PIXELFUNC render_func, APTR funcdata, struct BitMap *bm,
+                          OOP_Object *gc, WORD x, WORD y, BOOL do_update, struct GfxBase *GfxBase)
 {
     OOP_Object *bm_obj = OBTAIN_HIDD_BM(bm);
+    HIDDT_Pixel saved[2];
+    BOOL remapped;
     LONG retval;
 
     if(!bm_obj)
         return -1;
 
+    remapped = remap_gc_pens(rp, bm, bm_obj, gc, saved, GfxBase);
+
     retval = render_func(funcdata, bm_obj, gc, x, y, GfxBase);
+
+    if(remapped) {
+        GC_FG(gc) = saved[0];
+        GC_BG(gc) = saved[1];
+    }
 
     if(do_update)
         update_bitmap(bm, bm_obj, x, y, 1, 1, GfxBase);
@@ -367,13 +484,14 @@ ULONG do_pixel_func(struct RastPort *rp
 #endif
 
         /* This is a screen */
-        retval = CallPixelFunc(render_func, funcdata, bm, gc, x, y, do_update, GfxBase);
+        retval = CallPixelFunc(rp, render_func, funcdata, bm, gc, x, y, do_update, GfxBase);
     } else {
         struct ClipRect *CR;
         WORD absx, absy;
         BOOL found = FALSE;
 
         LockLayerRom(L);
+        bm = rp->BitMap;
 
         have_rp_cliprectangle = GetRPClipRectangleForLayer(rp, L, &rp_clip_rectangle, GfxBase);
 
@@ -391,7 +509,7 @@ ULONG do_pixel_func(struct RastPort *rp
 
                 if(!have_rp_cliprectangle || _IsPointInRect(&rp_clip_rectangle, absx, absy)) {
                     if(NULL == CR->lobs) {
-                        retval = CallPixelFunc(render_func, funcdata, bm, gc,
+                        retval = CallPixelFunc(rp, render_func, funcdata, bm, gc,
                                                absx, absy, do_update, GfxBase);
                     } else {
                         /* This is the tricky one: render into offscreen cliprect bitmap */
@@ -401,12 +519,12 @@ ULONG do_pixel_func(struct RastPort *rp
 
                         } else if(L->Flags & LAYERSUPER) {
                             /* Into the superbitmap, at rastport coordinates */
-                            retval = CallPixelFunc(render_func, funcdata, L->SuperBitMap, gc,
+                            retval = CallPixelFunc(rp, render_func, funcdata, L->SuperBitMap, gc,
                                                    absx - L->bounds.MinX + L->Scroll_X,
                                                    absy - L->bounds.MinY + L->Scroll_Y,
                                                    do_update, GfxBase);
                         } else {
-                            retval = CallPixelFunc(render_func, funcdata, CR->BitMap, gc,
+                            retval = CallPixelFunc(rp, render_func, funcdata, CR->BitMap, gc,
                                                    absx - CR->bounds.MinX + CR_BMOFFX(CR),
                                                    absy - CR->bounds.MinY + CR_BMOFFY(CR),
                                                    do_update, GfxBase);
@@ -435,7 +553,7 @@ ULONG do_pixel_func(struct RastPort *rp
             if(sx >= 0 && sy >= 0 &&
                sx < GetBitMapAttr(L->SuperBitMap, BMA_WIDTH) &&
                sy < GetBitMapAttr(L->SuperBitMap, BMA_HEIGHT)) {
-                retval = CallPixelFunc(render_func, funcdata, L->SuperBitMap, gc, sx, sy, do_update, GfxBase);
+                retval = CallPixelFunc(rp, render_func, funcdata, L->SuperBitMap, gc, sx, sy, do_update, GfxBase);
             }
         }
 
@@ -716,7 +834,16 @@ BOOL int_bltbitmap(struct BitMap *srcBitMap, OOP_Object *srcbm_obj, WORD xSrc, W
             OOP_GetAttr(gc, aHidd_GC_DrawMode, &old_drmd);
             OOP_GetAttr(gc, aHidd_GC_Foreground, &old_fg);
 
-            frtags[0].ti_Data = HIDD_BM_PIXTAB(dstBitMap)[0];
+            /*
+             * An alpha-channel bitmap allocated with a friend (a composited
+             * layer's surface, see AllocBitMap()) clears to transparent: pen 0
+             * is opaque there, so a plain 0 pixel is written instead. Any
+             * other bitmap clears to pen 0 in its own pixel values.
+             */
+            if (HIDD_BM_FLAGS(dstBitMap) & HIDD_BMF_CLEAR_ALPHA)
+                frtags[0].ti_Data = 0;
+            else
+                frtags[0].ti_Data = HIDD_BM_PIXTAB(dstBitMap)[0];
             frtags[1].ti_Data = vHidd_GC_DrawMode_Copy;
 
             OOP_SetAttrs(gc, frtags);
@@ -795,6 +922,8 @@ struct wp8_render_data {
     UBYTE          *array;
     ULONG           modulo;
     HIDDT_PixelLUT *pixlut;
+    struct RastPort *rp;
+    WORD            transparent;    /* pen left out, or -1 for none */
 };
 
 static ULONG wp8_render(APTR wp8r_data, WORD srcx, WORD srcy, OOP_Object *dstbm_obj,
@@ -803,23 +932,54 @@ static ULONG wp8_render(APTR wp8r_data, WORD srcx, WORD srcy, OOP_Object *dstbm_
     struct wp8_render_data *wp8rd = wp8r_data;
     WORD                    width  = rect->MaxX - rect->MinX + 1;
     WORD                    height = rect->MaxY - rect->MinY + 1;
+    UBYTE                  *pixels = wp8rd->array + CHUNKY8_COORD_TO_BYTEIDX(srcx, srcy, wp8rd->modulo);
+    HIDDT_PixelLUT          lut, *uselut;
 
-    HIDD_BM_PutImageLUT(dstbm_obj, dst_gc,
-                        wp8rd->array + CHUNKY8_COORD_TO_BYTEIDX(srcx, srcy, wp8rd->modulo), wp8rd->modulo,
-                        rect->MinX, rect->MinY, width, height, wp8rd->pixlut);
+    uselut = alpha_pixtab_lut(dstbm_obj, wp8rd->rp, wp8rd->pixlut, &lut, GfxBase);
+
+    if(wp8rd->transparent < 0)
+        HIDD_BM_PutImageLUT(dstbm_obj, dst_gc, pixels, wp8rd->modulo,
+                            rect->MinX, rect->MinY, width, height, uselut);
+    else
+        HIDD_BM_PutTranspImageLUT(dstbm_obj, dst_gc, pixels, wp8rd->modulo,
+                                  rect->MinX, rect->MinY, width, height, uselut,
+                                  wp8rd->transparent);
 
     return width * height;
 }
 
 /****************************************************************************************/
 
-LONG write_pixels_8(struct RastPort *rp, UBYTE *array, ULONG modulo,
-                    WORD xstart, WORD ystart, WORD xstop, WORD ystop,
-                    HIDDT_PixelLUT *pixlut, BOOL do_update, struct GfxBase *GfxBase)
+static LONG write_pixels_8_common(struct RastPort *rp, UBYTE *array, ULONG modulo,
+                                  WORD xstart, WORD ystart, WORD xstop, WORD ystop,
+                                  HIDDT_PixelLUT *pixlut, WORD transparent,
+                                  BOOL do_update, struct GfxBase *GfxBase)
 {
     struct wp8_render_data wp8rd;
     struct Rectangle rr;
     OOP_Object *gc;
+
+    gc = GetDriverData(rp, GfxBase);
+    GC_DRMD(gc) = vHidd_GC_DrawMode_Copy;
+
+    wp8rd.modulo      = modulo;
+    wp8rd.array       = array;
+    wp8rd.pixlut      = pixlut;
+    wp8rd.rp          = rp;
+    wp8rd.transparent = transparent;
+
+    rr.MinX = xstart;
+    rr.MinY = ystart;
+    rr.MaxX = xstop;
+    rr.MaxY = ystop;
+
+    return do_render_with_gc(rp, NULL, &rr, wp8_render, &wp8rd, gc, do_update, FALSE, GfxBase);
+}
+
+LONG write_pixels_8(struct RastPort *rp, UBYTE *array, ULONG modulo,
+                    WORD xstart, WORD ystart, WORD xstop, WORD ystop,
+                    HIDDT_PixelLUT *pixlut, BOOL do_update, struct GfxBase *GfxBase)
+{
     HIDDT_PixelLUT bm_lut;
 
     /* If we haven't got a LUT, we obtain it from the bitmap */
@@ -836,43 +996,10 @@ LONG write_pixels_8(struct RastPort *rp, UBYTE *array, ULONG modulo,
 #endif
     }
 
-    gc = GetDriverData(rp, GfxBase);
-    GC_DRMD(gc) = vHidd_GC_DrawMode_Copy;
-
-    wp8rd.modulo = modulo;
-    wp8rd.array  = array;
-    wp8rd.pixlut = pixlut;
-
-    rr.MinX = xstart;
-    rr.MinY = ystart;
-    rr.MaxX = xstop;
-    rr.MaxY = ystop;
-
-    return do_render_with_gc(rp, NULL, &rr, wp8_render, &wp8rd, gc, do_update, FALSE, GfxBase);
+    return write_pixels_8_common(rp, array, modulo, xstart, ystart, xstop, ystop,
+                                 pixlut, -1, do_update, GfxBase);
 }
 
-/****************************************************************************************/
-
-struct wtp8_render_data {
-    UBYTE          *array;
-    ULONG           modulo;
-    HIDDT_PixelLUT *pixlut;
-    UBYTE           transparent;
-};
-
-static ULONG wtp8_render(APTR wtp8r_data, WORD srcx, WORD srcy, OOP_Object *dstbm_obj,
-                         OOP_Object *dst_gc, struct Rectangle *rect, struct GfxBase *GfxBase)
-{
-    struct wtp8_render_data *wtp8rd = wtp8r_data;
-    WORD                     width  = rect->MaxX - rect->MinX + 1;
-    WORD                     height = rect->MaxY - rect->MinY + 1;
-
-    HIDD_BM_PutTranspImageLUT(dstbm_obj, dst_gc,
-                              wtp8rd->array + CHUNKY8_COORD_TO_BYTEIDX(srcx, srcy, wtp8rd->modulo), wtp8rd->modulo,
-                              rect->MinX, rect->MinY, width, height, wtp8rd->pixlut, wtp8rd->transparent);
-
-    return width * height;
-}
 /****************************************************************************************/
 
 LONG write_transp_pixels_8(struct RastPort *rp, UBYTE *array, ULONG modulo,
@@ -880,24 +1007,8 @@ LONG write_transp_pixels_8(struct RastPort *rp, UBYTE *array, ULONG modulo,
                            HIDDT_PixelLUT *pixlut, UBYTE transparent,
                            BOOL do_update, struct GfxBase *GfxBase)
 {
-    struct wtp8_render_data wtp8rd;
-    struct Rectangle rr;
-    OOP_Object *gc;
-
-    gc = GetDriverData(rp, GfxBase);
-    GC_DRMD(gc) = vHidd_GC_DrawMode_Copy;
-
-    wtp8rd.modulo       = modulo;
-    wtp8rd.array        = array;
-    wtp8rd.pixlut       = pixlut;
-    wtp8rd.transparent  = transparent;
-
-    rr.MinX = xstart;
-    rr.MinY = ystart;
-    rr.MaxX = xstop;
-    rr.MaxY = ystop;
-
-    return do_render_with_gc(rp, NULL, &rr, wtp8_render, &wtp8rd, gc, do_update, FALSE, GfxBase);
+    return write_pixels_8_common(rp, array, modulo, xstart, ystart, xstop, ystop,
+                                 pixlut, transparent, do_update, GfxBase);
 }
 
 /****************************************************************************************/

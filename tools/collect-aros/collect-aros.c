@@ -173,6 +173,33 @@ static void write_response_argument(FILE *file, const char *arg)
         fatal(ldresponse, strerror(errno));
 }
 
+/* The argument of --sysroot=, NULL when the linker got none */
+static const char *link_sysroot;
+
+char *objlib_path(const char *name)
+{
+    static const char libsubdir[] = "/lib/";
+    char *path;
+
+    /*
+     * The compiler driver passes the sysroot of the link: its configured one,
+     * or the one the user gave to link against another SDK. Everything else
+     * in the link comes from there, so these files have to as well.
+     */
+    if (link_sysroot != NULL && link_sysroot[0] != '\0')
+    {
+        path = xmalloc(strlen(link_sysroot) + sizeof(libsubdir) + strlen(name));
+        sprintf(path, "%s%s%s", link_sysroot, libsubdir, name);
+        if (access(path, F_OK) == 0)
+            return path;
+        free(path);
+    }
+
+    path = xmalloc(strlen(OBJLIBDIR) + strlen(name) + 2);
+    sprintf(path, "%s/%s", OBJLIBDIR, name);
+    return path;
+}
+
 static void docommand_ld(char *command, char *argv[])
 {
     FILE *response;
@@ -245,6 +272,10 @@ int main(int argc, char *argv[])
             /* Get the output file name */
             if (argv[cnt][1]=='o')
                 output = argv[cnt][2]?&argv[cnt][2]:argv[++cnt];
+            else
+            /* The sysroot of this link; the option itself goes on to ld */
+            if (strncmp(&argv[cnt][1], "-sysroot=", 9) == 0)
+                link_sysroot = &argv[cnt][10];
             else
             /* Incremental linking is requested */
             if ((argv[cnt][1]=='r' || argv[cnt][1]=='i') && argv[cnt][2]=='\0')
@@ -556,8 +587,10 @@ int main(int argc, char *argv[])
      * libraries (and all -L search paths) to the final link so ld can pull the
      * required members and resolve those symbols (including any further symbols
      * those members pull from the standard libraries). The compiler's own
-     * support libraries (-lgcc*) are skipped: they live on search paths that
-     * are private to the gcc driver and are already linked in.
+     * support libraries go back too: a member pulled in here can reference
+     * one of their helpers - libstdc++'s aligned operator new calls
+     * __popcountsi2 on a target with no popcount instruction - and the
+     * driver passes their search paths as -L, so ld finds them again.
      */
     char **libargv = xmalloc(sizeof(char *) * (argc + 2));
     int libargc = 0;
@@ -604,21 +637,10 @@ int main(int argc, char *argv[])
             }
             else if (argv[i][1] == 'l')
             {
-                const char *name;
-                int separate = (argv[i][2] == '\0' && (i + 1) < argc);
-
-                name = separate ? argv[i + 1] : &argv[i][2];
-
-                /* skip the gcc support libraries (private driver search paths) */
-                if (strncmp(name, "gcc", 3) == 0)
-                {
-                    if (separate)
-                        i++;
-                    continue;
-                }
-
+                /* keep every library, including the separate "-l" "name"
+                   form */
                 libargv[libargc++] = argv[i];
-                if (separate)
+                if (argv[i][2] == '\0' && (i + 1) < argc)
                     libargv[libargc++] = argv[++i];
             }
         }
@@ -711,7 +733,7 @@ int main(int argc, char *argv[])
 #ifdef OBJECT_FORMAT_EXTRA_FINAL
     if (incremental == 0)
     {
-        argallocs += 11;
+        argallocs += 12;
         cmdargv = xmalloc(sizeof(char *) * (argallocs + 1));
         cmdargv[0] = ld_name;
         cmdargv[1] = OBJECT_FORMAT;
@@ -720,25 +742,28 @@ int main(int argc, char *argv[])
         cmdargv[4] = "-o";
         cmdargv[5] = output;
         cmdargv[6] = tempoutput;
-        
+
         cnt = 0;
         if (extralist) {
         struct setnode *n;
         for (n = extralist; n; n = n->next)
             cmdargv[6 + cnt++] = n->secname;
         }
-    
+
         cmdargv[7 + cnt] = "-T";
         cmdargv[8 + cnt] = ldscriptname;
-        cmdargv[9 + cnt] = do_verbose;
-        cmdargv[10 + cnt] = NULL;
+        /* The program is complete: allocate its common symbols in .bss, as
+           the AROS loaders and elf2hunk cannot. */
+        cmdargv[9 + cnt] = "-d";
+        cmdargv[10 + cnt] = do_verbose;
+        cmdargv[11 + cnt] = NULL;
 
         docommand_ld(ld_name, cmdargv);
     }
     else
 #endif
     {
-        argallocs += 10;
+        argallocs += 11;
         cmdargv = xmalloc(sizeof(char *) * (argallocs + 1));
         cmdargv[0] = ld_name;
         cmdargv[1] = OBJECT_FORMAT;
@@ -762,6 +787,11 @@ int main(int argc, char *argv[])
 
         cmdargv[6 + cnt] = "-T";
         cmdargv[7 + cnt] = ldscriptname;
+        /* A final link allocates the program's common symbols in .bss, as
+           the AROS loaders and elf2hunk cannot. -Ur output is linked again,
+           so it keeps them common. */
+        if (incremental == 0)
+            cmdargv[8 + cnt++] = "-d";
         cmdargv[8 + cnt] = do_verbose;
         cmdargv[9 + cnt] = NULL;
 

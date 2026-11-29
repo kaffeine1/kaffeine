@@ -5,7 +5,9 @@ Author: Michele Dipace (@kaffeine1)
 
 # Building an Optional 68k-to-AArch64 JIT for AROS
 
-*Technical case study · status checked 28 November 2026 · proposed for the Kaffeine repository*
+*Technical case study · AArch64 validation through 28 November 2026*
+
+The [mainline baseline](TRANSITION.md) also includes x86-64 and RISC-V 64 code generators. The application results here use AArch64.
 
 ## The engineering problem
 

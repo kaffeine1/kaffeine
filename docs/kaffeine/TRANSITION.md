@@ -7,76 +7,47 @@ Author: Michele Dipace (@kaffeine1)
 
 [Manifesto](MANIFESTO.md) | [Current implementation](../../README.KAFFEINE.md)
 
-Last updated: 28 November 2026.
+## AROS baseline, 29 November 2026
 
-This page records where the work stands while it moves from a renamed copy
-of the 68k compatibility library onto the library of AROS mainline. It is
-updated when something actually moves. Nothing on it is a plan presented as
-a result.
+This tree integrates AROS master
+[`83004d5c`](https://github.com/aros-development-team/AROS/commit/83004d5cc9f5b3703d531c26f421d45d7a35f9fb).
+Its default build uses the AROS modules `m68kemu.library` and the optional
+`m68kjit.library`. Moira remains the default. The JIT interface was merged
+in #2359, and the original AArch64 engine in #2360. AROS commit
+[`82580b7b`](https://github.com/aros-development-team/AROS/commit/82580b7b5325c1b3fbac8e7fc1278cec33ce8950)
+adds the x86-64 and RISC-V 64 generators and moves the architecture
+code under `arch/`.
 
-## Current upstream status, 28 November 2026
+The baseline also includes the merged compatibility work: native structure
+offsets (#2341), HUNK loading and child seglists (#2342), DOS calls and
+native handles (#2361 and #2362), Exec ports and I/O requests (#2366),
+BOOPSI class storage (#2384), Task and Process shadow layouts (#2385),
+preservation of the caller's `IoErr()` (#2386), Commodities (#2406 and
+#2419), MakeLibrary and MakeFunctions (#2407), DeleteMsgPort (#2408),
+screen layer routing (#2413), fonts (#2414), FormatString (#2415),
+68k library init and A0 (#2418), and generated thunk return values (#2422).
+The imported tree also contains the canonical seglist host fixtures (#2405)
+and fixes in graphics (#2352), Commodities (#2343) and the genmodule host
+tool (#2412).
+Open AROS pull requests remain candidates for future imports.
 
-- The AArch64 engine `m68kjit.library` was merged into AROS mainline on
-  24 November 2026 ([AROS PR #2360](https://github.com/aros-development-team/AROS/pull/2360)). Moira remains the default;
-  the engine is chosen with `M68KEMU_CPU`.
-- Fixes to `m68kemu.library` merged since 22 November:
-  [#2386](https://github.com/aros-development-team/AROS/pull/2386), the caller's `IoErr()` kept across the 68k library file
-  search (24 November); and on 28 November [#2405](https://github.com/aros-development-team/AROS/pull/2405), the host seglist
-  fixtures for the canonical `dos/bptr.h` layout; [#2366](https://github.com/aros-development-team/AROS/pull/2366), exec ports,
-  I/O requests and tasks in the program's memory; [#2384](https://github.com/aros-development-team/AROS/pull/2384), the
-  records of BOOPSI classes past the first 32; [#2385](https://github.com/aros-development-team/AROS/pull/2385), the program's
-  `tc_UserData` kept across `FindTask()`; [#2407](https://github.com/aros-development-team/AROS/pull/2407), `MakeLibrary()` and
-  `MakeFunctions()` for 68k code; [#2413](https://github.com/aros-development-team/AROS/pull/2413), `&Screen->LayerInfo` naming
-  the screen's native `Layer_Info`; [#2419](https://github.com/aros-development-team/AROS/pull/2419), `ActivateCxObj()` and
-  `SetCxObjPri()` returning their previous value.
-- Related fixes outside `rom/m68kemu`: [#2352](https://github.com/aros-development-team/AROS/pull/2352) for `Text()` of
-  graphics.library, [#2343](https://github.com/aros-development-team/AROS/pull/2343) for `AllocCxStructure()` of
-  commodities.library, and [#2412](https://github.com/aros-development-team/AROS/pull/2412) for the `genmodule` host tool.
-- In review: [#2406](https://github.com/aros-development-team/AROS/pull/2406), `CreateCxObj()` with `CX_CUSTOM`;
-  [#2408](https://github.com/aros-development-team/AROS/pull/2408), `CreateMsgPort()` ports owned and their aliases removed by
-  `DeleteMsgPort()`; [#2414](https://github.com/aros-development-team/AROS/pull/2414), font opens and the names of fonts;
-  [#2415](https://github.com/aros-development-team/AROS/pull/2415), `FormatString()` with the program's hook and locale's own
-  template grammar; [#2418](https://github.com/aros-development-team/AROS/pull/2418), the segList in A0 for a 68k library's
-  init function, and `UnLoadSeg()` leaving it alone; [#2422](https://github.com/aros-development-team/AROS/pull/2422), eight
-  generated thunks returning their function's result. Each has host checks;
-  none was built for a target and run on a guest as its own branch, apart
-  from #2406, which was part of the build used for the Amigram test below
-  (that test does not use `CX_CUSTOM`).
-- First application with the upstream pair: on 28 November 2026 a 68k
-  diagnostic build of Amigram ran its GUI test to its end under QEMU
-  (raspi3b), with `m68kemu.library` of AROS master `28fbd1d6` plus #2406 and
-  an `m68kjit.library` 1.0 built on 21 November from the sources of #2360,
-  with `M68KEMU_CPU=jit`: its window opened, took a key and closed from its
-  menu, and the program returned 0. The engine executed about 7.4 million
-  instructions and the interpreter about 24 thousand. The same program with
-  the interpreter alone gave the same observable results. That is one
-  program and one run each, under QEMU, on the native 8-bit screen; nothing
-  on physical hardware.
-- The legacy `kaffeine.library` in `rom/kaffeine` is unchanged: none of these
-  fixes is ported to it, as decided below.
+The matching legacy source and preview material are still available.
+`rom/kaffeine` and `experimental/kaffeine-jit68` preserve the earlier
+implementation and standalone engine, respectively. To reproduce an older
+full-system setup, use its documented commit or the pre-sync Kaffeine
+master [`5cc197dbca`](https://github.com/kaffeine1/kaffeine/commit/5cc197dbca).
+That revision also preserves the Kaffeine-side changes to shared AROS
+modules. The current tree takes those shared modules from AROS master.
 
-## Upstream status on 22 November 2026
+In separate offline ARM64 QEMU runs on 28 November, a diagnostic build of
+Amigram 68k opened, changed conversation and exited with both Moira and the
+optional JIT. The JIT ran 7,365,662 instructions and the interpreter and
+JIT runs agreed on the observed GUI steps and exit status (0). These runs
+used the native 8-bit display of the QEMU Raspberry Pi 3B guest and AROS
+`28fbd1d6` with #2406 applied. The test did not exercise `CX_CUSTOM`.
+The JIT run used an AArch64 engine built from #2360 on 21 November.
 
-- The optional-engine interface and interpreter integration in
-  [AROS PR #2359](https://github.com/aros-development-team/AROS/pull/2359)
-  merged on 21 November. Moira remains the default.
-- The AArch64 engine is named `m68kjit.library` in the still-open
-  [AROS PR #2360](https://github.com/aros-development-team/AROS/pull/2360).
-  The corresponding source here retains the local `kaffeine-jit68` name.
-  Reported host checks pass and selected AROS targets build. A native
-  probe exercises the engine alone; small 68k programs pass with the
-  proposed pair under QEMU. No application with that pair or physical-
-  hardware result is claimed. See the
-  [technical case study](jit-case-study.md).
-- Earlier fixes to `m68kemu.library` have also merged, including
-  [native structure offsets](https://github.com/aros-development-team/AROS/pull/2341)
-  and [loader checks](https://github.com/aros-development-team/AROS/pull/2342).
-  The community preview and most application runs still describe the
-  legacy `kaffeine.library`.
-
-The detailed sections below preserve the 20 November transition checkpoint.
-Statements there about work being local or not yet proposed describe that
-checkpoint, not the current state of the linked AROS pull requests.
+The following sections describe the historical 20 November checkpoint.
 
 ## Decision recorded by 20 November 2026
 

@@ -2,7 +2,7 @@
 #define DOS_DOSHUNKS_H
 
 /*
-    Copyright © 1995-2020, The AROS Development Team. All rights reserved.
+    Copyright © 1995-2026, The AROS Development Team. All rights reserved.
     $Id$
 
     Desc: Definition of hunks, used in executable files.
@@ -76,28 +76,27 @@
 #define HUNKF_CHIP     (1L<<HUNKB_CHIP)
 #define HUNKF_FAST     (1L<<HUNKB_FAST)
 
-/* Relocations applied by LoadSeg() to a 68k HUNK seglist on a non-m68k
-   host, returned by GetSegListInfo() with GSLI_68KRelocs. A 68k emulator
-   that copies the segments to other addresses uses them to rebase the
-   relocated longwords. Hunk numbers are positions in the seglist chain,
-   starting from 0 for the first segment. */
-struct HunkRelocation
+/* The 32-bit relocations LoadSeg() applied to a hunk file, for
+   GetSegListInfo(GSLI_68KRELOCS): one group per relocation block and target
+   hunk, as the file stores them. Kept on non-68k hosts only, for an emulator
+   that copies the segments elsewhere and relocates them again; the table
+   lives as long as the seglist. */
+struct HunkRelocGroup
 {
-    ULONG hr_Offset;    /* Byte offset of the longword in hunk hr_Source */
-    UWORD hr_Source;    /* Hunk that contains the longword */
-    UWORD hr_Target;    /* Hunk whose address was added */
-    UWORD hr_Type;      /* HRT_ABSOLUTE or HRT_RELATIVE */
-    UWORD hr_Pad;
+    ULONG  hrg_Hunk;        /* hunk holding the relocated longwords */
+    ULONG  hrg_Target;      /* hunk whose base was added */
+    ULONG  hrg_Kind;        /* HUNKRELOC_* */
+    ULONG  hrg_Count;
+    ULONG *hrg_Offsets;     /* byte offsets of the longwords in hrg_Hunk */
 };
-
-#define HRT_ABSOLUTE 0  /* Longword was increased by the target address */
-#define HRT_RELATIVE 1  /* Longword was increased by target - source address */
+#define HUNKRELOC_ABS   0   /* longword = target base + original */
+#define HUNKRELOC_REL   1   /* longword = target base + original - address of the longword */
+#define HUNKRELOC_BASE  2   /* longword = target base + original - base of the hunk holding it */
 
 struct HunkRelocTable
 {
-    ULONG                  hrt_NumHunks;
-    ULONG                  hrt_NumRelocs;
-    struct HunkRelocation *hrt_Relocs;
+    ULONG                  hrt_Groups;  /* ~0: the relocations could not be kept */
+    struct HunkRelocGroup *hrt_Group;
 };
 
 #endif /* DOS_DOSHUNKS_H */

@@ -14,13 +14,16 @@ FILES := \
     smallscreen \
     screenclass \
     screentest \
+    screendrag \
+    compwindow \
+    planescreens \
+    pointerpos \
     scrollerwin \
-    gadstates \
-    strgstates \
-    propstates \
-    propcalc \
-    strgeditkeys \
-    strgmaxchars
+    compflicker \
+    windowinputregion \
+    windowinputdrop \
+    strgtextval \
+    windownosignal
 
 EXEDIR := $(AROS_TESTS)/intuition
 

@@ -1,5 +1,5 @@
 /*
-    Copyright (C) 2015-2020, The AROS Development Team. All rights reserved.
+    Copyright (C) 2015-2026, The AROS Development Team. All rights reserved.
 
     Desc:
 */
@@ -24,18 +24,22 @@
         struct KernelBase *, KernelBase, 49, Kernel)
 
 /*  FUNCTION
+        Initialize a spinlock to its unlocked state.
 
     INPUTS
+        lock - Spinlock to initialize.
 
     RESULT
 
     NOTES
+        The lock is left unlocked, with no owner.
 
     EXAMPLE
 
     BUGS
 
     SEE ALSO
+        KrnSpinLock(), KrnSpinTryLock(), KrnSpinUnLock()
 
     INTERNALS
 
@@ -43,7 +47,9 @@
 {
     AROS_LIBFUNC_INIT
 
-    /* The implementation of this function is architecture-specific */
+    lock->lock = SPINLOCK_UNLOCKED;
+    lock->s_Owner = NULL;
+
     return;
 
     AROS_LIBFUNC_EXIT

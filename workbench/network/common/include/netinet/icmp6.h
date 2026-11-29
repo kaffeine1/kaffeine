@@ -549,6 +549,9 @@ struct rr_result {		/* router renumbering result message */
  * icmp6 filter structures.
  */
 
+/* level IPPROTO_ICMPV6: the ICMPv6 types a raw socket receives (RFC 3542 3.2) */
+#define	ICMP6_FILTER	18	/* struct icmp6_filter */
+
 struct icmp6_filter {
 	u_int32_t icmp6_filt[8];
 };
@@ -695,7 +698,9 @@ void	kmod_icmp6stat_inc(int statnum);
 #define ICMPV6CTL_MLD_VERSION	23
 #define ICMPV6CTL_ND6_MAXQLEN	24
 #define ICMPV6CTL_NODEINFO_OLDMCPREFIX	25
-#define ICMPV6CTL_MAXID		26
+#define ICMPV6CTL_ND6_MAXNBRS	26	/* AROS: neighbour entries per interface */
+#define ICMPV6CTL_ND6_MAXHELD	27	/* AROS: packets held by all neighbour entries */
+#define ICMPV6CTL_MAXID		28
 
 #ifdef _KERNEL
 # ifdef __STDC__

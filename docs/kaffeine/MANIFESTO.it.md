@@ -6,7 +6,7 @@
 
 Costruire una casa open source comune per il software dell’ecosistema Amiga, capace di evolvere con l’hardware senza perdere il patrimonio delle sue diverse piattaforme.
 
-AROS è il sistema operativo nativo. Per il software 68k il suo livello di compatibilità è la m68kemu.library, una libreria che AROS ha già. Kaffeine è il nome di un motore JIT. Per il codice 68k sarà una libreria opzionale a sé, la kaffeine-jit68.library, che la m68kemu.library può usare accanto al suo interprete: un motore, non una libreria di compatibilità e non il sostituto di una libreria.
+AROS è il sistema operativo nativo. Per il software 68k il suo livello di compatibilità è la m68kemu.library, una libreria che AROS ha già. Kaffeine è il nome del lavoro sul JIT che AROS distribuisce nella libreria opzionale `m68kjit.library`. `m68kemu.library` la usa quando viene richiesta e mantiene Moira come interprete predefinito.
 
 L’obiettivo più ampio, applicazioni provenienti da architetture e ambienti differenti nello stesso desktop, appartiene ad AROS nel suo insieme. Richiederebbe motori e contratti propri. Non è una promessa che riguarda la m68kemu.library, che è la libreria di compatibilità 68k, né il motore 68k di Kaffeine. Un JIT per il codice PowerPC, la kaffeine-ppc.library, è un obiettivo futuro e separato, che dipende dalla sua fattibilità.
 

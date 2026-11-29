@@ -221,7 +221,7 @@
 	path = workbench/prefs/firewall/catalogs
 	url = https://github.com/aros-translation-team/firewall-prefs.git
 [submodule "rom/m68kemu/Moira"]
-	path = rom/kaffeine/Moira
+	path = rom/m68kemu/Moira
 	url = https://github.com/dirkwhoffmann/Moira.git
 [submodule "workbench/prefs/wifi/catalogs"]
 	path = workbench/prefs/wifi/catalogs
@@ -229,3 +229,9 @@
 [submodule "workbench/system/accounts/catalogs"]
 	path = workbench/system/accounts/catalogs
 	url = https://github.com/aros-translation-team/accounts.git
+[submodule "rom/filesys/odfs/source"]
+	path = rom/filesys/odfs/source
+	url = https://github.com/reinauer/ODFileSystem.git
+[submodule "rom/kaffeine/Moira"]
+	path = rom/kaffeine/Moira
+	url = https://github.com/dirkwhoffmann/Moira.git

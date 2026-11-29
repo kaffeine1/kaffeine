@@ -22,8 +22,35 @@ USER_LDFLAGS := -L$(AROS_CONTRIB_LIB)
 	progname=cunit-fat-bpb targetdir=$(CUNITEXEDIR) \
 	uselibs="fatbpb cunit posixc"
 
-# Built explicitly; running it requires an expendable FAT volume.
+#MM- test : test-fat-fullroot
+#MM- test-quick : test-fat-fullroot-quick
+
+#MM test-fat-fullroot : includes linklibs
+
+%build_prog mmake=test-fat-fullroot \
+	files="fatfullroot" \
+	progname=fatfullroot targetdir=$(AROS_TESTS)/filesys/fat
+
+#MM- test : test-fat-parent-rename
+#MM- test-quick : test-fat-parent-rename-quick
 #MM test-fat-parent-rename : includes linklibs
+
 %build_prog mmake=test-fat-parent-rename \
-	files="parent_rename" progname=fat_parent \
-	targetdir=$(AROS_TESTS)/filesys/fat
+	files="parent_rename" \
+	progname=parent_rename targetdir=$(AROS_TESTS)/filesys/fat
+
+#MM- test : test-fat-writedate
+#MM- test-quick : test-fat-writedate-quick
+#MM test-fat-writedate : includes linklibs
+
+%build_prog mmake=test-fat-writedate \
+	files="fatwritedate" \
+	progname=fatwritedate targetdir=$(AROS_TESTS)/filesys/fat
+
+#MM- test : test-fat-dirnotify
+#MM- test-quick : test-fat-dirnotify-quick
+#MM test-fat-dirnotify : includes linklibs
+
+%build_prog mmake=test-fat-dirnotify \
+	files="dirnotify" \
+	progname=dirnotify targetdir=$(AROS_TESTS)/filesys/fat

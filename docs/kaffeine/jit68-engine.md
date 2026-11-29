@@ -25,7 +25,8 @@ test has run with it: on 28 November 2026 the GUI test of a diagnostic build
 of Amigram, to its end, under QEMU (see the [transition page](TRANSITION.md)).
 No physical-hardware or multiprocessor result is claimed. The
 [technical case study](jit-case-study.md) summarizes the current evidence.
-The local source and historical runs below retain the
+The [mainline engine source](../../workbench/libs/m68kjit/README.md) also
+contains x86-64 and RISC-V 64 code generators. The local source and historical runs below retain the
 `kaffeine-jit68.library` name where that was the file actually tested.
 
 ## Two libraries
