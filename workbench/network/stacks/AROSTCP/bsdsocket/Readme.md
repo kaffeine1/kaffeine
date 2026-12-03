@@ -399,6 +399,10 @@ exhaust socket/accept-queue resources.
 
 The SYN cache is fully dual-stack (see §6).
 
+The ISNs' clock ticks every 4 microseconds (RFC 9293 section 3.4.1), on the monotonic clock
+(`tcp_isn_clock()`); its resolution is the system clock's. Before, it stood still for 500 ms, and a
+connection opened again within that got the ISN it had.
+
 The ISN (RFC 6528), the cookies, the cache's buckets and the timestamp offsets (§5.3) come from one
 keyed hash of the connection, `tcp_conn_hash()` (`tcp_subr.c`): SipHash-2-4 over both addresses -
 the whole 128 bits for IPv6 - both ports, a word of the caller's (the cookie's counter) and a byte
@@ -413,7 +417,7 @@ persist, keepalive, 2MSL/TIME-WAIT, and delayed-ACK. An ACK waits for a second i
 third (`TCP_DELAY_ACK()`, RFC 1122 section 4.2.3.2, RFC 5681 section 4.2, as FreeBSD's
 `DELAY_ACK()`); 4.4BSD delayed every segment, and on the tap a bulk transfer got one ACK every
 11-15 segments. `tcp_slowtimo` also expires SYN-cache
-entries, and advances the ISS clock (`tcp_iss`, RFC 6528) and `tcp_now` every tick, whether or not
+entries, and advances the cookies' counter (`tcp_iss`) and `tcp_now` every tick, whether or not
 there are connections: `tcp_now` paces the IPv4 ICMP error rate limit (§7), PAWS's idle age and the
 SYN cache. Each connection's slow timers are counted down every slow tick, and its idle and
 duration clocks advanced; `tcp_timers()` hands the connection back, or NULL once a timer has closed
@@ -499,9 +503,26 @@ Linux). A reset outside the receive window is dropped, and so is one before it, 
 code took for one in it. Only a reset at exactly the next expected sequence number ends the
 connection; any other in the window gets a challenge ACK, which a peer that has lost the
 connection answers with a reset at that number. A SYN on a synchronized connection gets a
-challenge ACK too, not a reset, and so does a segment whose ACK is older than SND.UNA by more than
-the peer's largest window (section 5.2), whose data is dropped. Challenge ACKs are limited to 5 a
+challenge ACK too, not a reset, whatever its sequence number (section 4.2; in TIME_WAIT some open a
+new connection, below). So does a segment whose ACK is
+older than SND.UNA by more than the peer's largest window (section 5.2), whose data is dropped. Challenge ACKs are limited to 5 a
 second on each connection (section 7), not for all of them together.
+
+A segment that is not acceptable leaves the connection's options as they are. Those of a SYN - MSS,
+window scale, SACK, timestamps - count only where a SYN may open the connection (RFC 9293 section
+3.7.1). A segment
+that ends before the last ACK sent, which is kept for its ACK or RST alone, does not change TS.Recent
+(RFC 7323 section 5.3, as FreeBSD): taken from any segment, a newer timestamp made PAWS drop what
+the peer sent next. `cunit-net-tcpsynopt`.
+
+A connection request in TIME_WAIT opens a new connection if its timestamp is newer than the old
+connection's last one, whatever its sequence number; without timestamps on both, or with equal ones,
+if it begins at or beyond RCV.NXT; and if only the new one has timestamps (RFC 6191, RFC 9293 section
+3.10.7.4). The SYN cache then chooses an ISN above what the old connection sent (RFC 9293 section
+3.6.1, MAY-2). A SYN cookie cannot: while only cookies are made, the TIME_WAIT stays. Any other
+request gets a challenge ACK, which lets a peer that has no connection end the TIME_WAIT with a reset.
+An old duplicate SYN that opens one does not bring the TIME_WAIT back (MAY-2's second condition), nor
+does it in FreeBSD and Linux. `cunit-net-tcpreopen`.
 
 The ACK that answers a dropped segment - an ACK of data not yet sent, a segment outside the window
 or failing PAWS, one in TIME_WAIT - is limited the same way, 5 a second on each connection, with a
@@ -1181,9 +1202,8 @@ Properties the implementation provides:
 - **Random values from the system CSPRNG.** The ISN key (RFC 6528, also the SYN cookies'), the
   ephemeral ports, the IPv4 IDs and IPv6 fragment identifications (RFC 7739) and the interface
   identifiers of temporary addresses (RFC 8981) come from `kern_random()` (`kern/kern_random.c`).
-  It takes them from the C runtime's `arc4random_buf()`, which draws on `entropy.resource`, 256
-  bytes at a time into a pool it hands out and wipes: every `GetEntropy()` call gathers and
-  reseeds, too much for every packet.
+  It takes them from the C runtime's `arc4random_buf()`, 256 bytes at a time into a pool it hands
+  out and wipes, to avoid a call for every packet.
 - **Unpredictable ephemeral ports.** A port the stack picks for a TCP or UDP socket, IPv4 or IPv6
   (bind to port 0, or the implicit bind of `connect()`/`sendto()`), is a random one from the IANA
   dynamic range 49152-65535, else the next free one after it (RFC 6056 algorithm 1,
