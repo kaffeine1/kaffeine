@@ -140,8 +140,10 @@
 #define M68K_CLASSIC_SIZEWIDTH      18      /* hires sizing gadget */
 #define M68K_CLASSIC_SIZEHEIGHT     10
 #define M68K_RP_LAYER               0
+#define M68K_RP_AREAPTRN            8
 #define M68K_RP_TMPRAS              12
 #define M68K_RP_AREAINFO            16
+#define M68K_RP_AREAPTSZ            29
 #define M68K_LAYER_RP               12
 #define M68K_LAYER_BOUNDS           16
 #define M68K_SIZEOF_LAYER_SHADOW    160
@@ -284,7 +286,8 @@
 /* ── Function table terminator ───────────────────────────────────── */
 
 #define M68K_FUNCTABLE_END          0xFFFFFFFF
-#define M68K_MAX_VECTORS            1000
+#define M68K_MAX_VECTORS            8191   /* 49146 bytes of vectors fit in lib_NegSize */
+#define M68K_REOPEN_BYTES           26      /* the loader's reopen code of one 68k library */
 /* exec's empty vector on m68k (aros/cpu.h): an odd address, ORed with the
    vector's number shifted left by 8, so that a call of it stops at once */
 #define M68K_EMPTY_VECTOR           0xC0ED0001

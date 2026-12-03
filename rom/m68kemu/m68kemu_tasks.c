@@ -144,7 +144,7 @@ void m68k_ts_timers_free(struct M68KTaskState *ts)
     ts->cia_port = NULL;
 }
 
-static void cia_fire_due(struct M68KEmuContext *ctx, struct M68KTaskState *ts)
+void m68k_cia_service(struct M68KEmuContext *ctx, struct M68KTaskState *ts)
 {
     ULONG code, data, regs[15];
     int n = 0;
@@ -185,7 +185,7 @@ static ULONG wait_core(struct M68KEmuContext *ctx, ULONG sigs, struct IORequest 
 
         if (us == 0)
         {
-            cia_fire_due(ctx, ts);
+            m68k_cia_service(ctx, ts);
             if (until && CheckIO(until)) { WaitIO(until); return 0; }
             continue;
         }
@@ -199,7 +199,7 @@ static ULONG wait_core(struct M68KEmuContext *ctx, ULONG sigs, struct IORequest 
         m68k_gil_obtain(ctx);
         if (!CheckIO((struct IORequest *)ts->cia_req)) AbortIO((struct IORequest *)ts->cia_req);
         WaitIO((struct IORequest *)ts->cia_req);
-        cia_fire_due(ctx, ts);
+        m68k_cia_service(ctx, ts);
         if (until && CheckIO(until)) { WaitIO(until); SetSignal(0, portsig); return 0; }
         if (r & sigs) return r & sigs;
         if (!m68k_cia_armed(ctx))
@@ -239,11 +239,15 @@ void m68k_delay_ticks(struct M68KEmuContext *ctx, ULONG ticks)
 /* this task is done with the program: its CPUs and signal go */
 void m68k_ts_drop(struct M68KEmuContext *ctx)
 {
-    struct M68KTaskState *ts = m68k_ts_find(ctx, FindTask(NULL));
+    struct Task *me = FindTask(NULL);
+    struct M68KTaskState *ts = m68k_ts_find(ctx, me);
 
+    if (ctx->this_task == me)
+        m68k_gil_publish_task(ctx, NULL, 0);
     if (!ts)
         return;
     m68k_ts_timers_free(ts);
+    m68k_socket_task_end(ctx, ts);
     M68KEmu_FreeNestCpus(ctx, ts);
     if (ts->semsig >= 0)
         FreeSignal(ts->semsig);
@@ -301,6 +305,41 @@ void m68k_gil_init(struct M68KEmuContext *ctx)
     InitSemaphore(&ctx->gil);
 }
 
+/* Publish a handoff, a new shadow of the current task, or a task's departure.
+   The guest field stays in place across an ordinary release and reacquire. */
+void m68k_gil_publish_task(struct M68KEmuContext *ctx, struct Task *task, ULONG shadow)
+{
+    if (!ctx->m68k_sysbase || !ctx->mem || (task && task != ctx->gil.ss_Owner))
+        return;
+    m68k_write32(ctx, ctx->m68k_sysbase + M68K_EXECBASE_THISTASK, shadow);
+    ctx->this_task = task;
+}
+
+static void gil_switch_task(struct M68KEmuContext *ctx)
+{
+    struct Task *owner = ctx->gil.ss_Owner;
+    ULONG shadow = 0;
+
+    if (owner == ctx->this_task || !ctx->m68k_sysbase)
+        return;
+    if (owner == ctx->emu_task && ctx->m68k_proc)
+        shadow = ctx->m68k_proc;
+    else
+    {
+        const struct M68KStructLayout *layout = shadow_find_layout("Task");
+
+        /* Look up the shadow without refreshing guest fields or allocating.
+           A task without one sees zero until it gets its own shadow. */
+        for (UWORD i = 0; layout && i < ctx->num_shadows; i++)
+            if (ctx->shadow_map[i].native_ptr == owner && ctx->shadow_map[i].type == layout->shadow_type)
+            {
+                shadow = ctx->shadow_map[i].m68k_addr;
+                break;
+            }
+    }
+    m68k_gil_publish_task(ctx, owner, shadow);
+}
+
 /* As exec keeps a task's Forbid() and Disable() nesting while it waits, a
    task of the program that lets go of the lock takes its nesting with it:
    the tasks that run meanwhile are not forbidden by it, and it has its
@@ -314,6 +353,7 @@ void m68k_gil_obtain(struct M68KEmuContext *ctx)
     ctx->forbid = ts->forbid;
     ctx->disable = ts->disable;
     ts->forbid = ts->disable = 0;
+    gil_switch_task(ctx);
     m68k_nest_counts(ctx);      /* the program's ExecBase shows the nesting of the task that runs */
 }
 
@@ -399,6 +439,8 @@ void m68k_gfx_disown(struct M68KEmuContext *ctx, APTR p)
 #define SS_QUEUECOUNT 44
 #define SR_WAITER     8
 #define SR_SIZE       12
+#define SEM_SHADOW_BOBJ   31   /* SHADOW_BOBJ in m68kemu_boopsi.c: the shadow of a BOOPSI object */
+#define SEM_SHADOW_BCLASS 32   /* SHADOW_BCLASS in m68kemu_boopsi.c: the shadow of a BOOPSI class */
 
 static void list_addtail(struct M68KEmuContext *ctx, ULONG list, ULONG node);
 static ULONG list_remhead(struct M68KEmuContext *ctx, ULONG list);
@@ -472,10 +514,24 @@ static void sem_wait(struct M68KEmuContext *ctx, ULONG ss, BOOL shared)
     M68KEmu_HeapFree(ctx, req, SR_SIZE);
 }
 
-/* a native semaphore the program found: the lock is let go while it waits */
+/* the address of a BOOPSI object or class the program holds: the shadow
+   m68k_to_host_or_shadow uses for it (the first one) is that object's or
+   class's, whose 68k side is the program's memory, never a semaphore */
+static BOOL sem_at_boopsi(struct M68KEmuContext *ctx, ULONG ss)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == ss)
+            return ctx->shadow_map[i].type == SEM_SHADOW_BOBJ || ctx->shadow_map[i].type == SEM_SHADOW_BCLASS;
+    return FALSE;
+}
+
+/* a native semaphore the program found: the lock is let go while it waits.
+   A BOOPSI object's or class's address is not one: a 68k class whose
+   instance data starts at the object itself (offset 0 on rootclass) keeps
+   its semaphore there, in the program's memory, where InitSemaphore put it. */
 static BOOL sem_native(struct M68KEmuContext *ctx, ULONG ss, struct SignalSemaphore **out)
 {
-    if (m68k_in_mem(ctx, ss, 46) && !shadow_lookup(ctx, ss))
+    if (m68k_in_mem(ctx, ss, 46) && (!shadow_lookup(ctx, ss) || sem_at_boopsi(ctx, ss)))
         return FALSE;
     *out = (struct SignalSemaphore *)m68k_to_host_or_shadow(ctx, ss);
     return TRUE;
@@ -774,7 +830,7 @@ ULONG m68k_wbstartup_in(struct M68KEmuContext *ctx, struct Message *msg)
     {
         STRPTR name = wbs->sm_ArgList[i].wa_Name;
 
-        m68k_write32(ctx, args + i * 8, m68k_bptr_out(ctx, wbs->sm_ArgList[i].wa_Lock));
+        m68k_write32(ctx, args + i * 8, m68k_lock_borrowed(ctx, wbs->sm_ArgList[i].wa_Lock));   /* Workbench's, until its message goes back (wbstartup_forget) */
         m68k_write32(ctx, args + i * 8 + 4, name ? pos : 0);
         if (name)
         {
@@ -802,8 +858,71 @@ ULONG m68k_wbstartup_in(struct M68KEmuContext *ctx, struct Message *msg)
     return m;
 }
 
+/* A process of the program ends (a child, or the emulator's own
+   process): DosEntry frees the program directory it has then and a current
+   directory it frees (PRF_FREECURRDIR), so their slots go from the context
+   the program and its children share, whatever their mark. A program
+   directory the process put in from a value it did not own (foreign: its
+   M68KTaskState's home_borrowed) is not the process's to free: it is taken
+   out, so DosEntry frees nothing there, and its slot stays for its owner.
+   Under the program's lock: children that outlive the program may run. */
+void m68k_home_done(struct M68KEmuContext *ctx, BPTR foreign)
+{
+    struct Process *me = (struct Process *)FindTask(NULL);
+
+    if (!me || me->pr_Task.tc_Node.ln_Type != NT_PROCESS)
+        return;
+    ObtainSemaphore(&ctx->gil);
+    if (me->pr_HomeDir && me->pr_HomeDir == foreign)
+        SetProgramDir(BNULL);
+    else
+        m68k_bptr_drop_native(ctx, me->pr_HomeDir);
+    if (me->pr_Flags & PRF_FREECURRDIR)
+        m68k_bptr_drop_native(ctx, me->pr_CurrentDir);
+    ReleaseSemaphore(&ctx->gil);
+}
+
+/* The main task's home_borrowed, read after M68KEmu_Execute()
+   dropped its state: slot 0 is the main task's alone (m68k_ts() gives
+   other tasks slots from 1), and m68k_ts_drop() clears only its task */
+BPTR m68k_main_home_borrowed(struct M68KEmuContext *ctx)
+{
+    return ctx->tasks[0].home_borrowed;
+}
+
+/* The program runs in the caller's process (RunHunk without a
+   stack): the program directory it starts with is the caller's, put in by
+   RunHunk (homeDir) or by whoever started the caller's command. The caller
+   puts it back and frees it by its value, whatever the program exchanges,
+   so SetProgramDir() never gives it to the program as its own. */
+void m68k_home_caller_set(struct M68KEmuContext *ctx, BPTR homeDir)
+{
+    struct Process *me = (struct Process *)FindTask(NULL);
+
+    ctx->home_kept = homeDir ? homeDir : (me && me->pr_Task.tc_Node.ln_Type == NT_PROCESS ? me->pr_HomeDir : BNULL);
+}
+
+/* The program ended in the caller's process. RunHunk frees homeDir,
+   the one it put in, next: its slot goes (under the program's lock, for
+   children that outlive the program). A directory RunHunk did not put in
+   is left as it is: its owner still holds it. */
+void m68k_home_caller_done(struct M68KEmuContext *ctx, BPTR homeDir)
+{
+    ObtainSemaphore(&ctx->gil);
+    if (homeDir)
+        m68k_bptr_drop_native(ctx, homeDir);
+    ctx->home_kept = BNULL;
+    ReleaseSemaphore(&ctx->gil);
+}
+
 static void wbstartup_forget(struct M68KEmuContext *ctx)
 {
+    struct WBStartup *wbs = (struct WBStartup *)ctx->wb_startup;
+
+    /* The argument locks go back to Workbench with its message */
+    if (wbs && wbs->sm_ArgList && ctx->wb_m68k)
+        for (LONG i = 0; i < wbs->sm_NumArgs; i++)
+            m68k_lock_retire(ctx, wbs->sm_ArgList[i].wa_Lock);
     if (ctx->wb_m68k)
         shadow_destroy(ctx, shadow_find_layout("WBStartup"), ctx->wb_m68k);
     if (ctx->wb_args)
@@ -828,10 +947,14 @@ BOOL m68k_wbstartup_reply(struct M68KEmuContext *ctx, ULONG mmsg)
 /* the program ended with the startup message untaken or unreplied */
 void m68k_wbstartup_done(struct M68KEmuContext *ctx)
 {
-    struct Message *msg = ctx->wb_startup;
+    struct Message *msg;
 
-    if (!msg)
+    ObtainSemaphore(&ctx->gil);   /* hold the program's lock: children that outlive it may still run */
+    if (!(msg = ctx->wb_startup))   /* read under it, so a child's reply meanwhile is not replied again */
+    {
+        ReleaseSemaphore(&ctx->gil);
         return;
+    }
     if (ctx->wb_queued)
     {
         Forbid();
@@ -839,6 +962,7 @@ void m68k_wbstartup_done(struct M68KEmuContext *ctx)
         Permit();
     }
     wbstartup_forget(ctx);
+    ReleaseSemaphore(&ctx->gil);
     ReplyMsg(msg);
 }
 
@@ -866,6 +990,7 @@ struct M68KChild
     struct M68KEmuContext *ctx;
     ULONG entry, stack, stacksize, exitcode, exitdata;
     ULONG copy;         /* a seglist copied for this child that it gives back at its end, or 0 */
+    struct M68KGuestSeg seg;   /* a LoadSeg() copy it took with NP_FreeSeglist, given back at its end by its record */
     struct Task *parent;
 };
 
@@ -901,8 +1026,14 @@ static LONG child_entry(void)
         M68KEmu_FreeHunks(ctx, ch->copy);
         ch->copy = 0;
     }
+    M68KEmu_SegListFreeOwned(ctx, &ch->seg);
     M68KEmu_HeapFree(ctx, ch->stack, ch->stacksize);
     ctx->num_children--;
+    {
+        struct M68KTaskState *ts = m68k_ts_find(ctx, FindTask(NULL));
+
+        m68k_home_done(ctx, ts ? ts->home_borrowed : BNULL);   /* DosEntry frees this child's pr_HomeDir (and pr_CurrentDir) next */
+    }
     m68k_ts_drop(ctx);
     m68k_gil_release(ctx);
     FreeVec(ch);
@@ -993,6 +1124,8 @@ static IPTR create_proc(struct M68KEmuContext *ctx, void *cpu, ULONG state,
     struct Process *p;
     char *name = NULL;
     ULONG copy = 0;     /* the entry of a seglist copied here for this process */
+    BPTR dir_b = BNULL, home_b = BNULL;   /* the first NP_CurrentDir/NP_HomeDir values (DOS goes by the first), the process's if it starts */
+    BOOL dir_given = FALSE, home_given = FALSE;
     BOOL freeseg_given = FALSE;
     int n = 0;
 
@@ -1034,6 +1167,11 @@ static IPTR create_proc(struct M68KEmuContext *ctx, void *cpu, ULONG state,
         case NP_CurrentDir:
         case NP_HomeDir:
             t[n].ti_Tag = tag; t[n++].ti_Data = (IPTR)m68k_bptr_in(ctx, data);
+            if (tag == NP_CurrentDir ? !dir_given : !home_given)
+            {
+                if (tag == NP_CurrentDir) { dir_b = (BPTR)t[n - 1].ti_Data; dir_given = TRUE; }
+                else { home_b = (BPTR)t[n - 1].ti_Data; home_given = TRUE; }
+            }
             break;
         case NP_FreeSeglist:
             /* passed on as before, every one; a copy made below follows
@@ -1088,6 +1226,8 @@ static IPTR create_proc(struct M68KEmuContext *ctx, void *cpu, ULONG state,
             p = CreateNewProc(t);
             if (p)
             {
+                m68k_bptr_drop_native(ctx, dir_b);   /* the new process owns these locks now */
+                m68k_bptr_drop_native(ctx, home_b);
                 ctx->native_procs[k] = p;
                 /* while nothing else runs: it does not wait for the lock */
                 m68k_process_forget(ctx, &p->pr_Task);
@@ -1135,6 +1275,11 @@ static IPTR create_proc(struct M68KEmuContext *ctx, void *cpu, ULONG state,
     m68k_context_hold(ctx);
     p = CreateNewProc(t);
     FreeVec(name);
+    if (p)   /* the new process owns these locks now, even if it is cancelled below (its native exit frees them) */
+    {
+        m68k_bptr_drop_native(ctx, dir_b);
+        m68k_bptr_drop_native(ctx, home_b);
+    }
     if (!p)
     {
         ctx->num_children--;
@@ -1157,6 +1302,12 @@ static IPTR create_proc(struct M68KEmuContext *ctx, void *cpu, ULONG state,
        stays in the program's memory then, as before. */
     if (mproc && copy && freeseg)
         ch->copy = copy;
+    /* a seglist LoadSeg() copied for the program and given here with
+       NP_FreeSeglist goes to the child the same way, now that it exists:
+       the program may not UnLoadSeg() it any more, as dos has it. A process
+       that is not started leaves it with the program. */
+    else if (mproc && !copy && freeseg && seglist)
+        M68KEmu_SegListTake(ctx, seglist, &ch->seg);
     /* No m68k Process for it: the program is told that there is no child.
        The native process exists already, so it is cancelled while it still
        waits for the lock: it will run neither its entry nor its exit code,

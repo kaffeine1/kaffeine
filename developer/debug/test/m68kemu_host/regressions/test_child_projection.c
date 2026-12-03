@@ -35,6 +35,7 @@ typedef const char *CONST_STRPTR;
 #define FALSE 0
 /* a BPTR is a plain pointer on every target but m68k (AROS_FAST_BPTR) */
 #define BADDR(x) ((APTR)(IPTR)(x))
+#define BNULL ((BPTR)0)
 #ifndef __WORDSIZE
 #define __WORDSIZE (__SIZEOF_POINTER__ * 8)
 #endif
@@ -53,6 +54,7 @@ struct MsgPort { int unused; };
 struct Process { struct Task pr_Task; BPTR pr_CLI; struct MsgPort pr_MsgPort; };
 struct TagItem { Tag ti_Tag; IPTR ti_Data; };
 struct M68KStructLayout { UWORD shadow_type; };
+struct M68KTaskState { BPTR home_borrowed; };
 struct M68KEmuContext {
     UBYTE *mem;
     ULONG mem_size, m68k_sysbase, m68k_argptr, m68k_proc, seg_start, entry_point;
@@ -61,6 +63,10 @@ struct M68KEmuContext {
     APTR native_procs[8];
     LONG num_children;
     UWORD num_shadows;
+#if HAS_GUEST_SEGLIST
+    struct M68KGuestSeg guest_segs[M68KEMU_MAX_GUEST_SEGS];
+    UWORD num_guest_segs;
+#endif
     char program_name[32];
     struct { ULONG m68k_addr; void *native_ptr; UWORD type; UBYTE streams_valid; BPTR stream_native[3]; ULONG stream_handle[3]; } shadow_map[M68KEMU_MAX_SHADOWS];
 };
@@ -270,6 +276,8 @@ static void shadow_sync(struct M68KEmuContext *ctx, const struct M68KStructLayou
 static void m68k_task_stack(struct M68KEmuContext *ctx, ULONG a, struct Task *task) { (void)ctx; (void)a; (void)task; }
 static void m68k_process_streams(struct M68KEmuContext *ctx, ULONG a, struct Task *task) { (void)ctx; (void)a; (void)task; }
 static struct Task *FindTask(const void *name) { (void)name; return current; }
+static void m68k_gil_publish_task(struct M68KEmuContext *ctx, struct Task *task, ULONG addr)
+{ (void)ctx; (void)task; (void)addr; }
 #include "process.inc"
 #include "lifetime.inc"
 #include "tags.inc"
@@ -306,6 +314,8 @@ static void m68k_gil_release(struct M68KEmuContext *ctx)
     lock_owner = NULL;
 }
 
+static struct M68KTaskState *m68k_ts_find(struct M68KEmuContext *ctx, struct Task *task) { (void)ctx; (void)task; return NULL; }
+static void m68k_home_done(struct M68KEmuContext *ctx, BPTR foreign) { (void)ctx; (void)foreign; }
 static void m68k_ts_drop(struct M68KEmuContext *ctx) { (void)ctx; ++ts_drops; }
 static void m68k_context_hold(struct M68KEmuContext *ctx) { (void)ctx; ++holds; }
 static void m68k_context_release(struct M68KEmuContext *ctx) { (void)ctx; ++releases; }
@@ -475,6 +485,26 @@ static void CopyMem(const void *src, void *dst, ULONG n)
     memcpy(dst, src, n);
 }
 
+#if HAS_GUEST_SEGLIST
+static unsigned native_unloads;
+static BPTR last_unloaded;
+
+static BOOL UnLoadSeg(BPTR seg)
+{
+    native_unloads++;
+    last_unloaded = seg;
+    return TRUE;
+}
+
+static ULONG m68k_bptr_out(struct M68KEmuContext *ctx, BPTR seg)
+{
+    (void)ctx;
+    return seg == seg_record.seg ? seg_handle : 0;
+}
+
+static void SetIoErr(LONG code) { (void)code; }
+#endif
+
 #include "seglist.inc"
 
 /* Not reached by these cases: a native program that ends. */
@@ -482,6 +512,13 @@ static void m68k_native_proc_exit(IPTR rc, IPTR data) { (void)rc; (void)data; ++
 
 /* the data registers of the CPU that calls a dos entry: the test's own array */
 static ULONG M68KEmu_GetD(void *cpu, int n) { return ((const ULONG *)cpu)[n]; }
+
+/* the locks a started process takes over leave the program's handle table */
+#ifndef BNULL
+#define BNULL ((BPTR)0)
+#endif
+static unsigned native_drops;
+static void m68k_bptr_drop_native(struct M68KEmuContext *ctx, BPTR b) { (void)ctx; if (b) ++native_drops; }
 
 /* create_proc does not use its CPU argument. */
 #pragma GCC diagnostic push
@@ -540,6 +577,12 @@ static void reset(struct M68KEmuContext *ctx)
     memset(ctx->shadow_map, 0, sizeof(ctx->shadow_map));
     memset(ctx->native_procs, 0, sizeof(ctx->native_procs));
     ctx->num_shadows = 0;
+#if HAS_GUEST_SEGLIST
+    memset(ctx->guest_segs, 0, sizeof(ctx->guest_segs));
+    ctx->num_guest_segs = 0;
+    native_unloads = 0;
+    last_unloaded = BNULL;
+#endif
     ctx->shadow_full_logged = FALSE;
     ctx->m68k_sysbase = 0x400;
     ctx->m68k_argptr = 0;
@@ -1445,6 +1488,40 @@ static void test_duplicate_freeseglist(struct M68KEmuContext *ctx)
     printf("GROUP duplicate-freeseglist: %u failed\n", failures - before);
 }
 
+#if HAS_GUEST_SEGLIST
+static void test_loadseg_child(struct M68KEmuContext *ctx)
+{
+    for (unsigned freeseg = 0; freeseg <= 1; freeseg++)
+    {
+        reset(ctx);
+        seglist_make(ctx, TRUE, TRUE);
+        unsigned first = heap_blocks;
+        ULONG seg = M68KEmu_SegListOut(ctx, seg_record.seg);
+
+        check(seg && copy_made(ctx, first), "LoadSeg supplies the already relocated guest copy");
+        if (!seg)
+            continue;
+        owned_tags(ctx, seg, 0, 16384, TRUE, freeseg, 0);
+        ULONG child = create_new(ctx);
+        check(child && ctx->num_guest_segs == !freeseg, "child takes the LoadSeg record only with NP_FreeSeglist");
+        if (child)
+            (void)run_child(0);
+        parent_runs();
+        check(guest_runs == 1 && runs[0].entry == (seg << 2) + 4,
+              "child runs the existing guest copy");
+        if (!freeseg)
+        {
+            check(!native_unloads && blocks[first].live && blocks[first + 1].live,
+                  "child exit leaves the parent's guest copy and DOS original live");
+            check(M68KEmu_SegListRelease(ctx, seg), "parent releases the retained record");
+        }
+        check(freed_once(blocks[first].addr) && freed_once(blocks[first + 1].addr) &&
+              native_unloads == 1 && last_unloaded == seg_record.seg && no_double_free(),
+              "the owner frees both guest hunks and unloads the DOS original once");
+    }
+}
+#endif
+
 int main(void)
 {
     static struct M68KEmuContext ctx;
@@ -1461,6 +1538,9 @@ int main(void)
     test_cancelled_copy(&ctx);
     test_owned_copy(&ctx);
     test_duplicate_freeseglist(&ctx);
+#if HAS_GUEST_SEGLIST
+    test_loadseg_child(&ctx);
+#endif
     for (i = 0; i < vec_blocks; i++)
     {
         if (vecs[i].live)

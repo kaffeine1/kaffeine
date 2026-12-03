@@ -22,11 +22,14 @@
 #include <dos/exall.h>
 #include <dos/rdargs.h>
 #include <dos/dosextens.h>
+#include <dos/dostags.h>
 #include <string.h>
 
 #include <proto/intuition.h>
 #include <proto/graphics.h>
+#include <proto/cybergraphics.h>
 #include <proto/diskfont.h>
+#include <cybergraphx/cybergraphics.h>
 #include <graphics/text.h>
 #include <intuition/intuition.h>
 #include <intuition/screens.h>
@@ -62,6 +65,10 @@ extern const struct M68KThunkEntry m68kemu_icon_manual[];
 extern const ULONG m68kemu_icon_manual_count;
 extern const ULONG m68kemu_thunks_utility_manual_count;
 extern const ULONG m68kemu_thunks_locale_manual_count;
+extern const struct M68KThunkEntry m68kemu_thunks_cybergraphics_manual[];
+extern const ULONG m68kemu_thunks_cybergraphics_manual_count;
+extern const struct M68KThunkEntry m68kemu_datatypes_manual[];   /* RDT1, m68kemu_boopsi.c */
+extern const ULONG m68kemu_datatypes_manual_count;
 
 /* ── exec.library thunks ─────────────────────────────────────────── */
 
@@ -70,7 +77,6 @@ ULONG shadow_register(struct M68KEmuContext *ctx, ULONG m68k_addr, void *native,
 void *shadow_lookup(struct M68KEmuContext *ctx, ULONG m68k_addr);
 void shadow_remove(struct M68KEmuContext *ctx, ULONG m68k_addr);
 static ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w);
-static void window_flags_in(struct M68KEmuContext *ctx);
 static void rp_state_out(struct M68KEmuContext *ctx, ULONG mrp, struct RastPort *rp, BOOL font);
 IPTR m68k_NewObjectA(struct M68KEmuContext *ctx, void *cpu);
 IPTR m68k_MakeClass(struct M68KEmuContext *ctx, void *cpu);
@@ -113,6 +119,8 @@ ULONG M68KEmu_OpenLibrary(struct M68KEmuContext *ctx, const char *name)
     ULONG base = M68KEmu_FindLibBase(ctx, name);
     if (base) return base;
 
+    if (strcmp(name, "bsdsocket.library") == 0)
+        return m68k_socket_open(ctx, name);
     if (strcmp(name, m68kemu_wb_lib.name) == 0)
         return M68KEmu_SetupLibBase(ctx, ctx->num_libs, name, m68k_lib_vectors(m68kemu_wb_lib.thunks, m68kemu_wb_lib.count, NULL, 0),
                                     m68kemu_wb_lib.thunks, m68kemu_wb_lib.count, NULL, 0);
@@ -157,6 +165,12 @@ ULONG M68KEmu_OpenLibrary(struct M68KEmuContext *ctx, const char *name)
             } else if (strcmp(name, "commodities.library") == 0) {
                 manual = m68kemu_cx_manual;
                 manual_count = m68kemu_cx_manual_count;
+            } else if (strcmp(name, "cybergraphics.library") == 0) {
+                manual = m68kemu_thunks_cybergraphics_manual;
+                manual_count = m68kemu_thunks_cybergraphics_manual_count;
+            } else if (strcmp(name, "datatypes.library") == 0) {
+                manual = m68kemu_datatypes_manual;
+                manual_count = m68kemu_datatypes_manual_count;
             }
             return M68KEmu_SetupLibBase(ctx, ctx->num_libs, name,
                                         m68k_lib_vectors(manual, manual_count, m68kemu_all_gen_libs[i].thunks, m68kemu_all_gen_libs[i].count),
@@ -177,7 +191,13 @@ static IPTR open_library(struct M68KEmuContext *ctx, void *cpu, UWORD version)
 
     ULONG base = M68KEmu_OpenLibrary(ctx, name);
     if (base)
-        return m68k_read16(ctx, base + M68K_LIB_VERSION) >= version ? (IPTR)base : 0;
+    {
+        if (m68k_read16(ctx, base + M68K_LIB_VERSION) < version)
+            return 0;
+        if (strcmp(name, "bsdsocket.library") == 0 && !m68k_socket_task_open(ctx))
+            return 0;
+        return base;
+    }
 
     /* a native BOOPSI class library */
     base = m68k_open_class_library(ctx, name, version);
@@ -198,8 +218,11 @@ static IPTR open_library(struct M68KEmuContext *ctx, void *cpu, UWORD version)
         }
 
     /* No native library found — try loading m68k .library from LIBS: */
-    ts->tail_a6 = THUNK_A(6);
     base = M68KEmu_LoadM68KLibrary(ctx, name, version);
+    /* Set the outer caller's A6 after the load: a manual Resident's rt_Init
+       runs through M68KEmu_Call68k(), where nested tail-dispatch thunks may
+       overwrite ts->tail_a6 with a non-SysBase base before returning. */
+    ts->tail_a6 = THUNK_A(6);
     if (base) {
         if (ctx->trace_calls) bug("[m68kemu] Loaded m68k library %s at 0x%lx\n", name, (unsigned long)base);
         return (IPTR)base;
@@ -368,7 +391,11 @@ static IPTR thunk_exec_OpenResource(struct M68KEmuContext *ctx, void *cpu)
 /* -414: CloseLibrary(A1=library) */
 static IPTR thunk_exec_CloseLibrary(struct M68KEmuContext *ctx, void *cpu)
 {
-    return 0; /* no-op for fake libs */
+    ULONG base = THUNK_A(1);
+
+    if (base && base == M68KEmu_FindLibBase(ctx, "bsdsocket.library"))
+        m68k_socket_task_close(ctx);
+    return 0;
 }
 
 /* -198: AllocMem(D0=byteSize, D1=requirements) -> D0=memoryBlock */
@@ -395,6 +422,13 @@ static IPTR thunk_exec_MakeLibrary(struct M68KEmuContext *ctx, void *cpu)
     return (IPTR)M68KEmu_MakeLibrary(ctx, THUNK_A(0), THUNK_A(1), THUNK_A(2), THUNK_D(0), THUNK_D(1));
 }
 
+/* -396: AddLibrary(A1=library); void, D0 = the library as exec leaves it for 68k callers.
+   A library in the program's memory is recorded by name, never put in the native LibList */
+static IPTR thunk_exec_AddLibrary(struct M68KEmuContext *ctx, void *cpu)
+{
+    return (IPTR)M68KEmu_AddLibrary(ctx, THUNK_A(1));
+}
+
 /* -90: MakeFunctions(A0=target, A1=functionArray, A2=funcDispBase) -> D0=tableSize */
 static IPTR thunk_exec_MakeFunctions(struct M68KEmuContext *ctx, void *cpu)
 {
@@ -409,14 +443,23 @@ ULONG m68k_process_of(struct M68KEmuContext *ctx, struct Task *task)
     const struct M68KStructLayout *layout = shadow_find_layout("Task");
 
     if (!task || !layout) return 0;
-    /* the program's own Process is ExecBase->ThisTask */
+    /* The main task takes over the Process set up with the ExecBase. */
     if (task == ctx->emu_task && ctx->m68k_proc)
     {
+        /* Guest stack switches can update the bounds directly in ThisTask. */
+        ULONG lower = m68k_read32(ctx, ctx->m68k_proc + 58);
+        ULONG upper = m68k_read32(ctx, ctx->m68k_proc + 62);
+
         for (UWORD i = 0; i < ctx->num_shadows; i++)
             if (ctx->shadow_map[i].m68k_addr == ctx->m68k_proc)
                 ctx->shadow_map[i].native_ptr = task;
         shadow_sync(ctx, layout, ctx->m68k_proc, task);
         m68k_task_stack(ctx, ctx->m68k_proc, task);
+        if (lower && upper)
+        {
+            m68k_write32(ctx, ctx->m68k_proc + 58, lower);
+            m68k_write32(ctx, ctx->m68k_proc + 62, upper);
+        }
         m68k_process_streams(ctx, ctx->m68k_proc, task);
         if (task->tc_Node.ln_Type == NT_PROCESS && !shadow_lookup(ctx, ctx->m68k_proc + M68K_PR_MSGPORT))
             shadow_register(ctx, ctx->m68k_proc + M68K_PR_MSGPORT, &((struct Process *)task)->pr_MsgPort,
@@ -486,6 +529,7 @@ ULONG m68k_process_of(struct M68KEmuContext *ctx, struct Task *task)
         if (ctx->m68k_argptr && task == ctx->emu_task)
             m68k_write32(ctx, m68k + M68K_PR_ARGUMENTS, ctx->m68k_argptr);
     }
+    m68k_gil_publish_task(ctx, task, m68k);
     return m68k;
 }
 
@@ -496,21 +540,23 @@ static IPTR thunk_exec_FindTask(struct M68KEmuContext *ctx, void *cpu)
     return m68k_process_of(ctx, FindTask(name));
 }
 
+/* These four Exec calls preserve all guest registers. The dispatcher puts
+   the thunk result in D0, so return the caller's D0. */
 /* -132: Forbid() */
-static IPTR thunk_exec_Forbid(struct M68KEmuContext *ctx, void *cpu) { ctx->forbid++; m68k_nest_counts(ctx); return 0; }
+static IPTR thunk_exec_Forbid(struct M68KEmuContext *ctx, void *cpu) { ctx->forbid++; m68k_nest_counts(ctx); return THUNK_D(0); }
 
 /* -120: Disable() / -126: Enable(): the program's own tasks and its
    vertical blank wait; native interrupts are never turned off for it */
-static IPTR thunk_exec_Disable_m(struct M68KEmuContext *ctx, void *cpu) { ctx->forbid++; ctx->disable++; m68k_nest_counts(ctx); return 0; }
+static IPTR thunk_exec_Disable_m(struct M68KEmuContext *ctx, void *cpu) { ctx->forbid++; ctx->disable++; m68k_nest_counts(ctx); return THUNK_D(0); }
 static IPTR thunk_exec_Enable_m(struct M68KEmuContext *ctx, void *cpu)
 {
     if (ctx->disable > 0) { ctx->disable--; if (ctx->forbid > 0) ctx->forbid--; }
     m68k_nest_counts(ctx);
-    return 0;
+    return THUNK_D(0);
 }
 
 /* -138: Permit() */
-static IPTR thunk_exec_Permit(struct M68KEmuContext *ctx, void *cpu) { if (ctx->forbid > 0) ctx->forbid--; m68k_nest_counts(ctx); return 0; }
+static IPTR thunk_exec_Permit(struct M68KEmuContext *ctx, void *cpu) { if (ctx->forbid > 0) ctx->forbid--; m68k_nest_counts(ctx); return THUNK_D(0); }
 
 /* -624: CopyMem(A0=source, A1=dest, D0=size), and -630: CopyMemQuick with
    the same registers. Both spans must lie wholly in the program's memory,
@@ -969,6 +1015,8 @@ static IPTR thunk_exec_DeleteIORequest_m(struct M68KEmuContext *ctx, void *cpu)
     for (int i = 0; i < M68KEMU_MAX_IOREQS; i++)
         if (ctx->ioreqs[i].m68k == io && ctx->ioreqs[i].native)
         {
+            if (m68k_release_audio_copy(ctx, &ctx->ioreqs[i]))
+                break;
             m68k_log(ctx, "%s: DeleteIORequest(%08lx) while device is still open: ignored",
                      ctx->program_name[0] ? ctx->program_name : "68k program",
                      (unsigned long)io);
@@ -1525,7 +1573,7 @@ static struct TagItem *window_tags_from_m68k(struct M68KEmuContext *ctx, ULONG m
             d = v ? (IPTR)m68k_to_host(ctx, v) : 0;
             break;
         case WA_CustomScreen: case WA_PubScreen: case WA_Pointer:
-            d = (IPTR)m68k_to_host_or_shadow(ctx, v);
+            d = M68KEmu_GuestValue(ctx, v, (IPTR)m68k_to_host_or_shadow(ctx, v));
             break;
         case WA_Gadgets:
             d = v ? (IPTR)gadgets_from_m68k(ctx, v, -1) : 0;
@@ -1631,7 +1679,7 @@ static IPTR thunk_intuition_CloseWindow(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_exec_WaitPort(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG mp = THUNK_A(0);
-    window_flags_in(ctx);
+    m68k_window_flags_in(ctx);
     if (ctx->trace_calls) bug("[m68kemu] WaitPort: m68k_port=0x%lx\n", (unsigned long)mp);
     struct MsgPort *port = (struct MsgPort *)shadow_lookup(ctx, mp);
     if (ctx->trace_calls) bug("[m68kemu] WaitPort: native=%p\n", port);
@@ -1653,7 +1701,8 @@ static IPTR thunk_exec_WaitPort(struct M68KEmuContext *ctx, void *cpu)
             m68k_gil_obtain(ctx);
         }
         if (ctx->trace_calls) bug("[m68kemu] WaitPort: woke with %p (sigbit %d task %p)\n", m, port->mp_SigBit, port->mp_SigTask);
-        return m ? (IPTR)mp : 0;        /* non-zero; the program then calls GetMsg */
+        ULONG req = m68k_ioreq_of(ctx, m);
+        return req ? (IPTR)req : m ? (IPTR)mp : 0;
     }
     /* No shadow found — m68k code is using a containment-space port, skip */
     return 0;
@@ -1671,7 +1720,7 @@ static ULONG notifymsg_to_m68k(struct M68KEmuContext *ctx, struct NotifyMessage 
    Intuition's input handler changes other bits of the same word; then the
    shadow is written from the native window again. */
 #define M68K_WIN_PROGRAM_FLAGS (WFLG_RMBTRAP | WFLG_REPORTMOUSE)
-static void window_flags_in(struct M68KEmuContext *ctx)
+void m68k_window_flags_in(struct M68KEmuContext *ctx)
 {
     for (UWORD i = 0; i < ctx->num_shadows; i++)
     {
@@ -1696,7 +1745,7 @@ static void window_flags_in(struct M68KEmuContext *ctx)
 static IPTR thunk_exec_GetMsg(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG mp = THUNK_A(0), mmsg;
-    window_flags_in(ctx);
+    m68k_window_flags_in(ctx);
     struct MsgPort *port = (struct MsgPort *)shadow_lookup(ctx, mp);
     if (!port)
         return m68k_port_is_68k(ctx, mp) ? m68k_port_getmsg(ctx, mp) : 0;
@@ -1705,17 +1754,14 @@ static IPTR thunk_exec_GetMsg(struct M68KEmuContext *ctx, void *cpu)
     if (!imsg) return 0;
     if ((mmsg = m68k_msg_from_native(ctx, &imsg->ExecMessage)))
         return mmsg;
+    if ((mmsg = m68k_ioreq_getmsg(ctx, &imsg->ExecMessage)))
+        return mmsg;
     if (ctx->wb_startup && &imsg->ExecMessage == ctx->wb_startup)
         return m68k_wbstartup_in(ctx, &imsg->ExecMessage);
     {
         struct NotifyMessage *nm = (struct NotifyMessage *)imsg;
         if (nm->nm_Class == NOTIFY_CLASS && nm->nm_Code == NOTIFY_CODE)
             return notifymsg_to_m68k(ctx, nm);
-    }
-    /* a device returning one of the program's I/O requests */
-    {
-        ULONG mio = m68k_ioreq_of(ctx, imsg);
-        if (mio) { m68k_ioreq_out(ctx, imsg); return mio; }
     }
     return imsg_to_m68k(ctx, imsg);
 }
@@ -1762,24 +1808,39 @@ static ULONG imsg_to_m68k(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
     return (IPTR)mi;
 }
 
-/* exec -378: ReplyMsg(A1=message) */
+/* exec -378: ReplyMsg(A1=message). Only the copies m68kemu made to
+   deliver a native message (an IntuiMessage or a NotifyMessage, by the type
+   their shadow was registered with) end with the reply: their shadow goes
+   and its memory is given back. Any other message with a native twin is
+   the program's own (an I/O request from CreateIORequest, which a program
+   may reply to itself): it is replied natively and stays, shadow and
+   memory, until the program deletes it. */
 static IPTR thunk_exec_ReplyMsg(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG m_msg = THUNK_A(1);
     const struct M68KStructLayout *nml = shadow_find_layout("NotifyMessage");
-    BOOL notify = FALSE;
+    const struct M68KStructLayout *iml = shadow_find_layout("IntuiMessage");
+    BOOL notify = FALSE, delivered = FALSE;
     struct Message *msg;
 
     if (m68k_wbstartup_reply(ctx, m_msg))
         return 0;
     msg = (struct Message *)shadow_lookup(ctx, m_msg);
-    for (UWORD i = 0; nml && i < ctx->num_shadows; i++)
-        if (ctx->shadow_map[i].m68k_addr == m_msg && ctx->shadow_map[i].type == nml->shadow_type)
-            notify = TRUE;
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == m_msg)
+        {
+            if (nml && ctx->shadow_map[i].type == nml->shadow_type)
+                notify = TRUE;
+            else if (iml && ctx->shadow_map[i].type == iml->shadow_type)
+                delivered = TRUE;
+        }
     if (msg) {
         if (ctx->trace_calls) bug("[m68kemu] ReplyMsg %08lx: a native message %p\n", (unsigned long)m_msg, msg);
         ReplyMsg(msg);
-        shadow_destroy(ctx, notify ? nml : shadow_find_layout("IntuiMessage"), m_msg);
+        if (notify || delivered)
+            shadow_destroy(ctx, notify ? nml : iml, m_msg);
+        else if (ctx->trace_calls || ctx->trace_end)
+            bug("[m68kemu] ReplyMsg %08lx: the program's own message, replied natively and kept\n", (unsigned long)m_msg);
     }
     else
         m68k_reply(ctx, m_msg);         /* a message the program made */
@@ -1806,7 +1867,7 @@ static IPTR thunk_exec_Wait_m(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG sigs = THUNK_D(0);
 
-    window_flags_in(ctx);
+    m68k_window_flags_in(ctx);
     return m68k_wait_sigs(ctx, sigs);
 }
 
@@ -1921,11 +1982,30 @@ static IPTR thunk_exec_StackSwap(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG sss = THUNK_A(0);
     ULONG newsp, sp = THUNK_A(7);
+    struct M68KTaskState *ts;
 
     if (!sss) return 0;
     newsp = m68k_read32(ctx, sss + 8);
     m68k_write32(ctx, sss + 8, sp);
     THUNK_SET_A(7, newsp);
+    /* exec exchanges the bounds too: stk_Lower/stk_Upper with the task's
+       tc_SPLower/tc_SPUpper, so the second call puts both back. They are
+       kept with the task's own state and published explicitly below. */
+    ts = m68k_ts(ctx);
+    if (ts != &ctx->orphan && m68k_in_mem(ctx, sss, 12))
+    {
+        ULONG lower = m68k_read32(ctx, sss), upper = m68k_read32(ctx, sss + 4);
+
+        m68k_write32(ctx, sss, ts->stk_upper ? ts->stk_lower : ctx->stack_bottom);
+        m68k_write32(ctx, sss + 4, ts->stk_upper ? ts->stk_upper : ctx->stack_top);
+        ts->stk_lower = lower;
+        ts->stk_upper = upper;
+
+        struct Task *task = FindTask(NULL);
+        ULONG proc = m68k_process_of(ctx, task);
+        if (proc == ctx->m68k_proc)
+            m68k_task_stack(ctx, proc, task);
+    }
     return 0;
 }
 
@@ -2050,13 +2130,64 @@ static IPTR thunk_exec_AddTail_m(struct M68KEmuContext *ctx, void *cpu)
     return 0;
 }
 
-/* exec -252: Remove(A1=node) */
+/* A link slot of len bytes at a in the program's memory: not 0, even, wholly
+   inside and writable by the thunks. */
+static BOOL ml_slot_ok(struct M68KEmuContext *ctx, ULONG a, ULONG len)
+{
+    return a && !(a & 1) && a < ctx->mem_size && ctx->mem_size - a >= len && m68k_write_allowed(ctx, a);
+}
+
+/* TRUE when node n is linked into a list in the program's memory as the
+   m68k list functions link it: n, its successor's ln_Pred slot and its
+   predecessor's ln_Succ slot are all there, and both neighbours point back
+   at n (the list sentinels lh_Tail and lh_Head pass as such neighbours).
+   Only those functions write such links: when a native structure is copied
+   into its shadow its native ln_Succ and ln_Pred become 0. Nothing is
+   written here. */
+static BOOL ml_guest_linked(struct M68KEmuContext *ctx, ULONG n)
+{
+    ULONG succ, pred;
+
+    if (!ml_slot_ok(ctx, n, 8))
+        return FALSE;
+    succ = m68k_read32(ctx, n);
+    pred = m68k_read32(ctx, n + 4);
+    if (succ == n || pred == n || !ml_slot_ok(ctx, succ, 8) || !ml_slot_ok(ctx, succ + 4, 4) || !ml_slot_ok(ctx, pred, 4))
+        return FALSE;
+    return m68k_read32(ctx, pred) == n && m68k_read32(ctx, succ + 4) == n;
+}
+
+/* exec -252: Remove(A1=node). Remove has no list argument, so the node's
+   own links say which list it is on. A node the program linked into a list
+   in its memory (Insert, AddHead, AddTail and Enqueue take the m68k path for
+   such a list, whatever the node) is unlinked there, even when it has a
+   native twin, such as an I/O request from CreateIORequest: the twin's
+   links are not the ones the program wrote. A node with a native twin and
+   no such links is removed natively, as before, if the twin has both links:
+   exec's Remove writes through them, and a twin that was never put on a
+   native list (CreateIORequest clears it) has none. A node only in the
+   program's memory without valid links is left as it is. */
 static IPTR thunk_exec_Remove_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    if (ML_NATIVE(THUNK_A(1)))
-        Remove(THUNK_PTR(1));
-    else
-        ml_remove(ctx, THUNK_A(1));
+    ULONG n = THUNK_A(1);
+
+    if (n && n < ctx->mem_size && ml_guest_linked(ctx, n))
+    {
+        if ((ctx->trace_calls || ctx->trace_end) && shadow_lookup(ctx, n))
+            bug("[m68kemu] Remove %08lx: a node with a native twin, linked in the program's list, unlinked there\n", (unsigned long)n);
+        ml_remove(ctx, n);
+    }
+    else if (ML_NATIVE(n))
+    {
+        struct Node *nn = (struct Node *)THUNK_PTR(1);
+
+        if (nn && nn->ln_Succ && nn->ln_Pred)
+            Remove(nn);
+        else if (ctx->trace_calls || ctx->trace_end)
+            bug("[m68kemu] Remove %08lx: the native node %p is on no list, left as it is\n", (unsigned long)n, nn);
+    }
+    else if (ctx->trace_calls || ctx->trace_end)
+        bug("[m68kemu] Remove %08lx: no valid links in the program's memory, left as it is\n", (unsigned long)n);
     return 0;
 }
 
@@ -2230,6 +2361,7 @@ const struct M68KThunkEntry m68kemu_thunks_exec[] = {
     { 210, thunk_exec_FreeMem },
     {  84, thunk_exec_MakeLibrary },
     {  90, thunk_exec_MakeFunctions },
+    { 396, thunk_exec_AddLibrary },
     { 294, thunk_exec_FindTask },
     { 132, thunk_exec_Forbid },
     { 120, thunk_exec_Disable_m },
@@ -2446,13 +2578,21 @@ static IPTR thunk_dos_Lock(struct M68KEmuContext *ctx, void *cpu)
     const char *name = (const char *)m68k_to_host(ctx, THUNK_D(1));
     LONG type = (LONG)THUNK_D(2);
     if (!name) return 0;
-    return (IPTR)m68k_bptr_out(ctx, Lock(name, type));
+    return (IPTR)m68k_lock_out(ctx, Lock(name, type));
 }
 
 /* -90: UnLock(D1=lock) */
 static IPTR thunk_dos_UnLock(struct M68KEmuContext *ctx, void *cpu)
 {
-    UnLock(m68k_bptr_in(ctx, THUNK_D(1)));
+    BOOL ok;
+    BPTR l = m68k_lock_in(ctx, THUNK_D(1), &ok);   /* only an owned lock the program holds */
+
+    if (!ok)
+    {
+        m68k_lock_refused(ctx, THUNK_D(1), "UnLock");
+        return 0;
+    }
+    UnLock(l);
     m68k_bptr_drop(ctx, THUNK_D(1));
     return 0;
 }
@@ -2487,7 +2627,7 @@ static IPTR thunk_dos_FPuts(struct M68KEmuContext *ctx, void *cpu)
 /* -198: Delay(D1=timeout) */
 static IPTR thunk_dos_Delay(struct M68KEmuContext *ctx, void *cpu)
 {
-    window_flags_in(ctx);
+    m68k_window_flags_in(ctx);
     m68k_delay_ticks(ctx, (ULONG)THUNK_D(1));
     return 0;
 }
@@ -2511,7 +2651,58 @@ static IPTR thunk_dos_GetProgramName(struct M68KEmuContext *ctx, void *cpu)
 /* -126: CurrentDir(D1=lock) -> D0=oldLock */
 static IPTR thunk_dos_CurrentDir(struct M68KEmuContext *ctx, void *cpu)
 {
-    return (IPTR)m68k_bptr_out(ctx, CurrentDir(m68k_bptr_in(ctx, THUNK_D(1))));
+    ULONG v = THUNK_D(1);
+    BOOL ok;
+    BPTR lock = m68k_lock_current_in(ctx, v, &ok);
+
+    if (!ok)
+    {
+        struct Task *task = FindTask(NULL);
+
+        m68k_lock_read_refused(ctx, v, "CurrentDir");
+        SetIoErr(ERROR_INVALID_LOCK);
+        if (task && task->tc_Node.ln_Type == NT_PROCESS)
+            return (IPTR)m68k_lock_current_unchanged(ctx, ((struct Process *)task)->pr_CurrentDir);
+        return 0;
+    }
+    return (IPTR)m68k_lock_current(ctx, CurrentDir(lock));
+}
+
+/* -594: SetProgramDir(D1=lock) -> D0=oldLock: an exchange (DOS does not copy
+   the lock). The lock put in is the process's while it is the program
+   directory, so a lock the program owned is borrowed until it comes back;
+   the lock given back is the program's, unless it was put in from a lock
+   the program did not own, or it is the one just put in, or it is the
+   caller's when the program runs in the caller's process: then it keeps
+   the mark it has */
+static IPTR thunk_dos_SetProgramDir(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct M68KTaskState *ts = m68k_ts(ctx);   /* each process has its own program directory */
+    ULONG v = THUNK_D(1), i = (v - M68KEMU_HANDLE_BASE) / 4;
+    BPTR arg_lock = m68k_bptr_in(ctx, v);
+    /* The slot m68k_bptr_in() took the value from, so the lock put in and the claim on it are one */
+    BOOL mine = arg_lock && v >= M68KEMU_HANDLE_BASE && v < M68KEMU_HANDLE_BASE + M68KEMU_MAX_HANDLES * 4
+                && ctx->handles && i < ctx->num_handles && ctx->handle_lock[i] == M68KEMU_LOCK_OWNED;
+    BPTR _ret = SetProgramDir(arg_lock);
+    ULONG r = (_ret && (_ret == ts->home_borrowed || _ret == arg_lock || _ret == ctx->home_kept)) ? m68k_bptr_out(ctx, _ret) : m68k_lock_out(ctx, _ret);   /* not given up: the mark it has stays */
+
+    if (mine)
+        ctx->handle_lock[i] = M68KEMU_LOCK_BORROWED;
+    if (arg_lock != _ret)   /* putting in the one already in changes nothing */
+        ts->home_borrowed = (arg_lock && !mine) ? arg_lock : BNULL;
+    return (IPTR)r;
+}
+
+/* -600: GetProgramDir() -> D0=lock */
+static IPTR thunk_dos_GetProgramDir(struct M68KEmuContext *ctx, void *cpu)
+{
+    BPTR _ret = GetProgramDir();
+    /* Borrowed, not the program's to free; one put in from a value the
+       program did not own keeps the mark its slot has (none for a value
+       of another kind, or for one retired) */
+    if (_ret && _ret == m68k_ts(ctx)->home_borrowed)
+        return (IPTR)m68k_bptr_out(ctx, _ret);
+    return (IPTR)m68k_lock_borrowed(ctx, _ret);
 }
 
 
@@ -3027,7 +3218,8 @@ static IPTR thunk_dos_ExAll(struct M68KEmuContext *ctx, void *cpu)
 {
     /* m68k ExAllData sizes per type; ED_SIZE64 adds ed_Size64 at 40 */
     static const UBYTE recsize[9] = { 8, 8, 12, 16, 20, 32, 36, 40, 48 };
-    BPTR lock = m68k_bptr_in(ctx, THUNK_D(1));
+    BOOL ok;
+    BPTR lock = m68k_lock_read(ctx, THUNK_D(1), &ok);   /* native ExAll takes the handler from the lock */
     ULONG mbuf = THUNK_D(2), size = THUNK_D(3), type = THUNK_D(4), mctl = THUNK_D(5);
     struct ExAllControl *eac = exall_control(ctx, mctl);
     struct ExAllData *ed;
@@ -3038,6 +3230,13 @@ static IPTR thunk_dos_ExAll(struct M68KEmuContext *ctx, void *cpu)
     if (!eac || size < 8 || !m68k_in_mem(ctx, mbuf, size))
     {
         SetIoErr(ERROR_BAD_NUMBER);
+        return DOSFALSE;
+    }
+    if (!ok)   /* no lock the program holds: no native call, no entries */
+    {
+        m68k_lock_read_refused(ctx, THUNK_D(1), "ExAll");
+        m68k_write32(ctx, mctl, 0);
+        SetIoErr(ERROR_INVALID_LOCK);
         return DOSFALSE;
     }
     /* Unknown types get everything up to ED_OWNER, as before */
@@ -3107,11 +3306,19 @@ static IPTR thunk_dos_ExAllEnd(struct M68KEmuContext *ctx, void *cpu)
 {
     struct ExAllControl *eac = exall_control(ctx, THUNK_D(5));
     ULONG size = THUNK_D(3);
+    BOOL ok;
+    BPTR lock = m68k_lock_read(ctx, THUNK_D(1), &ok);   /* as ExAll */
     APTR nbuf;
 
+    if (eac && !ok)   /* no native call without a lock; the scan still ends */
+    {
+        m68k_lock_read_refused(ctx, THUNK_D(1), "ExAllEnd");
+        m68k_write32(ctx, THUNK_D(5) + 4, 0);
+        return 0;
+    }
     if (eac && size >= 8 && (nbuf = AllocVec(size, MEMF_ANY)))
     {
-        ExAllEnd(m68k_bptr_in(ctx, THUNK_D(1)), nbuf, size, THUNK_D(4), eac);
+        ExAllEnd(lock, nbuf, size, THUNK_D(4), eac);
         FreeVec(nbuf);
         m68k_write32(ctx, THUNK_D(5) + 4, 0);
     }
@@ -3160,7 +3367,8 @@ static void anchor_out(struct M68KEmuContext *ctx, int i, struct AnchorPath *ap)
     }
     if (ch && ap->ap_Last)
     {
-        m68k_write32(ctx, ch + 8, ap->ap_Last->an_Lock ? m68k_bptr_out(ctx, ap->ap_Last->an_Lock) : 0);
+        /* The level's lock is borrowed: MatchNext() or MatchEnd() frees it, and the bridge drops it there */
+        m68k_write32(ctx, ch + 8, ap->ap_Last->an_Lock ? m68k_lock_borrowed(ctx, ap->ap_Last->an_Lock) : 0);
         fib_to_m68k(ctx, ch + 12, &ap->ap_Last->an_Info);
         ctx->mem[ch + 272] = ap->ap_Last->an_Flags;
     }
@@ -3182,6 +3390,17 @@ static void anchor_free(struct M68KEmuContext *ctx, int i)
 }
 
 /* dos -822: MatchFirst(D1=pattern, D2=anchor) */
+/* MatchEnd frees every an_Lock of the chain natively (DOS duplicates
+   them, MATCHFUNCS_NO_DUPLOCK is 0): their handles go first */
+static void anchor_locks_dropped(struct M68KEmuContext *ctx, struct AnchorPath *ap)
+{
+    struct AChain *ac;
+
+    for (ac = ap ? ap->ap_Base : NULL; ac; ac = ac->an_Child)
+        if (ac->an_Lock)
+            m68k_bptr_drop_native(ctx, ac->an_Lock);
+}
+
 static IPTR thunk_dos_MatchFirst(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG m = THUNK_D(2), pat = THUNK_D(1);
@@ -3194,6 +3413,7 @@ static IPTR thunk_dos_MatchFirst(struct M68KEmuContext *ctx, void *cpu)
         return ERROR_REQUIRED_ARG_MISSING;
     if ((i = anchor_slot(ctx, m)) >= 0)
     {
+        anchor_locks_dropped(ctx, ctx->anchors[i].native);
         MatchEnd(ctx->anchors[i].native);
         anchor_free(ctx, i);
     }
@@ -3214,17 +3434,47 @@ static IPTR thunk_dos_MatchFirst(struct M68KEmuContext *ctx, void *cpu)
 }
 
 /* dos -828: MatchNext(D1=anchor) */
+/* Native MatchNext frees the lock of a level it finishes (matchnext.c,
+   in a node still linked or one it unlinks) before MatchEnd sees it: each
+   lock of the chain before the step that is no longer in it afterwards
+   loses its handle; a lock still in the chain keeps it. Levels past the
+   first ANCHOR_MAX_LEVELS are not followed. */
+#define ANCHOR_MAX_LEVELS 64
+static void anchor_locks_retired(struct M68KEmuContext *ctx, struct AnchorPath *ap, const BPTR *was, int n)
+{
+    struct AChain *ac;
+    int k;
+
+    for (k = 0; k < n; k++)
+    {
+        BOOL live = FALSE;
+
+        for (ac = ap->ap_Base; ac && !live; ac = ac->an_Child)
+            if (ac->an_Lock == was[k])
+                live = TRUE;
+        if (!live)
+            m68k_bptr_drop_native(ctx, was[k]);
+    }
+}
+
 static IPTR thunk_dos_MatchNext(struct M68KEmuContext *ctx, void *cpu)
 {
     int i = anchor_slot(ctx, THUNK_D(1));
     struct AnchorPath *ap;
+    struct AChain *ac;
+    BPTR was[ANCHOR_MAX_LEVELS];
+    int n = 0;
     LONG r;
 
     if (i < 0)
         return ERROR_NO_MORE_ENTRIES;
     ap = ctx->anchors[i].native;
     anchor_in(ctx, ctx->anchors[i].m68k, ap);
+    for (ac = ap->ap_Base; ac && n < ANCHOR_MAX_LEVELS; ac = ac->an_Child)   /* the locks before the step */
+        if (ac->an_Lock)
+            was[n++] = ac->an_Lock;
     r = MatchNext(ap);
+    anchor_locks_retired(ctx, ap, was, n);
     anchor_out(ctx, i, ap);
     return r;
 }
@@ -3237,6 +3487,7 @@ static IPTR thunk_dos_MatchEnd(struct M68KEmuContext *ctx, void *cpu)
 
     if (i >= 0)
     {
+        anchor_locks_dropped(ctx, ctx->anchors[i].native);
         MatchEnd(ctx->anchors[i].native);
         anchor_free(ctx, i);
         m68k_write32(ctx, m + 0, 0);
@@ -3320,15 +3571,95 @@ static IPTR thunk_dos_SystemTagList(struct M68KEmuContext *ctx, void *cpu)
 {
     CONST_STRPTR cmd = (CONST_STRPTR)m68k_to_host(ctx, THUNK_D(1));
     struct TagItem *tags = m68k_to_native_taglist(ctx, THUNK_D(2));
-    LONG rc = SystemTagList(cmd, tags);
-    if (tags) FreeVec(tags);
+    struct TagItem *cd;
+    BPTR dir_b;
+    LONG rc, witness = -1;   /* SystemTagList writes the shell's task number only once the shell runs */
+    ULONG p = THUNK_D(2), caller_cli = 0, guard = 0, items = 0;
+
+    if (!tags)
+        return SystemTagList(cmd, NULL);
+    cd = FindTagItem(NP_CurrentDir, tags);
+    dir_b = cd ? (BPTR)cd->ti_Data : BNULL;
+    while (p && items < 256 && guard++ < 2048)   /* the program's own SYS_CliNumPtr, the first one, within the 256 items m68k_to_native_taglist converts */
+    {
+        ULONG tag = m68k_read32(ctx, p), v = m68k_read32(ctx, p + 4);
+
+        if (tag == TAG_DONE) break;
+        if (tag == TAG_MORE) { p = v; continue; }
+        if (tag == TAG_SKIP) { p += 8 * (v + 1); continue; }
+        if (tag == TAG_IGNORE) { p += 8; continue; }
+        if (tag == SYS_CliNumPtr) { caller_cli = v; break; }
+        items++;
+        p += 8;
+    }
+    {
+        struct TagItem wrap[2] = { { SYS_CliNumPtr, (IPTR)&witness }, { TAG_MORE, (IPTR)tags } };
+
+        rc = SystemTagList(cmd, wrap);
+    }
+    if (witness != -1)   /* the shell ran: it took NP_CurrentDir, and the program gets its task number in its own byte order */
+    {
+        if (caller_cli && m68k_in_mem(ctx, caller_cli, 4))
+            m68k_write32(ctx, caller_cli, (ULONG)witness);
+        if (dir_b)
+            m68k_bptr_drop_native(ctx, dir_b);
+    }
+    FreeVec(tags);
     return rc;
 }
 
+/* Only a recorded DOS seglist or an opaque DOS handle may cross into
+   native DOS. Native RunCommand dispatches tracked 68k hunks via RunHunk. */
+static BPTR dos_seglist_in(struct M68KEmuContext *ctx, ULONG v)
+{
+    if (v >= M68KEMU_HANDLE_BASE && v < M68KEMU_HANDLE_BASE + M68KEMU_MAX_HANDLES * 4 &&
+        !((v - M68KEMU_HANDLE_BASE) & 3))
+        return m68k_bptr_in(ctx, v);
+    return M68KEmu_SegListNative(ctx, v);
+}
+
+/* dos -504: RunCommand(D1=seglist, D2=stack, D3=args, D4=length) */
 static IPTR thunk_dos_RunCommand(struct M68KEmuContext *ctx, void *cpu)
 {
-    return RunCommand(m68k_bptr_in(ctx, THUNK_D(1)), THUNK_D(2),
-                      (CONST_STRPTR)m68k_to_host(ctx, THUNK_D(3)), THUNK_D(4));
+    ULONG v = THUNK_D(1);
+    BPTR seg = dos_seglist_in(ctx, v);
+
+    if (!seg)
+    {
+        if (!ctx->seglist_said)
+        {
+            ctx->seglist_said = TRUE;
+            m68k_log(ctx, "RunCommand(%08lx): no DOS seglist for guest BPTR", (unsigned long)v);
+        }
+        SetIoErr(ERROR_OBJECT_WRONG_TYPE);
+        return (IPTR)-1;
+    }
+    return RunCommand(seg, THUNK_D(2), (CONST_STRPTR)m68k_to_host(ctx, THUNK_D(3)), THUNK_D(4));
+}
+
+/* dos -774: AddSegment(D1=name, D2=seglist, D3=type) */
+static IPTR thunk_dos_AddSegment_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    CONST_STRPTR name = (CONST_STRPTR)m68k_to_host(ctx, THUNK_D(1));
+    ULONG v = THUNK_D(2);
+    BPTR seg = dos_seglist_in(ctx, v);
+    struct M68KGuestSeg rec;
+
+    if (!name || !seg)
+    {
+        SetIoErr(ERROR_OBJECT_WRONG_TYPE);
+        return FALSE;
+    }
+    if (!AddSegment(name, seg, (LONG)THUNK_D(3)))
+        return FALSE;
+
+    /* DOS keeps the original. The guest copy and its record can go. */
+    if (M68KEmu_SegListTake(ctx, v, &rec))
+    {
+        rec.native = BNULL;
+        M68KEmu_SegListFreeOwned(ctx, &rec);
+    }
+    return TRUE;
 }
 
 /* dos -558 SetCurrentDirName, -570 SetProgramName, -582 SetPrompt (D1=name):
@@ -3354,7 +3685,7 @@ static IPTR thunk_dos_Delay_m(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG ticks = THUNK_D(1);
 
-    window_flags_in(ctx);
+    m68k_window_flags_in(ctx);
     m68k_delay_ticks(ctx, ticks);
     return 0;
 }
@@ -3373,15 +3704,22 @@ static IPTR thunk_dos_CliInitRun(struct M68KEmuContext *ctx, void *cpu)
 
 /* ── DOS: Segments ── */
 
+/* dos -150: LoadSeg(D1=name). A 68k hunk file comes back as a seglist
+   in the program's memory (M68KEmu_SegListOut), which the program can walk
+   and whose code it can run; a native one as a handle, as before. */
 static IPTR thunk_dos_LoadSeg(struct M68KEmuContext *ctx, void *cpu)
 {
+    ULONG seg;
+
+    seg = M68KEmu_SegListOut(ctx, LoadSeg((CONST_STRPTR)m68k_to_host(ctx, THUNK_D(1))));
     if (ctx->trace_end || ctx->trace_calls)
-        bug("[m68kemu] LoadSeg '%s'\n", THUNK_D(1) ? (char *)m68k_to_host(ctx, THUNK_D(1)) : "");
-    return (IPTR)m68k_bptr_out(ctx, LoadSeg((CONST_STRPTR)m68k_to_host(ctx, THUNK_D(1))));
+        bug("[m68kemu] LoadSeg '%s' -> %08lx\n", THUNK_D(1) ? (char *)m68k_to_host(ctx, THUNK_D(1)) : "", (unsigned long)seg);
+    return (IPTR)seg;
 }
 
-/* -156: UnLoadSeg(D1=seglist). A segList the program got from LoadSeg() is a
-   native one and reaches it as a handle. Any other was loaded by m68kemu
+/* -156: UnLoadSeg(D1=seglist). A copy LoadSeg() or NewLoadSeg() made for the
+   program goes back to the program's heap by its record. A handle goes to
+   native dos, and its slot goes. Any other segList was loaded by m68kemu
    into the program's memory: the segList of a 68k library, which its init
    function gets in A0 and gives back from its Expunge, or the program's
    own. Native dos would walk its hunks as a native segList and FreeMem()
@@ -3389,16 +3727,24 @@ static IPTR thunk_dos_LoadSeg(struct M68KEmuContext *ctx, void *cpu)
    log: the image stays in the program's memory, which is m68kemu's. */
 static IPTR thunk_dos_UnLoadSeg(struct M68KEmuContext *ctx, void *cpu)
 {
-    ULONG seg = THUNK_D(1);
+    ULONG v = THUNK_D(1);
+    BPTR seg;
+    BOOL r;
 
-    if (seg && (seg < M68KEMU_HANDLE_BASE || seg >= M68KEMU_HANDLE_BASE + M68KEMU_MAX_HANDLES * 4))
+    if (!v)
+        return 0;
+    if (M68KEmu_SegListRelease(ctx, v))
+        return DOSTRUE;
+    if (v < M68KEMU_HANDLE_BASE || v >= M68KEMU_HANDLE_BASE + M68KEMU_MAX_HANDLES * 4 || ((v - M68KEMU_HANDLE_BASE) & 3)
+        || !(seg = m68k_bptr_in(ctx, v)))
     {
         m68k_log(ctx, "%s: UnLoadSeg of a segList in the program's memory: left to m68kemu",
                  ctx->program_name[0] ? ctx->program_name : "68k program");
         return 0;
     }
-    UnLoadSeg(m68k_bptr_in(ctx, seg));
-    return 0;
+    r = UnLoadSeg(seg);
+    m68k_bptr_drop(ctx, v);
+    return r ? DOSTRUE : 0;
 }
 
 static IPTR thunk_dos_NewLoadSeg(struct M68KEmuContext *ctx, void *cpu)
@@ -3407,7 +3753,7 @@ static IPTR thunk_dos_NewLoadSeg(struct M68KEmuContext *ctx, void *cpu)
     struct TagItem *tags = m68k_to_native_taglist(ctx, THUNK_D(2));
     BPTR seg = NewLoadSeg(file, tags);
     if (tags) FreeVec(tags);
-    return (IPTR)m68k_bptr_out(ctx, seg);
+    return (IPTR)M68KEmu_SegListOut(ctx, seg);   /* as LoadSeg */
 }
 
 /* ── DOS: Packets ── */
@@ -3451,20 +3797,31 @@ static IPTR thunk_dos_DoPkt(struct M68KEmuContext *ctx, void *cpu)
         old = CurrentDir(m68k_bptr_in(ctx, a1));
         l = Lock((STRPTR)name, a3 == EXCLUSIVE_LOCK ? EXCLUSIVE_LOCK : SHARED_LOCK);
         CurrentDir(old);
-        return l ? m68k_bptr_out(ctx, l) : 0;
+        return l ? m68k_lock_out(ctx, l) : 0;
     }
     case ACTION_FREE_LOCK:
-        UnLock(m68k_bptr_in(ctx, a1));
+    {
+        BOOL ok;
+        BPTR l = m68k_lock_in(ctx, a1, &ok);   /* as UnLock */
+
+        if (!ok)
+        {
+            m68k_lock_refused(ctx, a1, "ACTION_FREE_LOCK");
+            return DOSFALSE;
+        }
+        UnLock(l);
+        m68k_bptr_drop(ctx, a1);   /* released as by UnLock */
         return DOSTRUE;
+    }
     case ACTION_COPY_DIR:
     {
         BPTR l = DupLock(m68k_bptr_in(ctx, a1));
-        return l ? m68k_bptr_out(ctx, l) : 0;
+        return l ? m68k_lock_out(ctx, l) : 0;
     }
     case ACTION_PARENT:
     {
         BPTR l = ParentDir(m68k_bptr_in(ctx, a1));
-        return l ? m68k_bptr_out(ctx, l) : 0;
+        return l ? m68k_lock_out(ctx, l) : 0;
     }
     case ACTION_SAME_LOCK:
         return SameLock(m68k_bptr_in(ctx, a1), m68k_bptr_in(ctx, a2)) == LOCK_SAME ? DOSTRUE : DOSFALSE;
@@ -3505,6 +3862,8 @@ static IPTR thunk_dos_GetDeviceProc_m(struct M68KEmuContext *ctx, void *cpu)
     for (UWORD i = 0; mprev && i < ctx->num_shadows; i++)
         if (ctx->shadow_map[i].m68k_addr == mprev && ctx->shadow_map[i].type == SHADOW_DEVPROC)
             prev = ctx->shadow_map[i].native_ptr;
+    if (prev && (prev->dvp_Flags & DVPF_UNLOCK) && prev->dvp_Lock)   /* GetDeviceProc frees prev's own lock */
+        m68k_bptr_drop_native(ctx, prev->dvp_Lock);
     dp = GetDeviceProc(THUNK_D(1) ? (CONST_STRPTR)m68k_to_host(ctx, THUNK_D(1)) : (CONST_STRPTR)"", prev);
     if (prev)
     {
@@ -3514,7 +3873,12 @@ static IPTR thunk_dos_GetDeviceProc_m(struct M68KEmuContext *ctx, void *cpu)
     if (!dp || !(m = M68KEmu_HeapAlloc(ctx, 16, 0)))
         return 0;
     m68k_write32(ctx, m, dp->dvp_Port ? shadow_create_by_name(ctx, "MsgPort", dp->dvp_Port) : 0);
-    m68k_write32(ctx, m + 4, dp->dvp_Lock ? m68k_bptr_out(ctx, dp->dvp_Lock) : 0);
+    /* A lock the DevProc made for itself lives until FreeDeviceProc()
+       or the next GetDeviceProc() frees it (dropped there): borrowed;
+       so is PROGDIR:'s, the program directory (tracked via SetProgramDir()).
+       An assign's lock lives as long as the assign, which m68kemu does not
+       see end: no lock known */
+    m68k_write32(ctx, m + 4, !dp->dvp_Lock ? 0 : ((dp->dvp_Flags & DVPF_UNLOCK) || (dp->dvp_Lock == GetProgramDir() && dp->dvp_Lock != m68k_ts(ctx)->home_borrowed)) ? m68k_lock_borrowed(ctx, dp->dvp_Lock) : m68k_bptr_out(ctx, dp->dvp_Lock));
     m68k_write32(ctx, m + 8, dp->dvp_Flags);
     m68k_write32(ctx, m + 12, dp->dvp_DevNode ? m68k_doslist_out(ctx, dp->dvp_DevNode) : 0);
     shadow_register(ctx, m, dp, SHADOW_DEVPROC);
@@ -3529,7 +3893,10 @@ static IPTR thunk_dos_FreeDeviceProc_m(struct M68KEmuContext *ctx, void *cpu)
     for (UWORD i = 0; m && i < ctx->num_shadows; i++)
         if (ctx->shadow_map[i].m68k_addr == m && ctx->shadow_map[i].type == SHADOW_DEVPROC)
         {
-            FreeDeviceProc(ctx->shadow_map[i].native_ptr);
+            struct DevProc *dp = ctx->shadow_map[i].native_ptr;
+            if ((dp->dvp_Flags & DVPF_UNLOCK) && dp->dvp_Lock)   /* only its own lock goes, never a shared process lock */
+                m68k_bptr_drop_native(ctx, dp->dvp_Lock);
+            FreeDeviceProc(dp);
             shadow_remove(ctx, m);
             M68KEmu_HeapFree(ctx, m, 16);
             break;
@@ -3769,6 +4136,7 @@ const struct M68KThunkEntry m68kemu_thunks_dos[] = {
     { 150, thunk_dos_LoadSeg },
     { 156, thunk_dos_UnLoadSeg },
     { 768, thunk_dos_NewLoadSeg },
+    { 774, thunk_dos_AddSegment_m },
     { 240, thunk_dos_DoPkt },
     { 642, thunk_dos_GetDeviceProc_m },
     { 648, thunk_dos_FreeDeviceProc_m },
@@ -3797,6 +4165,8 @@ const struct M68KThunkEntry m68kemu_thunks_dos[] = {
     { 198, thunk_dos_Delay },
     { 126, thunk_dos_CurrentDir },
     { 576, thunk_dos_GetProgramName },
+    { 594, thunk_dos_SetProgramDir },
+    { 600, thunk_dos_GetProgramDir },
     { 798, thunk_dos_ReadArgs },
     { 858, thunk_dos_FreeArgs },
     { 0, NULL }
@@ -4347,8 +4717,10 @@ struct BitMap *m68k_bitmap_in(struct M68KEmuContext *ctx, ULONG mb, struct BitMa
         return bm;
     if (mb >= M68KEMU_HANDLE_BASE)
         return (struct BitMap *)m68k_bptr_in(ctx, mb);
+    const struct M68KStructLayout *layout = shadow_find_layout("Screen");
     for (UWORD i = 0; i < ctx->num_shadows; i++)
-        if (ctx->shadow_map[i].type == 5 && ctx->shadow_map[i].m68k_addr + M68K_SCR_BITMAP == mb)
+        if (ctx->shadow_map[i].m68k_addr + M68K_SCR_BITMAP == mb &&
+            (ctx->shadow_map[i].type == 5 || (layout && ctx->shadow_map[i].type == layout->shadow_type)))
             return ((struct Screen *)ctx->shadow_map[i].native_ptr)->RastPort.BitMap;
     if (!scratch || !bitmap_view(ctx, mb, &v))
         return NULL;
@@ -4474,11 +4846,113 @@ static IPTR thunk_gfx_SetDrMd(struct M68KEmuContext *ctx, void *cpu)
     return 0;
 }
 
+/* Programs set area fill patterns in place via SetAfPt() (AreaPtrn at +8,
+   AreaPtSz at +29), without calling graphics.library. AROS BltPattern()
+   and the HIDD PutPattern methods read pattern words big-endian
+   (AROS_BE2WORD), matching 68k memory, so map a valid guest pattern for
+   the call and restore the native RastPort fields afterwards so no
+   pointer into guest memory remains on a window or screen RastPort. */
+struct M68KRPAreaPtrn
+{
+    const UWORD *ptrn;
+    BYTE ptsz;
+    BOOL saved;
+};
+
+static void rp_areaptrn_in(struct M68KEmuContext *ctx, ULONG mrp,
+                           struct RastPort *rp, struct M68KRPAreaPtrn *save)
+{
+    ULONG mp, planes, nbytes;
+    int ptsz, shift;
+
+    save->saved = FALSE;
+    if (!rp || !m68k_in_mem(ctx, mrp, M68K_SIZEOF_RASTPORT) || mrp >= M68KEMU_HANDLE_BASE)
+        return;
+
+    save->ptrn = rp->AreaPtrn;
+    save->ptsz = rp->AreaPtSz;
+    save->saved = TRUE;
+    rp->AreaPtrn = NULL;
+    rp->AreaPtSz = 0;
+
+    mp = m68k_read32(ctx, mrp + M68K_RP_AREAPTRN);
+    if (!mp || (mp & 1) || mp >= M68KEMU_HANDLE_BASE)
+        return;
+
+    ptsz = (int)(BYTE)ctx->mem[mrp + M68K_RP_AREAPTSZ];
+    shift = ptsz < 0 ? -ptsz : ptsz;
+    if (shift > 14)
+        return;
+
+    planes = 1;
+    if (ptsz < 0)
+    {
+        if (!rp->BitMap || !rp->BitMap->Depth)
+            return;
+        planes = rp->BitMap->Depth;
+    }
+
+    nbytes = (1UL << shift) * 2UL * planes;
+    if (!m68k_in_mem(ctx, mp, nbytes))
+        return;
+
+    rp->AreaPtrn = (const UWORD *)(ctx->mem + mp);
+    rp->AreaPtSz = (BYTE)ptsz;
+}
+
+static void rp_areaptrn_out(struct RastPort *rp, const struct M68KRPAreaPtrn *save)
+{
+    if (rp && save->saved)
+    {
+        rp->AreaPtrn = save->ptrn;
+        rp->AreaPtSz = save->ptsz;
+    }
+}
+
 /* graphics -306: RectFill(A1=rp, D0=xMin, D1=yMin, D2=xMax, D3=yMax) */
 static IPTR thunk_gfx_RectFill(struct M68KEmuContext *ctx, void *cpu)
 {
     struct RastPort *rp = resolve_rp(ctx, THUNK_A(1));
+    struct M68KRPAreaPtrn pat;
+
+    if (!rp)
+        return 0;
+    rp_areaptrn_in(ctx, THUNK_A(1), rp, &pat);
     RectFill(rp, (WORD)THUNK_D(0), (WORD)THUNK_D(1), (WORD)THUNK_D(2), (WORD)THUNK_D(3));
+    rp_areaptrn_out(rp, &pat);
+    return 0;
+}
+
+/* graphics -312: BltPattern(A1=rp, A0=mask, D0=xMin, D1=yMin, D2=xMax, D3=yMax, D4=byteCnt) */
+static IPTR thunk_gfx_BltPattern_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct RastPort *rp = resolve_rp(ctx, THUNK_A(1));
+    ULONG mmask = THUNK_A(0);
+    WORD xMin = (WORD)THUNK_D(0), yMin = (WORD)THUNK_D(1);
+    WORD xMax = (WORD)THUNK_D(2), yMax = (WORD)THUNK_D(3);
+    WORD byteCnt = (WORD)THUNK_D(4);
+    PLANEPTR mask = NULL;
+    struct M68KRPAreaPtrn pat;
+
+    if (!rp || xMax < xMin || yMax < yMin)
+        return 0;
+    if (mmask)
+    {
+        LONG w = (LONG)xMax - (LONG)xMin + 1;
+        LONG h = (LONG)yMax - (LONG)yMin + 1;
+        ULONG row_bytes = ((ULONG)(w + 15) >> 4) * 2UL;
+        ULONG mask_bytes;
+
+        if (byteCnt < 0 || (h > 1 && (byteCnt & 1)) || (mmask & 1) || mmask >= M68KEMU_HANDLE_BASE)
+            return 0;
+        mask_bytes = (ULONG)(h - 1) * (ULONG)byteCnt + row_bytes;
+        if (!m68k_in_mem(ctx, mmask, mask_bytes))
+            return 0;
+        mask = (PLANEPTR)(ctx->mem + mmask);
+    }
+    rp_areaptrn_in(ctx, THUNK_A(1), rp, &pat);
+    BltPattern(rp, mask, xMin, yMin, xMax, yMax, byteCnt);
+    rp_areaptrn_out(rp, &pat);
     return 0;
 }
 
@@ -6439,6 +6913,102 @@ static IPTR thunk_gfx_BltTemplate_m(struct M68KEmuContext *ctx, void *cpu)
     return 0;
 }
 
+/* Only AllocBitMap owns these native bitmaps. Keep the original raster
+   pointers for FreeBitMap; while the bitmap lives, native and 68k code use
+   the same copied plane bytes. Datatype snapshots keep their own owner. */
+struct M68KBitmapPlanes
+{
+    struct M68KBitmapPlanes *next;
+    struct BitMap *native;
+    ULONG m68k, planes, planesize;
+    PLANEPTR saved[8];
+};
+
+static BOOL bitmap_allocate_planes(struct M68KEmuContext *ctx, ULONG m, struct BitMap *bm)
+{
+    struct M68KBitmapPlanes *p;
+    ULONG plane;
+
+    if (!m68k_bitmap_classic_planar(bm))
+        return TRUE;
+    if (!(p = AllocVec(sizeof(*p), MEMF_ANY | MEMF_CLEAR)))
+        return FALSE;
+    if (!m68k_bitmap_snapshot(ctx, &p->planes, &p->planesize, m, bm))
+    {
+        FreeVec(p);
+        return FALSE;
+    }
+    p->native = bm;
+    p->m68k = m;
+    plane = (ULONG)bm->BytesPerRow * bm->Rows;
+    for (int i = 0; i < 8; i++)
+    {
+        p->saved[i] = bm->Planes[i];
+        if (i < bm->Depth)
+            bm->Planes[i] = ctx->mem + p->planes + i * plane;
+    }
+    p->next = ctx->bitmap_planes;
+    ctx->bitmap_planes = p;
+    return TRUE;
+}
+
+static void bitmap_restore_planes(struct M68KEmuContext *ctx, struct M68KBitmapPlanes *p, BOOL copy)
+{
+    struct BitMap *bm = p->native;
+    ULONG plane = (ULONG)bm->BytesPerRow * bm->Rows;
+
+    for (int i = 0; i < 8; i++)
+    {
+        if (copy && i < bm->Depth && p->saved[i] && p->saved[i] != (PLANEPTR)-1)
+            CopyMem(ctx->mem + p->planes + i * plane, p->saved[i], plane);
+        bm->Planes[i] = p->saved[i];
+    }
+}
+
+static void bitmap_release_planes(struct M68KEmuContext *ctx, const struct BitMap *bm, BOOL copy)
+{
+    struct M68KBitmapPlanes **link = &ctx->bitmap_planes;
+
+    while (*link)
+    {
+        struct M68KBitmapPlanes *p = *link;
+
+        if (p->native == bm)
+        {
+            bitmap_restore_planes(ctx, p, copy);
+            for (int i = 0; i < 8; i++)
+                m68k_write32(ctx, p->m68k + 8 + 4 * i, 0);
+            *link = p->next;
+            M68KEmu_HeapFree(ctx, p->planes, p->planesize);
+            FreeVec(p);
+            return;
+        }
+        link = &p->next;
+    }
+}
+
+/* A native owner can call FreeBitMap directly, so it must receive the
+   original rasters with the current pixels before it sees the bitmap. */
+void m68k_bitmap_detach(struct M68KEmuContext *ctx, struct BitMap *bm)
+{
+    bitmap_release_planes(ctx, bm, TRUE);
+}
+
+/* At teardown, before the program's memory goes: a bitmap the program did
+   not free keeps living natively, as it did before, so give it back its own
+   rasters with what the program last drew in them. */
+void m68k_bitmap_cleanup(struct M68KEmuContext *ctx)
+{
+    while (ctx->bitmap_planes)
+    {
+        struct M68KBitmapPlanes *p = ctx->bitmap_planes;
+
+        bitmap_restore_planes(ctx, p, TRUE);
+        ctx->bitmap_planes = p->next;
+        FreeVec(p);
+    }
+}
+
 /* -918: AllocBitMap(D0=w, D1=h, D2=depth, D3=flags, A0=friend): the friend may
    be a screen's m68k view or the program's own BitMap */
 static IPTR thunk_gfx_AllocBitMap_m(struct M68KEmuContext *ctx, void *cpu)
@@ -6452,8 +7022,20 @@ static IPTR thunk_gfx_AllocBitMap_m(struct M68KEmuContext *ctx, void *cpu)
         return 0;
     /* As in the generated thunk, return a guest struct, not a native pointer. */
     result = shadow_create_by_name(ctx, "BitMap", bitmap);
+    if (result && !bitmap_allocate_planes(ctx, result, bitmap))
+    {
+        shadow_destroy(ctx, shadow_find_layout("BitMap"), result);
+        result = 0;
+    }
     if (!result)
         FreeBitMap(bitmap);
+    else
+    {
+        /* Preserve the native metadata even for chunky/RTG bitmaps; only
+           classic planar bitmaps above have CPU-accessible planes. */
+        ctx->mem[result + 4] = bitmap->Flags;
+        ctx->mem[result + 5] = bitmap->Depth;
+    }
     return result;
 }
 
@@ -6474,6 +7056,7 @@ static IPTR thunk_gfx_FreeBitMap_m(struct M68KEmuContext *ctx, void *cpu)
             {
                 struct BitMap *bitmap = (struct BitMap *)ctx->shadow_map[i].native_ptr;
 
+                bitmap_release_planes(ctx, bitmap, FALSE);
                 shadow_destroy(ctx, layout, mb);
                 FreeBitMap(bitmap);
             }
@@ -7455,16 +8038,28 @@ static IPTR thunk_gfx_AreaDraw_m(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_gfx_AreaEnd_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct RastPort *rp = area_rp(ctx, THUNK_A(1));
+    struct M68KRPAreaPtrn pat;
+    IPTR rc;
+
     if (!rp) return (IPTR)-1;
-    return (IPTR)(ULONG)AreaEnd(rp);
+    rp_areaptrn_in(ctx, THUNK_A(1), rp, &pat);
+    rc = (IPTR)(ULONG)AreaEnd(rp);
+    rp_areaptrn_out(rp, &pat);
+    return rc;
 }
 
 /* -330: Flood(A1=rp, D2=mode, D0=x, D1=y) */
 static IPTR thunk_gfx_Flood_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct RastPort *rp = area_rp(ctx, THUNK_A(1));
+    struct M68KRPAreaPtrn pat;
+    IPTR rc;
+
     if (!rp) return 0;
-    return (IPTR)Flood(rp, THUNK_D(2), (WORD)THUNK_D(0), (WORD)THUNK_D(1));
+    rp_areaptrn_in(ctx, THUNK_A(1), rp, &pat);
+    rc = (IPTR)Flood(rp, THUNK_D(2), (WORD)THUNK_D(0), (WORD)THUNK_D(1));
+    rp_areaptrn_out(rp, &pat);
+    return rc;
 }
 
 /* The program's bitplanes behind its screen changed in a rectangle: put the
@@ -7616,7 +8211,7 @@ static IPTR thunk_gfx_BltBitMap_m(struct M68KEmuContext *ctx, void *cpu)
 /* graphics -270: WaitTOF(); the wait of a program that polls instead of reading a port */
 static IPTR thunk_gfx_WaitTOF_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    window_flags_in(ctx);
+    m68k_window_flags_in(ctx);
     if (m68k_cia_armed(ctx))
         m68k_delay_ticks(ctx, 1);
     else
@@ -7664,6 +8259,7 @@ const struct M68KThunkEntry m68kemu_thunks_graphics_manual[] = {
     { 348, thunk_gfx_SetBPen },
     { 354, thunk_gfx_SetDrMd },
     { 306, thunk_gfx_RectFill },
+    { 312, thunk_gfx_BltPattern_m },
     { 246, thunk_gfx_Draw },
     { 54,  thunk_gfx_TextLength },
     { 66,  thunk_gfx_SetFont },
@@ -7674,6 +8270,233 @@ const struct M68KThunkEntry m68kemu_thunks_graphics_manual[] = {
 const ULONG m68kemu_thunks_graphics_manual_count = sizeof(m68kemu_thunks_graphics_manual) / sizeof(m68kemu_thunks_graphics_manual[0]);
 
 
+
+/* ── cybergraphics.library manual thunks ────────────────────────── */
+
+/* Generated thunks also accept native pointer handles. Keep those
+   while translating RastPorts stored in 68k memory. */
+static struct RastPort *cgx_rastport_in(struct M68KEmuContext *ctx, ULONG rp)
+{
+    if (rp >= M68KEMU_HANDLE_BASE)
+        return m68k_to_host_or_shadow(ctx, rp);
+    return resolve_rp(ctx, rp);
+}
+
+/* -90: ScalePixelArray(A0=srcRect, D0=SrcW, D1=SrcH, D2=SrcMod, A1=RastPort, D3=DestX, D4=DestY, D5=DestW, D6=DestH, D7=SrcFormat) */
+static IPTR thunk_cybergraphics_ScalePixelArray_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    APTR src = THUNK_PTR(0);
+    struct RastPort *rp = cgx_rastport_in(ctx, THUNK_A(1));
+
+    if (!src || !rp)
+        return 0;
+    return (IPTR)ScalePixelArray(src, (UWORD)THUNK_D(0), (UWORD)THUNK_D(1), (UWORD)THUNK_D(2),
+                                 rp, (UWORD)THUNK_D(3), (UWORD)THUNK_D(4),
+                                 (UWORD)THUNK_D(5), (UWORD)THUNK_D(6), (UBYTE)THUNK_D(7));
+}
+
+/* -108: ReadRGBPixel(A1=rp, D0=x, D1=y) */
+static IPTR thunk_cybergraphics_ReadRGBPixel_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct RastPort *rp = cgx_rastport_in(ctx, THUNK_A(1));
+
+    if (!rp)
+        return 0;
+    return (IPTR)ReadRGBPixel(rp, (UWORD)THUNK_D(0), (UWORD)THUNK_D(1));
+}
+
+/* -114: WriteRGBPixel(A1=rp, D0=x, D1=y, D2=pixel) */
+static IPTR thunk_cybergraphics_WriteRGBPixel_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct RastPort *rp = cgx_rastport_in(ctx, THUNK_A(1));
+
+    if (!rp)
+        return 0;
+    return (IPTR)WriteRGBPixel(rp, (UWORD)THUNK_D(0), (UWORD)THUNK_D(1), THUNK_D(2));
+}
+
+/* -120: ReadPixelArray(A0=dst, D0=destx, D1=desty, D2=dstmod, A1=rp, D3=srcx, D4=srcy, D5=width, D6=height, D7=dstformat) */
+static IPTR thunk_cybergraphics_ReadPixelArray_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    APTR dst = THUNK_PTR(0);
+    struct RastPort *rp = cgx_rastport_in(ctx, THUNK_A(1));
+
+    if (!dst || !rp)
+        return 0;
+    return (IPTR)ReadPixelArray(dst, (UWORD)THUNK_D(0), (UWORD)THUNK_D(1), (UWORD)THUNK_D(2),
+                                rp, (UWORD)THUNK_D(3), (UWORD)THUNK_D(4),
+                                (UWORD)THUNK_D(5), (UWORD)THUNK_D(6), (UBYTE)THUNK_D(7));
+}
+
+/* -126: WritePixelArray(A0=src, D0=srcx, D1=srcy, D2=srcmod, A1=rp, D3=destx, D4=desty, D5=width, D6=height, D7=srcformat) */
+static IPTR thunk_cybergraphics_WritePixelArray_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    APTR src = THUNK_PTR(0);
+    struct RastPort *rp = cgx_rastport_in(ctx, THUNK_A(1));
+
+    if (!src || !rp)
+        return 0;
+    return (IPTR)WritePixelArray(src, (UWORD)THUNK_D(0), (UWORD)THUNK_D(1), (UWORD)THUNK_D(2),
+                                 rp, (UWORD)THUNK_D(3), (UWORD)THUNK_D(4),
+                                 (UWORD)THUNK_D(5), (UWORD)THUNK_D(6), (UBYTE)THUNK_D(7));
+}
+
+/* -132: MovePixelArray(D0=SrcX, D1=SrcY, A1=RastPort, D2=DstX, D3=DstY, D4=SizeX, D5=SizeY) */
+static IPTR thunk_cybergraphics_MovePixelArray_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct RastPort *rp = cgx_rastport_in(ctx, THUNK_A(1));
+
+    if (!rp)
+        return 0;
+    return (IPTR)MovePixelArray((UWORD)THUNK_D(0), (UWORD)THUNK_D(1), rp,
+                                (UWORD)THUNK_D(2), (UWORD)THUNK_D(3),
+                                (UWORD)THUNK_D(4), (UWORD)THUNK_D(5));
+}
+
+/* -144: InvertPixelArray(A1=rp, D0=destx, D1=desty, D2=width, D3=height) */
+static IPTR thunk_cybergraphics_InvertPixelArray_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct RastPort *rp = cgx_rastport_in(ctx, THUNK_A(1));
+
+    if (!rp)
+        return 0;
+    return (IPTR)InvertPixelArray(rp, (UWORD)THUNK_D(0), (UWORD)THUNK_D(1),
+                                  (UWORD)THUNK_D(2), (UWORD)THUNK_D(3));
+}
+
+/* -150: FillPixelArray(A1=rp, D0=destx, D1=desty, D2=width, D3=height, D4=pixel) */
+static IPTR thunk_cybergraphics_FillPixelArray_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct RastPort *rp = cgx_rastport_in(ctx, THUNK_A(1));
+
+    if (!rp)
+        return 0;
+    return (IPTR)FillPixelArray(rp, (UWORD)THUNK_D(0), (UWORD)THUNK_D(1),
+                                (UWORD)THUNK_D(2), (UWORD)THUNK_D(3), THUNK_D(4));
+}
+
+/* -186: ExtractColor(A0=RastPort, A1=SingleMap, D0=Colour, D1=sX, D2=sY, D3=Width, D4=Height) */
+static IPTR thunk_cybergraphics_ExtractColor_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct RastPort *rp = cgx_rastport_in(ctx, THUNK_A(0));
+    struct BitMap scratch, *bm = m68k_bitmap_in(ctx, THUNK_A(1), &scratch);
+
+    if (!rp || !bm)
+        return 0;
+    return (IPTR)ExtractColor(rp, bm, THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4));
+}
+
+/* -198: WriteLUTPixelArray(A0=srcRect, D0=SrcX, D1=SrcY, D2=SrcMod, A1=rp, A2=CTable, D3=DestX, D4=DestY, D5=SizeX, D6=SizeY, D7=CTabFormat) */
+static IPTR thunk_cybergraphics_WriteLUTPixelArray_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    APTR src = THUNK_PTR(0);
+    struct RastPort *rp = cgx_rastport_in(ctx, THUNK_A(1));
+    ULONG mctab = THUNK_A(2);
+    UBYTE fmt = (UBYTE)THUNK_D(7);
+    ULONG ctab[256] = { 0 };
+    APTR table;
+
+    if (!src || !rp || !mctab)
+        return 0;
+    if (fmt == CTABFMT_XRGB8 && mctab < M68KEMU_HANDLE_BASE &&
+        !shadow_lookup(ctx, mctab))
+    {
+        ULONG entries;
+
+        if (!m68k_in_mem(ctx, mctab, sizeof(ctab[0])))
+            return 0;
+        entries = (ctx->mem_size - mctab) / sizeof(ctab[0]);
+        if (entries > sizeof(ctab) / sizeof(ctab[0]))
+            entries = sizeof(ctab) / sizeof(ctab[0]);
+        for (ULONG i = 0; i < entries; i++)
+            ctab[i] = m68k_read32(ctx, mctab + i * sizeof(ctab[0]));
+        table = ctab;
+    }
+    else
+        table = THUNK_PTR(2);
+    if (!table)
+        return 0;
+    return (IPTR)WriteLUTPixelArray(src, (UWORD)THUNK_D(0), (UWORD)THUNK_D(1), (UWORD)THUNK_D(2),
+                                    rp, table, (UWORD)THUNK_D(3), (UWORD)THUNK_D(4),
+                                    (UWORD)THUNK_D(5), (UWORD)THUNK_D(6), fmt);
+}
+
+/* -216: WritePixelArrayAlpha(A0=src, D0=srcx, D1=srcy, D2=srcmod, A1=rp, D3=destx, D4=desty, D5=width, D6=height, D7=globalalpha) */
+static IPTR thunk_cybergraphics_WritePixelArrayAlpha_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    APTR src = THUNK_PTR(0);
+    struct RastPort *rp = cgx_rastport_in(ctx, THUNK_A(1));
+
+    if (!src || !rp)
+        return 0;
+    return (IPTR)WritePixelArrayAlpha(src, (UWORD)THUNK_D(0), (UWORD)THUNK_D(1), (UWORD)THUNK_D(2),
+                                      rp, (UWORD)THUNK_D(3), (UWORD)THUNK_D(4),
+                                      (UWORD)THUNK_D(5), (UWORD)THUNK_D(6), THUNK_D(7));
+}
+
+/* -222: BltTemplateAlpha(A0=src, D0=srcx, D1=srcmod, A1=rp, D2=destx, D3=desty, D4=width, D5=height) */
+static IPTR thunk_cybergraphics_BltTemplateAlpha_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    APTR src = THUNK_PTR(0);
+    struct RastPort *rp = cgx_rastport_in(ctx, THUNK_A(1));
+
+    if (!src || !rp)
+        return 0;
+    BltTemplateAlpha(src, (LONG)THUNK_D(0), (LONG)THUNK_D(1), rp,
+                     (LONG)THUNK_D(2), (LONG)THUNK_D(3), (LONG)THUNK_D(4), (LONG)THUNK_D(5));
+    return 0;
+}
+
+/* -228: ProcessPixelArray(A1=rp, D0=destX, D1=destY, D2=sizeX, D3=sizeY, D4=operation, D5=value, A2=taglist) */
+static IPTR thunk_cybergraphics_ProcessPixelArray_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct RastPort *rp = cgx_rastport_in(ctx, THUNK_A(1));
+    struct TagItem *tags;
+
+    if (!rp)
+        return 0;
+    tags = m68k_to_native_taglist(ctx, THUNK_A(2));
+    ProcessPixelArray(rp, THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3),
+                      THUNK_D(4), (LONG)THUNK_D(5), tags);
+    if (tags)
+        FreeVec(tags);
+    return 0;
+}
+
+/* -96: GetCyberMapAttr(A0=bitMap, D0=attribute).
+   Classic CyberGraphX returns -1 for true boolean attributes. */
+static IPTR thunk_cybergraphics_GetCyberMapAttr_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct BitMap scratch, *bm = m68k_bitmap_in(ctx, THUNK_A(0), &scratch);
+    ULONG attr = THUNK_D(0);
+    IPTR result;
+
+    if (!bm)
+        return 0;
+    result = GetCyberMapAttr(bm, attr);
+    if (result && (attr == CYBRMATTR_ISCYBERGFX || attr == CYBRMATTR_ISLINEARMEM))
+        return (ULONG)-1;
+    return result;
+}
+
+const struct M68KThunkEntry m68kemu_thunks_cybergraphics_manual[] = {
+    { 90,  thunk_cybergraphics_ScalePixelArray_m },
+    { 96,  thunk_cybergraphics_GetCyberMapAttr_m },
+    { 108, thunk_cybergraphics_ReadRGBPixel_m },
+    { 114, thunk_cybergraphics_WriteRGBPixel_m },
+    { 120, thunk_cybergraphics_ReadPixelArray_m },
+    { 126, thunk_cybergraphics_WritePixelArray_m },
+    { 132, thunk_cybergraphics_MovePixelArray_m },
+    { 144, thunk_cybergraphics_InvertPixelArray_m },
+    { 150, thunk_cybergraphics_FillPixelArray_m },
+    { 186, thunk_cybergraphics_ExtractColor_m },
+    { 198, thunk_cybergraphics_WriteLUTPixelArray_m },
+    { 216, thunk_cybergraphics_WritePixelArrayAlpha_m },
+    { 222, thunk_cybergraphics_BltTemplateAlpha_m },
+    { 228, thunk_cybergraphics_ProcessPixelArray_m },
+    { 0, NULL }
+};
+const ULONG m68kemu_thunks_cybergraphics_manual_count = sizeof(m68kemu_thunks_cybergraphics_manual) / sizeof(m68kemu_thunks_cybergraphics_manual[0]);
 
 /* A write into the program's bitplanes: recompose the touched pixels from
    all planes and put them on the native screen. nbytes is 1 or 2. */

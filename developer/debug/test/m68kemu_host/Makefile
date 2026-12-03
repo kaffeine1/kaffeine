@@ -3,6 +3,7 @@ M68KEMU_DIR := $(abspath $(TEST_DIR)/../../../../rom/m68kemu)
 PYTHON ?= python3
 OPENLIBRARY_ARGS ?=
 MEMHEADER_ARGS ?=
+HEAP_ALIGNMENT_ARGS ?=
 MEMORY_BOUNDS_ARGS ?=
 
 CXXFLAGS = -std=c++20 -Wall -Wextra -Wno-unused-parameter -g \
@@ -60,6 +61,16 @@ test-memheader:
 test-memheader-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_memheader.py" --cc "$(CC)" --sanitize $(MEMHEADER_ARGS)
 
+test: test-heap-alignment
+
+test-heap-alignment:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_memheader.py" --heap-alignment --cc "$(CC)" $(HEAP_ALIGNMENT_ARGS)
+
+test-heap-alignment-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_memheader.py" --heap-alignment --cc "$(CC)" --sanitize $(HEAP_ALIGNMENT_ARGS)
+
+.PHONY: test-heap-alignment test-heap-alignment-sanitize
+
 clean:
 	rm -f $(TESTS)
 
@@ -75,6 +86,28 @@ test-thunk-tables:
 
 # The full host suite already requires this Moira checkout.
 LIBRARY_LOADING_ARGS ?=
+test: test-math-library-versions
+
+test-math-library-versions:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_math_library_versions.py" --cc "$(CC)" $(MATH_LIBRARY_VERSIONS_ARGS)
+
+test-math-library-versions-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_math_library_versions.py" --cc "$(CC)" --sanitize $(MATH_LIBRARY_VERSIONS_ARGS)
+
+.PHONY: test-math-library-versions test-math-library-versions-sanitize
+
+# Math thunk operand order and condition codes.
+MATH_ORDER_ARGS ?=
+test: test-math-order
+
+test-math-order:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_math_order.py" --cc "$(CC)" $(MATH_ORDER_ARGS)
+
+test-math-order-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_math_order.py" --cc "$(CC)" --sanitize $(MATH_ORDER_ARGS)
+
+.PHONY: test-math-order test-math-order-sanitize
+
 test: test-library-loading-versions
 
 test-library-loading-versions:
@@ -121,6 +154,18 @@ test-exec-ports-sanitize:
 
 .PHONY: test-exec-ports test-exec-ports-sanitize
 
+# Semaphore routing between guest memory and native Exec: ordinary fixture in test, sanitizer optional.
+SEMAPHORE_ROUTING_ARGS ?=
+test: test-semaphore-routing
+
+test-semaphore-routing:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_semaphore_routing.py" --cxx "$(CXX)" $(SEMAPHORE_ROUTING_ARGS)
+
+test-semaphore-routing-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_semaphore_routing.py" --cxx "$(CXX)" --sanitize $(SEMAPHORE_ROUTING_ARGS)
+
+.PHONY: test-semaphore-routing test-semaphore-routing-sanitize
+
 # Initial Process arguments: ordinary fixture in test, sanitizer optional.
 INITIAL_ARGUMENTS_ARGS ?=
 test: test-initial-arguments
@@ -157,6 +202,18 @@ test-library-loading-bounds-sanitize:
 
 .PHONY: test-library-loading-bounds test-library-loading-bounds-sanitize
 
+# Manual-resident library slot reservation and release: ordinary fixture in test, sanitizer optional.
+MANUAL_LIBRARY_SLOTS_ARGS ?=
+test: test-manual-library-slots
+
+test-manual-library-slots:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_manual_library_slots.py" --cxx "$(CXX)" $(MANUAL_LIBRARY_SLOTS_ARGS)
+
+test-manual-library-slots-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_manual_library_slots.py" --cxx "$(CXX)" --sanitize $(MANUAL_LIBRARY_SLOTS_ARGS)
+
+.PHONY: test-manual-library-slots test-manual-library-slots-sanitize
+
 # Hunk files read into containment, well-formed and malformed: ordinary fixture in test, sanitizer optional.
 HUNK_FILE_LOADER_ARGS ?=
 test: test-hunk-file-loader
@@ -181,8 +238,30 @@ test-seglist-copy-sanitize:
 
 .PHONY: test-seglist-copy test-seglist-copy-sanitize
 
+# LoadSeg()/NewLoadSeg() for 68k programs: the seglist in containment and its record. Ordinary fixture in test, sanitizer optional.
+LOADSEG_GUEST_ARGS ?=
+test: test-loadseg-guest
+
+test-loadseg-guest:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_loadseg_guest.py" --cxx "$(CXX)" $(LOADSEG_GUEST_ARGS)
+
+test-loadseg-guest-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_loadseg_guest.py" --cxx "$(CXX)" --sanitize $(LOADSEG_GUEST_ARGS)
+
+.PHONY: test-loadseg-guest test-loadseg-guest-sanitize
+
 # AllocBitMap result projection: ordinary fixture in test, sanitizer optional.
 BITMAP_RESULT_ARGS ?=
+test: test-cgx-bitmap-attr
+
+test-cgx-bitmap-attr:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_cgx_bitmap_attr.py" --cc "$(CC)" $(CGX_BITMAP_ATTR_ARGS)
+
+test-cgx-bitmap-attr-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_cgx_bitmap_attr.py" --cc "$(CC)" --sanitize $(CGX_BITMAP_ATTR_ARGS)
+
+.PHONY: test-cgx-bitmap-attr test-cgx-bitmap-attr-sanitize
+
 test: test-bitmap-result
 
 test-bitmap-result:
@@ -193,8 +272,29 @@ test-bitmap-result-sanitize:
 
 .PHONY: test-bitmap-result test-bitmap-result-sanitize
 
+DATATYPES_RDT1_ARGS ?=
+test: test-datatypes-rdt1
+
+test-datatypes-rdt1:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_datatypes_rdt1.py" --cc "$(CC)" $(DATATYPES_RDT1_ARGS)
+
+test-datatypes-rdt1-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_datatypes_rdt1.py" --cc "$(CC)" --sanitize $(DATATYPES_RDT1_ARGS)
+
+.PHONY: test-datatypes-rdt1 test-datatypes-rdt1-sanitize
+
 # Generated shadow layouts follow the build: ordinary fixture in test, sanitizer optional.
 SHADOW_LAYOUTS_ARGS ?=
+test: test-cgx-rastport
+
+test-cgx-rastport:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_cgx_rastport.py" --cc "$(CC)" $(CGX_RASTPORT_ARGS)
+
+test-cgx-rastport-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_cgx_rastport.py" --cc "$(CC)" --sanitize $(CGX_RASTPORT_ARGS)
+
+.PHONY: test-cgx-rastport test-cgx-rastport-sanitize
+
 test: test-shadow-layouts
 
 test-shadow-layouts:
@@ -204,6 +304,18 @@ test-shadow-layouts-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_shadow_layouts.py" --cc "$(CC)" --sanitize $(SHADOW_LAYOUTS_ARGS)
 
 .PHONY: test-shadow-layouts test-shadow-layouts-sanitize
+
+# MakeClass and class stand-ins with the shadow table full: ordinary fixture in test, sanitizer optional.
+BOOPSI_MAKECLASS_SHADOW_CAP_ARGS ?=
+test: test-boopsi-makeclass-shadow-cap
+
+test-boopsi-makeclass-shadow-cap:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_boopsi_makeclass_shadow_cap.py" --cxx "$(CXX)" $(BOOPSI_MAKECLASS_SHADOW_CAP_ARGS)
+
+test-boopsi-makeclass-shadow-cap-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_boopsi_makeclass_shadow_cap.py" --cxx "$(CXX)" --sanitize $(BOOPSI_MAKECLASS_SHADOW_CAP_ARGS)
+
+.PHONY: test-boopsi-makeclass-shadow-cap test-boopsi-makeclass-shadow-cap-sanitize
 
 # A 68k child without a guest Process: ordinary fixture in test, sanitizer optional.
 CHILD_PROJECTION_ARGS ?=
@@ -227,7 +339,25 @@ test-execbase-private:
 test-execbase-private-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_execbase_private.py" --cc "$(CC)" --sanitize $(EXECBASE_PRIVATE_ARGS)
 
-.PHONY: test-execbase-private test-execbase-private-sanitize
+test-exec-forbid-regs:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_execbase_private.py" --cc "$(CC)" --registers-only $(EXECBASE_PRIVATE_ARGS)
+
+test-exec-forbid-regs-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_execbase_private.py" --cc "$(CC)" --registers-only --sanitize $(EXECBASE_PRIVATE_ARGS)
+
+.PHONY: test-execbase-private test-execbase-private-sanitize test-exec-forbid-regs test-exec-forbid-regs-sanitize
+
+# ExecBase ThisTask follows the guest task that takes the GIL.
+EXECBASE_THISTASK_ARGS ?=
+test: test-execbase-thistask
+
+test-execbase-thistask:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_execbase_thistask.py" --cc "$(CC)" $(EXECBASE_THISTASK_ARGS)
+
+test-execbase-thistask-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_execbase_thistask.py" --cc "$(CC)" --sanitize $(EXECBASE_THISTASK_ARGS)
+
+.PHONY: test-execbase-thistask test-execbase-thistask-sanitize
 
 # The records of the BOOPSI classes a 68k program makes, across their first block
 CLASS_STORAGE_ARGS ?=
@@ -240,6 +370,54 @@ test-class-storage-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_class_storage.py" --cxx "$(CXX)" --sanitize $(CLASS_STORAGE_ARGS)
 
 .PHONY: test-class-storage test-class-storage-sanitize
+
+# 68k BOOPSI class layout on rootclass vs mirror-backed native classes: ordinary fixture in test, sanitizer optional.
+CLASS_LAYOUT_ARGS ?=
+test: test-class-layout
+
+test-class-layout:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_class_layout.py" --cxx "$(CXX)" $(CLASS_LAYOUT_ARGS)
+
+test-class-layout-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_class_layout.py" --cxx "$(CXX)" --sanitize $(CLASS_LAYOUT_ARGS)
+
+.PHONY: test-class-layout test-class-layout-sanitize
+
+# BOOPSI objects allocated by 68k classes themselves: ordinary fixture in test, sanitizer optional.
+GUEST_OBJECTS_ARGS ?=
+test: test-guest-objects
+
+test-guest-objects:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_guest_objects.py" --cxx "$(CXX)" $(GUEST_OBJECTS_ARGS)
+
+test-guest-objects-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_guest_objects.py" --cxx "$(CXX)" --sanitize $(GUEST_OBJECTS_ARGS)
+
+.PHONY: test-guest-objects test-guest-objects-sanitize
+
+# BOOPSI guest-memory OM_ADDTAIL/OM_REMOVE dispatch on rootclass: ordinary fixture in test, sanitizer optional.
+BOOPSI_GUEST_LIST_DISPATCH_ARGS ?=
+test: test-boopsi-guest-list-dispatch
+
+test-boopsi-guest-list-dispatch:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_boopsi_guest_list_dispatch.py" --cxx "$(CXX)" $(BOOPSI_GUEST_LIST_DISPATCH_ARGS)
+
+test-boopsi-guest-list-dispatch-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_boopsi_guest_list_dispatch.py" --cxx "$(CXX)" --sanitize $(BOOPSI_GUEST_LIST_DISPATCH_ARGS)
+
+.PHONY: test-boopsi-guest-list-dispatch test-boopsi-guest-list-dispatch-sanitize
+
+# BOOPSI bounded dense-block guest-object capacity (512 to 8192): ordinary fixture in test, sanitizer optional.
+BOOPSI_GOBJ_CAPACITY_ARGS ?=
+test: test-boopsi-gobj-capacity
+
+test-boopsi-gobj-capacity:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_boopsi_gobj_capacity.py" --cxx "$(CXX)" $(BOOPSI_GOBJ_CAPACITY_ARGS)
+
+test-boopsi-gobj-capacity-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_boopsi_gobj_capacity.py" --cxx "$(CXX)" --sanitize $(BOOPSI_GOBJ_CAPACITY_ARGS)
+
+.PHONY: test-boopsi-gobj-capacity test-boopsi-gobj-capacity-sanitize
 
 # Font bridge (TextAttr/TTextAttr and TextFont names): ordinary fixture in test, sanitizer optional.
 FONT_BRIDGE_ARGS ?=
@@ -288,3 +466,226 @@ test-cx-objects-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_cx_objects.py" --cxx "$(CXX)" --sanitize $(CX_OBJECTS_ARGS)
 
 .PHONY: test-cx-objects test-cx-objects-sanitize
+
+# 68k disk library search order, as lddemon's: ordinary fixture in test, sanitizer optional.
+LIBRARY_SEARCH_PATHS_ARGS ?=
+test: test-library-search-paths
+
+test-library-search-paths:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_library_search_paths.py" --cxx "$(CXX)" $(LIBRARY_SEARCH_PATHS_ARGS)
+
+test-library-search-paths-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_library_search_paths.py" --cxx "$(CXX)" --sanitize $(LIBRARY_SEARCH_PATHS_ARGS)
+
+.PHONY: test-library-search-paths test-library-search-paths-sanitize
+
+# Guest RastPort area patterns: ordinary fixture in test, sanitizer optional.
+RASTPORT_AREA_PATTERN_ARGS ?=
+test: test-rastport-area-pattern
+
+test-rastport-area-pattern:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_rastport_area_pattern.py" --cc "$(CC)" $(RASTPORT_AREA_PATTERN_ARGS)
+
+test-rastport-area-pattern-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_rastport_area_pattern.py" --cc "$(CC)" --sanitize $(RASTPORT_AREA_PATTERN_ARGS)
+
+.PHONY: test-rastport-area-pattern test-rastport-area-pattern-sanitize
+
+# Focused audio-open-key regression.
+test: test-audio-open-key
+
+test-audio-open-key:
+	python3 regressions/run_audio_open_key.py --cc "$(CC)"
+
+test-audio-open-key-sanitize:
+	python3 regressions/run_audio_open_key.py --cc "$(CC)" --sanitize
+
+.PHONY: test-audio-open-key test-audio-open-key-sanitize
+
+# Focused audio-copied-requests regression.
+test: test-audio-copied-requests
+
+test-audio-copied-requests:
+	python3 regressions/run_audio_copied_requests.py --cc "$(CC)"
+
+test-audio-copied-requests-sanitize:
+	python3 regressions/run_audio_copied_requests.py --cc "$(CC)" --sanitize
+
+.PHONY: test-audio-copied-requests test-audio-copied-requests-sanitize
+
+# Focused audio-write-start-reply regression.
+test: test-audio-write-start-reply
+
+test-audio-write-start-reply:
+	python3 regressions/run_audio_write_start_reply.py --cc "$(CC)"
+
+test-audio-write-start-reply-sanitize:
+	python3 regressions/run_audio_write_start_reply.py --cc "$(CC)" --sanitize
+
+.PHONY: test-audio-write-start-reply test-audio-write-start-reply-sanitize
+
+# Focused audio-paula-dma-enable regression.
+test: test-audio-paula-dma-enable
+
+test-audio-paula-dma-enable:
+	python3 regressions/run_audio_paula_dma_enable.py --cc "$(CC)"
+
+test-audio-paula-dma-enable-sanitize:
+	python3 regressions/run_audio_paula_dma_enable.py --cc "$(CC)" --sanitize
+
+.PHONY: test-audio-paula-dma-enable test-audio-paula-dma-enable-sanitize
+
+# Focused audio-native-waitcycle regression.
+test: test-audio-native-waitcycle
+
+test-audio-native-waitcycle:
+	python3 regressions/run_audio_native_waitcycle.py --cc "$(CC)" --fixture waitcycle
+
+test-audio-native-waitcycle-sanitize:
+	python3 regressions/run_audio_native_waitcycle.py --cc "$(CC)" --sanitize --fixture waitcycle
+
+.PHONY: test-audio-native-waitcycle test-audio-native-waitcycle-sanitize
+
+# Focused audio.device cycle-controls regression.
+AUDIO_NATIVE_CYCLE_CONTROLS_ARGS ?=
+test: test-audio-native-cycle-controls
+
+test-audio-native-cycle-controls:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_audio_native_waitcycle.py" --cc "$(CC)" --fixture cycle-controls $(AUDIO_NATIVE_CYCLE_CONTROLS_ARGS)
+
+test-audio-native-cycle-controls-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_audio_native_waitcycle.py" --cc "$(CC)" --sanitize --fixture cycle-controls $(AUDIO_NATIVE_CYCLE_CONTROLS_ARGS)
+
+.PHONY: test-audio-native-cycle-controls test-audio-native-cycle-controls-sanitize
+
+# Focused audio.device stop-start regression.
+AUDIO_NATIVE_STOP_START_ARGS ?=
+test: test-audio-native-stop-start
+
+test-audio-native-stop-start:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_audio_native_waitcycle.py" --cc "$(CC)" --fixture stop-start $(AUDIO_NATIVE_STOP_START_ARGS)
+
+test-audio-native-stop-start-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_audio_native_waitcycle.py" --cc "$(CC)" --sanitize --fixture stop-start $(AUDIO_NATIVE_STOP_START_ARGS)
+
+.PHONY: test-audio-native-stop-start test-audio-native-stop-start-sanitize
+
+# Allocating opens use NOWAIT while the device semaphore is held.
+AUDIO_OPEN_NOWAIT_ARGS ?=
+test: test-audio-open-nowait
+
+test-audio-open-nowait:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_audio_native_waitcycle.py" --cc "$(CC)" --fixture open-nowait $(AUDIO_OPEN_NOWAIT_ARGS)
+
+test-audio-open-nowait-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_audio_native_waitcycle.py" --cc "$(CC)" --fixture open-nowait --sanitize $(AUDIO_OPEN_NOWAIT_ARGS)
+
+.PHONY: test-audio-open-nowait test-audio-open-nowait-sanitize
+
+# An interrupted cycle keeps its waiters across STOP and START.
+AUDIO_STOP_WAITCYCLE_ARGS ?=
+test: test-audio-stop-waitcycle
+
+test-audio-stop-waitcycle:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_audio_native_waitcycle.py" --cc "$(CC)" --fixture stop-waitcycle $(AUDIO_STOP_WAITCYCLE_ARGS)
+
+test-audio-stop-waitcycle-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_audio_native_waitcycle.py" --cc "$(CC)" --fixture stop-waitcycle --sanitize $(AUDIO_STOP_WAITCYCLE_ARGS)
+
+.PHONY: test-audio-stop-waitcycle test-audio-stop-waitcycle-sanitize
+
+# Resubmitting a copied request after reusing its guest address.
+AUDIO_COPY_OWNER_ARGS ?=
+
+test-audio-copy-owner:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_audio_copied_requests.py" --cc "$(CC)" --owner-reuse $(AUDIO_COPY_OWNER_ARGS)
+
+test-audio-copy-owner-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_audio_copied_requests.py" --cc "$(CC)" --owner-reuse --sanitize $(AUDIO_COPY_OWNER_ARGS)
+
+.PHONY: test-audio-copy-owner test-audio-copy-owner-sanitize
+
+
+# exec ReplyMsg ownership: delivery copies end with the reply, the program's own stay. Ordinary fixture in test, sanitizer optional.
+REPLYMSG_OWNER_ARGS ?=
+test: test-replymsg-owner
+
+test-replymsg-owner:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_replymsg_owner.py" --cc "$(CC)" $(REPLYMSG_OWNER_ARGS)
+
+test-replymsg-owner-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_replymsg_owner.py" --cc "$(CC)" --sanitize $(REPLYMSG_OWNER_ARGS)
+
+.PHONY: test-replymsg-owner test-replymsg-owner-sanitize
+
+# exec Remove on the program's own lists : a node is unlinked where the program linked it, a native twin or not. Ordinary fixture in test, sanitizer optional.
+REMOVE_GUEST_LINKS_ARGS ?=
+test: test-remove-guest-links
+
+test-remove-guest-links:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_remove_guest_links.py" --cc "$(CC)" $(REMOVE_GUEST_LINKS_ARGS)
+
+test-remove-guest-links-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_remove_guest_links.py" --cc "$(CC)" --sanitize $(REMOVE_GUEST_LINKS_ARGS)
+
+.PHONY: test-remove-guest-links test-remove-guest-links-sanitize
+
+# bsdsocket.library for 68k programs, TCP subset: ordinary fixture in test, sanitizer optional.
+
+# IPv4 bsdsocket.library for 68k programs: ordinary fixtures in test, sanitizers optional.
+SOCKET_BRIDGE_ARGS ?=
+test: test-socket-bridge
+
+test-socket-bridge:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_socket_bridge.py" --cc "$(CC)" $(SOCKET_BRIDGE_ARGS)
+
+test-socket-bridge-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_socket_bridge.py" --cc "$(CC)" --sanitize $(SOCKET_BRIDGE_ARGS)
+
+.PHONY: test-socket-bridge test-socket-bridge-sanitize
+
+test: test-socket-descriptors
+
+test-socket-descriptors:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_socket_descriptors.py" --cc "$(CC)" $(SOCKET_BRIDGE_ARGS)
+
+test-socket-descriptors-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_socket_descriptors.py" --cc "$(CC)" --sanitize $(SOCKET_BRIDGE_ARGS)
+
+.PHONY: test-socket-descriptors test-socket-descriptors-sanitize
+
+test: test-socket-error-strings
+
+test-socket-error-strings:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_socket_error_strings.py" --cc "$(CC)" $(SOCKET_BRIDGE_ARGS)
+
+test-socket-error-strings-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_socket_error_strings.py" --cc "$(CC)" --sanitize $(SOCKET_BRIDGE_ARGS)
+
+.PHONY: test-socket-error-strings test-socket-error-strings-sanitize
+
+test: test-socket-netdb
+
+test-socket-netdb:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_socket_netdb.py" --cc "$(CC)" $(SOCKET_BRIDGE_ARGS)
+
+test-socket-netdb-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_socket_netdb.py" --cc "$(CC)" --sanitize $(SOCKET_BRIDGE_ARGS)
+
+.PHONY: test-socket-netdb test-socket-netdb-sanitize
+
+# DOS owned file-lock handle boundary: ordinary fixture in test, sanitizer optional.
+
+# DOS file-lock handle boundary (owned and borrowed): ordinary fixture in test, sanitizer optional.
+
+# DOS file-lock handle boundary (owned, borrowed and unmarked): ordinary fixture in test, sanitizer optional.
+LOCK_BOUNDARY_ARGS ?=
+test: test-lock-boundary
+
+test-lock-boundary:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_lock_boundary.py" --cxx "$(CXX)" $(LOCK_BOUNDARY_ARGS)
+
+test-lock-boundary-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_lock_boundary.py" --cxx "$(CXX)" --sanitize $(LOCK_BOUNDARY_ARGS)
+
+.PHONY: test-lock-boundary test-lock-boundary-sanitize

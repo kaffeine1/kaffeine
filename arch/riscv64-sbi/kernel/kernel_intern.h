@@ -50,9 +50,8 @@ static inline uint64_t krnReadTime(void)
     return v;
 }
 
-/* CPU load accounting (kernel_timer.c): time the boot hart spent in
-   the dispatcher's wfi, and the load computed from it once a second */
-extern volatile uint64_t __cpu_sleeptime;
+/* CPU load accounting (kernel_timer.c): the load computed once a second
+   from the boot hart's idle time (__riscv_cpu_idletime, kernel_riscv.h) */
 extern volatile uint32_t __cpu_load;
 
 /* /cpus timebase-frequency, for time <-> seconds (kernel_timer.c) */
@@ -72,11 +71,8 @@ void krnSBIPutHex32(uint32_t val);
 void krnSBIPutHex8(unsigned char val);
 void krnSBIPutDec(uint64_t val);
 
-/* S-mode trap handling (traps.S / kernel_traps.c) */
+/* S-mode trap entry (traps.S; the dispatch is riscv-native's) */
 extern void __trap_entry(void);
-struct ExceptionContext;
-void krnTrapHandler(struct ExceptionContext *ctx, unsigned long scause,
-                    unsigned long stval);
 
 /*
  * Per-hart data, modeled on the x86 APICData/CPUData pair: one entry
@@ -150,10 +146,10 @@ struct krnFDTInfo
        interrupts-extended list, or -1 if it was not described */
     int         plic_context;
     /*
-     * Every supervisor context the controller offers, in hart order:
-     * entry n is taken to be the context of the nth hart described
-     * (platform_init.c), and a source is enabled only in the context of
-     * the CPU it is delivered to (kernel_plic.c).
+     * The supervisor context of each hart described, in hart order:
+     * entry n is the context of the nth hart (platform_init.c), or -1
+     * for a hart without one, and a source is enabled only in the
+     * context of the CPU it is delivered to (kernel_plic.c).
      */
 #define KRN_MAX_PLIC_CONTEXTS   16
     int         plic_contexts[KRN_MAX_PLIC_CONTEXTS];
