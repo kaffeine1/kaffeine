@@ -1,5 +1,6 @@
 TEST_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 M68KEMU_DIR := $(abspath $(TEST_DIR)/../../../../rom/m68kemu)
+AROS_INCLUDE := $(abspath $(TEST_DIR)/../../../../compiler/include)
 PYTHON ?= python3
 OPENLIBRARY_ARGS ?=
 MEMHEADER_ARGS ?=
@@ -7,22 +8,26 @@ HEAP_ALIGNMENT_ARGS ?=
 MEMORY_BOUNDS_ARGS ?=
 
 CXXFLAGS = -std=c++20 -Wall -Wextra -Wno-unused-parameter -g \
-           -I$(TEST_DIR)/stubs -I$(M68KEMU_DIR) -I$(M68KEMU_DIR)/Moira
+           -I$(TEST_DIR)/stubs -I$(M68KEMU_DIR) -I$(M68KEMU_DIR)/Moira \
+           -idirafter $(AROS_INCLUDE)
 
 TESTS = test_m68kemu test_moira_exec test_hello_thunks test_engine
 
 all: $(TESTS)
 
+CHIPSET_DEPS := $(M68KEMU_DIR)/m68kemu_chipset.c $(M68KEMU_DIR)/m68kemu_chipset.h \
+                $(TEST_DIR)/stubs/m68kemu_host_stubs.inc
+
 test_m68kemu: $(TEST_DIR)/test_m68kemu.cpp
 	$(CXX) $(CXXFLAGS) -o $@ $<
 
-test_moira_exec: $(TEST_DIR)/test_moira_exec.cpp
+test_moira_exec: $(TEST_DIR)/test_moira_exec.cpp $(CHIPSET_DEPS)
 	$(CXX) $(CXXFLAGS) -o $@ $<
 
-test_hello_thunks: $(TEST_DIR)/test_hello_thunks.cpp
+test_hello_thunks: $(TEST_DIR)/test_hello_thunks.cpp $(CHIPSET_DEPS)
 	$(CXX) $(CXXFLAGS) -o $@ $<
 
-test_engine: $(TEST_DIR)/test_engine.cpp
+test_engine: $(TEST_DIR)/test_engine.cpp $(CHIPSET_DEPS)
 	$(CXX) $(CXXFLAGS) -o $@ $<
 
 test: all test-memory-bounds test-openlibrary-versions test-memheader
@@ -55,6 +60,16 @@ test-native-returns-sanitize:
 
 .PHONY: test-native-returns test-native-returns-sanitize
 
+# input.device guest handler registration, event chains and teardown.
+INPUT_HANDLERS_ARGS ?=
+test: test-input-handlers
+test-input-handlers:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_input_handlers.py" --cc "$(CC)" $(INPUT_HANDLERS_ARGS)
+test-input-handlers-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_input_handlers.py" --cc "$(CC)" --sanitize $(INPUT_HANDLERS_ARGS)
+
+.PHONY: test-input-handlers test-input-handlers-sanitize
+
 test-memheader:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_memheader.py" --cc "$(CC)" $(MEMHEADER_ARGS)
 
@@ -70,6 +85,18 @@ test-heap-alignment-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_memheader.py" --heap-alignment --cc "$(CC)" --sanitize $(HEAP_ALIGNMENT_ARGS)
 
 .PHONY: test-heap-alignment test-heap-alignment-sanitize
+
+# Intuition Remember lists in program memory.
+REMEMBER_GUEST_ARGS ?=
+test: test-remember-guest test-remember-guest-sanitize
+
+test-remember-guest:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_remember_guest.py" --cc "$(CC)" $(REMEMBER_GUEST_ARGS)
+
+test-remember-guest-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_remember_guest.py" --cc "$(CC)" --sanitize $(REMEMBER_GUEST_ARGS)
+
+.PHONY: test-remember-guest test-remember-guest-sanitize
 
 clean:
 	rm -f $(TESTS)
@@ -118,6 +145,26 @@ test-library-loading-versions-sanitize:
 
 .PHONY: test-library-loading-versions test-library-loading-versions-sanitize
 
+test-library-open-registers:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_library_loading_versions.py" --cxx "$(CXX)" --registers-only $(LIBRARY_LOADING_ARGS)
+
+test-library-open-registers-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_library_loading_versions.py" --cxx "$(CXX)" --registers-only --sanitize $(LIBRARY_LOADING_ARGS)
+
+.PHONY: test-library-open-registers test-library-open-registers-sanitize
+
+# Patch and chain to projected and 68k library vectors.
+SETFUNCTION_ARGS ?=
+test: test-setfunction
+
+test-setfunction:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_setfunction.py" --cxx "$(CXX)" $(SETFUNCTION_ARGS)
+
+test-setfunction-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_setfunction.py" --cxx "$(CXX)" --sanitize $(SETFUNCTION_ARGS)
+
+.PHONY: test-setfunction test-setfunction-sanitize
+
 # Requested root-stack reservation: ordinary fixture in test, sanitizer optional.
 REQUESTED_STACK_ARGS ?=
 test: test-requested-stack
@@ -142,6 +189,54 @@ test-process-streams-sanitize:
 
 .PHONY: test-process-streams test-process-streams-sanitize
 
+# Process pr_CurrentDir projection and CurrentDir() live sync: ordinary fixture in test, sanitizer optional.
+PROCESS_CURDIR_ARGS ?=
+test: test-process-curdir
+
+test-process-curdir:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_process_curdir.py" --cc "$(CC)" $(PROCESS_CURDIR_ARGS)
+
+test-process-curdir-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_process_curdir.py" --cc "$(CC)" --sanitize $(PROCESS_CURDIR_ARGS)
+
+.PHONY: test-process-curdir test-process-curdir-sanitize
+
+# DOS lock handle the program holds more than once (native DOS returned the same lock): both fixtures in test.
+LOCK_HANDLE_COUNT_ARGS ?=
+test: test-lock-handle-count test-lock-handle-count-sanitize
+
+test-lock-handle-count:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_lock_handle_count.py" --cc "$(CC)" $(LOCK_HANDLE_COUNT_ARGS)
+
+test-lock-handle-count-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_lock_handle_count.py" --cc "$(CC)" --sanitize $(LOCK_HANDLE_COUNT_ARGS)
+
+.PHONY: test-lock-handle-count test-lock-handle-count-sanitize
+
+# Projected FileHandles and StandardPackets sent through Exec PutMsg.
+FILEHANDLE_PACKETS_ARGS ?=
+test: test-filehandle-packets
+
+test-filehandle-packets:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_filehandle_packets.py" --cc "$(CC)" $(FILEHANDLE_PACKETS_ARGS)
+
+test-filehandle-packets-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_filehandle_packets.py" --cc "$(CC)" --sanitize $(FILEHANDLE_PACKETS_ARGS)
+
+.PHONY: test-filehandle-packets test-filehandle-packets-sanitize
+
+# Stale FileHandle BPTRs after Close() never reach native DOS as guest memory.
+FILEHANDLE_STALE_ARGS ?=
+test: test-filehandle-stale test-filehandle-stale-sanitize
+
+test-filehandle-stale:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_filehandle_stale.py" --cc "$(CC)" $(FILEHANDLE_STALE_ARGS)
+
+test-filehandle-stale-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_filehandle_stale.py" --cc "$(CC)" --sanitize $(FILEHANDLE_STALE_ARGS)
+
+.PHONY: test-filehandle-stale test-filehandle-stale-sanitize
+
 # Exec ports, I/O requests, tasks, CopyMem and NewMinList: ordinary fixture in test, sanitizer optional.
 EXEC_PORTS_ARGS ?=
 test: test-exec-ports
@@ -153,6 +248,27 @@ test-exec-ports-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_exec_ports.py" --cc "$(CC)" --sanitize $(EXEC_PORTS_ARGS)
 
 .PHONY: test-exec-ports test-exec-ports-sanitize
+
+MENUVERIFY_CODE_ARGS ?=
+test: test-menuverify-code test-menuverify-code-sanitize
+test-menuverify-code:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_menuverify_code.py" --cc "$(CC)" $(MENUVERIFY_CODE_ARGS)
+test-menuverify-code-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_menuverify_code.py" --cc "$(CC)" --sanitize $(MENUVERIFY_CODE_ARGS)
+
+.PHONY: test-menuverify-code test-menuverify-code-sanitize
+
+# InitStruct through exec's manual and generated lookup.
+EXEC_INITSTRUCT_ARGS ?=
+test: test-exec-initstruct test-exec-initstruct-sanitize
+
+test-exec-initstruct:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_exec_initstruct.py" --cc "$(CC)" $(EXEC_INITSTRUCT_ARGS)
+
+test-exec-initstruct-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_exec_initstruct.py" --cc "$(CC)" --sanitize $(EXEC_INITSTRUCT_ARGS)
+
+.PHONY: test-exec-initstruct test-exec-initstruct-sanitize
 
 # Semaphore routing between guest memory and native Exec: ordinary fixture in test, sanitizer optional.
 SEMAPHORE_ROUTING_ARGS ?=
@@ -214,6 +330,18 @@ test-manual-library-slots-sanitize:
 
 .PHONY: test-manual-library-slots test-manual-library-slots-sanitize
 
+# 68k library table growth and cached OpenLibrary
+M68KLIB_TABLE_ARGS ?=
+test: test-m68klib-table
+
+test-m68klib-table:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_m68klib_table.py" --cxx "$(CXX)" $(M68KLIB_TABLE_ARGS)
+
+test-m68klib-table-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_m68klib_table.py" --cxx "$(CXX)" --sanitize $(M68KLIB_TABLE_ARGS)
+
+.PHONY: test-m68klib-table test-m68klib-table-sanitize
+
 # Hunk files read into containment, well-formed and malformed: ordinary fixture in test, sanitizer optional.
 HUNK_FILE_LOADER_ARGS ?=
 test: test-hunk-file-loader
@@ -237,6 +365,18 @@ test-seglist-copy-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_seglist_copy.py" --cxx "$(CXX)" --sanitize $(SEGLIST_COPY_ARGS)
 
 .PHONY: test-seglist-copy test-seglist-copy-sanitize
+
+# Memory placement of copied DOS hunks. Ordinary fixture in test, sanitizer optional.
+HUNK_MEMFLAGS_ARGS ?=
+test: test-hunk-memflags
+
+test-hunk-memflags:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_hunk_memflags.py" --cc "$(CC)" $(HUNK_MEMFLAGS_ARGS)
+
+test-hunk-memflags-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_hunk_memflags.py" --cc "$(CC)" --sanitize $(HUNK_MEMFLAGS_ARGS)
+
+.PHONY: test-hunk-memflags test-hunk-memflags-sanitize
 
 # LoadSeg()/NewLoadSeg() for 68k programs: the seglist in containment and its record. Ordinary fixture in test, sanitizer optional.
 LOADSEG_GUEST_ARGS ?=
@@ -272,6 +412,27 @@ test-bitmap-result-sanitize:
 
 .PHONY: test-bitmap-result test-bitmap-result-sanitize
 
+ALLOC_RASTER_ARGS ?=
+test: test-alloc-raster test-alloc-raster-sanitize
+
+test-alloc-raster:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_alloc_raster.py" --cc "$(CC)" $(ALLOC_RASTER_ARGS)
+
+test-alloc-raster-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_alloc_raster.py" --cc "$(CC)" --sanitize $(ALLOC_RASTER_ARGS)
+
+.PHONY: test-alloc-raster test-alloc-raster-sanitize
+BITMAP_SCALE_ARGS ?=
+test: test-bitmap-scale test-bitmap-scale-sanitize
+
+test-bitmap-scale:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_bitmap_scale.py" --cc "$(CC)" $(BITMAP_SCALE_ARGS)
+
+test-bitmap-scale-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_bitmap_scale.py" --cc "$(CC)" --sanitize $(BITMAP_SCALE_ARGS)
+
+.PHONY: test-bitmap-scale test-bitmap-scale-sanitize
+
 DATATYPES_RDT1_ARGS ?=
 test: test-datatypes-rdt1
 
@@ -282,6 +443,17 @@ test-datatypes-rdt1-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_datatypes_rdt1.py" --cc "$(CC)" --sanitize $(DATATYPES_RDT1_ARGS)
 
 .PHONY: test-datatypes-rdt1 test-datatypes-rdt1-sanitize
+
+PREFERENCES_FIELDS_ARGS ?=
+test: test-preferences-fields test-preferences-fields-sanitize
+
+test-preferences-fields:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_preferences_fields.py" --cc "$(CC)" $(PREFERENCES_FIELDS_ARGS)
+
+test-preferences-fields-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_preferences_fields.py" --cc "$(CC)" --sanitize $(PREFERENCES_FIELDS_ARGS)
+
+.PHONY: test-preferences-fields test-preferences-fields-sanitize
 
 # Generated shadow layouts follow the build: ordinary fixture in test, sanitizer optional.
 SHADOW_LAYOUTS_ARGS ?=
@@ -294,6 +466,17 @@ test-cgx-rastport-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_cgx_rastport.py" --cc "$(CC)" --sanitize $(CGX_RASTPORT_ARGS)
 
 .PHONY: test-cgx-rastport test-cgx-rastport-sanitize
+
+IMAGE_POINT_ERASE_ARGS ?=
+test: test-image-point-erase test-image-point-erase-sanitize
+
+test-image-point-erase:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_image_point_erase.py" --cc "$(CC)" $(IMAGE_POINT_ERASE_ARGS)
+
+test-image-point-erase-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_image_point_erase.py" --cc "$(CC)" --sanitize $(IMAGE_POINT_ERASE_ARGS)
+
+.PHONY: test-image-point-erase test-image-point-erase-sanitize
 
 test: test-shadow-layouts
 
@@ -329,6 +512,18 @@ test-child-projection-sanitize:
 
 .PHONY: test-child-projection test-child-projection-sanitize
 
+# Requester Window pointers at CreateNewProc and initial Process projection.
+WINDOWPTR_ARGS ?=
+test: test-windowptr test-windowptr-sanitize
+
+test-windowptr:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_windowptr.py" --cc "$(CC)" $(WINDOWPTR_ARGS)
+
+test-windowptr-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_windowptr.py" --cc "$(CC)" --sanitize $(WINDOWPTR_ARGS)
+
+.PHONY: test-windowptr test-windowptr-sanitize
+
 # ExecBase lists and scheduler fields kept out of the native SysBase: ordinary fixture in test, sanitizer optional.
 EXECBASE_PRIVATE_ARGS ?=
 test: test-execbase-private
@@ -346,6 +541,18 @@ test-exec-forbid-regs-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_execbase_private.py" --cc "$(CC)" --registers-only --sanitize $(EXECBASE_PRIVATE_ARGS)
 
 .PHONY: test-execbase-private test-execbase-private-sanitize test-exec-forbid-regs test-exec-forbid-regs-sanitize
+
+# Exec FindName() on the guest library registry.
+FINDNAME_M68KLIBS_ARGS ?=
+test: test-findname-m68klibs
+
+test-findname-m68klibs:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_findname_m68klibs.py" --cc "$(CC)" $(FINDNAME_M68KLIBS_ARGS)
+
+test-findname-m68klibs-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_findname_m68klibs.py" --cc "$(CC)" --sanitize $(FINDNAME_M68KLIBS_ARGS)
+
+.PHONY: test-findname-m68klibs test-findname-m68klibs-sanitize
 
 # ExecBase ThisTask follows the guest task that takes the GIL.
 EXECBASE_THISTASK_ARGS ?=
@@ -419,6 +626,18 @@ test-boopsi-gobj-capacity-sanitize:
 
 .PHONY: test-boopsi-gobj-capacity test-boopsi-gobj-capacity-sanitize
 
+# Native-width listview tag sentinels.
+GTLV_LABELS_ARGS ?=
+test: test-gtlv-labels test-gtlv-labels-sanitize
+
+test-gtlv-labels:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_gtlv_labels.py" --cc "$(CC)" $(GTLV_LABELS_ARGS)
+
+test-gtlv-labels-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_gtlv_labels.py" --cc "$(CC)" --sanitize $(GTLV_LABELS_ARGS)
+
+.PHONY: test-gtlv-labels test-gtlv-labels-sanitize
+
 # Font bridge (TextAttr/TTextAttr and TextFont names): ordinary fixture in test, sanitizer optional.
 FONT_BRIDGE_ARGS ?=
 test: test-font-bridge
@@ -430,6 +649,28 @@ test-font-bridge-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_font_bridge.py" --cxx "$(CXX)" --sanitize $(FONT_BRIDGE_ARGS)
 
 .PHONY: test-font-bridge test-font-bridge-sanitize
+
+FONT_EXTENT_ARGS ?=
+test: test-font-extent test-font-extent-sanitize
+
+test-font-extent:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_font_extent.py" --cc "$(CC)" $(FONT_EXTENT_ARGS)
+
+test-font-extent-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_font_extent.py" --cc "$(CC)" --sanitize $(FONT_EXTENT_ARGS)
+
+.PHONY: test-font-extent test-font-extent-sanitize
+
+WEIGHTAMATCH_ARGS ?=
+test: test-weightamatch test-weightamatch-sanitize
+
+test-weightamatch:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_weightamatch.py" --cc "$(CC)" $(WEIGHTAMATCH_ARGS)
+
+test-weightamatch-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_weightamatch.py" --cc "$(CC)" --sanitize $(WEIGHTAMATCH_ARGS)
+
+.PHONY: test-weightamatch test-weightamatch-sanitize
 
 # locale.library FormatString() from 68k code: ordinary fixture in test, sanitizer optional.
 LOCALE_FORMATSTRING_ARGS ?=
@@ -443,6 +684,18 @@ test-locale-formatstring-sanitize:
 
 .PHONY: test-locale-formatstring test-locale-formatstring-sanitize
 
+# Graphics pen ownership through context destruction.
+RELEASE_PENS_ARGS ?=
+test: test-release-pens test-release-pens-sanitize
+
+test-release-pens:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_release_pens.py" --cc "$(CC)" $(RELEASE_PENS_ARGS)
+
+test-release-pens-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_release_pens.py" --cc "$(CC)" --sanitize $(RELEASE_PENS_ARGS)
+
+.PHONY: test-release-pens test-release-pens-sanitize
+
 # DeleteMsgPort shadow lifecycle: ordinary fixture in test, sanitizer optional.
 DELETEMSGPORT_SHADOW_ARGS ?=
 test: test-deletemsgport-shadow
@@ -455,6 +708,30 @@ test-deletemsgport-shadow-sanitize:
 
 .PHONY: test-deletemsgport-shadow test-deletemsgport-shadow-sanitize
 
+# SetWindowTitles keeps the window and screen title sentinels independently.
+SETWINDOWTITLES_ARGS ?=
+test: test-setwindowtitles test-setwindowtitles-sanitize
+
+test-setwindowtitles:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_setwindowtitles.py" --cc "$(CC)" $(SETWINDOWTITLES_ARGS)
+
+test-setwindowtitles-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_setwindowtitles.py" --cc "$(CC)" --sanitize $(SETWINDOWTITLES_ARGS)
+
+.PHONY: test-setwindowtitles test-setwindowtitles-sanitize
+
+# CloseScreen must keep shadow, planes, and base links intact when native refuses.
+CLOSESCREEN_REFUSED_ARGS ?=
+test: test-closescreen-refused test-closescreen-refused-sanitize
+
+test-closescreen-refused:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_closescreen_refused.py" --cc "$(CC)" $(CLOSESCREEN_REFUSED_ARGS)
+
+test-closescreen-refused-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_closescreen_refused.py" --cc "$(CC)" --sanitize $(CLOSESCREEN_REFUSED_ARGS)
+
+.PHONY: test-closescreen-refused test-closescreen-refused-sanitize
+
 # commodities CreateCxObj object types handed to native code: ordinary fixture in test, sanitizer optional.
 CX_OBJECTS_ARGS ?=
 test: test-cx-objects
@@ -466,6 +743,18 @@ test-cx-objects-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_cx_objects.py" --cxx "$(CXX)" --sanitize $(CX_OBJECTS_ARGS)
 
 .PHONY: test-cx-objects test-cx-objects-sanitize
+
+# WBStartup queued only after host setup DOS calls finish: ordinary fixture in test, sanitizer optional.
+WBRUN_ASYNCPKT_ARGS ?=
+test: test-wbrun-asyncpkt
+
+test-wbrun-asyncpkt:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_wbrun_asyncpkt.py" --cxx "$(CXX)" $(WBRUN_ASYNCPKT_ARGS)
+
+test-wbrun-asyncpkt-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_wbrun_asyncpkt.py" --cxx "$(CXX)" --sanitize $(WBRUN_ASYNCPKT_ARGS)
+
+.PHONY: test-wbrun-asyncpkt test-wbrun-asyncpkt-sanitize
 
 # 68k disk library search order, as lddemon's: ordinary fixture in test, sanitizer optional.
 LIBRARY_SEARCH_PATHS_ARGS ?=
@@ -490,6 +779,66 @@ test-rastport-area-pattern-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_rastport_area_pattern.py" --cc "$(CC)" --sanitize $(RASTPORT_AREA_PATTERN_ARGS)
 
 .PHONY: test-rastport-area-pattern test-rastport-area-pattern-sanitize
+
+# Guest GfxBase chip revision and its graphics vector.
+GFXBASE_CHIPREV_ARGS ?=
+test: test-gfxbase-chiprev test-gfxbase-chiprev-sanitize
+
+test-gfxbase-chiprev:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_gfxbase_chiprev.py" --cc "$(CC)" $(GFXBASE_CHIPREV_ARGS)
+
+test-gfxbase-chiprev-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_gfxbase_chiprev.py" --cc "$(CC)" --sanitize $(GFXBASE_CHIPREV_ARGS)
+
+.PHONY: test-gfxbase-chiprev test-gfxbase-chiprev-sanitize
+
+# Guest DrawInfo from GetScreenDrawInfo(): its resolution and flags.
+DRAWINFO_SHADOW_ARGS ?=
+test: test-drawinfo-shadow test-drawinfo-shadow-sanitize
+
+test-drawinfo-shadow:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_drawinfo_shadow.py" --cc "$(CC)" $(DRAWINFO_SHADOW_ARGS)
+
+test-drawinfo-shadow-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_drawinfo_shadow.py" --cc "$(CC)" --sanitize $(DRAWINFO_SHADOW_ARGS)
+
+.PHONY: test-drawinfo-shadow test-drawinfo-shadow-sanitize
+
+# intuition LockPubScreenList: a copy of the list the program can walk.
+PUBSCREENLIST_ARGS ?=
+test: test-pubscreenlist test-pubscreenlist-sanitize
+
+test-pubscreenlist:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_pubscreenlist.py" --cc "$(CC)" $(PUBSCREENLIST_ARGS)
+
+test-pubscreenlist-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_pubscreenlist.py" --cc "$(CC)" --sanitize $(PUBSCREENLIST_ARGS)
+
+.PHONY: test-pubscreenlist test-pubscreenlist-sanitize
+
+# Guest ColorMap from GetColorMap(): its Flags.
+COLORMAP_SHADOW_ARGS ?=
+test: test-colormap-shadow test-colormap-shadow-sanitize
+
+test-colormap-shadow:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_colormap_shadow.py" --cc "$(CC)" $(COLORMAP_SHADOW_ARGS)
+
+test-colormap-shadow-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_colormap_shadow.py" --cc "$(CC)" --sanitize $(COLORMAP_SHADOW_ARGS)
+
+.PHONY: test-colormap-shadow test-colormap-shadow-sanitize
+
+# Guest RastPort fields written by the program: ordinary fixture in test, sanitizer optional.
+RASTPORT_FIELDS_IN_ARGS ?=
+test: test-rastport-fields-in test-rastport-fields-in-sanitize
+
+test-rastport-fields-in:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_rastport_fields_in.py" --cc "$(CC)" $(RASTPORT_FIELDS_IN_ARGS)
+
+test-rastport-fields-in-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_rastport_fields_in.py" --cc "$(CC)" --sanitize $(RASTPORT_FIELDS_IN_ARGS)
+
+.PHONY: test-rastport-fields-in test-rastport-fields-in-sanitize
 
 # Focused audio-open-key regression.
 test: test-audio-open-key
@@ -528,10 +877,10 @@ test-audio-write-start-reply-sanitize:
 test: test-audio-paula-dma-enable
 
 test-audio-paula-dma-enable:
-	python3 regressions/run_audio_paula_dma_enable.py --cc "$(CC)"
+	python3 regressions/run_audio_paula_dma_enable.py --cc "$(CC)" --cxx "$(CXX)"
 
 test-audio-paula-dma-enable-sanitize:
-	python3 regressions/run_audio_paula_dma_enable.py --cc "$(CC)" --sanitize
+	python3 regressions/run_audio_paula_dma_enable.py --cc "$(CC)" --cxx "$(CXX)" --sanitize
 
 .PHONY: test-audio-paula-dma-enable test-audio-paula-dma-enable-sanitize
 
@@ -569,6 +918,18 @@ test-audio-native-stop-start-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_audio_native_waitcycle.py" --cc "$(CC)" --sanitize --fixture stop-start $(AUDIO_NATIVE_STOP_START_ARGS)
 
 .PHONY: test-audio-native-stop-start test-audio-native-stop-start-sanitize
+
+# audio.device cycles played as short linked AHI writes.
+AUDIO_NATIVE_PERVOL_ARGS ?=
+test: test-audio-native-pervol
+
+test-audio-native-pervol:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_audio_native_waitcycle.py" --cc "$(CC)" --fixture pervol $(AUDIO_NATIVE_PERVOL_ARGS)
+
+test-audio-native-pervol-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_audio_native_waitcycle.py" --cc "$(CC)" --sanitize --fixture pervol $(AUDIO_NATIVE_PERVOL_ARGS)
+
+.PHONY: test-audio-native-pervol test-audio-native-pervol-sanitize
 
 # Allocating opens use NOWAIT while the device semaphore is held.
 AUDIO_OPEN_NOWAIT_ARGS ?=
@@ -618,6 +979,18 @@ test-replymsg-owner-sanitize:
 
 .PHONY: test-replymsg-owner test-replymsg-owner-sanitize
 
+# The reply port of the 68k IntuiMessage copy, and copies the program frees. Plain and sanitizer fixtures both in test.
+INTUIMESSAGE_REPLY_PORT_ARGS ?=
+test: test-intuimessage-reply-port test-intuimessage-reply-port-sanitize
+
+test-intuimessage-reply-port:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_intuimessage_reply_port.py" --cc "$(CC)" $(INTUIMESSAGE_REPLY_PORT_ARGS)
+
+test-intuimessage-reply-port-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_intuimessage_reply_port.py" --cc "$(CC)" --sanitize $(INTUIMESSAGE_REPLY_PORT_ARGS)
+
+.PHONY: test-intuimessage-reply-port test-intuimessage-reply-port-sanitize
+
 # exec Remove on the program's own lists : a node is unlinked where the program linked it, a native twin or not. Ordinary fixture in test, sanitizer optional.
 REMOVE_GUEST_LINKS_ARGS ?=
 test: test-remove-guest-links
@@ -629,6 +1002,18 @@ test-remove-guest-links-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_remove_guest_links.py" --cc "$(CC)" --sanitize $(REMOVE_GUEST_LINKS_ARGS)
 
 .PHONY: test-remove-guest-links test-remove-guest-links-sanitize
+
+# MapRawKey: reconstruct the native event and bound the program's output buffer.
+MAPRAWKEY_ARGS ?=
+test: test-maprawkey test-maprawkey-sanitize
+
+test-maprawkey:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_maprawkey.py" --cc "$(CC)" $(MAPRAWKEY_ARGS)
+
+test-maprawkey-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_maprawkey.py" --cc "$(CC)" --sanitize $(MAPRAWKEY_ARGS)
+
+.PHONY: test-maprawkey test-maprawkey-sanitize
 
 # bsdsocket.library for 68k programs, TCP subset: ordinary fixture in test, sanitizer optional.
 
@@ -689,3 +1074,218 @@ test-lock-boundary-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_lock_boundary.py" --cxx "$(CXX)" --sanitize $(LOCK_BOUNDARY_ARGS)
 
 .PHONY: test-lock-boundary test-lock-boundary-sanitize
+
+# DOS MakeLink target translation in both plain and sanitizer modes.
+MAKELINK_ARGS ?=
+test: test-makelink test-makelink-sanitize
+
+test-makelink:
+	$(PYTHON) -B "$(TEST_DIR)/regressions/run_makelink.py" --cc "$(CC)" $(MAKELINK_ARGS)
+
+test-makelink-sanitize:
+	$(PYTHON) -B "$(TEST_DIR)/regressions/run_makelink.py" --cc "$(CC)" --sanitize $(MAKELINK_ARGS)
+
+.PHONY: test-makelink test-makelink-sanitize
+
+# Custom and CIA register behavior, timer IRQs and Paula I/O.
+CHIPSET_BUS_ARGS ?=
+test: test-chipset-bus
+test-chipset-bus:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_chipset_bus.py" --cxx "$(CXX)" $(CHIPSET_BUS_ARGS)
+
+test-chipset-bus-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_chipset_bus.py" --cxx "$(CXX)" --sanitize $(CHIPSET_BUS_ARGS)
+
+test-paula-beginio:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_chipset_bus.py" --cxx "$(CXX)" --paula-only $(CHIPSET_BUS_ARGS)
+
+test-paula-beginio-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_chipset_bus.py" --cxx "$(CXX)" --paula-only --sanitize $(CHIPSET_BUS_ARGS)
+
+.PHONY: test-chipset-bus test-chipset-bus-sanitize test-paula-beginio test-paula-beginio-sanitize
+
+# Per-program custom and CIA register access histogram.
+CHIPSET_REGTRACE_ARGS ?=
+test: test-chipset-regtrace
+test-chipset-regtrace:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_chipset_regtrace.py" --cxx "$(CXX)" $(CHIPSET_REGTRACE_ARGS)
+
+test-chipset-regtrace-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_chipset_regtrace.py" --cxx "$(CXX)" --sanitize $(CHIPSET_REGTRACE_ARGS)
+
+.PHONY: test-chipset-regtrace test-chipset-regtrace-sanitize
+
+# Blitter DMA and guest graphics queues.
+CHIPSET_BLITTER_ARGS ?=
+test: test-chipset-blitter
+test-chipset-blitter:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_chipset_blitter.py" --cxx "$(CXX)" $(CHIPSET_BLITTER_ARGS)
+
+test-chipset-blitter-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_chipset_blitter.py" --cxx "$(CXX)" --sanitize $(CHIPSET_BLITTER_ARGS)
+
+.PHONY: test-chipset-blitter test-chipset-blitter-sanitize
+
+# Chipset IRQ delivery on a real guest child CPU.
+CHILD_IRQ_ARGS ?=
+test: test-child-irq
+
+test-child-irq:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_child_irq.py" --cc "$(CC)" --cxx "$(CXX)" $(CHILD_IRQ_ARGS)
+
+test-child-irq-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_child_irq.py" --cc "$(CC)" --cxx "$(CXX)" --sanitize $(CHILD_IRQ_ARGS)
+
+test-chipset-wait-arm:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_child_irq.py" --cc "$(CC)" --cxx "$(CXX)" $(CHILD_IRQ_ARGS) --suite wait-arm
+
+test-chipset-wait-arm-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_child_irq.py" --cc "$(CC)" --cxx "$(CXX)" $(CHILD_IRQ_ARGS) --suite wait-arm --sanitize
+
+.PHONY: test-child-irq test-child-irq-sanitize test-chipset-wait-arm test-chipset-wait-arm-sanitize
+
+# The CPU driver must not unwind: AROS registers no unwind tables for it.
+test: test-no-unwind
+
+test-no-unwind:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_no_unwind.py"
+
+.PHONY: test-no-unwind
+
+# The profile the host asks of the engine.
+ENGINE_PROFILE_ARGS ?=
+test: test-engine-profile
+
+test-engine-profile:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_engine_profile.py" --cc "$(CC)" $(ENGINE_PROFILE_ARGS)
+
+test-engine-profile-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_engine_profile.py" --cc "$(CC)" --sanitize $(ENGINE_PROFILE_ARGS)
+
+.PHONY: test-engine-profile test-engine-profile-sanitize
+
+# Engine calls of other tasks while one is out in a host write with the lock released.
+ENGINE_BUSY_ARGS ?=
+test: test-engine-busy
+
+test-engine-busy:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_engine_busy.py" --cc "$(CC)" --cxx "$(CXX)" $(ENGINE_BUSY_ARGS)
+
+test-engine-busy-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_engine_busy.py" --cc "$(CC)" --cxx "$(CXX)" --sanitize $(ENGINE_BUSY_ARGS)
+
+.PHONY: test-engine-busy test-engine-busy-sanitize
+
+# SHADOW_OWNRP twin eviction on M68KEmu_HeapFree() and teardown cleanup.
+OWNRP_FREED_ARGS ?=
+test: test-ownrp-freed
+
+test-ownrp-freed:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_ownrp_freed.py" --cc "$(CC)" $(OWNRP_FREED_ARGS)
+
+test-ownrp-freed-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_ownrp_freed.py" --cc "$(CC)" --sanitize $(OWNRP_FREED_ARGS)
+
+.PHONY: test-ownrp-freed test-ownrp-freed-sanitize
+# The port of a guest Process, pr_MsgPort, for child and main Process.
+PROCESS_PORT_ARGS ?=
+test: test-process-port test-process-port-sanitize
+
+test-process-port:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_process_port.py" --cc "$(CC)" $(PROCESS_PORT_ARGS)
+
+test-process-port-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_process_port.py" --cc "$(CC)" --sanitize $(PROCESS_PORT_ARGS)
+
+.PHONY: test-process-port test-process-port-sanitize
+SETPOINTER_ARGS ?=
+test: test-setpointer test-setpointer-sanitize
+
+test-setpointer:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_setpointer.py" --cc "$(CC)" $(SETPOINTER_ARGS)
+
+test-setpointer-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_setpointer.py" --cc "$(CC)" --sanitize $(SETPOINTER_ARGS)
+
+.PHONY: test-setpointer test-setpointer-sanitize
+# Native MsgPort twins when guest memory is freed and reused by another task.
+PORT_TWIN_REUSE_ARGS ?=
+test: test-port-twin-reuse
+
+test-port-twin-reuse:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_port_twin_reuse.py" --cc "$(CC)" $(PORT_TWIN_REUSE_ARGS)
+
+test-port-twin-reuse-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_port_twin_reuse.py" --cc "$(CC)" --sanitize $(PORT_TWIN_REUSE_ARGS)
+
+.PHONY: test-port-twin-reuse test-port-twin-reuse-sanitize
+# Pollable Intuition requesters.
+BUILDEASYREQUEST_ARGS ?=
+test: test-buildeasyrequest test-buildeasyrequest-sanitize
+
+test-buildeasyrequest:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_buildeasyrequest.py" --cc "$(CC)" $(BUILDEASYREQUEST_ARGS)
+
+test-buildeasyrequest-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_buildeasyrequest.py" --cc "$(CC)" --sanitize $(BUILDEASYREQUEST_ARGS)
+
+.PHONY: test-buildeasyrequest test-buildeasyrequest-sanitize
+
+# InitRequester must clear exactly the 68k Requester in both fixture modes.
+INITREQUESTER_ARGS ?=
+test: test-initrequester test-initrequester-sanitize
+
+test-initrequester:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_initrequester.py" --cc "$(CC)" $(INITREQUESTER_ARGS)
+
+test-initrequester-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_initrequester.py" --cc "$(CC)" --sanitize $(INITREQUESTER_ARGS)
+
+.PHONY: test-initrequester test-initrequester-sanitize
+
+# Classic Requester conversion and lifetime.
+REQUEST_CLASSIC_ARGS ?=
+test: test-request-classic test-request-classic-sanitize
+
+test-request-classic:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_request_classic.py" --cc "$(CC)" $(REQUEST_CLASSIC_ARGS)
+
+test-request-classic-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_request_classic.py" --cc "$(CC)" --sanitize $(REQUEST_CLASSIC_ARGS)
+
+.PHONY: test-request-classic test-request-classic-sanitize
+
+# ActivateGadget through the manual and generated thunk tables.
+ACTIVATE_GADGET_ARGS ?=
+test: test-activate-gadget test-activate-gadget-sanitize
+
+test-activate-gadget:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_activate_gadget.py" --cc "$(CC)" $(ACTIVATE_GADGET_ARGS)
+
+test-activate-gadget-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_activate_gadget.py" --cc "$(CC)" --sanitize $(ACTIVATE_GADGET_ARGS)
+
+.PHONY: test-activate-gadget test-activate-gadget-sanitize
+
+# String extension flags in gadget conversion and writeback.
+STRING_EXTEND_FLAG_ARGS ?=
+test: test-string-extend-flag
+
+test-string-extend-flag:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_string_extend_flag.py" --cc "$(CC)" $(STRING_EXTEND_FLAG_ARGS)
+
+test-string-extend-flag-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_string_extend_flag.py" --cc "$(CC)" --sanitize $(STRING_EXTEND_FLAG_ARGS)
+
+.PHONY: test-string-extend-flag test-string-extend-flag-sanitize
+
+BACKFILL_ARGS ?=
+test: test-backfill test-backfill-sanitize
+
+test-backfill:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_backfill.py" --cc "$(CC)" $(BACKFILL_ARGS)
+
+test-backfill-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_backfill.py" --cc "$(CC)" --sanitize $(BACKFILL_ARGS)
+
+.PHONY: test-backfill test-backfill-sanitize

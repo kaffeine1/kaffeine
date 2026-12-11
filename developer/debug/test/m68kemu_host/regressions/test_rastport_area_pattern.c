@@ -1,6 +1,5 @@
 /*
     Copyright (C) 2026, The AROS Development Team. All rights reserved.
-    Author: Michele Dipace (@kaffeine1)
 
     Host regression for area patterns on 68k RastPorts.
 */
@@ -37,10 +36,19 @@ struct RastPort
     const UWORD *AreaPtrn;
     struct TmpRas *TmpRas;
     struct AreaInfo *AreaInfo;
-    BYTE AreaPtSz;
-    WORD cp_x, cp_y;
+    UBYTE Mask;
+    BYTE AOlPen, AreaPtSz, linpatcnt;
+    UWORD Flags, LinePtrn;
+    WORD cp_x, cp_y, PenWidth, PenHeight;
     struct TextFont *Font;
+    UBYTE AlgoStyle;
+    WORD TxSpacing;
 };
+
+#ifndef M68KEMU_RP_SEEN_SIZE
+#define M68KEMU_RP_SEEN_SIZE 42
+#define M68KEMU_RP_SEEN_MAX 16
+#endif
 
 struct M68KEmuContext
 {
@@ -54,7 +62,9 @@ struct M68KEmuContext
         void *native_ptr;
         UWORD type;
     } shadow_map[M68KEMU_MAX_SHADOWS];
-    void *own_rps[32];
+    UWORD num_own_rps;
+    struct { ULONG mrp; APTR rp; UBYTE seen[M68KEMU_RP_SEEN_SIZE]; } rp_seen[M68KEMU_RP_SEEN_MAX];
+    UBYTE rp_seen_next;
 };
 
 struct FakeCPU { ULONG a[8], d[8]; };
@@ -306,8 +316,9 @@ int main(void)
     seen.call = NO_CALL;
     CALL_RECTFILL(&ctx, &cpu);
     check(seen.call == NO_CALL, "RectFill ignores a missing RastPort");
-    for (size_t i = 0; i < sizeof(ctx.own_rps) / sizeof(ctx.own_rps[0]); i++)
-        free(ctx.own_rps[i]);
+    for (UWORD i = 0; i < ctx.num_shadows; i++)
+        if (ctx.shadow_map[i].type == SHADOW_OWNRP)
+            free(ctx.shadow_map[i].native_ptr);
     free(ctx.mem);
     printf("RastPort area pattern: %u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;

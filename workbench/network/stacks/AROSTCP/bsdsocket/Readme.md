@@ -54,7 +54,7 @@ Descriptors are also reachable through **`fd.library`**: `api/amiga_fdhooks.c` r
 `fd.library` consumer) can operate on a socket descriptor without knowing it is a socket. Each
 descriptor's `fd.library` data is the `struct socket *`, and `so->so_pgid` records the owning
 `SocketBase`. The caller reads that data without a lock, so every hook also gets the descriptor
-and first checks, under `syscall_semaphore`, that it still leads to the socket; a descriptor holds
+and first checks, under `api_semaphore`, that it still leads to the socket; a descriptor holds
 a socket reference, so one that does keeps the socket alive. A blocking hook invoked by a task
 that has **no** base of its own — e.g. a `posixc` worker thread using a socket descriptor another
 task created — gives that task a minimal base for the call (`api_hookbase_open`: sleep state and
@@ -114,13 +114,51 @@ is 0x0a01), so `getnetbyaddr(127, AF_INET)` finds `loop 127`.
 
 ### 3.2 Concurrency and synchronization
 
-The stack follows the AmiTCP model of **two serialising locks**. API calls take the global
-`syscall_semaphore` (a `SignalSemaphore`), so user-side socket work is serialized; there is no
-parallelism across sockets or tasks. The daemon task (SANA-II input, protocol timers) never takes
-it: it is serialized against the API only by the `spl` mutex below. So anything the daemon also
-touches — `so_state`, `sb_flags`, `so_pgid`, pcb options, address and ARP lists, `if_flags` —
-must be changed at `splnet`/`splimp` even when `syscall_semaphore` is held. On SMP the daemon runs
-on another CPU at the same time, so a missing `spl` there is a real race, not a theoretical one.
+The AmiTCP model had **two serialising locks**: one that every API call held for its whole
+length, and the `spl` mutex below. Both are still there, but they cover less (`api/amiga_api.h`
+has the full description):
+
+- **`syscall_semaphore`** is the fence between the callers and whoever changes the stack under
+  them (a reload of the configuration; a module started, stopped or unloaded). Every API call
+  holds it **shared**, so callers no longer exclude each other with it. The stack's side takes it
+  exclusively (`syscall_fence_obtain()`, `kern/syscall_fence.h`) and then has no caller inside.
+- **`api_semaphore`** guards what the calls share outside the protocols: descriptor tables, the
+  bases and their lists, `so_refcnt`, a socket's being there. A call that changes any of it holds
+  the lock alone (`ObtainSyscallSemaphore()`). The calls that move data (`send`, `sendto`,
+  `sendmsg`, `recv`, `recvfrom`, `recvmsg`) hold it shared (`ObtainSyscallSemaphoreShared()`): a
+  reader and a writer, or two tasks on different sockets, are inside at the same time, and only a
+  `CloseSocket`, an ioctl and the like wait for them.
+- **`spl`** serialises the protocols, as before. The daemon task (SANA-II input, protocol timers)
+  takes neither of the two above: it is serialized against the API only by `spl`. So anything the
+  daemon also touches — `so_state`, `so_error`, `so_pgid`, pcb options, address and ARP lists,
+  `if_flags` — must be changed at `splnet`/`splimp` whatever else is held. On SMP the daemon runs
+  on another CPU at the same time, so a missing `spl` there is a real race.
+- **A socket buffer's lock** (`SOCKBUF_LOCK()`, `sb_sem` in `struct sockbuf`) guards the buffer's
+  mbuf queue, its counts, flags and limits, and for the receive buffer `so_oobmark` and the
+  at-mark state (`SB_RCVATMARK`; `SS_RCVATMARK` of `so_state` is no longer set). The routines of
+  `uipc_socket2.c` take it themselves. With it `soreceive()` takes mbufs off the queue and copies
+  them out without `spl` (the lock is let go for the copy) and takes `spl` once per call, for
+  `PRU_RCVD`. `sosend()` waits for room under the send buffer's lock, builds everything the
+  buffer has room for as one chain with no lock held and takes `spl` once per pass, for
+  `PRU_SEND`. Per megabyte of a loopback transfer `spl` was taken about 2400 times before and is
+  taken about 80 times now.
+- **The mbuf pool's lock** (`MBUF_LOCK()`, `mb_semaphore`) guards the free lists, the clusters'
+  reference counts and the pool's statistics, so that allocating or freeing an mbuf needs no
+  `spl`. `m_reclaim()`, which asks the protocols to drain, takes `spl` only if it can have it
+  without waiting (`spl_attempt()`): its caller may hold a socket buffer's lock.
+
+exec grants a shared request whenever a semaphore is held shared, whoever waits for it alone.
+`syscall_semaphore` and `api_semaphore` therefore each have a gate (`syscall_gate`, `api_gate`)
+that takers pass through first and that an exclusive taker holds while it waits, so that a stream
+of data calls cannot keep a reload or a `CloseSocket` out.
+
+How often each lock is taken, and how often its taker had to wait, is counted in `netdiag`
+(`kern/netdiag.h`, the `lk_` fields): `spl` takes, waits and changes of side between the daemon
+and the callers; takes and waits of the fence and of `api_semaphore`.
+
+A caller runs at the daemon's priority while it is inside a call. The priority it had is kept in
+a local of the call (declared by the entry macro), not in the base: the threads of a shared base
+are inside at the same time.
 
 `Forbid()` gives no exclusion on SMP (it only holds off the local CPU), so no shared state relies
 on it:
@@ -128,17 +166,19 @@ on it:
 - `socketBaseList` and the master bases' `lib_OpenCnt` — Exec calls `Open`/`Close` under
   `Forbid()` only — are guarded by `baselist_semaphore` (`FindSocketBase` takes it shared).
 - `releasedSocketList`, the `ReleaseSocket` ids, `so_refcnt` and every base's descriptor table
-  (`dTable` and its bitmask) are guarded by `syscall_semaphore`. A table can be resized by another
-  task's `dup` through the `fd.library` hooks, so it is never read without the semaphore.
+  (`dTable` and its bitmask) are guarded by `api_semaphore`: changed with it held alone, read with
+  it held at least shared. A table can be resized by another task's `dup` through the
+  `fd.library` hooks, so it is never read without the semaphore.
 - `SysBase->LibList` is changed under `execlock.resource`'s lock, as `OpenLibrary` does.
 
-Lock order, outermost first: `syscall_semaphore` → `spl` → `ARPTAB_LOCK`, `select_semaphore`,
-`sleep_semaphore`, `EventLock` → `baselist_semaphore`, `malloc_semaphore`. `baselist_semaphore` is a
-leaf. Code running under `spl` must not take `syscall_semaphore` (`tsleep` reacquires it before
-`spl`). A nested `ObtainSyscallSemaphore()` on the same base leaves the task at the raised priority,
-so internal paths that already hold it use the `*Locked` helpers (`closeSocketLocked`) or a plain
-`ObtainSemaphore(&syscall_semaphore)`; the hooks, which may run on another task's behalf, always
-use the plain form.
+Lock order, outermost first: `syscall_semaphore` → `api_semaphore` → `spl` → a socket buffer's
+lock → `ARPTAB_LOCK`, `select_semaphore`, `sleep_semaphore`, `EventLock`, `mb_semaphore` →
+`baselist_semaphore`, `malloc_semaphore`. `baselist_semaphore` is a leaf. Code running under `spl`
+must not take `syscall_semaphore` or `api_semaphore`, and code holding a socket buffer's lock must
+not wait for `spl`: it lets the buffer go before it calls into a protocol (`tsleep` takes them all
+again in this order). A task that holds `api_semaphore` alone may enter another call. Internal
+paths that already hold it use the `*Locked` helpers (`closeSocketLocked`); a hook that runs on
+another task's behalf and needs no priority change uses `api_lock()`/`api_unlock()`.
 
 A socket's `so_pgid` names the base that receives its signals and events. It is changed at
 `splnet` through `setSocketOwner`, which also drops the old owner's queued events for the socket,
@@ -156,10 +196,13 @@ nesting depth.
 `tsleep`/`wakeup` implement blocking waits on a channel:
 
 - Sleepers are enqueued on a hashed `sleep_queue` (keyed by wait channel) **before** the `spl`
-  mutex is dropped, so there is no lost-wakeup window.
+  mutex is dropped, so there is no lost-wakeup window. A caller that tested its condition under a
+  socket buffer's lock instead (`sbwait()`, `sb_lock()`) sleeps with `tsleep_sem()`, which lets
+  that lock go only once the caller is on the queue; `sowakeup()` takes the lock before it looks
+  at `SB_WAIT`.
 - `tsleep(p, chan, …)` takes the caller's `SocketBase p`, whose private `timerPort`/`tsleep_timer`
-  provide the timeout. It must be called holding `syscall_semaphore`; it releases both the `spl`
-  level and `syscall_semaphore` around the actual wait and reacquires them on return.
+  provide the timeout. It must be called from inside an API call; it releases the `spl` level,
+  `api_semaphore` and `syscall_semaphore` around the actual wait and reacquires them on return.
 - The sleep state — `p_wchan`, the `p_sleep_link` queue node, and the wakeup signal — lives **in the
   base**, so a base may hold at most **one sleeper at a time**. Two tasks sleeping on the same base
   concurrently would enter it on the `sleep_queue` twice and corrupt the queue (a later `wakeup`
@@ -174,7 +217,7 @@ nesting depth.
 
 **mbufs** (`uipc_mbuf.c`) back all packet and address storage. Allocation is bounded by a
 configuration (`mbconf`): a base memory cap of **4 MB** (1 MB on m68k) and a **2 KB** cluster size,
-with mbufs and clusters allocated in chunks. Free lists are `splimp`-protected. When an interface
+with mbufs and clusters allocated in chunks. Free lists are protected by the pool's own lock (`MBUF_LOCK()`). When an interface
 comes up advertising a large MTU, `mb_autosize` raises the cluster cap in proportion to the clusters
 a frame of that MTU needs — grow-only, and clamped to a fraction of free memory — so a jumbo
 interface has enough clusters to keep the pipe full. `m_valid` (a slot-alignment check against the
@@ -192,11 +235,20 @@ the stack aborts cleanly instead of running with no mbufs.
 > allocation and fail the operation with `ENOBUFS` rather than dereferencing `NULL` under memory
 > pressure. This invariant must be maintained by new code.
 
-**Socket buffers** default to 128 KB for TCP (`tcp_sendspace`/`tcp_recvspace`; 16 KB on m68k) and
+**Socket buffers** keep their last record and the last mbuf of it (`sb_lastrecord`, `sb_mbtail`, as
+FreeBSD's), so that appending costs the same whatever the buffer holds: `sbappend()` once walked
+the whole queue for its end, and a receive buffer twice the size took twice as long for every
+segment. Each routine of `uipc_socket2.c` that adds or removes data keeps the two, and so does
+`soreceive()`, which takes mbufs off the queue itself (`SB_EMPTY_FIXUP()`). A stack built with
+`SOCKBUF_DEBUG` checks them against a walk of the queue at each of those places.
+
+They default to 128 KB for TCP (`tcp_sendspace`/`tcp_recvspace`; 16 KB on m68k) and
 grow as a connection needs them, as in FreeBSD, unless the application sized them with `SO_SNDBUF`/
 `SO_RCVBUF` (`SB_AUTOSIZE`, inherited by accepted sockets): the send buffer by 16 KB when it is 7/8
 full, the windows would take all of it and the peer's window is larger (`tcp_output()`); the
-receive buffer doubles when more than 3/8 of it arrives in order in half an RTT (`tcp_input()`),
+receive buffer doubles when more than 3/8 of it arrives in order in half an RTT, and never in less
+than 2 ms: the clock counts whole milliseconds, so on a local network or the loopback a shorter
+period ended with every segment and the buffer never grew (`tcp_input()`),
 and the window scale asked for at the handshake covers the ceiling (`tcp_rscale()`; with autosizing
 off, what the buffer alone needs). `SO_SNDBUF`/`SO_RCVBUF` stay bounded by `sb_max` (512 KB, 64 KB
 on m68k); autosizing has its own bound, its ceilings, `net.inet.tcp.sendbuf_max` and `recvbuf_max`
@@ -268,10 +320,9 @@ and the TCP state machine are shared, and only the family-specific edges branch 
   `m_data` past IP+TCP+options, and locates the PCB.
 - **`tcp_output`** copies `tp->t_template` into the mbuf, fills the TCP fields/options, then calls
   IPv4 `ip_output` or IPv6 `tcp_v6output`. It panics if `tp->t_template == 0`, so `tcp_connect` and
-  `syncache_socket` build the template before the first send. `sosend()` hands a write to TCP a
-  cluster at a time; while more of the same write follows, the send buffer is marked
-  `SB_MORETOCOME` (FreeBSD's `PRUS_MORETOCOME`) and `tcp_output` sends no part of a segment, so a
-  write leaves in full-sized segments even with `TCP_NODELAY` (10000 bytes: 7 segments, not 10).
+  `syncache_socket` build the template before the first send. `sosend()` hands TCP all of a
+  write that the send buffer has room for as one chain, so a write leaves in full-sized segments
+  even with `TCP_NODELAY` (10000 bytes: 7 segments, not 10).
 - **`tcp_subr`** provides `tcp_template` (per-connection `tcpiphdr` template), `tcp_respond`
   (RST/ACK/keep-alive; dual-stack), `tcp_v6output` (shared IPv6 sender), `tcp_newtcpcb`/`tcp_close`,
   and the SYN-cookie generate/validate helpers.
@@ -1104,7 +1155,16 @@ locals before summing rather than reading them through a `u_int16_t *` taken fro
 
 - **Routing** uses the classic BSD radix tree (`radix.c`) with `route.c` (`rtalloc`/`rtrequest`/
   `rtfree` reference counting) and the `PF_ROUTE` socket interface (`rtsock.c`).
-- **Interfaces** are managed in `if.c`; `if_loop.c` provides the loopback `lo0`.
+- **Interfaces** are managed in `if.c`; `if_loop.c` provides the loopback `lo0`. Its MTU follows the
+  memory free when the stack starts: 16384, as on the BSDs, with 16 MB or more free (the amount TCP's
+  buffer autosizing asks for), else 1536, where a segment fits one cluster. `SIOCSIFMTU` sets it
+  from 1280 up to that value.
+- **The MSS a connection request is answered with** is what the MTU of the route to the peer leaves
+  behind the headers (RFC 6691), for IPv4 as for IPv6 and as a connection this side opens announces
+  it (`in_synmtu()`, `tcp_mssopt()`). IPv4 once answered with its default (1460) whatever the
+  route: on a link of a larger MTU - a jumbo network, the loopback - the peer then sent 1460-byte
+  segments while this side sent full-sized ones, and with the two ends apart like that the reader's
+  window updates, timed by its own segment size, no longer released the writer's last short segment.
 - **Link layer** is SANA-II. `if_sana.c` binds each configured interface to a SANA-II device
   (`OpenDevice`, `S2_DEVICEQUERY`/`S2_GETSTATIONADDRESS`, buffer-management callbacks), maps
   SANA-II wire types to RFC 1573 interface types, and drives TX/RX. The interface MTU is taken from
@@ -1245,9 +1305,9 @@ Properties the implementation provides:
 
 ## 11. Current limitations
 
-- **No parallelism.** All API calls serialize on the global `syscall_semaphore`, and the daemon on
-  `spl` (§3.2); the stack is safe on SMP but gains no parallelism across sockets or CPUs. Throughput
-  is bounded by single-threaded protocol processing. `developer/debug/test/smp/SMP-Net` exercises
+- **Little parallelism.** Protocol processing serializes on `spl`, and the API calls other than
+  send and receive on `api_semaphore` (§3.2). Data calls copy to and from the socket buffers side
+  by side; everything a protocol does is still single-threaded. `developer/debug/test/smp/SMP-Net` exercises
   the SMP paths.
 - **Non-blocking allocation.** `M_WAIT`/`M_WAITOK` do not block (§3.3); allocations fail with
   `ENOBUFS` once the mbuf cap (4 MB; 1 MB on m68k) or the general pool is exhausted rather than

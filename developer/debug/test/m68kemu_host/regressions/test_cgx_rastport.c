@@ -1,6 +1,5 @@
 /*
     Copyright (C) 2026, The AROS Development Team. All rights reserved.
-    Author: Michele Dipace (@kaffeine1)
 
     CyberGraphX pixel calls using guest-owned, shadowed and handled RastPorts.
 */
@@ -14,10 +13,12 @@ typedef int32_t LONG;
 typedef uint16_t UWORD;
 typedef int16_t WORD;
 typedef uint8_t UBYTE;
+typedef int8_t BYTE;
 typedef uintptr_t IPTR;
 typedef void *APTR;
 typedef int BOOL;
 #define TRUE 1
+#define FALSE 0
 #define MEMF_CLEAR (1UL << 16)
 #include "constants.inc"
 
@@ -30,9 +31,18 @@ struct RastPort
     struct Layer *Layer;
     struct BitMap *BitMap;
     struct TextFont *Font;
-    UBYTE fg, bg, mode;
-    WORD cp_x, cp_y;
+    UBYTE fg, bg, mode, Mask;
+    BYTE AOlPen, linpatcnt;
+    UWORD Flags, LinePtrn;
+    WORD cp_x, cp_y, PenWidth, PenHeight;
+    UBYTE AlgoStyle;
+    WORD TxSpacing;
 };
+
+#ifndef M68KEMU_RP_SEEN_SIZE
+#define M68KEMU_RP_SEEN_SIZE 42
+#define M68KEMU_RP_SEEN_MAX 16
+#endif
 
 struct M68KEmuContext
 {
@@ -41,7 +51,9 @@ struct M68KEmuContext
     IPTR *handles;
     UWORD num_shadows;
     struct { ULONG m68k_addr; void *native_ptr; UWORD type; } shadow_map[4];
-    void *own_rps[32];
+    UWORD num_own_rps;
+    struct { ULONG mrp; APTR rp; UBYTE seen[M68KEMU_RP_SEEN_SIZE]; } rp_seen[M68KEMU_RP_SEEN_MAX];
+    UBYTE rp_seen_next;
 };
 
 struct M68KThunkEntry
@@ -183,7 +195,7 @@ static void call_pixel(struct M68KEmuContext *ctx, const struct M68KThunkEntry *
     IPTR result = entry->thunk(ctx, &cpu);
     if (port == OWN_RP)
     {
-        native = ctx->own_rps[0];
+        native = shadow_lookup(ctx, OWN_RP);
         check(native && native->BitMap == &bitmap && native->fg == 9, lvo,
               "guest RastPort must create a native twin and copy its fields");
     }
@@ -231,11 +243,12 @@ int main(void)
     {
         const struct M68KThunkEntry *entry = &tested_thunks[i];
         call_pixel(&ctx, entry, OWN_RP, NULL);
-        if (ctx.own_rps[0])
+        void *own = shadow_lookup(&ctx, OWN_RP);
+        if (own)
         {
-            free(ctx.own_rps[0]);
-            ctx.own_rps[0] = NULL;
+            free(own);
             --ctx.num_shadows;
+            --ctx.num_own_rps;
         }
         call_pixel(&ctx, entry, SHADOW_RP, &shadow_rp);
         call_pixel(&ctx, entry, M68KEMU_HANDLE_BASE, &handled_rp);
