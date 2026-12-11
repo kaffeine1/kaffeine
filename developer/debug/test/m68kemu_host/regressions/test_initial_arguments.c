@@ -39,7 +39,10 @@ struct Process {
 struct TagItem { Tag ti_Tag; IPTR ti_Data; };
 struct M68KEmuLibBase { unsigned unused; };
 struct M68KStructLayout { UWORD shadow_type; };
+#include "file-record.inc"
+
 struct M68KEmuContext {
+    struct M68KFileHandle *files;
     UBYTE mem[16384]; ULONG bump,m68k_proc,seg_start,m68k_argptr;
     struct Task *emu_task;
     unsigned num_shadows;
@@ -112,7 +115,14 @@ static void *shadow_lookup(struct M68KEmuContext *ctx,ULONG a) {
 static void m68k_task_stack(struct M68KEmuContext *ctx,ULONG a,struct Task *task) {(void)ctx;(void)a;(void)task;}
 static void m68k_gil_publish_task(struct M68KEmuContext *ctx, struct Task *task, ULONG addr)
 { (void)ctx; (void)task; (void)addr; }
+static void m68k_process_curdir(struct M68KEmuContext *ctx, ULONG a, struct Task *task)
+{ (void)ctx; (void)a; (void)task; }
 #include "handles.inc"
+/* The guest pr_MsgPort bytes are checked by the process port regression. */
+static void m68k_process_port(struct M68KEmuContext *ctx, ULONG mproc, struct Task *task)
+{ (void)ctx; (void)mproc; (void)task; }
+void m68k_process_windowptr(struct M68KEmuContext *ctx, ULONG a, struct Process *proc)
+{ (void)proc; m68k_write32(ctx, a + M68K_PR_WINDOWPTR, 0); }
 #include "initial.inc"
 #include "process.inc"
 static int m68kemu_thunks_exec[1],m68kemu_thunks_exec_gen[1],m68kemu_thunks_dos[1],m68kemu_thunks_dos_gen[1];
@@ -128,6 +138,7 @@ static void PutMsg(struct MsgPort *port,void *message) {(void)port;(void)message
 static LONG M68KEmu_Execute(struct M68KEmuContext *ctx) {(void)ctx;++executes;return 17;}
 static void m68k_wbstartup_done(struct M68KEmuContext *ctx) {(void)ctx;++wb_done;}
 static void m68k_home_caller_set(struct M68KEmuContext *ctx, BPTR home) {(void)ctx;(void)home;}
+static void m68k_chipset_settings(struct M68KEmuContext *ctx) {(void)ctx;}
 static void m68k_home_caller_done(struct M68KEmuContext *ctx, BPTR home) {(void)ctx;(void)home;}
 static void UnLock(BPTR dir) {(void)dir;++unlocks;}
 static void m68k_restore_windowptr(struct M68KEmuContext *ctx) {(void)ctx;++restores;}
@@ -194,7 +205,7 @@ static void test_launches(void) {
     check(unlocks==2&&!caller_stream_closes,"failure releases directory locks and keeps caller streams");release(&ctx);
     reset(&ctx);ctx.wb_startup=&parent;
     check(setup_and_execute(&ctx,0x800,NULL,0,0,"io-fixture",9,&base)==17,"zero stack keeps direct route");
-    check(!creates&&executes==1&&messages_enqueued==1&&wb_done==1&&restores==1&&unlocks==1,"direct route ownership unchanged");release(&ctx);
+    check(!creates&&executes==1&&messages_enqueued==0&&wb_done==1&&restores==1&&unlocks==1,"direct route leaves wb_startup queuing to M68KEmu_Execute");release(&ctx);
     reset(&ctx);execbase_fail=1;
     check(setup_and_execute(&ctx,0x800,NULL,0,4096,NULL,0,&base)==-1&&!creates&&!executes,"early setup failure does not launch");release(&ctx);
     printf("GROUP launch: %u failed\n",failures-before);

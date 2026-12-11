@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile the actual Process stream functions with a recording C fixture."""
+"""Compile the actual Process stream and CLI functions with a recording C fixture."""
 # Copyright (C) 2026, The AROS Development Team. All rights reserved.
 # Adapted from the focused memory-bounds and MemHeader regression runners.
 # No native SDK, CPU backend or application binary is needed.
@@ -12,6 +12,8 @@ import re
 import shlex
 import subprocess  # nosec B404 - this developer test runs a selected compiler
 import tempfile
+
+from run_lock_boundary import file_record
 
 
 def extract_function(path, name):
@@ -103,9 +105,10 @@ def prepare(source, output):
     table = thunks.read_text().split(
         'const struct M68KThunkEntry m68kemu_thunks_dos[] = {', 1)[1].split('};', 1)[0]
     registered = {lvo: re.findall(r'\{\s*' + str(lvo) + r',\s*(\w+)\s*\}', table)
-                  for lvo in (54, 60, 294, 300)}
+                  for lvo in (54, 60, 294, 300, 492)}
     assert registered[54] == ['thunk_dos_Input'], registered
     assert registered[60] == ['thunk_dos_Output'], registered
+    assert registered[492] == ['m68k_dos_Cli'], registered
     has_selectors = bool(registered[294] and registered[300])
     # Both manual selectors are registered together, or neither is.
     assert has_selectors or not (registered[294] or registered[300]), registered
@@ -142,13 +145,19 @@ def prepare(source, output):
                   '#define API_SELECT_OUT ' + selectors[1],
                   '#define HAVE_PROCESS_FORGET ' + ('1' if has_forget else '0')]
     (output / 'constants.inc').write_text('\n'.join(constants) + '\n')
+    (output / 'file-record.inc').write_text(file_record(header))
     registry = ['shadow_register', 'shadow_lookup', 'shadow_remove']
     (output / 'registry.inc').write_text('\n'.join(
         extract_function(thunks, name) for name in registry))
     shadow_source = shadow.read_text()
     has_helper = bool(re.search(r'^void m68k_process_streams\(', shadow_source, re.M))
     has_selected = bool(re.search(r'^void m68k_process_stream_selected\(', shadow_source, re.M))
+    runtime_text = runtime.read_text()
     handles = ['m68k_bptr_out', 'm68k_bptr_in', 'm68k_bptr_drop']
+    if 'BPTR m68k_fh_in(' in runtime_text:
+        handles += ['fh_refused_line', 'm68k_fh_in']
+    if 'ULONG m68k_fh_stream(' in runtime_text:
+        handles.append('m68k_fh_stream')
     body = '\n'.join(extract_function(runtime, name) for name in handles)
     if has_helper:
         body += '\n' + extract_function(shadow, 'm68k_process_streams')
@@ -157,6 +166,7 @@ def prepare(source, output):
     (output / 'handles.inc').write_text(body)
     (output / 'launch.inc').write_text(extract_function(launch, 'setup_and_execute'))
     (output / 'process.inc').write_text(extract_function(thunks, 'm68k_process_of'))
+    (output / 'cli.inc').write_text(extract_function(tasks, registered[492][0]))
     (output / 'task-stack.inc').write_text(extract_function(shadow, 'm68k_task_stack'))
     shadow_text = shadow.read_text()
     start = shadow_text.index('    /* Override ThisTask')
@@ -180,7 +190,7 @@ def prepare(source, output):
         process_forget_selected=has_forget,
         task_layout_rows=len(rows),
         task_layout_has_userdata_row=('88', '4') in rows,
-        actual_functions=handles + ['setup_and_execute', 'm68k_process_of'] + registry +
+        actual_functions=handles + ['setup_and_execute', 'm68k_process_of', 'm68k_dos_Cli'] + registry +
                          (['m68k_process_streams'] if has_helper else []) +
                          (['m68k_process_stream_selected'] if has_selected else []) +
                          selectors + consumers + (lifetime if has_forget else []),

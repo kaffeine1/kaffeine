@@ -1,6 +1,5 @@
 /*
     Copyright (C) 2026, The AROS Development Team. All rights reserved.
-    Author: Fabian Schmieder (@metaneutrons)
 
     m68kemu_offsets.h — Named constants for m68k struct offsets, opcodes,
     and hardware constants used throughout the m68kemu codebase.
@@ -20,6 +19,9 @@
 #define M68K_WIN_FLAGS_SYNC         148  /* Flags as the emulator last wrote them to the shadow */
 #define M68K_SIZEOF_SCREEN          346
 #define M68K_SIZEOF_MSGPORT         34
+#define M68K_SIZEOF_MESSAGE         20
+#define M68K_SIZEOF_FILEHANDLE      44
+#define M68K_SIZEOF_DOSPACKET       48
 #define M68K_SIZEOF_RASTPORT        100
 #define M68K_SIZEOF_LIBRARY         34
 #define M68K_SIZEOF_EXECBASE        632
@@ -31,6 +33,19 @@
 #define M68K_SIZEOF_INTUIMESSAGE    52
 #define M68K_SIZEOF_NODE            14
 #define M68K_SIZEOF_RESIDENT        26
+
+/* 68k FileHandle and DosPacket fields used for file I/O packets. */
+#define M68K_FH_PORT                 4
+#define M68K_FH_TYPE                 8
+#define M68K_FH_ARG1                36
+#define M68K_DP_LINK                 0
+#define M68K_DP_PORT                 4
+#define M68K_DP_TYPE                 8
+#define M68K_DP_RES1                12
+#define M68K_DP_RES2                16
+#define M68K_DP_ARG1                20
+#define M68K_DP_ARG2                24
+#define M68K_DP_ARG3                28
 
 /* ── Task struct offsets (m68k) ──────────────────────────────────── */
 
@@ -86,10 +101,15 @@
 /* ── Library struct offsets (m68k) ───────────────────────────────── */
 
 #define M68K_LIB_LNNAME            10
+#define M68K_LIB_FLAGS             14
 #define M68K_LIB_NEGSIZE           16
 #define M68K_LIB_POSSIZE           18
 #define M68K_LIB_VERSION           20
 #define M68K_LIB_REVISION          22
+#define M68K_LIB_SUM               28
+
+/* GfxBase offset (m68k) */
+#define M68K_GB_CHIPREVBITS0       236
 
 /* ── NewWindow struct offsets (m68k) ─────────────────────────────── */
 
@@ -118,6 +138,11 @@
 #define M68K_WIN_HEIGHT             10
 #define M68K_WIN_MOUSEY             12
 #define M68K_WIN_MOUSEX             14
+#define M68K_SCR_MOUSEY             16
+#define M68K_SCR_MOUSEX             18
+#define M68K_IB_ACTIVEWINDOW        52
+#define M68K_IB_MOUSEY              68
+#define M68K_IB_MOUSEX              70
 #define M68K_WIN_FLAGS              24
 #define M68K_WIN_TITLE              32
 #define M68K_WIN_FIRSTGADGET        62
@@ -287,7 +312,7 @@
 
 #define M68K_FUNCTABLE_END          0xFFFFFFFF
 #define M68K_MAX_VECTORS            8191   /* 49146 bytes of vectors fit in lib_NegSize */
-#define M68K_REOPEN_BYTES           26      /* the loader's reopen code of one 68k library */
+#define M68K_REOPEN_BYTES           30      /* the loader's reopen code of one 68k library */
 /* exec's empty vector on m68k (aros/cpu.h): an odd address, ORed with the
    vector's number shifted left by 8, so that a call of it stops at once */
 #define M68K_EMPTY_VECTOR           0xC0ED0001
