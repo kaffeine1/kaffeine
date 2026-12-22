@@ -2882,6 +2882,15 @@ never abort it. A new loop must wait for the end of the pass that plays,
 without cutting it, and can be replaced until then. A loop outside memory, a
 loop that failed and a stop with a new loop waiting are checked as well. If
 the control request could not be allocated, a new loop must start at once.
+The scripted E clock checks audio requests after channel and master DMA
+stops, including late reads, repeated clears, restart and level 4 delivery
+both while running and while waiting. It also checks `INTREQR` during a
+delayed flush and after a full wrap of the low clock word. An allocation
+change or a failed write alone must leave the corresponding request clear.
+A failed repeat on an attached channel still allows a request when the
+program stops DMA after a successful initial write. A word that ends after
+the program has removed its vector must acknowledge the request and mask
+that source alone. Periods below 124 must be timed as 124.
 At `cbfa7f45`, the device sees zero flags on writes and only IOF_QUICK on
 controls. No Moira checkout or native audio device is required.
 

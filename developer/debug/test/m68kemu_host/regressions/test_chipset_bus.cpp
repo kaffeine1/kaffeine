@@ -45,7 +45,8 @@ static Device timer_device, audio_device;
 static struct Task test_task;
 struct Task *m68kemu_host_task = &test_task;
 #ifndef CHIPSET_BLITTER_BUS
-void m68k_chipset_wake_waiters(struct M68KEmuContext *) {}
+static unsigned chipset_wakeups;
+void m68k_chipset_wake_waiters(struct M68KEmuContext *) { ++chipset_wakeups; }
 #endif
 BOOL m68k_eng_wait_idle(struct M68KEmuContext *) { std::abort(); }
 static ULONG clock_lo, clock_hi;
@@ -340,7 +341,9 @@ void BeginIO(struct IORequest *io)
     if (io->io_Command == ADCMD_FINISH && reinterpret_cast<IPTR>(io->io_Unit) == 1 &&
         (io->io_Flags & ADIOF_SYNCCYCLE))
         audio_finishing = audio_pending[0];
-    if (delayed_audio && ((delayed_audio->op == DelayedAudioOp::flush && io->io_Command == CMD_FLUSH) ||
+    /* Hold only the first channel's flush during a multi-channel stop. */
+    if (delayed_audio && ((delayed_audio->op == DelayedAudioOp::flush && io->io_Command == CMD_FLUSH &&
+                           reinterpret_cast<IPTR>(io->io_Unit) == 1) ||
                           (delayed_audio->op == DelayedAudioOp::pervol && io->io_Command == ADCMD_PERVOL)))
     {
         delay_native_reply(io);
@@ -1646,7 +1649,7 @@ static void test_register_pcm()
     expect("DMA master clear aborts the pending write", audio_aborts, 1);
     cpu.write16(0xDFF09C, INTF_AUD3);
     audio_poll();
-    expect("a stopped channel does not raise a reload IRQ", cpu.read16(intreqr) & audio_bits, 0);
+    expect("no audio request before the first word ends", cpu.read16(intreqr) & audio_bits, 0);
     cpu.write16(dmacon, dma_set | dma_master | dma_aud0);
     expect("restart replaces the lost allocation", audio_opens, 3);
     m68k_paula_free(ctx.get());
@@ -1655,6 +1658,330 @@ static void test_register_pcm()
 
     audio_async = false;
     m68k_chipset_close(ctx.get());
+}
+
+static void test_paula_dma_stop()
+{
+    constexpr ULONG dmacon = 0xDFF096, intena = 0xDFF09A, intreq = 0xDFF09C, intreqr = 0xDFF01E;
+    constexpr ULONG aud0 = 0xDFF0A0, aud1 = 0xDFF0B0, aud2 = 0xDFF0C0, aud3 = 0xDFF0D0;
+    constexpr ULONG sample = M68KEMU_HEAP_BASE, node = 0x400, handler = 0x900;
+    constexpr UWORD audio = INTF_AUD0 | INTF_AUD1 | INTF_AUD2 | INTF_AUD3;
+    auto ctx = std::make_unique<M68KEmuContext>();
+    std::vector<UBYTE> memory(M68KEMU_CHIP_END);
+    ctx->mem = audio_memory = memory.data();
+    ctx->mem_size = memory.size();
+    clock_lo = 1000;
+    clock_hi = 0;
+    clock_hz = clock_frequency;
+    audio_async = true;
+    m68k_chipset_start(ctx.get());
+    install_chipset_irq(ctx.get());
+    AROSMoira cpu(ctx.get());
+    for (unsigned ch = 0; ch < 4; ++ch)
+    {
+        ULONG reg = aud0 + ch * 16;
+        cpu.write16(reg, sample >> 16);
+        cpu.write16(reg + 2, sample & 0xFFFF);
+        cpu.write16(reg + 4, 4);
+        cpu.write16(reg + 6, 320);
+    }
+    auto requests = [&] { return cpu.read16(intreqr) & audio; };
+    auto stop = [&](UWORD channels, UWORD period) {
+        cpu.write16(dmacon, 0x8000 | channels);
+        for (unsigned ch = 0; ch < 4; ++ch)
+            if (channels & (1U << ch))
+                cpu.write16(aud0 + ch * 16 + 6, period);
+        cpu.write16(intreq, channels << INTB_AUD0);
+        cpu.write16(dmacon, channels);
+    };
+
+    /* The device plays period 1 as 124: words end at 49.6 and 99.2 ticks. */
+    for (UWORD channels : {1, 15})
+    {
+        cpu.write16(intreq, INTF_SETCLR | (channels << INTB_AUD0));
+        stop(channels, 1);
+        auto events = audio_events.size();
+        auto wakes = chipset_wakeups;
+        expect("period 1 starts with no audio request", requests(), 0);
+        clock_lo += 49;
+        expect("a stopped word is not timed below the shortest period", requests(), 0);
+        clock_lo += 51;
+        expect("two short words request just the stopped channels",
+               requests(), channels << INTB_AUD0);
+        expect("the word end wakes chipset waiters", chipset_wakeups - wakes, 1);
+        cpu.write16(intreq, audio);
+        clock_lo += 100;
+        expect("the second word already went idle", requests(), 0);
+        expect("word timing submits no native writes", audio_events.size(), events);
+    }
+
+    /* Word ends at 128.4, 256.8 and 385.2 ticks, measured from DMACON. */
+    stop(1, 321);
+    clock_lo += 128;
+    expect("the first word is still running at tick 128", requests(), 0);
+    ++clock_lo;
+    expect("ordinary period rounds up to tick 129", requests(), INTF_AUD0);
+    cpu.write16(intreq, INTF_AUD0);
+    clock_lo += 127;
+    expect("the second word is still running at tick 256", requests(), 0);
+    ++clock_lo;
+    expect("clearing AUD0 permits a second request at tick 257", requests(), INTF_AUD0);
+    clock_lo += 129;
+    expect("the second request remains pending at idle", requests(), INTF_AUD0);
+    cpu.write16(intreq, INTF_AUD0);
+    clock_lo += 129;
+    expect("a pending second request stops further requests", requests(), 0);
+
+    stop(1, 0);
+    clock_lo += 26214;
+    expect("period zero is still running at tick 26214", requests(), 0);
+    ++clock_lo;
+    expect("period zero takes 131072 colour clocks", requests(), INTF_AUD0);
+    cpu.write16(dmacon, 0x8003);
+    cpu.write16(intreq, INTF_SETCLR | INTF_AUD0);
+    cpu.write16(aud0 + 6, 200);
+    cpu.write16(aud1 + 6, 200);
+    cpu.write16(dmacon, 3);  /* AUD0 still pending, AUD1 clear */
+    clock_lo += 80;
+    expect("AUD1 joins the pending AUD0 request", requests(), INTF_AUD0 | INTF_AUD1);
+    cpu.write16(intreq, audio);
+    clock_lo += 80;
+    expect("only the channel clear at the first word end continues", requests(), INTF_AUD1);
+    clock_lo += 80;
+    expect("AUD1 remains latched at idle", requests(), INTF_AUD1);
+    cpu.write16(intreq, audio);
+
+    auto catch_up = [&](bool step) {
+        stop(1, 200);
+        for (unsigned word = 1; word <= 4; ++word)
+        {
+            clock_lo += 80;
+            if (step)
+                expect("each observed word leaves AUD0 pending", requests(), INTF_AUD0);
+        }
+        if (!step)
+            expect("one late read finds AUD0 pending", requests(), INTF_AUD0);
+        cpu.write16(intreq, INTF_AUD0);
+        clock_lo += 80;
+        expect(step ? "stepped reads leave AUD0 idle" : "one late read leaves AUD0 idle", requests(), 0);
+    };
+    catch_up(true);
+    catch_up(false);
+
+    /* AUD0's handler spans the next word without a poll or register access. */
+    constexpr ULONG node1 = 0x420, handler1 = 0x920;
+    m68k_write32(ctx.get(), node + 18, handler);
+    m68k_write32(ctx.get(), node1 + 18, handler1);
+    exec_irq(cpu, 162, INTB_AUD0, node);
+    exec_irq(cpu, 162, INTB_AUD1, node1);
+    cpu.write16(intena, INTF_SETCLR | INTF_AUD0 | INTF_AUD1);
+    stop(3, 200);
+    clock_lo += 80;
+    M68KIrqCall call{};
+    expect("both stopped channels reach level 4", m68k_chipset_wait_irq(ctx.get(), 0, 0), 4);
+    expect("Exec offers the first vector", m68k_chipset_irq_next(ctx.get(), 4, 0, &call), 1);
+    expect("AUD0 runs first", call.code, handler);
+    expect("both requests were pending at entry", call.mask, INTF_AUD0 | INTF_AUD1);
+    expect("only AUD1 is still pending", ctx->chipset.intreq & audio, INTF_AUD1);
+    clock_lo += 81;
+    expect("Exec offers the second vector", m68k_chipset_irq_next(ctx.get(), 4, 0, &call), 1);
+    expect("AUD1 runs second", call.code, handler1);
+    expect("only AUD0 requested again during the handler", ctx->chipset.intreq & audio, INTF_AUD0);
+    expect("the new AUD0 request waits for the next dispatch",
+           m68k_chipset_irq_next(ctx.get(), 4, 0, &call), 0);
+    clock_lo += 80;
+    expect("the late acknowledgement leaves AUD1 idle", requests(), INTF_AUD0);
+    cpu.write16(intena, INTF_AUD0 | INTF_AUD1);
+    exec_irq(cpu, 162, INTB_AUD0, 0);
+    exec_irq(cpu, 162, INTB_AUD1, 0);
+
+    /* Shared requests stay latched until the chain finishes or its task exits. */
+    exec_irq(cpu, 168, INTB_AUD0, node);
+    for (bool drop : {false, true})
+    {
+        stop(1, 200);
+        clock_lo += 80;
+        expect("the stopped channel reaches its server", m68k_chipset_wait_irq(ctx.get(), 0, 0), 4);
+        expect("Exec offers the audio server", m68k_chipset_irq_next(ctx.get(), 4, 0, &call), 1);
+        clock_lo += 81;
+        if (drop)
+            m68k_chipset_irq_task_drop(ctx.get(), FindTask(NULL));
+        else
+            expect("the audio chain finishes", m68k_chipset_irq_next(ctx.get(), 4, 0, &call), 0);
+        clock_lo += 80;
+        expect(drop ? "dropping the chain leaves AUD0 idle" : "ending the chain leaves AUD0 idle",
+               requests(), 0);
+    }
+    exec_irq(cpu, 174, INTB_AUD0, node);
+
+    /* The program puts the old, empty vector back before it masks AUD0. */
+    exec_irq(cpu, 162, INTB_AUD0, node);
+    cpu.write16(intena, INTF_SETCLR | INTF_AUD0 | INTF_AUD1);
+    stop(1, 200);
+    exec_irq(cpu, 162, INTB_AUD0, 0);
+    clock_lo += 80;
+    poll(cpu, 0, 1024);
+    expect("a word end still raises level 4 without a vector", cpu.ipl, 4);
+    expect("an audio request without a vector keeps the program running",
+           enter_vector(cpu, 28, M68KEMU_IRQ_STUB), M68KEMU_RTE_ADDR);
+    expect("the request without a vector is acknowledged", requests(), 0);
+    expect("only the source without a vector is switched off",
+           cpu.read16(0xDFF01C) & audio, INTF_AUD1);
+    cpu.write16(intena, INTF_AUD1);
+
+    stop(1, 1);
+    clock_lo += 100;
+    cpu.write16(intreq, INTF_AUD0);
+    expect("a late period 1 clear acknowledges the unobserved request", requests(), 0);
+    clock_lo += 100;
+    expect("period 1 was already idle at the clear", requests(), 0);
+
+    auto stop_pending = [&] {
+        cpu.write16(dmacon, 0x8001);
+        cpu.write16(aud0 + 6, 200);
+        cpu.write16(intreq, INTF_SETCLR | INTF_AUD0);
+        cpu.write16(dmacon, 1);
+    };
+    stop_pending();
+    clock_lo += 80;
+    cpu.write16(intreq, INTF_AUD0);
+    expect("the due word sees AUD0 pending before the clear", ctx->chipset.intreq & audio, 0);
+    clock_lo += 80;
+    expect("clearing at the word end leaves AUD0 idle", requests(), 0);
+
+    stop_pending();
+    clock_lo += 79;
+    cpu.write16(intreq, INTF_AUD0);
+    expect("an early clear removes the pending request", requests(), 0);
+    ++clock_lo;
+    expect("the first word end after an early clear requests AUD0", requests(), INTF_AUD0);
+
+    stop(1, 200);
+    clock_lo += 80;
+    cpu.write16(intreq, INTF_SETCLR | INTF_AUD0);
+    cpu.write16(intreq, INTF_AUD0);
+    clock_lo += 80;
+    expect("setting AUD0 after a due word keeps the next word running", requests(), INTF_AUD0);
+
+    /* A failed native reply can be waiting for the next private poll. */
+    cpu.write16(dmacon, 0x8005);
+    cpu.write16(aud2 + 6, 200);
+    complete_audio(2, IOERR_ABORTED);
+    cpu.write16(intreq, audio);
+    cpu.write16(dmacon, 5);
+    clock_lo += 80;
+    expect("only a successful channel can continue after a failed write", requests(), INTF_AUD0);
+
+    stop(5, 200);
+    clock_lo += 79;
+    cpu.write16(dmacon, 0x8001);
+    ++clock_lo;
+    expect("AUD0 restarts before the first word end", audio_pending[0] != nullptr, 1);
+    expect("restarting AUD0 leaves only AUD2 due", requests(), INTF_AUD2);
+    clock_lo += 80;
+    expect("no stray AUD0 after restart", requests(), INTF_AUD2);
+    cpu.write16(intreq, audio);
+
+    /* Taking the allocation stops AUD0 while AUD2 has a word due. */
+    stop(4, 200);
+    IOAudio holder = {};
+    holder.ioa_Request.io_Device = &audio_device;
+    holder.ioa_Request.io_Unit = reinterpret_cast<struct Unit *>(static_cast<IPTR>(10));
+    holder.ioa_AllocKey = 17;
+    m68k_paula_attach(ctx.get(), &holder.ioa_Request);
+    clock_lo += 80;
+    expect("changing allocations adds no request for AUD0", requests(), INTF_AUD2);
+    clock_lo += 80;
+    expect("the original AUD2 request stays pending", requests(), INTF_AUD2);
+    cpu.write16(intreq, audio);
+
+    /* AUD3 is selected with a buffer that crosses the chip RAM boundary. */
+    cpu.write16(aud3, 0x1F);
+    cpu.write16(aud3 + 2, 0xFFFE);
+    stop(10, 200);
+    clock_lo += 80;
+    expect("only a playing channel stopped through DMACON requests audio", requests(), INTF_AUD1);
+
+    stop(2, 200);
+    clock_lo += 81;
+    cpu.write16(dmacon, 0x8002);
+    expect("AUD1 restarts after an unobserved word end", audio_pending[1] != nullptr, 1);
+    expect("restart preserves the request due before DMACON", requests(), INTF_AUD1);
+    cpu.write16(intreq, INTF_AUD1);
+    clock_lo += 80;
+    expect("restart cancels the next word", requests(), 0);
+
+    /* The attached channel started before its repeat failed. */
+    complete_audio(1);
+    cpu.write16(aud1 + 4, 3);
+    complete_audio(1, IOERR_ABORTED);
+    expect("a failed repeat leaves AUD1 DMA selected", cpu.read16(0xDFF002) & 2, 2);
+    expect("the failed repeat raises no request", requests(), 0);
+    cpu.write16(dmacon, 2);
+    clock_lo += 80;
+    expect("stopping AUD1 after a successful first write requests audio", requests(), INTF_AUD1);
+
+    m68k_write32(ctx.get(), node + 18, handler);
+    exec_irq(cpu, 162, INTB_AUD1, node);
+    cpu.write16(intena, INTF_SETCLR | INTF_AUD1);
+    cpu.write16(dmacon, 0x8002);
+    cpu.write16(intreq, audio);
+    auto wakes = chipset_wakeups;
+    cpu.write16(dmacon, 0x0200);
+    expect("master clear wakes tasks to recompute the deadline", chipset_wakeups - wakes, 1);
+    clock_lo += 79;
+    expect("IPL 4 masks the audio deadline", m68k_chipset_wait_us(ctx.get(), 0, 4), 0xFFFFFFFFu);
+    expect("one E tick remains below IPL 4", m68k_chipset_wait_us(ctx.get(), 0, 0), 2);
+    expect("a stopped channel with a word to end is a wait source",
+           m68k_chipset_wait_source(ctx.get(), 0, 0), TRUE);
+    expect("the CPU mask hides its word end", m68k_chipset_wait_source(ctx.get(), 0, 4), FALSE);
+    ++clock_lo;
+    unsigned level = m68k_chipset_wait_irq(ctx.get(), 0, 0);
+    expect("a parked task takes level 4 at the first word end", level, 4);
+    bool offered = level == 4 && m68k_chipset_irq_next(ctx.get(), level, 0, &call);
+    expect("the wait offers the installed audio vector", offered, 1);
+    if (offered)
+    {
+        expect("the wait selects the audio handler", call.code, handler);
+        expect("the wait supplies the AUD1 mask", call.mask, INTF_AUD1);
+        m68k_chipset_irq_next(ctx.get(), level, 0, &call);
+    }
+    clock_lo += 80;
+    expect("the wait deadline itself latches the next request", m68k_chipset_wait_us(ctx.get(), 0, 0), 0);
+    cpu.write16(intreq, INTF_AUD1);
+    clock_lo += 80;
+    poll(cpu, handler, 1024);
+    expect("the periodic poll offers level 4 without a register read", cpu.ipl, 4);
+    bool entered = start_irq(cpu, 4);
+    expect("level 4 enters the audio vector", entered, 1);
+    if (entered)
+    {
+        expect("level 4 selects the installed audio handler", cpu.a5, handler);
+        expect("level 4 returns from the audio handler", return_irq(cpu, 4, 0), 0);
+    }
+
+    /* At 1 MHz a 400 colour clock word first shows up at tick 113. */
+    cpu.write16(dmacon, 0x8200);
+    m68k_vbl_close(ctx.get());
+    clock_hz = 1000000;
+    clock_lo = 0xFFFFFFC0u;
+    stop(2, 200);
+    clock_lo = 48;
+    ++clock_hi;
+    expect("the word is still running after rollover at tick 112", requests(), 0);
+    ++clock_lo;
+    expect("the word spans native clock rollover", requests(), INTF_AUD1);
+    stop(2, 200);
+    ++clock_hi;
+    expect("a full low-word wrap leaves AUD1 pending", requests(), INTF_AUD1);
+    cpu.write16(intreq, INTF_AUD1);
+    clock_lo += 113;
+    expect("a full low-word wrap also leaves AUD1 idle", requests(), 0);
+    m68k_paula_free(ctx.get());
+    m68k_chipset_close(ctx.get());
+    clock_hz = clock_frequency;
+    clock_hi = 0;
+    audio_async = false;
 }
 
 static void test_paula_restart(BYTE error, bool clear_first, bool stolen)
@@ -1715,6 +2042,7 @@ static void run_delayed_audio_case(struct M68KEmuContext *ctx, DelayedAudioOp op
     struct Task other_task{};
     auto *waiting_task = FindTask(NULL);
     BOOL peer_out = FALSE;
+    UWORD during_flush = 0;
     std::thread device([&] {
         std::unique_lock lock(reply.lock);
         if (!reply.changed.wait_for(lock, audio_timeout, [&] { return reply.waiting || reply.timed_out; }) ||
@@ -1731,6 +2059,11 @@ static void run_delayed_audio_case(struct M68KEmuContext *ctx, DelayedAudioOp op
             m68k_chipset_write16(ctx, 0x09A, set_vertb);
             reply.guest_ran = (m68k_chipset_read16(ctx, 0x01C) & INTF_VERTB) != 0;
             m68k_chipset_write16(ctx, 0x09A, INTF_VERTB);
+            if (op == DelayedAudioOp::flush)
+            {
+                clock_lo += 80;
+                during_flush = m68k_chipset_read16(ctx, 0x01E);
+            }
             peer_out = m68k_chipset_peer_out(ctx);
             m68k_gil_release(ctx);
             m68kemu_host_task = waiting_task;
@@ -1754,6 +2087,8 @@ static void run_delayed_audio_case(struct M68KEmuContext *ctx, DelayedAudioOp op
     expect("native device posted the delayed reply", reply.replied, 1);
     expect(label, reply.timed_out, 0);
     expect("reply wakes the current waiter on the private bit", reply.signal, SIGF_M68KEMU);
+    if (op == DelayedAudioOp::flush)
+        expect("INTREQR sees both word ends during the first flush", during_flush, INTF_AUD0 | INTF_AUD1);
     expect(guest_may_run ? "another 68k task executes while WaitIO blocks" :
            "no other 68k task runs while the lock must stay", reply.guest_ran, guest_may_run);
     expect("another task sees the audio I/O of the waiter", peer_out, guest_may_run);
@@ -1805,9 +2140,16 @@ static void test_delayed_paula_reply()
     expect("reclaim leaves the reply port task-neutral", port->mp_SigTask == nullptr, 1);
     expect("the reclaimed write is idle", io->io_Message.mn_Node.ln_Type, 0);
 
-    m68k_chipset_write16(ctx.get(), 0x096, 0x8001);
+    m68k_chipset_write16(ctx.get(), 0x0A6, 200);
+    m68k_chipset_write16(ctx.get(), 0x0B0, sample >> 16);
+    m68k_chipset_write16(ctx.get(), 0x0B2, sample & 0xFFFF);
+    m68k_chipset_write16(ctx.get(), 0x0B4, 4);
+    m68k_chipset_write16(ctx.get(), 0x0B6, 200);
+    m68k_chipset_write16(ctx.get(), 0x096, 0x8003);
+    auto stop_both = +[](struct M68KEmuContext *c) { m68k_chipset_write16(c, 0x096, 3); };
     run_delayed_audio_case(ctx.get(), DelayedAudioOp::flush,
-                           "queued Paula flush completes before timeout", stop);
+                           "queued Paula flush completes before timeout", stop_both);
+    m68k_chipset_write16(ctx.get(), 0x09C, INTF_AUD0 | INTF_AUD1);
 
     /* A CIA-B replay writes AUD0VOL from its level 6 handler. The native
        request completes, but a second task queued on the lock must not run
@@ -1851,6 +2193,7 @@ static void test_delayed_paula_reply()
     m68k_gil_release(ctx.get());
     m68kemu_host_task = &test_task;
     audio_async = false;
+    m68k_vbl_close(ctx.get());
 }
 
 /* Keep the pre-module audio DMA checks on the real register bus. Use
@@ -1962,6 +2305,7 @@ int main(int argc, char **argv)
     test_paula_restart(IOERR_ABORTED, false, false);
     test_paula_restart(IOERR_ABORTED, true, true);
     test_delayed_paula_reply();
+    test_paula_dma_stop();
     m68k_vbl_close(ctx.get());
     m68k_vbl_close(other.get());
     std::printf("%u/%u chipset observations matched\n", checks - failures, checks);
