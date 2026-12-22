@@ -3160,6 +3160,8 @@ static IPTR create_proc(struct M68KEmuContext *ctx, void *cpu, ULONG state,
     /* counted before it runs: the parent may return first */
     ctx->num_children++;
     m68k_context_hold(ctx);
+    /* Save the exit fields to publish before the child takes the program's lock. */
+    ULONG pr_exitcode = ch->exitcode, pr_exitdata = ch->exitdata;
     p = CreateNewProc(t);
     FreeVec(name);
     if (p)   /* the new process owns these locks now, even if it is cancelled below (its native exit frees them) */
@@ -3183,6 +3185,12 @@ static IPTR create_proc(struct M68KEmuContext *ctx, void *cpu, ULONG state,
     m68k_process_forget(ctx, &p->pr_Task);
     ULONG mproc = m68k_process_of(ctx, &p->pr_Task);
     m68k_set_child_stack(ctx, mproc, &p->pr_Task, ch->stack, ch->stack + ch->stacksize);
+    if (mproc)
+    {
+        /* The program can read these at entry, even without an exit code. */
+        m68k_write32(ctx, mproc + M68K_PR_EXITCODE, pr_exitcode);
+        m68k_write32(ctx, mproc + M68K_PR_EXITDATA, pr_exitdata);
+    }
     /* A copy of a seglist that dos would unload when the process ends
        (NP_FreeSeglist TRUE) belongs to the child from here, which gives it
        back after its last use; set while the parent holds the lock, before

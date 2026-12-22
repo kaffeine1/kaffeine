@@ -79,6 +79,8 @@
 #define M68K_PR_CLI                 172
 #define M68K_PR_WINDOWPTR           184
 #define M68K_PR_MSGPORT             92
+#define M68K_PR_EXITCODE            196
+#define M68K_PR_EXITDATA            (M68K_PR_EXITCODE + 4)
 #define M68K_PR_ARGUMENTS           204
 #define M68K_PR_PAD                 126
 

@@ -1313,7 +1313,7 @@ The capacity cases check cancellation when the replacement's embedded port
 cannot register, and the return of the first Process when a native seglist
 launch lacks registry or heap space for a fresh Process and port.
 
-The 18 creation checks follow
+The 20 creation checks follow
 one child with an exit code from the call to its end: the guest Process
 returned and registered with its port, one native process with the
 module's entry and the child's record, the name copied, the count, the
@@ -1322,7 +1322,8 @@ while the parent keeps the lock, then the entry run once by the child
 itself with the lock, on its stack, finding the same guest Process, the
 exit code run with the entry's result, and afterwards the stack, the
 count, the hold, the record and the lock given back once; no exit code
-after a fault; the two stack size rules. The 9 refusal checks are the
+after a fault; the two stack size rules; the exit code and data read from
+the child's Process at entry, with and without an exit code. The 9 refusal checks are the
 cases in which no native process exists: no entry, an entry outside the
 program's memory, no memory for the guest stack, and a native
 `CreateNewProc` that refuses, each leaving nothing behind and nothing of

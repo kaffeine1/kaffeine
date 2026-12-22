@@ -53,6 +53,7 @@ def run(args, output):
         (dos / 'dosextens.h', ('ACTION_WAIT_CHAR', 'ACTION_READ', 'ACTION_WRITE', 'ACTION_SEEK',
                                'ACTION_SET_FILE_SIZE', 'ACTION_END')),
         (offsets, ('M68K_SIZEOF_MSGPORT', 'M68K_SIZEOF_MESSAGE', 'M68K_SIZEOF_PROCESS',
+                   'M68K_PR_EXITCODE', 'M68K_PR_EXITDATA',
                    'M68K_SIZEOF_DOSPACKET', 'M68K_SIZEOF_FILEHANDLE',
                    'M68K_FH_PORT', 'M68K_FH_TYPE', 'M68K_FH_ARG1',
                    'M68K_DP_LINK', 'M68K_DP_PORT', 'M68K_DP_TYPE',
