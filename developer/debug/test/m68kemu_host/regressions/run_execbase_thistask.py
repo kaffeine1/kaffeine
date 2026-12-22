@@ -36,14 +36,8 @@ def prepare(source, output):
             raise ValueError(f'No numeric definition found for {name}')
         constants.append(match[0].lstrip())
     constants.extend(re.findall(r'^#define SIG[BF]_M68KEMU [^\n]+', intern, re.M))
-    gil_type = re.search(r'^struct M68KGil\n\{[^}]+\};', intern, re.M)
-    (output / 'gil_type.inc').write_text(gil_type[0] + '\n' if gil_type else '')
-    if gil_type:
-        constants.append('#define FIXTURE_GIL_QUEUE 1')
-    if 'm68k_blitter_task_drop(' in tasks.read_text():
-        constants.append('#define FIXTURE_BLITTER 1')
-    if 'm68k_chipset_irq_task_drop(' in tasks.read_text():
-        constants.append('#define FIXTURE_IRQ_DROP 1')
+    gil_type = re.search(r'^struct M68KGil\n\{[^}]+\};', intern, re.M)[0]
+    (output / 'gil_type.inc').write_text(gil_type + '\n')
     (output / 'constants.inc').write_text('\n'.join(constants) + '\n')
     shutil.copyfile(emu / 'm68kemu_offsets.h', output / 'm68kemu_offsets.h')
     write_functions('accessors.inc', header,
@@ -54,9 +48,9 @@ def prepare(source, output):
         'shadow_register', 'shadow_lookup', 'shadow_remove', 'm68k_process_of', 'thunk_exec_FindTask'))
     write_functions('lifetime.inc', tasks, ('m68k_ts_drop', 'm68k_forget_entry', 'm68k_process_forget'))
 
-    # Exercise the native lock implementation on this revision, including
-    # the real ThisTask publisher and all its lock dependencies.
-    gil = extract_gil_queue(tasks) if gil_type else ''
+    # Exercise the native lock implementation, including the real ThisTask
+    # publisher and all its lock dependencies.
+    gil = extract_gil_queue(tasks)
     gil += ''.join(extract_function(tasks, name) for name in (
         'm68k_gil_init', 'm68k_gil_publish_task', 'm68k_task_shadow', 'gil_switch_task',
         'm68k_gil_obtain', 'gil_release', 'm68k_gil_release'))
