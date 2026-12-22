@@ -612,8 +612,10 @@ The runner verifies that `SEM_SHADOW_BOBJ` and `SEM_SHADOW_BCLASS` in
 constants and helpers (`sem_count`, `sem_me`, `sem_handover`, `sem_withdraw`, `sem_wait`,
 `sem_at_boopsi`, `sem_native`, `m68k_sem_init`, `m68k_sem_obtain`,
 `m68k_sem_release`, `m68k_sem_list`, `list_addtail`, `list_remhead`) from
-`m68kemu_tasks.c`. The fixture supplies the minimal context fields, memory
-arena, handle table, shadow table, and recorded native Exec stubs.
+`m68kemu_tasks.c`. It also extracts `THUNK_D` and `THUNK_A` from
+`m68kemu_thunks.h` and the manual semaphore thunks from `m68kemu_thunks.c`.
+The fixture supplies the minimal context fields, registers, memory arena,
+handle table, shadow table, and recorded native Exec stubs.
 
 The cases cover a plain semaphore in the program's memory,
 a semaphore at a `SEM_SHADOW_BOBJ` address (init, obtain, nested attempt,
@@ -625,12 +627,17 @@ addresses. The wait cases simulate withdrawal at the head, middle or tail
 of a queue and check the surviving handovers. Simulated grant rollback also
 covers a shared grant with a surviving reader.
 
+The fixture sets D0 to `0x00ba6f68` before each thunk call and writes the
+result back to D0 as the dispatcher does. `InitSemaphore`, `ObtainSemaphore`,
+`ObtainSemaphoreShared`, `ReleaseSemaphore`, `ObtainSemaphoreList`,
+`ReleaseSemaphoreList`, `AddSemaphore` and `RemSemaphore` must preserve the value.
+`AttemptSemaphore` and `AttemptSemaphoreShared` must replace it with TRUE
+on success and FALSE when another task holds the exclusive lock.
+
 The fixture exits 1 on the first failed check with a `FAIL line <n>: ...`
-message and prints a summary when the checks pass. On a tree with the other
-required functions but without `sem_at_boopsi`, the runner omits the optional
-definitions, passes `-DNO_SEM_AT_BOOPSI`, and the fixture fails when a
-BOOPSI-object semaphore is routed to native Exec. Extraction requires
-`sem_withdraw`. Sanitized runs disable leak
+message and prints a summary when the checks pass. Extraction requires
+`sem_withdraw` and all other listed definitions, including `sem_at_boopsi`
+and both BOOPSI type constants. Sanitized runs disable leak
 detection by default; `ASAN_OPTIONS` can override it.
 
 These focused checks do not run the CPU or guest code, take a real Exec lock,

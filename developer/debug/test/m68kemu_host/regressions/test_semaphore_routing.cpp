@@ -10,6 +10,7 @@
     class whose instance data starts at the object itself) is the
     program's: native Exec never gets the BOOPSI object as a semaphore.
     The same applies to the address of a BOOPSI class the program holds.
+    The Exec thunks also determine what the dispatcher writes back to D0.
 */
 #include <cstdarg>
 #include <cstddef>
@@ -44,12 +45,13 @@ struct M68KEmuContext
     UWORD num_shadows;
     IPTR *handles;
     ULONG num_handles;
+    ULONG pubsems[16];
 };
 struct M68KTaskState { WORD semsig; };
 
 static UBYTE arena[0x10000];
 static IPTR handle_table[4];
-static M68KEmuContext ctx = { arena, sizeof(arena), 0, {}, 0, handle_table, 4 };
+static M68KEmuContext ctx = { arena, sizeof(arena), 0, {}, 0, handle_table, 4, {} };
 static M68KTaskState ts_main = { -1 };
 static Task me_task, peer_task;
 static Task *current_task = &me_task;
@@ -112,10 +114,20 @@ static BOOL m68k_task_removed(M68KEmuContext *) { return removed; }
 
 #include "tasks.inc"
 
-#ifdef NO_SEM_AT_BOOPSI
-#define SEM_SHADOW_BOBJ   31   /* the sources before the change have no names for them */
-#define SEM_SHADOW_BCLASS 32
-#endif
+struct TestCPU { ULONG d[8], a[8]; };
+static ULONG M68KEmu_GetD(void *cpu, int n) { return static_cast<TestCPU *>(cpu)->d[n]; }
+static ULONG M68KEmu_GetA(void *cpu, int n) { return static_cast<TestCPU *>(cpu)->a[n]; }
+#include "registers.inc"
+#include "thunks.inc"
+
+/* A library can keep its base in D0 while it calls Exec. */
+static constexpr ULONG library_base = 0x00ba6f68;
+static ULONG call(IPTR (*thunk)(M68KEmuContext *, void *), ULONG a0, ULONG a1 = 0)
+{
+    TestCPU cpu = { {library_base}, {a0, a1} };
+    cpu.d[0] = (ULONG)thunk(&ctx, &cpu);
+    return cpu.d[0];
+}
 
 static unsigned checks;
 #define CHECK(condition) do { ++checks; if (!(condition)) { \
@@ -321,11 +333,9 @@ int main()
     m68k_sem_init(&ctx, contended_sem);
     CHECK(m68k_sem_obtain(&ctx, contended_sem, FALSE, FALSE));
     current_task = &peer_task;
-    CHECK(m68k_sem_obtain(&ctx, contended_sem, FALSE, FALSE));
+    CHECK(call(thunk_exec_ObtainSemaphore, contended_sem) == library_base);
     CHECK(waits == 2 && delays == 0);
-#ifdef SIGF_M68KEMU
     CHECK(waited_mask == SIGF_M68KEMU && signalled_mask == waited_mask && signalled_task == &peer_task);
-#endif
     CHECK(m68k_read32(&ctx, contended_sem + SS_OWNER) == 0x5100 && w16(contended_sem + SS_NESTCOUNT) == 1);
     m68k_sem_release(&ctx, contended_sem);
     CHECK(w16(contended_sem + SS_QUEUECOUNT) == -1);
@@ -351,6 +361,37 @@ int main()
     for (unsigned position = 0; position < 3; position++)
         withdraw_from_queue(position);
     cancel_shared_grant();
+
+    /* 9: the semaphore calls without a result leave the program's D0 intact */
+    const ULONG ss = 0x3900;
+    current_task = &me_task;
+    CHECK(call(thunk_exec_InitSemaphore, ss) == library_base && w16(ss + SS_QUEUECOUNT) == -1);
+    CHECK(call(thunk_exec_AddSemaphore, 0, ss) == library_base && ctx.pubsems[0] == ss);
+    CHECK(call(thunk_exec_ObtainSemaphore, ss) == library_base && m68k_read32(&ctx, ss + SS_OWNER) == 0x5000);
+    current_task = &peer_task;
+    CHECK(call(thunk_exec_AttemptSemaphore, ss) == FALSE);
+    CHECK(call(thunk_exec_AttemptSemaphoreShared, ss) == FALSE);
+    current_task = &me_task;
+    CHECK(call(thunk_exec_ReleaseSemaphore, ss) == library_base && w16(ss + SS_QUEUECOUNT) == -1);
+    CHECK(call(thunk_exec_AttemptSemaphore, ss) == TRUE && w16(ss + SS_NESTCOUNT) == 1);
+    CHECK(call(thunk_exec_ReleaseSemaphore, ss) == library_base);
+    CHECK(call(thunk_exec_ObtainSemaphoreShared, ss) == library_base && w16(ss + SS_NESTCOUNT) == 1 &&
+          !m68k_read32(&ctx, ss + SS_OWNER));
+    CHECK(call(thunk_exec_AttemptSemaphoreShared, ss) == TRUE && w16(ss + SS_NESTCOUNT) == 2);
+    CHECK(call(thunk_exec_ReleaseSemaphore, ss) == library_base);
+    CHECK(call(thunk_exec_ReleaseSemaphore, ss) == library_base && w16(ss + SS_QUEUECOUNT) == -1);
+    CHECK(call(thunk_exec_RemSemaphore, 0, ss) == library_base && !ctx.pubsems[0]);
+    CHECK(call(thunk_exec_ObtainSemaphoreList, list) == library_base && w16(0x3100 + SS_NESTCOUNT) == 1);
+    CHECK(call(thunk_exec_ReleaseSemaphoreList, list) == library_base && w16(0x3100 + SS_QUEUECOUNT) == -1);
+
+    /* 10: a native semaphore reached through a handle has the same D0 rules */
+    const ULONG handle = M68KEMU_HANDLE_BASE + 4;
+    CHECK(call(thunk_exec_ObtainSemaphore, handle) == library_base && native_obtain.size() == 5 && native_obtain[4] == &other_native);
+    CHECK(call(thunk_exec_ReleaseSemaphore, handle) == library_base && native_release.size() == 2 && native_release[1] == &other_native);
+    CHECK(call(thunk_exec_ObtainSemaphoreShared, handle) == library_base && native_obtain.size() == 6 && native_obtain[5] == &other_native);
+    CHECK(call(thunk_exec_ReleaseSemaphore, handle) == library_base && native_release.size() == 3);
+    CHECK(call(thunk_exec_AttemptSemaphore, handle) == TRUE && native_attempt.size() == 2 && native_attempt[1] == &other_native);
+    CHECK(call(thunk_exec_ReleaseSemaphore, handle) == library_base && native_release.size() == 4);
 
     std::printf("m68kemu semaphore routing: %u checks, 0 failed\n", checks);
     return 0;

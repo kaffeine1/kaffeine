@@ -1140,6 +1140,13 @@ has returned.
 
 ### 68k Semaphores
 
+The manual Exec thunks for `InitSemaphore`, `ObtainSemaphore`,
+`ObtainSemaphoreShared`, `ReleaseSemaphore`, `ObtainSemaphoreList`,
+`ReleaseSemaphoreList`, `AddSemaphore` and `RemSemaphore` return the program's
+D0 to the dispatcher. A library can keep its base in D0 across these calls.
+`AttemptSemaphore` and `AttemptSemaphoreShared` still return success or
+failure in D0.
+
 A `SignalSemaphore` the program initialises lives in its memory in 68k layout
 (`ss_NestCount` 14, `ss_WaitQueue` 16, `ss_Owner` 40, `ss_QueueCount` 44) and is
 operated on there by `m68k_sem_init/obtain/release/list()` in `m68kemu_tasks.c`,
