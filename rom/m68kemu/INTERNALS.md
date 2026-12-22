@@ -728,6 +728,11 @@ The emulator's state (memory, shadow registry, maps) is shared, so a CPU runs
 timers and guest semaphore handovers share the bit. Guest `Signal`, `SetSignal`
 and `Wait` mask the bit at the thunk boundary.
 
+Signal waits, timer-backed `Delay()` and pending timer device waits share
+`wait_until()`. It tests the caller's condition under the GIL before sleep
+and after each wake unless a fault or removal ends the wait. A private
+wake alone cannot satisfy a program signal mask.
+
 Chipset waits register under the GIL before releasing it for native `Wait()`.
 An arming change or the release of an abandoned interrupt level detaches and
 signals those waiters once. After taking the GIL again they serve any due IRQ
@@ -3100,7 +3105,8 @@ wait and task-exit definitions from the selected source tree.
 
 ### Test Gaps
 
-- No tests for the custom chip registers, the CIA model or beam advancement
+- The child IRQ fixture uses a simulated clock for CIA and VBlank.
+  Real interrupt and beam timing still need target coverage.
 - No tests for `Supervisor()` or the 68040 instruction emulation
 - No tests for the generated thunk fallback or for unimplemented LVOs
 - The hunk loaders, the seglist copy and the 68k library loader are tested on the

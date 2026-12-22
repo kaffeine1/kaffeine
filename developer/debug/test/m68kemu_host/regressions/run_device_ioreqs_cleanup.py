@@ -141,6 +141,11 @@ def prepare(root, output):
         parts.append(extract_function(devices, fn))
 
     parts.append(extract_function(bridge / 'm68kemu_shadow.c', 'm68k_msgport_destroy'))
+    task_text = tasks.read_text()
+    for name in ('M68KWait', 'TimerWait'):
+        parts.append(re.search(r'^struct ' + name + r'\n\{[^}]*\};', task_text, re.M)[0])
+    for name in ('timer_lost', 'timer_ready'):
+        parts.append(extract_function(tasks, name))
     parts.append(extract_function(tasks, 'm68k_ts_drop'))
 
     (output / 'production.inc').write_text('\n'.join(parts) + '\n')

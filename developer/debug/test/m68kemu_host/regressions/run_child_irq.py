@@ -14,6 +14,7 @@ import tempfile
 sys.dont_write_bytecode = True
 from run_memory_bounds import extract_function
 from device_commands import device_commands
+from run_child_projection import extract_struct
 
 HERE = Path(__file__).resolve().parent
 BRIDGE = Path("rom/m68kemu")
@@ -24,11 +25,13 @@ def prepare(bridge, output):
     task_code = tasks.read_text()
     wait_functions = ("cia_wait_req", "timer_reap", "m68k_ts_timers_free",
                       "m68k_chipset_wait_armed", "m68k_task_removed", "wait_cycle",
-                      "m68k_wait_timer", "wait_core", "m68k_wait_sigs",
+                      "wait_until", "timer_lost", "timer_ready", "m68k_wait_timer",
+                      "wait_requested", "wait_core", "m68k_wait_sigs",
                       "delay_native", "m68k_delay_ticks")
     wait_code = "".join(extract_function(tasks, name) for name in ("m68k_ts_find", "m68k_ts"))
     wait_code += task_code[task_code.index("void m68k_ts_main("):
                            task_code.index("static BOOL cia_wait_req(")]
+    wait_code += extract_struct(tasks, "M68KWait") + extract_struct(tasks, "TimerWait")
     wait_code += "".join(extract_function(tasks, name) for name in wait_functions)
     thunks = bridge / "m68kemu_thunks.c"
     wait_code += "".join(

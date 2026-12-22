@@ -2880,7 +2880,7 @@ Run from the repository root.
 make -C developer/debug/test/m68kemu_host test-child-irq
 make -C developer/debug/test/m68kemu_host test-child-irq-sanitize
 make -C developer/debug/test/m68kemu_host test-child-irq \
-    CHILD_IRQ_ARGS='--suite child-irq --source-root /path/to/aros-at-a5e0f148 --moira-root /path/to/Moira'
+    CHILD_IRQ_ARGS='--suite child-irq --source-root /path/to/AROS --moira-root /path/to/Moira'
 ```
 
 The ordinary target is part of `test`. It uses Python 3, a C++20 compiler
@@ -2895,8 +2895,13 @@ two timed VBlank deliveries during an Exec `Wait()`, and a one-shot CIA-A
 interrupt on a runnable child. The fixture checks the supervisor IPL,
 the guest lock owner, and the callback's CPU context. A deterministic host
 clock and timer replace the native timer device. The runner reports each
-case and exits 1 if any case fails. All three are expected to fail on
-`a5e0f148`.
+case and exits 1 if any case fails. Both suites require a source tree
+with the predicate wait helper.
+
+With all user signals allocated, the fixture holds a predicate false across
+two VBlank periods. It checks that a CIA-A timer armed during sleep and
+both VBlanks run on the waiting task before completion. It checks the
+timestamps, saved registers, pending program signal and empty waiter list.
 
 The timer `WaitIO()` and `DoIO()` cases run with all user signals allocated.
 They check `DoIO()` submission through `BeginIO()` and quick return,
@@ -2910,17 +2915,16 @@ and `AbortIO()`.
 make -C developer/debug/test/m68kemu_host test-chipset-wait-arm
 make -C developer/debug/test/m68kemu_host test-chipset-wait-arm-sanitize
 make -C developer/debug/test/m68kemu_host test-chipset-wait-arm \
-    CHILD_IRQ_ARGS='--source-root /path/to/aros-at-a946d89f --moira-root /path/to/Moira'
+    CHILD_IRQ_ARGS='--source-root /path/to/AROS --moira-root /path/to/Moira'
 ```
 
 The child IRQ fixture also runs four cross-task cases in `test`. When task A
 enters its native Wait, the simulated scheduler runs task B under the GIL.
 Task B installs a VBlank server, enables VBlank in INTENA, or starts a CIA-A
 timer. In the fourth case a VBlank timer is already scheduled, and task B
-starts a CIA-A timer with an earlier deadline. The same cases run against
-either source tree. They check the first guest IRQ's level and simulated
-delivery time, one private wake per arming sequence, and the guest Wait
-return mask. All four are expected to fail on `a946d89f`.
+starts a CIA-A timer with an earlier deadline. The cases check the first
+program IRQ's level and simulated delivery time, one private wake per
+arming sequence, and the program's Wait return mask.
 
 ## input.device handlers
 
@@ -2968,7 +2972,7 @@ make -C developer/debug/test/m68kemu_host test-engine-busy-sanitize
 The ordinary target is part of `test`. It uses Python 3, a C11/C++20 compiler
 with pthreads and Moira from `rom/m68kemu/Moira` (or `--moira-root`).
 `ENGINE_BUSY_ARGS` passes runner options such as `--source-root PATH` or
-`--build-dir PATH`.
+`--build-dir PATH`. The selected tree must include `wait_until()`.
 
 The runner compiles the production `m68kemu_moira.cpp` and `m68kemu_chipset.c`
 with the lock, engine and chipset waits, and task and timer cleanup extracted
@@ -3416,6 +3420,8 @@ exit; a unitless request skipping `AbortIO()` and closing if it completes
 within the bound or deferring otherwise; a departing Process exiting during
 the close drain lock drop without calling `WaitIO()` on the lost port; and
 a peer collecting a request before Process exit sets `lost_process_port`).
+The timer predicate ignores a peer's signal bit and stops when the peer's
+Process port is lost, even if the request is still pending.
 A nested timer `WaitIO()` cannot take the outer waiter's slot. A peer
 `GetMsg()` during collection leaves no reply for a second removal.
 The idle request cases cover unmapped and open requests, `WaitIO()` after
@@ -3501,7 +3507,8 @@ doubles and quarantines freed allocations.
 `DEVICE_IOREQS_CLEANUP_ARGS` and `INPUT_CLOSE_DRAIN_RACE_ARGS` pass runner
 options such as `--source-root PATH`. Both runners require the drain,
 copy and command preparation helpers. The request cleanup runner also
-requires the task-end and handler completion definitions in that tree.
+requires the task-end, handler completion and timer predicate
+definitions in that tree.
 
 `test-device-ioreqs-cleanup` also checks the clipboard change hook and post port,
 trackdisk change interrupts and keyboard reset controls through `DoIO()`,

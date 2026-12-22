@@ -2362,6 +2362,26 @@ static void test_waitio_keeps_waiting(void)
     g_race_req_B = NULL;
 }
 
+/* Check the same pending request on either side of the port owner's exit. */
+static void check_timer_port_loss(struct M68KEmuContext *ctx, struct M68KIoMap *m,
+                                  struct Task *owner)
+{
+    struct Task *caller = FindTask(NULL);
+    struct TimerWait timer = {m, m->native, m->m68k, m->native->io_Message.mn_ReplyPort,
+                              m68k_ts_find(ctx, caller)};
+    struct M68KWait wait = {0};
+
+    CHECK(!timer_ready(&wait, &timer) && !wait.sigs,
+          "pending timer on a peer Process port waits without the peer signal");
+    g_cur_task = owner;
+    g_gil_held = TRUE;
+    m68k_ts_drop(ctx);
+    g_cur_task = caller;
+    wait.slept = TRUE;
+    CHECK(timer_ready(&wait, &timer) && timer_lost(&timer),
+          "a wake after Process exit ends timer service on the lost port");
+}
+
 static void run_all_scenarios(void)
 {
     struct M68KEmuContext ctx;
@@ -2455,11 +2475,8 @@ static void run_all_scenarios(void)
     struct M68KIoMap *orphaned = io_find(&ctx, 0x2000);
     DevReqState *orphaned_state = req_state(orphaned->native);
     orphaned_state->ignore_abort = TRUE;
-    g_cur_task = &pA.pr_Task;
-    g_gil_held = TRUE;
-    m68k_ts_drop(&ctx);
+    check_timer_port_loss(&ctx, orphaned, &pA.pr_Task);
     int prior_aborts = orphaned_state->aborts;
-    g_cur_task = &pB.pr_Task;
     CHECK(wait_io(&ctx, 0x2000) == IOERR_NOCMD &&
           orphaned_state->in_flight && prior_aborts == 1,
           "a lost Process destination prevents a later bridge wait");
