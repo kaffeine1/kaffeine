@@ -1801,6 +1801,39 @@ static void mmio_yield_multi_and_link(struct M *m)
     set(m->c, R_A(7), L_STACK);
 }
 
+/* Two short blocks per turn retire 341 * (2 + 1) = 1023 instructions.
+   The last block crosses 1024 and pushes its return PC to custom registers. */
+static void mmio_dispatch_budget(struct M *m)
+{
+    static const UWORD chain[] = {
+        0x5281, 0x6002, 0x4AFC, /* ADDQ.L #1,D1; BRA.S over ILLEGAL */
+        0x51C8, 0xFFF8,         /* DBRA D0,start */
+        0x4E71, 0x6102, 0x4AFC, /* NOP; BSR.S over ILLEGAL */
+        0x7200                  /* optional MOVEQ #0,D1 before the A-line */
+    };
+    static const struct { ULONG budget, words, reason; } cases[] = {
+        { 1024, 8, M68KENG_STOP_BUDGET }, /* exhausted budget wins over A-line */
+        { 1026, 8, M68KENG_STOP_ALINE },  /* with room, hand off at the target */
+        { 1026, 9, M68KENG_STOP_BUDGET }  /* MMIO stops before MOVEQ */
+    };
+
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        struct M68KEngExit x;
+
+        set(m->c, R_D(0), 340);
+        set(m->c, R_D(1), 0);
+        set(m->c, R_A(7), 0xDFF0A0u);
+        x = one(m, chain, cases[i].words, cases[i].budget);
+        CHECK(x.reason == cases[i].reason && x.retired == 1025 && x.pc == L_ENTRY + 16);
+        CHECK(reg(m->c, M68KENG_REG_PC) == x.pc && reg(m->c, R_D(1)) == 341);
+        CHECK(reg(m->c, R_A(7)) == 0xDFF09Cu && m->h.nlog == 2);
+        CHECK(logged(&m->h, 0, 1, 0xDFF09Cu, 2) && m->h.log[0].value == 0);
+        CHECK(logged(&m->h, 1, 1, 0xDFF09Eu, 2) && m->h.log[1].value == L_ENTRY + 14);
+    }
+    set(m->c, R_A(7), L_STACK);
+}
+
 static void mmio_yield_boundaries(struct M *m)
 {
     /* Register-indirect: MOVE.W #$C000,(A0); NOP; MOVEQ #1,D0 */
@@ -2879,6 +2912,7 @@ static void t_mmio_write_yield(void)
     mmio_yield_basic(&m);
     mmio_yield_rmw_and_ea(&m);
     mmio_yield_multi_and_link(&m);
+    mmio_dispatch_budget(&m);
     mmio_yield_boundaries(&m);
     mmio_yield_fpu(&m);
     m_close(&m);
@@ -2970,6 +3004,38 @@ static void t_custom_page(void)
 
 /* ---- 9. budget ---------------------------------------------------------------------------- */
 
+/* BRA.S * with an interrupt that becomes pending between two slices, as a
+   timer does. The program writes nothing and never leaves the loop: only
+   the budget brings each run back, and then the host takes the interrupt,
+   here by moving the PC past the loop. */
+static void tight_loop_interrupt(struct M *m)
+{
+    static const UWORD loop[] = { 0x60FE, 0x7001, 0xA000 };   /* BRA.S *; MOVEQ #1,D0; A-line */
+    struct M68KEngExit x;
+    unsigned slices = 0;
+
+    m->pc = L_ENTRY;
+    words(m, loop, 3);
+    CHECK(ops->invalidate(m->d, L_ENTRY, 6) == M68KENG_OK);
+    set(m->c, M68KENG_REG_PC, L_ENTRY);
+    set(m->c, R_D(0), 0);
+    x = run_budget(m->c, 64);
+    while (x.reason == M68KENG_STOP_BUDGET && slices < 8)
+    {
+        CHECK(x.retired == 64 && x.pc == L_ENTRY && reg(m->c, R_D(0)) == 0);
+        if (++slices == 3)
+            m->h.irq_pending = 1;
+        if (m->h.irq_pending)
+        {
+            m->h.irq_pending = 0;
+            set(m->c, M68KENG_REG_PC, L_ENTRY + 2);
+        }
+        x = run_budget(m->c, 64);
+    }
+    CHECK(x.reason == M68KENG_STOP_ALINE && x.retired == 1 && slices == 3);
+    CHECK(reg(m->c, R_D(0)) == 1);
+}
+
 static void t_budget(void)
 {
     static const UWORD block4[] = { 0x7001, 0x5281, 0x5282, 0x60F8 };   /* MOVEQ; ADDQ.L D1; ADDQ.L D2; BRA.S start */
@@ -3025,6 +3091,7 @@ static void t_budget(void)
     x.size_of = sizeof(x);
     CHECK(ops->run(m.c, 1000, &x) == M68KENG_OK);
     CHECK(x.reason == M68KENG_STOP_BUDGET && x.retired == 1000 && x.pc == L_ENTRY);
+    tight_loop_interrupt(&m);
     m_close(&m);
 }
 

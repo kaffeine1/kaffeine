@@ -4489,7 +4489,6 @@ void mj_tr_run(struct M68KEngCPU *owner, ULONG budget, struct M68KEngExit *x, in
         uint32_t pc = st->pc, reason;
         ULONG opcode = 0;
         struct HJBlock *blk;
-        int whole;
 
         if (pc & 1)
         {
@@ -4585,13 +4584,21 @@ void mj_tr_run(struct M68KEngCPU *owner, ULONG budget, struct M68KEngExit *x, in
         reason = b->enter(st, blk->code);
         if (reason < HJ_EXIT_COUNT)
             b->stats.exits[reason]++;
-        /* A call has already set the target PC and retired the whole
-           block. Otherwise a code write can stop at the store's next
-           PC, even through a decoded A-line or fault there. Discard
-           that decode and look up the PC anew. An abort still wins. */
-        whole = reason == HJ_EXIT_BUDGET || reason == HJ_EXIT_LOOKUP;
-        retired += whole ? blk->ninsns : count_before(blk, st->pc);
-        if (whole || ((st->yield & MJ_YIELD_CODE) && reason != HJ_EXIT_ABORT))
+        /* A call has already set the target PC and retired the whole block. */
+        if (reason == HJ_EXIT_BUDGET || reason == HJ_EXIT_LOOKUP)
+        {
+            retired += blk->ninsns;
+            if (retired < budget && !st->yield)
+                continue;
+            if (mj_end_slice(dom, st, x, retired, budget))
+                break;
+            continue;
+        }
+        /* A code write can stop at the store's next PC, even through a
+           decoded A-line or fault there. Discard that decode and look
+           up the PC anew. An abort still wins. */
+        retired += count_before(blk, st->pc);
+        if ((st->yield & MJ_YIELD_CODE) && reason != HJ_EXIT_ABORT)
         {
             if (mj_end_slice(dom, st, x, retired, budget))
                 break;
