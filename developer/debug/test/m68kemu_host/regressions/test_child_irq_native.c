@@ -59,6 +59,18 @@ static void idcmp_publish(struct M68KEmuContext *ctx) { (void)ctx; }
 #include "wait.inc"
 #undef ForeachNode
 
+static BOOL predicate_ready(struct M68KWait *wait, void *data)
+{
+    return !wait->received && *(const BOOL *)data;
+}
+
+BOOL child_irq_wait_until(struct M68KEmuContext *ctx, BOOL *complete)
+{
+    struct M68KWait wait = {0};
+
+    return wait_until(ctx, m68k_ts(ctx), &wait, predicate_ready, complete);
+}
+
 IPTR child_irq_wait_thunk(struct M68KEmuContext *ctx, void *cpu)
 {
     return thunk_exec_Wait_m(ctx, cpu);

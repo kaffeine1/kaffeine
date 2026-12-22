@@ -439,7 +439,11 @@ within the emulator.
 
 - The 68040 MMU registers support supervisor MOVEC readback with translation disabled.
   PTEST leaves MMUSR intact.
-- No interrupt delivery to m68k code (INTREQR/INTENA return 0)
+- The program's interrupt handlers can run between instructions and during
+  signal waits (including signal-based `WaitPort()`), timer-backed `Delay()`
+  (also used by `WaitTOF()` and blitter waits), serviced timer device
+  `WaitIO()` and `DoIO()` calls and sliced socket `WaitSelect()` calls.
+  Blocking native DOS transfers can delay delivery.
 - Several missed vertical blanks produce only one interrupt request.
 - Single-threaded: one m68k instruction at a time, no cycle counting
 

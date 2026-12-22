@@ -256,81 +256,115 @@ static ULONG wait_cycle(struct M68KEmuContext *ctx, struct M68KTaskState *ts,
     return r;
 }
 
+struct M68KWait
+{
+    ULONG sigs;             /* The predicate can update the mask before each sleep. */
+    ULONG limit_us;         /* Zero leaves the chipset deadline alone. */
+    ULONG received;
+    BOOL slept;
+};
+
+/* Test under the program lock before sleeping and after every wake.
+   A private wake alone never satisfies a request for program signals. */
+static BOOL wait_until(struct M68KEmuContext *ctx, struct M68KTaskState *ts,
+                       struct M68KWait *wait, BOOL (*ready)(struct M68KWait *, void *),
+                       void *data)
+{
+    ULONG vbr = M68KEmu_GetVBR(ts->cur_cpu);
+    unsigned ipl = (M68KEmu_GetSR(ts->cur_cpu) >> 8) & 7;
+
+    while (!ctx->faulted && !m68k_task_removed(ctx))
+    {
+        if (ready(wait, data))
+            return TRUE;
+        ULONG us = m68k_chipset_wait_us(ctx, vbr, ipl);
+        if (wait->limit_us && us > wait->limit_us)
+            us = wait->limit_us;
+        ULONG sigs = wait->sigs & ~SIGF_M68KEMU;
+        wait->received |= wait_cycle(ctx, ts, sigs, us) & sigs;
+        wait->slept = TRUE;
+    }
+    return FALSE;
+}
+
+struct TimerWait
+{
+    const struct M68KIoMap *map;
+    struct IORequest *io;
+    ULONG addr;
+    struct MsgPort *port;
+    struct M68KTaskState *ts;
+};
+
+static BOOL timer_lost(const struct TimerWait *timer)
+{
+    const struct M68KIoMap *m = timer->map;
+
+    return m->native != timer->io || m->m68k != timer->addr || m->lost_process_port;
+}
+
+static BOOL timer_ready(struct M68KWait *wait, void *data)
+{
+    const struct TimerWait *timer = data;
+
+    /* DOS can reclaim an embedded Process port during the sleep. */
+    if ((wait->slept && timer_lost(timer)) || CheckIO(timer->io))
+        return TRUE;
+    struct MsgPort *port = timer->port;
+    wait->sigs = 0;
+    if ((port->mp_Flags & PF_ACTION) == PA_SIGNAL && port->mp_SigTask == timer->ts->task &&
+        port->mp_SigBit < 32)
+        wait->sigs = 1UL << port->mp_SigBit;
+    return FALSE;
+}
+
 /* The device owns this request. Only the private deadline goes to timer_reap().
    Return FALSE to leave native collection and stopped waits to the device bridge. */
 BOOL m68k_wait_timer(struct M68KEmuContext *ctx, const struct M68KIoMap *m)
 {
     struct M68KTaskState *ts = m68k_ts(ctx);
     struct IORequest *io = m->native;
-    ULONG addr = m->m68k;
     struct MsgPort *port = io->io_Message.mn_ReplyPort;
-    ULONG consumed = 0;
+    struct TimerWait timer = {m, io, m->m68k, port, ts};
 
     if (!port || !ts->cur_cpu || ctx->gil.depth > 1 || ctx->faulted ||
         m68k_task_removed(ctx) || CheckIO(io) || !cia_wait_req(ts))
         return FALSE;
 
-    ULONG vbr = M68KEmu_GetVBR(ts->cur_cpu);
-    unsigned ipl = (M68KEmu_GetSR(ts->cur_cpu) >> 8) & 7;
-    while (!ctx->faulted && !m68k_task_removed(ctx) && !CheckIO(io))
-    {
-        ULONG sigs = 0;
-        ULONG us = m68k_chipset_wait_us(ctx, vbr, ipl);
-
-        if ((port->mp_Flags & PF_ACTION) == PA_SIGNAL && port->mp_SigTask == ts->task &&
-            port->mp_SigBit < 32)
-            sigs = 1UL << port->mp_SigBit;
-        /* Even a signalling twin can be disarmed during the lock drop. */
-        if (us > 20000)
-            us = 20000;
-        consumed |= wait_cycle(ctx, ts, sigs, us) & sigs & ~SIGF_M68KEMU;
-        /* DOS can reclaim an embedded Process port during the sleep. */
-        if (m->native != io || m->m68k != addr || m->lost_process_port)
-            return FALSE;
-    }
+    /* Even a signalling twin can be disarmed during the lock drop. */
+    struct M68KWait wait = {0, 20000, 0, FALSE};
+    wait_until(ctx, ts, &wait, timer_ready, &timer);
+    if (wait.slept && timer_lost(&timer))
+        return FALSE;
     BOOL done = CheckIO(io) != NULL && !m68k_task_removed(ctx);
     if (done)
         WaitIO(io);
-    if (consumed && !IsListEmpty(&port->mp_MsgList) &&
+    if (wait.received && !IsListEmpty(&port->mp_MsgList) &&
         (port->mp_Flags & PF_ACTION) == PA_SIGNAL && port->mp_SigTask == ts->task)
-        SetSignal(consumed, consumed);
+        SetSignal(wait.received, wait.received);
     return done;
 }
 
-/* Wait() for sigs, or until the request completes, serving the timers */
+static BOOL wait_requested(struct M68KWait *wait, void *data)
+{
+    struct IORequest *until = (struct IORequest *)data;
+
+    return wait->received || (until && CheckIO(until));
+}
+
 static ULONG wait_core(struct M68KEmuContext *ctx, ULONG sigs, struct IORequest *until)
 {
-    struct M68KTaskState *ts = m68k_ts(ctx);
-    ULONG vbr = M68KEmu_GetVBR(ts->cur_cpu);
-    unsigned ipl = (M68KEmu_GetSR(ts->cur_cpu) >> 8) & 7;
+    struct M68KWait wait = {sigs, 0, 0, FALSE};
+    BOOL done = wait_until(ctx, m68k_ts(ctx), &wait, wait_requested, until);
 
-    if (ctx->faulted || m68k_task_removed(ctx))
-    {
-        if (until)
-            timer_reap(until, TRUE);
+    if (done && wait.received)
+        return wait.received;
+    if (until)
+        timer_reap(until, !done);
+    /* On a stop after sleep, wait_cycle already cleared the private bit. */
+    if (done || !wait.slept)
         SetSignal(0, SIGF_M68KEMU);
-        return 0;
-    }
-    sigs &= ~SIGF_M68KEMU;
-    for (;;)
-    {
-        if (until && CheckIO(until))
-        {
-            timer_reap(until, FALSE);
-            SetSignal(0, SIGF_M68KEMU);
-            return 0;
-        }
-        ULONG us = m68k_chipset_wait_us(ctx, vbr, ipl);
-        ULONG r = wait_cycle(ctx, ts, sigs, us);
-        if (ctx->faulted || m68k_task_removed(ctx))
-        {
-            if (until)
-                timer_reap(until, TRUE);
-            return 0;
-        }
-        if (r & sigs)
-            return r & sigs;
-    }
+    return 0;
 }
 
 ULONG m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG sigs)

@@ -49,7 +49,7 @@ static auto *const child_task = &child_storage;
 
 enum class ArmInWait { none, vblank, intena, cia, earlier_cia };
 
-enum class TimerCase { none, single, shared, abort, ignored, foreign };
+enum class TimerCase { none, single, shared, abort, ignored, foreign, predicate };
 static constexpr ULONG TIMER_IO = 0x3800;
 static constexpr ULONG REPLY_SIG = 1u << 17;
 static constexpr ULONG TIMER_US = 3 * VBL_US + 5000;
@@ -68,6 +68,7 @@ struct TestHost
     struct M68KTaskState *child = nullptr;
     std::vector<PendingTimer> timers;
     TimerCase timer_case = TimerCase::none;
+    BOOL complete = FALSE;
     struct IORequest *program = nullptr;
     struct Message other = {};
     unsigned submissions = 0, collections = 0;
@@ -423,6 +424,8 @@ ULONG Wait(ULONG sigs)
     ++host.waits;
     assert(host.waits <= host.max_waits && !host.ctx->gil.owner);
     host.waiting_cpu = host.child->cur_cpu;
+    if (host.timer_case == TimerCase::predicate)
+        assert(sigs == SIGF_M68KEMU && host.ctx->chipset_waiters);
     if (host.program)
     {
         bool poll = host.timer_case == TimerCase::ignored || host.timer_case == TimerCase::foreign;
@@ -442,6 +445,12 @@ ULONG Wait(ULONG sigs)
         for (const auto &entry : host.timers)
             if (entry.at < earliest)
                 earliest = entry.at;
+        if (host.timer_case == TimerCase::predicate && earliest >= host.app_signal_at)
+        {
+            host.now = host.app_signal_at;
+            host.complete = TRUE;
+            return SIGF_M68KEMU;
+        }
         if ((sigs & APP_SIG) && earliest >= host.app_signal_at)
             break;
         host.now = earliest;
@@ -499,6 +508,8 @@ static IPTR probe_irq(M68KEmuContext *ctx, void *cpu)
     UWORD sr = M68KEmu_GetSR(cpu);
     unsigned level = (sr >> 8) & 7;
     unsigned depth = host.waiting_cpu ? 1 : 0;
+    if (host.timer_case == TimerCase::predicate)
+        assert(!host.complete && !host.returned && FindTask(NULL) == child_task);
     if (host.program)
     {
         assert(!host.returned && !host.collections && host.child->cur_cpu == cpu);
@@ -547,7 +558,7 @@ static void immediate_waits(M68KEmuContext *ctx, void *cpu)
     host.collections = 0;
 }
 
-static IPTR timer_call(M68KEmuContext *ctx, void *cpu)
+static void check_immediate_timer(M68KEmuContext *ctx, void *cpu)
 {
     if (host.synchronous)
     {
@@ -561,13 +572,10 @@ static IPTR timer_call(M68KEmuContext *ctx, void *cpu)
     }
     else
         immediate_waits(ctx, cpu);
-    ULONG data[8], address[8];
-    for (int n = 0; n < 8; ++n)
-    {
-        data[n] = M68KEmu_GetD(cpu, n);
-        address[n] = M68KEmu_GetA(cpu, n);
-    }
-    UWORD sr = M68KEmu_GetSR(cpu);
+}
+
+static IPTR timer_request(M68KEmuContext *ctx, void *cpu)
+{
     m68k_write16(ctx, TIMER_IO + IO_COMMAND, TR_ADDREQUEST);
     m68k_write32(ctx, TIMER_IO + IO_LENGTH, TIMER_US);
     if (host.timer_case == TimerCase::single)
@@ -576,7 +584,25 @@ static IPTR timer_call(M68KEmuContext *ctx, void *cpu)
         m68k_SendIO(ctx, cpu);
     IPTR result = (host.synchronous) ? m68k_DoIO(ctx, cpu) : m68k_WaitIO(ctx, cpu);
     assert(host.begins == ((host.synchronous) ? 2u : 0u));
+    return result;
+}
+
+static IPTR timer_call(M68KEmuContext *ctx, void *cpu)
+{
+    bool predicate = host.timer_case == TimerCase::predicate;
+    if (!predicate)
+        check_immediate_timer(ctx, cpu);
+    ULONG data[8], address[8];
+    for (int n = 0; n < 8; ++n)
+    {
+        data[n] = M68KEmu_GetD(cpu, n);
+        address[n] = M68KEmu_GetA(cpu, n);
+    }
+    UWORD sr = M68KEmu_GetSR(cpu);
+    IPTR result = (predicate) ? child_irq_wait_until(ctx, &host.complete) : timer_request(ctx, cpu);
     host.returned = true;
+    if (predicate)
+        assert(ctx->gil.owner == child_task && host.child->cur_cpu == cpu && !ctx->chipset_waiters);
     for (int n = 0; n < 8; ++n)
     {
         assert(data[n] == M68KEmu_GetD(cpu, n));
@@ -627,14 +653,12 @@ static bool timer_deadlines(M68KEmuContext *ctx, TimerCase mode)
     return host.now == CLOCK_START + elapsed;
 }
 
-static bool run_timer(M68KEmuContext *ctx, TimerCase mode)
+static void setup_timer(M68KEmuContext *ctx, TimerCase mode, MsgPort &port, timerequest &req)
 {
-    struct MsgPort port = {};
     port.mp_Flags = (mode == TimerCase::ignored) ? PA_IGNORE : PA_SIGNAL;
     port.mp_SigTask = (mode == TimerCase::foreign) ? parent_task : child_task;
     port.mp_SigBit = 17;
     NEWLIST(&port.mp_MsgList);
-    struct timerequest req = {};
     host.timer_case = mode;
     host.program = &req.tr_node;
     host.program->io_Message.mn_ReplyPort = &port;
@@ -644,6 +668,10 @@ static bool run_timer(M68KEmuContext *ctx, TimerCase mode)
     slot.native = host.program;
     slot.m68k = TIMER_IO;
     slot.kind = DEV_TIMER;
+}
+
+static LONG run_timer_call(M68KEmuContext *ctx)
+{
     ULONG regs[15] = {};
     for (unsigned i = 0; i < 15; ++i)
         regs[i] = 0x12340000 + i;
@@ -655,6 +683,36 @@ static bool run_timer(M68KEmuContext *ctx, TimerCase mode)
     m68k_gil_obtain(ctx);
     LONG result = static_cast<LONG>(M68KEmu_RunTask(ctx, CHILD, CHILD_STACK, regs));
     m68k_gil_release(ctx);
+    return result;
+}
+
+static bool run_predicate(M68KEmuContext *ctx)
+{
+    host.timer_case = TimerCase::predicate;
+    LONG result = run_timer_call(ctx);
+    bool ok = result == TRUE && host.complete && host.returned && host.now == host.app_signal_at &&
+        host.arm_signals == 1 && host.waits == host.timer_wakes + 2 && host.timer_wakes == 3 &&
+        host.irq_levels == std::vector<UWORD>{2, 3, 3} && host.irq_times.size() == 3 &&
+        host.irq_times[0] > ARM_AT && host.irq_times[0] <= ARM_AT + CIA_US &&
+        host.irq_times[1] == CLOCK_START + VBL_US &&
+        host.irq_times[2] == CLOCK_START + 2 * VBL_US &&
+        m68k_read32(ctx, COUNTER) == 3 && host.context_ok && !ctx->chipset.irq_active &&
+        !ctx->faulted && !ctx->chipset_waiters && !host.child->nest_depth && !host.child->cur_cpu &&
+        child_task->tc_SigAlloc == 0xffffffffu && child_task->tc_SigRecvd == APP_SIG &&
+        host.timers.empty() && !host.delay_double_submits;
+    m68k_ts_timers_free(host.child);
+    return ok;
+}
+
+static bool run_timer(M68KEmuContext *ctx, TimerCase mode)
+{
+    if (mode == TimerCase::predicate)
+        return run_predicate(ctx);
+    struct MsgPort port = {};
+    struct timerequest req = {};
+    setup_timer(ctx, mode, port, req);
+    auto &slot = ctx->ioreqs[0];
+    LONG result = run_timer_call(ctx);
 
     bool aborted = mode == TimerCase::abort;
     LONG error = (aborted) ? IOERR_ABORTED : 0;
@@ -1067,6 +1125,8 @@ int main(int argc, char **argv)
     bool saturated = test_case("blocked Wait with all user signals allocated", 0, true, true);
     bool nested = test_nested_delay();
     bool ok = vbl && wait && cia && saturated && nested;
+    ok &= test_case("predicate wait with late CIA-A", 0, true, true,
+                    ArmInWait::earlier_cia, TimerCase::predicate);
     for (auto mode : {TimerCase::single, TimerCase::shared, TimerCase::abort,
                       TimerCase::ignored, TimerCase::foreign})
     {

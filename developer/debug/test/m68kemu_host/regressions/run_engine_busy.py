@@ -65,10 +65,11 @@ def prepare(bridge, output):
 
     wait_code = tasks_text[tasks_text.index("struct M68KChipsetWaiter\n{"):
                            tasks_text.index("static BOOL cia_wait_req(")]
+    wait_code += extract_struct(tasks, "M68KWait")
     wait_code += "".join(extract_function(tasks, name) for name in (
         "cia_wait_req", "timer_reap", "m68k_ts_timers_free",
         "m68k_task_removed",
-        "wait_cycle",
+        "wait_cycle", "wait_until", "wait_requested",
         "wait_core", "m68k_wait_sigs", "m68k_ts_drop",
         "m68k_chipset_wait_armed", "delay_native", "m68k_delay_ticks",
     ))
