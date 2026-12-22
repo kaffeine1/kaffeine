@@ -31,6 +31,9 @@
 #include <dos/dosextens.h>
 #include <workbench/startup.h>
 #include <proto/exec.h>
+#if defined(__AROSEXEC_SMP__)
+#include <proto/kernel.h>
+#endif
 #include <proto/dos.h>
 #include <string.h>
 
@@ -200,6 +203,15 @@ static void timer_reap(struct IORequest *io, BOOL cancel)
 
 void m68k_ts_timers_free(struct M68KTaskState *ts)
 {
+    /* The packet port also exists when timer setup failed. Even a
+       stopped caller collects its carrier before dropping this state. */
+    if (ts->file_reply)
+    {
+        FreeMem(ts->file_reply, sizeof(*ts->file_reply));
+        ts->file_reply = NULL;
+        if (!ts->cia_req)
+            SetSignal(0, SIGF_M68KEMU);
+    }
     if (!ts->cia_req)
         return;
     timer_reap(&ts->cia_req->tr_node, TRUE);
@@ -285,6 +297,115 @@ static BOOL wait_until(struct M68KEmuContext *ctx, struct M68KTaskState *ts,
         wait->slept = TRUE;
     }
     return FALSE;
+}
+
+static struct MsgPort *packet_reply_port(void)
+{
+#if defined(__AROSEXEC_SMP__)
+    APTR KernelBase = OpenResource((CONST_STRPTR)"kernel.resource");
+    if (!KernelBase)
+        return NULL;
+#endif
+    struct MsgPort *port = AllocMem(sizeof(*port), MEMF_PUBLIC | MEMF_CLEAR);
+    if (!port)
+        return NULL;
+    port->mp_Node.ln_Type = NT_MSGPORT;
+    port->mp_Flags = PA_SIGNAL;
+    port->mp_SigBit = SIGB_M68KEMU;
+    port->mp_SigTask = FindTask(NULL);
+#if defined(__AROSEXEC_SMP__)
+    KrnSpinInit(&port->mp_SpinLock);
+#endif
+    NEWLIST(&port->mp_MsgList);
+    return port;
+}
+
+struct PacketWait
+{
+    struct MsgPort *port;
+    struct Message *message;
+};
+
+static BOOL packet_arrived(struct M68KWait *wait, void *data)
+{
+    struct PacketWait *reply = data;
+
+    (void)wait;
+    reply->message = GetMsg(reply->port);
+    return reply->message != NULL;
+}
+
+static void collect_packet(struct M68KEmuContext *ctx, struct M68KTaskState *ts,
+                           struct PacketWait *reply, struct DosPacket *dp,
+                           const struct Message *carrier, struct M68KPacketResult *result)
+{
+    struct M68KWait wait = {0};
+
+    if (!result->no_timer)
+        wait_until(ctx, ts, &wait, packet_arrived, reply);
+    for (;;)
+    {
+        /* A stop, fault or missing timer leaves ownership with the handler. */
+        while (!reply->message && !packet_arrived(&wait, reply))
+            Wait(SIGF_M68KEMU);
+        /* Never abandon a sent packet. The port can be reused only
+           after this exact carrier and both links have been seen. */
+        if (reply->message == carrier && carrier->mn_Node.ln_Name == (char *)dp &&
+            dp->dp_Link == carrier)
+            break;
+        if (!result->protocol_error)
+            result->protocol_error = reply->message;
+        reply->message = NULL;
+    }
+    result->res1 = dp->dp_Res1;
+    result->res2 = dp->dp_Res2;
+}
+
+enum M68KPacketStatus m68k_file_packet(struct M68KEmuContext *ctx, struct MsgPort *dest,
+                                       LONG action, SIPTR arg1,
+                                       struct M68KPacketResult *result)
+{
+    *result = (struct M68KPacketResult){0};
+    if (!dest || !TypeOfMem(dest) || dest->mp_Node.ln_Type != NT_MSGPORT)
+        return M68K_PKT_BAD_DEST;
+    if (ctx->faulted || m68k_task_removed(ctx))
+        return M68K_PKT_STOPPED;
+    struct M68KTaskState *ts = m68k_ts(ctx);
+    if (!ts->task || ts->task != FindTask(NULL) || ts->file_packet_out)
+        return M68K_PKT_STOPPED;
+    /* Reserve the same packet DOS would need first. A first-use port
+       must not take the last memory available for that packet. */
+    struct DosPacket *dp = AllocDosObject(DOS_STDPKT, NULL);
+    if (!dp)
+        return M68K_PKT_NO_PACKET;
+    if (!ts->file_reply)
+        ts->file_reply = packet_reply_port();
+    if (!ts->file_reply)
+    {
+        FreeDosObject(DOS_STDPKT, dp);
+        return M68K_PKT_NO_PORT;
+    }
+    struct PacketWait reply = {ts->file_reply, NULL};
+    const struct Message *carrier = dp->dp_Link;
+    result->no_timer = !cia_wait_req(ts);
+    dp->dp_Type = action;
+    dp->dp_Arg1 = arg1;
+    dp->dp_Arg2 = dp->dp_Arg3 = 0;
+    dp->dp_Arg4 = dp->dp_Arg5 = dp->dp_Arg6 = dp->dp_Arg7 = 0;
+    dp->dp_Res1 = dp->dp_Res2 = 0;
+    /* A native call would keep the program lock until it returns. So does
+       this wait: the second hold turns each release in the wait loop, or in
+       an interrupt handler that waits itself, into a change of depth. */
+    m68k_gil_obtain(ctx);
+    ctx->packet_held = TRUE;
+    ts->file_packet_out = TRUE;
+    SendPkt(dp, dest, reply.port);
+    collect_packet(ctx, ts, &reply, dp, carrier, result);
+    ts->file_packet_out = FALSE;
+    ctx->packet_held = FALSE;
+    m68k_gil_release(ctx);
+    FreeDosObject(DOS_STDPKT, dp);
+    return M68K_PKT_REPLIED;
 }
 
 struct TimerWait

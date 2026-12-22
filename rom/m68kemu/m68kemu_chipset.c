@@ -1023,11 +1023,12 @@ static ULONG paula_release_gil(struct M68KEmuContext *ctx, BOOL bridge_wait)
 
 /* Around native audio I/O. Inside an Exec interrupt, or under Forbid() or
    Disable(), the lock stays with this task, as in m68k_gil_yield(): another
-   task must not run in the middle of the handler. The native I/O completes
-   without the lock. */
+   task must not run in the middle of the handler. The same holds while a
+   private DOS wait keeps the lock. The native I/O completes without it. */
 static ULONG paula_drop_gil(struct M68KEmuContext *ctx)
 {
-    if (ctx->forbid || ctx->disable || m68k_chipset_irq_active_for(&ctx->chipset, FindTask(NULL)))
+    if (ctx->forbid || ctx->disable || ctx->packet_held ||
+        m68k_chipset_irq_active_for(&ctx->chipset, FindTask(NULL)))
         return 0;
     return paula_release_gil(ctx, FALSE);
 }

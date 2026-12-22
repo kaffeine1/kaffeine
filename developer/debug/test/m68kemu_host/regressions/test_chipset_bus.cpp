@@ -1886,6 +1886,10 @@ static void test_delayed_paula_reply()
     run_delayed_audio_case(ctx.get(), DelayedAudioOp::pervol,
                            "AUD0VOL under Disable completes before timeout", set_volume, false);
     ctx->disable = 0;
+    ctx->packet_held = TRUE;
+    run_delayed_audio_case(ctx.get(), DelayedAudioOp::pervol,
+                           "AUD0VOL during a private DOS wait completes before timeout", set_volume, false);
+    ctx->packet_held = FALSE;
     run_delayed_audio_case(ctx.get(), DelayedAudioOp::pervol,
                            "AUD0VOL after the RTE completes before timeout", set_volume);
     m68k_chipset_write16(ctx.get(), 0x096, 1);

@@ -31,6 +31,15 @@ IPTR engine_busy_thunk_RemTask(struct M68KEmuContext *ctx, void *cpu);
 IPTR engine_busy_thunk_WaitPort(struct M68KEmuContext *ctx, void *cpu);
 
 IPTR engine_busy_thunk_AllocEntry(struct M68KEmuContext *ctx, void *cpu);
+
+struct M68KWait;
+BOOL engine_busy_wait_until(struct M68KEmuContext *ctx, struct M68KTaskState *ts,
+                            struct M68KWait *wait, BOOL (*ready)(struct M68KWait *, void *),
+                            void *data);
+BOOL engine_busy_wait_req(struct M68KTaskState *ts);
+struct MsgPort *engine_busy_reply_port(void);
+enum M68KPacketStatus engine_busy_packet(struct M68KEmuContext *ctx, struct M68KPacketResult *result);
+void engine_busy_packet_answer(void);
 void *shadow_lookup(struct M68KEmuContext *ctx, ULONG m68k_addr);
 
 #ifdef __cplusplus

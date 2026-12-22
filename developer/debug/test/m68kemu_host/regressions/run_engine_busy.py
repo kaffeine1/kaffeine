@@ -15,6 +15,7 @@ import tempfile
 sys.dont_write_bytecode = True
 from run_execbase_private import extract_function
 from run_child_projection import extract_struct
+from run_lock_boundary import extract_define, extract_struct as extract_record
 
 HERE = Path(__file__).resolve().parent
 BRIDGE = Path("rom/m68kemu")
@@ -47,6 +48,19 @@ def write_port_thunks(bridge, thunks, output):
     (output / "ports.inc").write_text(port_code)
 
 
+def write_packet(bridge, tasks, output):
+    dos = bridge.parents[1] / "compiler/include/dos"
+    types = (dos / "dosextens.h").read_text(encoding="latin1")
+    code = extract_record(types, "DosPacket", "dosextens.h")
+    code += extract_define((dos / "dos.h").read_text(encoding="latin1"), "DOS_STDPKT", "dos.h")
+    (output / "packet-types.inc").write_text(code)
+    code = extract_struct(tasks, "M68KWait") + extract_struct(tasks, "PacketWait")
+    code += "".join(extract_function(tasks, name) for name in (
+        "packet_arrived", "collect_packet", "m68k_file_packet",
+    ))
+    (output / "packet.inc").write_text(code)
+
+
 def prepare(bridge, output):
     output.mkdir(parents=True, exist_ok=True)
     tasks = bridge / "m68kemu_tasks.c"
@@ -67,7 +81,7 @@ def prepare(bridge, output):
                            tasks_text.index("static BOOL cia_wait_req(")]
     wait_code += extract_struct(tasks, "M68KWait")
     wait_code += "".join(extract_function(tasks, name) for name in (
-        "cia_wait_req", "timer_reap", "m68k_ts_timers_free",
+        "cia_wait_req", "timer_reap", "m68k_ts_timers_free", "packet_reply_port",
         "m68k_task_removed",
         "wait_cycle", "wait_until", "wait_requested",
         "wait_core", "m68k_wait_sigs", "m68k_ts_drop",
@@ -115,7 +129,7 @@ def prepare(bridge, output):
     (output / "thunks.inc").write_text(thunk_code)
     (output / "exit.inc").write_text(extract_function(thunks, "thunk_dos_Exit_m"))
     write_waitport(output, tasks, tasks_text, thunks)
-
+    write_packet(bridge, tasks, output)
 
     signal_code = "".join(
         extract_function(thunks, name)

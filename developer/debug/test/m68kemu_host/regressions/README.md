@@ -2756,6 +2756,17 @@ Direct `WaitForChar()` calls check the signed timeout, D0 and `IoErr()`
 against a recording DOS call for null, NIL, borrowed and projected handles.
 `test-filehandle-stale` also checks the results after a handle is closed.
 
+The private packet sender cases check port allocation, reuse and cleanup,
+a port of its own for a second task, a stale signal, foreign messages and
+an old carrier. The program lock must stay held through every sleep. They check the Process queue and program signals across
+immediate and delayed replies, faults, removal and missing timer service.
+CTRL-C arrives during sleep and stays pending after collection. A foreign
+message wakes a timed wait before the real reply arrives in the drain.
+`CheckSignal()` with every bit set must neither return nor clear the private
+wait signal.
+The `SendPkt()` fixture seeks on a projected file during interrupt service
+and collects its own reply while the private wait is still pending.
+
 Pass `--source-root /path/to/AROS` to select the source tree. The runners
 require the current file projections and port helpers. Use
 `--prepare-only --build-dir /tmp/filehandle-packets` to extract sources
@@ -3004,7 +3015,8 @@ make -C developer/debug/test/m68kemu_host test-engine-busy-sanitize
 The ordinary target is part of `test`. It uses Python 3, a C11/C++20 compiler
 with pthreads and Moira from `rom/m68kemu/Moira` (or `--moira-root`).
 `ENGINE_BUSY_ARGS` passes runner options such as `--source-root PATH` or
-`--build-dir PATH`. The selected tree must include `wait_until()`.
+`--build-dir PATH`. The selected tree must include `wait_until()` and
+`packet_reply_port()`.
 
 The runner compiles the production `m68kemu_moira.cpp` and `m68kemu_chipset.c`
 with the lock, engine and chipset waits, and task and timer cleanup extracted
@@ -3015,6 +3027,11 @@ answers `M68KENG_ERR_STATE` to any call made while another is out, as a real
 domain does. The busy cases park a task's engine call in a Paula register
 write with the program's lock released.
 
+Dropping a task without a timer must free its private DOS port and clear
+the wake bit before reuse.
+A second task that asks for the lock during a private DOS wait must stay out
+while the waiter sleeps, after a stray wake and until the waiter has its
+result, with and without timer service. This runs on the real lock.
 The first-task reuse case uses the real drop and forget steps before placing
 the replacement task in a child slot. It checks engine eligibility and a
 nested interpreter callback. The same calls run with a NULL-task orphan when
