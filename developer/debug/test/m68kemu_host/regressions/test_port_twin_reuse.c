@@ -418,6 +418,14 @@ static struct M68KExecTask *exec_task_record(struct M68KEmuContext *ctx, struct 
     return poll_runner;
 }
 
+/* This fixture opens no audio device. */
+static void m68k_paula_granted(struct M68KEmuContext *ctx, const struct IORequest *io)
+{
+    (void)ctx;
+    (void)io;
+    abort();
+}
+
 static BOOL m68k_wait_timer(struct M68KEmuContext *ctx, const struct M68KIoMap *m)
 {
     (void)ctx;

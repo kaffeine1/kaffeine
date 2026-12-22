@@ -30,6 +30,7 @@ typedef int       BOOL;
 #define MEMF_PUBLIC 1
 #define MEMF_CLEAR  2
 #define IOERR_OPENFAIL (-1)
+#define ADIOERR_ALLOCFAILED (-11)
 
 struct M68KThunkEntry { UWORD lvo; IPTR (*fn)(void *, void *); };
 
@@ -67,7 +68,7 @@ struct IOStdReq {
     ULONG io_Offset;
 };
 struct timerequest { struct IORequest tr_node; ULONG tv_secs, tv_micro; };
-struct IOAudio { struct IORequest ioa_Request; WORD ioa_AllocKey; };
+struct IOAudio { struct IORequest ioa_Request; WORD ioa_AllocKey; ULONG ioa_Length; };
 
 struct M68KIoMap {
     ULONG m68k;
@@ -80,6 +81,7 @@ struct M68KIoMap {
     struct Task *departed;
     struct M68KIoMap *audio_owner;
     struct M68KIoMap *copy_owner;
+    struct M68KPaulaGrant *paula_spare;
     ULONG open_device, open_unit;
     APTR console_window;
     ULONG console_window_addr;
@@ -127,11 +129,18 @@ static APTR AllocVec(ULONG s, ULONG f)
     if (g_fail_alloc) return NULL;
     return (f & MEMF_CLEAR) ? calloc(1, s) : malloc(s);
 }
-static void FreeVec(APTR p) { free(p); }
+static void FreeVec(APTR p)
+{
+    /* The slot does not own this port. */
+    if (p == &g_port) abort();
+    free(p);
+}
 static struct Task *FindTask(CONST_STRPTR n) { (void)n; return &g_task; }
 static void CloseDevice(const struct IORequest *io) { (void)io; abort(); }
 static void m68k_log(struct M68KEmuContext *ctx, const char *fmt, ...) { (void)ctx; (void)fmt; }
 static ULONG m68k_bptr_out(struct M68KEmuContext *ctx, BPTR b) { (void)ctx; return b ? 0x10000004u : 0; }
+static BOOL m68k_paula_reserve(struct M68KEmuContext *ctx, unsigned slot)
+{ (void)ctx; (void)slot; return TRUE; }
 static void m68k_paula_attach(struct M68KEmuContext *ctx, struct IORequest *io) { (void)ctx; (void)io; }
 static void io_port_task(struct MsgPort *p, struct Task *t) { (void)p; (void)t; }
 static void io_in(struct M68KEmuContext *ctx, struct M68KIoMap *slot) { (void)ctx; (void)slot; }

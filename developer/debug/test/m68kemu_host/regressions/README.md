@@ -2388,9 +2388,15 @@ The fixture extracts the device bridge and deletion thunk. With a
 full request table, simulated Paula calls let a
 peer submit or close during quick `DoIO()` and `BeginIO()` completion.
 The fixture also exercises mark clearance and refusal, marked open,
+a peer closing the original during its first attachment,
 an abort delivered to a marked `DoIO()` waiter, eviction and rebinding,
 `WaitIO()` after a refused submission, and refusal followed by deletion
-after the reply port gains a native twin. The lock and port doubles model
+after the reply port gains a native twin. An allocation without memory for
+its record must not reach the device, and must show as failed in `io_Error`,
+`DoIO()`, `WaitIO()`, `CheckIO()` and `GetMsg()`, also to a second task after
+the first was stopped in its wait. A grant to a stopped `DoIO()` or `WaitIO()`
+must be recorded. The
+lock and port doubles model
 recursive depth, a queued native abort reply and a signal to the waiter.
 The fixture cannot establish native task ownership, scheduling, late
 replies or real allocator reuse. Holding freed blocks until case end
@@ -2897,6 +2903,35 @@ A failed repeat on an attached channel still allows a request when the
 program stops DMA after a successful initial write. A word that ends after
 the program has removed its vector must acknowledge the request and mask
 that source alone. Periods below 124 must be timed as 124.
+Allocation results also go through `m68k_ioreq_out()`. The cases cover
+separate keys, a single-channel takeover, a free through an original or a
+copy, an aborted repeat with a lost key and close after a request was
+reused for a second allocation. Two attachments that cross while a third
+task has the Paula port must leave the channel to the last allocation, and
+a free during the wait or the flush of an attachment must win. If two opens
+collect their replies in the opposite order, the later allocation must keep
+its key and holder, and its close must free it, also when a copy made it or
+an open did.
+If one free grants a waiting allocation and a second one takes the channel by
+its higher precedence, the second must keep it. If a native program came
+between the two grants, so that the lower precedence is the last, closing the
+two opens in either order must leave the channel free, and each close must
+leave the other open's channel alone. The same must hold when a new allocation
+gets the key that a free has just ended, and when two opens were granted the
+same key. An allocation freed by its key before its reply is collected must
+not be attached. Without memory for the record of a grant, the command or the
+open must fail with `ADIOERR_ALLOCFAILED`, no unit and the submitted key before
+the device sees it, also when the submitting task ends before it collects the
+reply. The record must be freed once when the allocation fails or is aborted,
+and when its task ends or its open closes first. A grant to a wait that is
+stopped must be recorded once. An open without a length allocates nothing: it
+gets no record, whatever its `io_Unit` says. Deleting the copy that allocated
+a channel must leave it playing. A free must wait for the port unsent, and
+return an error if its task is stopped there. It must also collect a loop that
+plays and the one that waits behind it, as must the loss of the key. Freeing a
+stopped channel, or losing it to another open, must withdraw the request of
+its last word. An allocation whose reply is dropped with its request must be
+freed when the open closes.
 At `cbfa7f45`, the device sees zero flags on writes and only IOF_QUICK on
 controls. No Moira checkout or native audio device is required.
 

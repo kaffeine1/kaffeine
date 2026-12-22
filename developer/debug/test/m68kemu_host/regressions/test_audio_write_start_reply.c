@@ -396,6 +396,35 @@ static void m68k_paula_free(struct M68KEmuContext *ctx)
 {
     ctx->paula_holder = NULL;
 }
+
+static BOOL m68k_paula_reserve(struct M68KEmuContext *ctx, unsigned slot)
+{ (void)ctx; (void)slot; return TRUE; }
+/* The chipset bus fixture covers key retirement. */
+static unsigned m68k_paula_key_slot(const struct M68KEmuContext *ctx, UWORD key)
+{ (void)ctx; (void)key; return M68KEMU_MAX_IOREQS; }
+static void m68k_paula_granted(struct M68KEmuContext *ctx, const struct IORequest *io)
+{ (void)ctx; (void)io; }
+static BOOL m68k_paula_retire(struct M68KEmuContext *ctx, unsigned slot)
+{
+    (void)ctx;
+    (void)slot;
+    return TRUE;
+}
+
+static void m68k_paula_detach(struct M68KEmuContext *ctx, const struct IORequest *io,
+                              const struct IORequest *heir)
+{
+    (void)heir;
+    if (ctx->paula_holder == io)
+        m68k_paula_free(ctx);
+}
+
+static BOOL m68k_paula_wait_free(struct M68KEmuContext *ctx, const struct IORequest *io)
+{ (void)ctx; (void)io; abort(); }
+
+static void m68k_paula_release(struct M68KEmuContext *ctx, const struct IORequest *io)
+{ (void)ctx; (void)io; abort(); }
+
 BOOL m68k_release_copy(struct M68KEmuContext *ctx, struct M68KIoMap *m);
 IPTR m68k_AbortIO(struct M68KEmuContext *ctx, void *cpu);
 static void Delay(ULONG ticks)

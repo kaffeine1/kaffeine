@@ -66,6 +66,7 @@ typedef const char *CONST_STRPTR;
 #define UNKNOWN_COMMAND    0x4567
 
 #define IOERR_OPENFAIL (-1)
+#define ADIOERR_ALLOCFAILED (-11)
 #define IOERR_ABORTED  (-2)
 #define IOERR_BADLENGTH (-4)
 #define IOERR_UNITBUSY (-6)
@@ -308,6 +309,34 @@ static void m68k_paula_free(struct M68KEmuContext *ctx)
         m68k_gil_obtain(ctx);
     }
     g_paula_holder = NULL;
+}
+
+static void m68k_paula_detach(struct M68KEmuContext *ctx, const struct IORequest *io,
+                              const struct IORequest *heir)
+{
+    (void)heir;
+    if (g_paula_holder == io)
+        m68k_paula_free(ctx);
+}
+
+static void m68k_paula_release(struct M68KEmuContext *ctx, const struct IORequest *io)
+{
+    if (io->io_Command == ADCMD_FREE)
+        m68k_paula_detach(ctx, io, NULL);
+}
+
+static BOOL m68k_paula_reserve(struct M68KEmuContext *ctx, unsigned slot)
+{ (void)ctx; (void)slot; return TRUE; }
+/* The chipset bus fixture covers key retirement. */
+static unsigned m68k_paula_key_slot(const struct M68KEmuContext *ctx, UWORD key)
+{ (void)ctx; (void)key; return M68KEMU_MAX_IOREQS; }
+static void m68k_paula_granted(struct M68KEmuContext *ctx, const struct IORequest *io)
+{ (void)ctx; (void)io; }
+static BOOL m68k_paula_retire(struct M68KEmuContext *ctx, unsigned slot)
+{
+    (void)ctx;
+    (void)slot;
+    return TRUE;
 }
 static ULONG m68k_bptr_out(struct M68KEmuContext *ctx, BPTR b) { (void)ctx; return (ULONG)(b ? 0x20000000u : 0); }
 static ULONG M68KEmu_FindLibBase(struct M68KEmuContext *ctx, const char *n) { (void)ctx; (void)n; return 0x400; }
@@ -1133,7 +1162,7 @@ static void hook_copy_starts_draining_during_paula(struct M68KEmuContext *ctx)
 {
     (void)ctx;
     /* Simulate exiting worker entering io_drain_bounded(copy) while main
-       dropped the GIL inside m68k_paula_free(). */
+       dropped the GIL inside m68k_paula_detach(). */
     if (g_check_slot_during_paula)
         g_saw_draining_during_paula = g_check_slot_during_paula->draining;
     if (g_copy_slot_during_paula)
@@ -3065,7 +3094,7 @@ static void run_all_scenarios(void)
     struct M68KIoMap *paula_copy = io_find(&ctx, 0x9900);
     struct IORequest *paula_copy_io = paula_copy->native;
 
-    /* Main closes original; during m68k_paula_free() worker marks copy draining and stays draining past bound. */
+    /* Main closes original; during m68k_paula_detach() worker marks copy draining and stays draining past bound. */
     g_cur_task = &pB.pr_Task;
     g_check_slot_during_paula = paula_orig;
     g_copy_slot_during_paula = paula_copy;
@@ -3074,9 +3103,9 @@ static void run_all_scenarios(void)
     g_delay_calls = 0;
     g_gil_held = TRUE;
     close_dev(&ctx, 0x9800);
-    CHECK(g_saw_draining_during_paula, "original was marked draining across m68k_paula_free");
+    CHECK(g_saw_draining_during_paula, "original was marked draining across m68k_paula_detach");
     CHECK(!is_freed(paula_copy_io) && !is_freed(paula_orig_io) && io_find(&ctx, 0x9800) == paula_orig,
-          "audio_close saw copy draining after m68k_paula_free and deferred without freeing copy");
+          "audio_close saw copy draining after m68k_paula_detach and deferred without freeing copy");
     CHECK(paula_copy->draining && !paula_orig->draining,
           "original draining cleared while copy stayed draining");
     /* Explicit close can start native abort but leaves a pending copy bound. */
@@ -3132,7 +3161,7 @@ static void run_all_scenarios(void)
     struct IORequest *peer_close_io = peer_close_map->native;
     g_paula_holder = peer_close_io;
     send_io(&ctx, 0x9c00);
-    /* Worker A exits; during m68k_paula_free() in io_drain_bounded(), peer B calls CloseDevice(0x9c00). */
+    /* Worker A exits; during m68k_paula_detach() in io_drain_bounded(), peer B calls CloseDevice(0x9c00). */
     g_close_peer = &pB.pr_Task;
     g_peer_close_addr_during_paula = 0x9c00;
     g_paula_free_hook = hook_peer_close_during_paula;

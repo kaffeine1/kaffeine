@@ -55,6 +55,7 @@ typedef bool BOOL;
 #define UNIT_VBLANK 1
 #define ADCMD_FREE 9
 #define ADCMD_ALLOCATE 32
+#define ADIOERR_ALLOCFAILED (-11)
 #define ADIOF_WRITEMESSAGE 128
 #define NT_MSGPORT 4
 #define NT_MESSAGE 5
@@ -407,6 +408,17 @@ static BOOL m68k_wait_timer(const struct M68KEmuContext *ctx, const struct M68KI
 static void m68k_paula_attach(const struct M68KEmuContext *ctx, const struct IORequest *io) { abort(); }
 static BOOL m68k_paula_holder(const struct M68KEmuContext *ctx, const struct IORequest *io) { return FALSE; }
 static void m68k_paula_free(const struct M68KEmuContext *ctx) {}
+static void m68k_paula_detach(const struct M68KEmuContext *ctx, const struct IORequest *io,
+                              const struct IORequest *heir) {}
+static void m68k_paula_release(const struct M68KEmuContext *ctx, const struct IORequest *io) { abort(); }
+static BOOL m68k_paula_wait_free(const struct M68KEmuContext *ctx, const struct IORequest *io) { abort(); }
+static BOOL m68k_paula_reserve(struct M68KEmuContext *ctx, unsigned slot)
+{ (void)ctx; (void)slot; return TRUE; }
+static unsigned m68k_paula_key_slot(const struct M68KEmuContext *ctx, UWORD key)
+{ (void)ctx; (void)key; return M68KEMU_MAX_IOREQS; }
+static void m68k_paula_granted(struct M68KEmuContext *ctx, const struct IORequest *io)
+{ (void)ctx; (void)io; }
+static BOOL m68k_paula_retire(const struct M68KEmuContext *ctx, unsigned slot) { return TRUE; }
 static void AddTime(const struct timeval *d, const struct timeval *s) {}
 static void SubTime(const struct timeval *d, const struct timeval *s) {}
 static LONG CmpTime(const struct timeval *d, const struct timeval *s) { return 0; }

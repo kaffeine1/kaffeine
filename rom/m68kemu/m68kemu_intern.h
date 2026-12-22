@@ -354,6 +354,10 @@ struct M68KEmuContext
         ULONG open_device, open_unit; /* program values published at open */
         APTR console_window; /* native Window retained by a console open */
         ULONG console_window_addr; /* program Window address for cu_Window */
+        struct M68KPaulaGrant *paula_grants; /* keys granted to the original open and not freed */
+        UWORD paula_key[4]; /* of those, the ones that seem to have the channels */
+        struct M68KPaulaGrant *paula_spare; /* record for the allocation that this request asks for */
+        BOOL paula_saved;   /* what this request allocated or freed is recorded there */
     } ioreqs[M68KEMU_MAX_IOREQS];
     UWORD num_console_units;
     struct M68KChild *held_children; /* exited children awaiting their own I/O */

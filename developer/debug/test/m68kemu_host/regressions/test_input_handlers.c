@@ -765,6 +765,8 @@ static void m68k_child_hold_clear(struct M68KEmuContext *ctx, ULONG slot)
     (void)slot;
 }
 
+static void m68k_paula_granted(struct M68KEmuContext *ctx, const struct IORequest *io)
+{ (void)ctx; (void)io; }
 static BOOL m68k_paula_holder(struct M68KEmuContext *ctx, struct IORequest *io)
 {
     (void)ctx;
@@ -772,9 +774,12 @@ static BOOL m68k_paula_holder(struct M68KEmuContext *ctx, struct IORequest *io)
     return FALSE;
 }
 
-static void m68k_paula_free(struct M68KEmuContext *ctx)
+static void m68k_paula_detach(struct M68KEmuContext *ctx, const struct IORequest *io,
+                              const struct IORequest *heir)
 {
     (void)ctx;
+    (void)io;
+    (void)heir;
 }
 
 static void audio_discard_write_msg(struct Message *msg)

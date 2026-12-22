@@ -13,6 +13,7 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
+from device_commands import device_commands
 from run_memory_bounds import extract_function
 
 HERE = Path(__file__).resolve().parent
@@ -65,6 +66,35 @@ def prepare(root, output):
     thunk_code += '\n    { 0, nullptr }\n};\n'
     (output / 'thunks.inc').write_text(thunk_code)
     (output / 'chipset.inc').write_text('#include "m68kemu_chipset.c"\n')
+    devices = bridge / 'm68kemu_devices.c'
+    layout = between(devices, '#define IO_MSGTYPE', 'static struct M68KIoMap *io_find')
+    for header, name in (('input', 'IND_ADDHANDLER'), ('input', 'IND_REMHANDLER'),
+                         ('trackdisk', 'TD_REMOVE')):
+        commands = (root / f'compiler/include/devices/{header}.h').read_text(encoding='latin-1')
+        layout += re.search(r'^#define ' + name + r'\s+[^\n]+', commands, re.M)[0] + '\n'
+    layout += device_commands(root)
+    copyout = sections(devices, 'io_slot_done m68k_ioreq_of input_handler_command '
+                                'io_takes_time clip_id_fits '
+                                'audio_mirror_unported_start m68k_ioreq_out '
+                                'audio_write_prepare audio_begin io_find io_in '
+                                'io_port_task io_reply_port io_wait_drained '
+                                'io_wait_polls io_wait_done io_in_flight io_collect io_wait_cancel '
+                                'io_wait io_release io_unlink_reply '
+                                'audio_drain audio_copy_idle m68k_release_copy '
+                                'io_copy_idle io_holds_clip io_free_slot io_open_slot m68k_OpenDevice '
+                                'audio_copy_done m68k_WaitIO '
+                                'audio_copy_reply_port audio_open_owner io_refresh_reply_port '
+                                'io_copies io_copy_owner io_new_copy io_submit_map '
+                                'io_port_wakes_me audio_close_finish audio_copy_is_bound audio_close '
+                                'port_targets_other input_reply_may_be_linked io_disarm_reply_ports '
+                                'io_drain_bounded io_task_takes_hold io_task_end_tag '
+                                'io_task_end_proc_port m68k_devices_task_end')
+    # C++ scopes the nested tag and requires an explicit conversion from APTR.
+    copyout = copyout.replace('struct M68KIoMap', 'M68KEmuContext::M68KIoMap')
+    copyout = copyout.replace('IORequest *io = native;', 'IORequest *io = static_cast<IORequest *>(native);')
+    copyout = copyout.replace('m68k_to_host(ctx, data)', 'static_cast<UBYTE *>(m68k_to_host(ctx, data))')
+    copyout = copyout.replace('fresh = {0};', 'fresh = {};')
+    (output / 'audio_result.inc').write_text(layout + copyout)
 
 
 def run(args, output, dma_enable=False):

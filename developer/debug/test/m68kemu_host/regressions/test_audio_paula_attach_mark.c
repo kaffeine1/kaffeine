@@ -64,6 +64,7 @@ typedef IPTR BPTR;
 #define IND_ADDHANDLER      9
 #define IND_REMHANDLER     10
 #define ADCMD_ALLOCATE     32
+#define ADIOERR_ALLOCFAILED (-11)
 #define ADCMD_FREE          9
 #define ADIOF_WRITEMESSAGE (1U << 7)
 
@@ -409,7 +410,12 @@ static void PutMsg(struct MsgPort *port, struct Message *msg)
         Signal(port->mp_SigTask, 1UL << port->mp_SigBit);
 }
 static ULONG g_replies;
-static void ReplyMsg(struct Message *m) { (void)m; g_replies++; }
+static void ReplyMsg(struct Message *m)
+{
+    g_replies++;
+    m->mn_Node.ln_Type = NT_REPLYMSG;
+    PutMsg(m->mn_ReplyPort, m);
+}
 /* A wait of the caller lets the other tasks run: the hook stands for the
    task the caller waits for. */
 static void (*g_delay_hook)(void) = NULL;
@@ -465,7 +471,7 @@ static struct MsgPort *m68k_port_twin(struct M68KEmuContext *ctx, ULONG mport, B
 static struct Device g_dev_audio, g_dev_timer;
 static struct Unit g_unit_real;
 static BOOL g_next_begin_quick = FALSE;
-static ULONG g_aborts, g_native_waits;
+static ULONG g_aborts, g_native_waits, g_begins;
 static BOOL g_abort_completes;
 static void (*g_in_wait)(struct IORequest *io);
 static struct IORequest *g_in_flight;
@@ -487,6 +493,7 @@ static void CloseDevice(struct IORequest *io)
 
 static void BeginIO(struct IORequest *io)
 {
+    g_begins++;
     if (is_freed(io))
     {
         g_freed_io_ops++;
@@ -537,7 +544,7 @@ static ULONG Wait(ULONG mask)
 
     g_in_wait = NULL;
     if (fn)
-        fn(g_watched_slot->native);
+        fn(g_watched_slot ? g_watched_slot->native : g_in_flight);
     else if (g_in_flight && !CheckIO(g_in_flight))
         g_in_flight->io_Message.mn_Node.ln_Type = NT_FREEMSG;
     else
@@ -587,11 +594,43 @@ static BOOL m68k_paula_holder(struct M68KEmuContext *ctx, struct IORequest *io)
     }
     return g_paula_holder == io;
 }
-static void m68k_paula_free(struct M68KEmuContext *ctx)
+static void m68k_paula_detach(struct M68KEmuContext *ctx, const struct IORequest *io,
+                              const struct IORequest *heir)
 {
     (void)ctx;
+    (void)io;
+    (void)heir;
     g_paula_holder = NULL;
 }
+
+/* The chipset bus fixture covers key retirement. */
+static unsigned m68k_paula_key_slot(const struct M68KEmuContext *ctx, UWORD key)
+{ (void)ctx; (void)key; return M68KEMU_MAX_IOREQS; }
+static BOOL g_no_record;
+static BOOL m68k_paula_reserve(struct M68KEmuContext *ctx, unsigned slot)
+{ (void)ctx; (void)slot; return !g_no_record; }
+/* The last request seen here with a grant that is still pending. */
+static struct IORequest *g_recorded;
+static void m68k_paula_granted(struct M68KEmuContext *ctx, const struct IORequest *io)
+{
+    for (int i = 0; i < M68KEMU_MAX_IOREQS; i++)
+        if (ctx->ioreqs[i].native == io && ctx->ioreqs[i].pending && !io->io_Error &&
+            io->io_Command == ADCMD_ALLOCATE && CheckIO(ctx->ioreqs[i].native))
+            g_recorded = ctx->ioreqs[i].native;
+}
+static BOOL m68k_paula_retire(struct M68KEmuContext *ctx, unsigned slot)
+{
+    (void)ctx;
+    (void)slot;
+    return TRUE;
+}
+
+static BOOL m68k_paula_wait_free(struct M68KEmuContext *ctx, const struct IORequest *io)
+{ (void)ctx; (void)io; abort(); }
+
+static void m68k_paula_release(struct M68KEmuContext *ctx, const struct IORequest *io)
+{ (void)ctx; (void)io; abort(); }
+
 static void m68k_paula_attach(struct M68KEmuContext *ctx, struct IORequest *io)
 {
     if (g_paula_attach_hook)
@@ -628,16 +667,17 @@ static BOOL m68k_wait_timer(struct M68KEmuContext *ctx, const struct M68KIoMap *
     return FALSE;  /* No running CPU in this fixture. */
 }
 
+static BOOL g_task_removed;
 static BOOL m68k_task_removed(struct M68KEmuContext *ctx)
 {
     (void)ctx;
-    return FALSE;
+    return g_task_removed;
 }
 
 static const BOOL *m68k_task_stop_flag(struct M68KEmuContext *ctx)
 {
     (void)ctx;
-    return NULL;
+    return &g_task_removed;
 }
 
 static void m68k_exec_detach(struct M68KEmuContext *ctx, struct Task *task)
@@ -734,6 +774,8 @@ static ULONG open_dev(struct M68KEmuContext *ctx, ULONG io_addr, ULONG port_addr
     snprintf((char *)(ctx->mem + name_addr), 64, "%s", name);
     memset(ctx->mem + io_addr, 0, 64);
     m68k_write32(ctx, io_addr + IO_REPLYPORT, port_addr);
+    if (!strcmp(name, "audio.device"))
+        m68k_write32(ctx, io_addr + IOA_LENGTH, 1);
     memset(&cpu, 0, sizeof(cpu));
     cpu.a[0] = name_addr;
     cpu.a[1] = io_addr;
@@ -1156,6 +1198,30 @@ static void close_during_attach(struct M68KEmuContext *ctx, struct IORequest *io
     g_cur_task = saved;
 }
 
+static void test_initial_attach_close(void)
+{
+    static struct M68KEmuContext ctx;
+    static struct Process task, peer;
+
+    setup_ctx(&ctx);
+    setup_task(&task);
+    setup_task(&peer);
+    g_cur_task = &task.pr_Task;
+    g_peer_task = &peer.pr_Task;
+    g_close_original = TRUE;
+    g_hook_ran = FALSE;
+    g_paula_attach_hook = close_during_attach;
+    CHECK(open_dev(&ctx, ORIG_ADDR, make_port(&ctx, 0x1000, 16), "audio.device") == 0,
+          "the initial open returns from attachment");
+    struct M68KIoMap *slot = io_find(&ctx, ORIG_ADDR);
+    CHECK(g_hook_ran && slot && slot->close_deferred && !slot->draining &&
+          g_paula_holder == slot->native && !is_freed(slot->native) && !g_freed_io_ops,
+          "peer close defers until the original attachment drops its mark");
+    call_io(&ctx, m68k_CloseDevice, ORIG_ADDR);
+    CHECK(!io_find(&ctx, ORIG_ADDR) && !g_paula_holder, "retry closes the original");
+    end_case();
+}
+
 static void check_during_close(struct M68KEmuContext *ctx, struct IORequest *io)
 {
     (void)io;
@@ -1526,8 +1592,124 @@ static void test_audio_begin_quick_releases_hold(void)
     end_case();
 }
 
+static void grant_stopped(struct IORequest *io)
+{
+    io->io_Message.mn_Node.ln_Type = NT_REPLYMSG;
+    PutMsg(io->io_Message.mn_ReplyPort, &io->io_Message);
+    g_task_removed = TRUE;
+}
+
+/* The device grants an allocation just before its waiter is stopped. Nothing
+   is copied to the program, but the grant must be recorded while the request
+   is still pending. */
+static void test_stopped_collection(BOOL doio, BOOL copied)
+{
+    struct M68KEmuContext ctx;
+    struct Process task;
+    const ULONG addr = copied ? COPY_ADDR : ORIG_ADDR;
+    char msg[160];
+
+    setup_ctx(&ctx);
+    setup_task(&task);
+    g_cur_task = &task.pr_Task;
+    ULONG port = make_port(&ctx, 0x1000, 16);
+    CHECK(open_dev(&ctx, ORIG_ADDR, port, "audio.device") == 0, "stopped collection: open audio.device");
+    prep_audio_copy(&ctx, addr, port, 0, ADCMD_ALLOCATE, 0);
+    g_recorded = NULL;
+    g_in_wait = grant_stopped;
+    if (!doio)
+        call_io(&ctx, m68k_SendIO, addr);
+    call_io(&ctx, doio ? m68k_DoIO : m68k_WaitIO, addr);
+    g_task_removed = FALSE;
+    const struct M68KIoMap *m = io_find(&ctx, addr);
+    snprintf(msg, sizeof(msg), "a stopped %s of %s records the grant", doio ? "DoIO" : "WaitIO",
+             copied ? "a copy" : "the opened request");
+    CHECK(m && g_recorded == m->native && !m->pending && m68k_read32(&ctx, addr + IO_UNIT) == 0, msg);
+    end_case();
+}
+
+static BOOL shows_failure(struct M68KEmuContext *ctx, ULONG addr)
+{
+    return ctx->mem[addr + IO_ERROR] == (UBYTE)ADIOERR_ALLOCFAILED &&
+           !m68k_read32(ctx, addr + IO_UNIT) && m68k_read16(ctx, addr + IOA_ALLOCKEY) == 77;
+}
+
+/* There is no memory to record a grant. The allocation fails before the
+   device sees it, however the program looks at the result. After a stopped
+   wait another task looks. */
+static void test_unreserved_allocation(BOOL copied, BOOL doio, BOOL stopped, const char *look)
+{
+    struct M68KEmuContext ctx;
+    struct Process task;
+    const ULONG addr = copied ? COPY_ADDR : ORIG_ADDR;
+    IPTR result = 0, expected = (IPTR)(LONG)ADIOERR_ALLOCFAILED;
+    char msg[160];
+
+    setup_ctx(&ctx);
+    setup_task(&task);
+    g_cur_task = &task.pr_Task;
+    ULONG port = make_port(&ctx, 0x1000, 16);
+    CHECK(open_dev(&ctx, ORIG_ADDR, port, "audio.device") == 0, "unreserved allocation: open audio.device");
+    g_paula_holder = NULL;
+    /* An earlier command has succeeded on one channel. */
+    prep_audio_copy(&ctx, addr, port, 77, ADCMD_ALLOCATE, 0);
+    m68k_write32(&ctx, addr + IO_UNIT, 1);
+    g_begins = 0;
+    g_no_record = TRUE;
+    if (!doio)
+        call_io(&ctx, m68k_SendIO, addr);
+    g_no_record = doio;
+    if (stopped)
+    {
+        g_task_removed = TRUE;
+        call_io(&ctx, doio ? m68k_DoIO : m68k_WaitIO, addr);
+        g_task_removed = FALSE;
+    }
+    if (!strcmp(look, "DoIO") || !strcmp(look, "WaitIO"))
+        result = call_io(&ctx, *look == 'D' ? m68k_DoIO : m68k_WaitIO, addr);
+    else if (!strcmp(look, "CheckIO"))
+    {
+        result = call_io(&ctx, m68k_CheckIO, addr);
+        expected = addr;
+    }
+    else if (!strcmp(look, "GetMsg"))
+    {
+        struct Message *reply = &io_find(&ctx, addr)->native->io_Message;
+
+        CHECK(reply->mn_Node.ln_Type == NT_REPLYMSG &&
+              reply->mn_ReplyPort->mp_MsgList.lh_Head == &reply->mn_Node, "the failure is replied");
+        Remove(&reply->mn_Node);
+        result = m68k_ioreq_getmsg(&ctx, reply);
+        expected = addr;
+    }
+    else
+        expected = 0;
+    g_no_record = FALSE;
+    snprintf(msg, sizeof(msg), "%s shows an allocation of %s without a record as failed%s%s", look,
+             copied ? "a copy" : "the opened request", stopped ? " after a stopped " : "",
+             stopped ? (doio ? "DoIO" : "WaitIO") : "");
+    CHECK(result == expected && shows_failure(&ctx, addr) && !g_begins && !g_paula_holder, msg);
+    end_case();
+}
+
 int main(void)
 {
+    for (int i = 0; i < 2; i++)
+    {
+        test_stopped_collection(FALSE, i);
+        test_stopped_collection(TRUE, i);
+        test_unreserved_allocation(i, TRUE, FALSE, "DoIO");
+        test_unreserved_allocation(i, FALSE, FALSE, "io_Error");
+        test_unreserved_allocation(i, FALSE, FALSE, "WaitIO");
+        test_unreserved_allocation(i, FALSE, FALSE, "CheckIO");
+        test_unreserved_allocation(i, FALSE, FALSE, "GetMsg");
+        for (int doio = 0; doio < 2; doio++)
+        {
+            test_unreserved_allocation(i, doio, TRUE, "io_Error");
+            test_unreserved_allocation(i, doio, TRUE, "WaitIO");
+            test_unreserved_allocation(i, doio, TRUE, "CheckIO");
+        }
+    }
     test_quick_allocate_completion(TRUE, "DoIO");
     test_quick_allocate_completion(FALSE, "quick BeginIO");
     test_audio_begin_quick_releases_hold();
@@ -1544,6 +1726,7 @@ int main(void)
     test_copy_evicted_while_waiting(do_deleteio, TRUE);
     test_copy_evicted_while_waiting(m68k_DoIO, FALSE);
     test_copy_evicted_while_waiting(m68k_SendIO, FALSE);
+    test_initial_attach_close();
     test_marked_close(FALSE);
     test_marked_close(TRUE);
     test_close_holds_its_copy();

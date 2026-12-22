@@ -220,6 +220,11 @@ void m68k_ioreq_out(struct M68KEmuContext *ctx, APTR native)
     if (ctx->ioreqs[i].kind == DEV_CLIPBOARD && !ctx->ioreqs[i].refused &&
         !ctx->ioreqs[i].pending && !ctx->ioreqs[i].result_pending)
         return;
+    /* A free ends its key before it grants the channel to a waiter, which can
+       have the same key. */
+    if (ctx->ioreqs[i].kind == DEV_AUDIO &&
+        (io->io_Command != ADCMD_FREE || ctx->ioreqs[i].paula_saved))
+        m68k_paula_granted(ctx, io);
     ctx->ioreqs[i].pending = FALSE;
     ctx->ioreqs[i].result_pending = FALSE;
     ctx->mem[a + IO_ERROR] = (UBYTE)io->io_Error;
@@ -243,7 +248,7 @@ void m68k_ioreq_out(struct M68KEmuContext *ctx, APTR native)
         if (io->io_Command == CMD_READ)
             m68k_write32(ctx, a + IOA_DATA, m68k_ioreq_of(ctx, ia->ioa_Data));
         if ((io->io_Command == ADCMD_ALLOCATE && !io->io_Error && io->io_Unit) ||
-            io->io_Command == ADCMD_FREE)
+            (io->io_Command == ADCMD_FREE && !ctx->ioreqs[i].paula_saved))
         {
             /* Paula can release the program lock: keep the slot marked so
                that no other task evicts and frees this request meanwhile. */
@@ -258,8 +263,14 @@ void m68k_ioreq_out(struct M68KEmuContext *ctx, APTR native)
                 *mark = TRUE;
             if (io->io_Command == ADCMD_ALLOCATE)
                 m68k_paula_attach(ctx, io);
-            else if (m68k_paula_holder(ctx, io))
-                m68k_paula_free(ctx);
+            else
+            {
+                /* Collecting the reply later must not free a new allocation
+                   under the same key. */
+                slot->paula_saved = TRUE;
+                m68k_paula_release(ctx, io);
+                m68k_paula_granted(ctx, io);
+            }
             if (mark && slot->native == io && slot->m68k == a)
                 *mark = FALSE;
         }
@@ -569,6 +580,7 @@ static BOOL audio_copy_idle(struct M68KEmuContext *ctx, struct M68KIoMap *m)
 
 static void io_release(struct M68KEmuContext *ctx, struct M68KIoMap *m)
 {
+    FreeVec(m->paula_spare);
     FreeVec(m->native);
     if (m->ownport)
         FreeVec(m->ownport);
@@ -796,6 +808,11 @@ static BOOL audio_copy_reply_port(struct M68KEmuContext *ctx, struct M68KIoMap *
 static struct M68KIoMap *audio_open_owner(struct M68KEmuContext *ctx, UWORD key,
                                          struct M68KIoMap *owner)
 {
+    /* A copy can still name an earlier allocation of a reused request. */
+    unsigned slot = m68k_paula_key_slot(ctx, key);
+
+    if (slot < M68KEMU_MAX_IOREQS)
+        return ctx->ioreqs[slot].close_deferred ? NULL : &ctx->ioreqs[slot];
     if (owner && owner->close_deferred)
         owner = NULL;
     if (owner && (UWORD)((struct IOAudio *)owner->native)->ioa_AllocKey == key)
@@ -1227,19 +1244,58 @@ static void audio_begin(struct M68KEmuContext *ctx, struct M68KIoMap *m, UBYTE f
     struct IORequest *io = m->native;
     ULONG addr = m->m68k;
 
+    if (io->io_Command == ADCMD_FREE)
+    {
+        /* Pin the request across the wait without publishing an I/O that
+           has not started. Keep the lock from native submission through
+           withdrawal of the returned channels, even for a queued reply. */
+        m->draining = TRUE;
+        BOOL ready = m68k_paula_wait_free(ctx, io);
+        if (m->native != io || m->m68k != addr)
+            return;
+        m->draining = FALSE;
+        if (!ready || m->lost_process_port)
+        {
+            /* Nothing was sent, so no reply will come. */
+            io->io_Flags = flags | IOF_QUICK;
+            io->io_Error = IOERR_ABORTED;
+            io->io_Message.mn_Node.ln_Type = NT_FREEMSG;
+            return;
+        }
+    }
+    /* A waiting allocation can have been granted before this command. */
+    m68k_paula_granted(ctx, io);
+    m->paula_saved = FALSE;
     io->io_Flags = flags;
     io->io_Message.mn_Node.ln_Type = NT_MESSAGE;
     m->pending = TRUE;
     m->queued = TRUE;
     m->submitter = FindTask(NULL);
-    io->io_Error = audio_write_prepare(ctx, m);
+    if (io->io_Command == ADCMD_ALLOCATE && !m68k_paula_reserve(ctx, m - ctx->ioreqs))
+    {
+        /* Fail it as the device does without a free channel. */
+        io->io_Error = ADIOERR_ALLOCFAILED;
+        io->io_Unit = NULL;
+    }
+    else
+        io->io_Error = audio_write_prepare(ctx, m);
     if (!io->io_Error)
     {
         BeginIO(io);
+        /* After a free, m68k_ioreq_out() looks for new grants. */
+        if (io->io_Command != ADCMD_FREE)
+            m68k_paula_granted(ctx, io);
         audio_mirror_unported_start(ctx, m);
     }
-    else if (!(io->io_Flags & IOF_QUICK))
-        ReplyMsg(&io->io_Message);
+    else
+    {
+        /* Nothing was sent. A wait that is stopped copies no result, so
+           show it before the reply. */
+        ctx->mem[addr + IO_ERROR] = (UBYTE)io->io_Error;
+        m68k_write32(ctx, addr + IO_UNIT, (ULONG)(IPTR)io->io_Unit);
+        if (!(io->io_Flags & IOF_QUICK))
+            ReplyMsg(&io->io_Message);
+    }
     ctx->mem[addr + IO_FLAGS] = io->io_Flags;
     ctx->mem[addr + IO_MSGTYPE] = io->io_Message.mn_Node.ln_Type;
     if (io->io_Flags & IOF_QUICK)
@@ -1249,6 +1305,12 @@ static void audio_begin(struct M68KEmuContext *ctx, struct M68KIoMap *m, UBYTE f
         m68k_ioreq_out(ctx, io);
         if (m->native == io && m->m68k == addr)
             io_slot_done(ctx, m);
+    }
+    else if (io->io_Command == ADCMD_FREE && CheckIO(io))
+    {
+        /* audio.device can finish the free before BeginIO returns.
+           Release the channels now, leaving the final reply queued. */
+        m68k_ioreq_out(ctx, io);
     }
 }
 
@@ -1530,7 +1592,7 @@ IPTR m68k_OpenDevice(struct M68KEmuContext *ctx, void *cpu)
     const ULONG unit = M68KEmu_GetD(cpu, 0);
     ULONG mw = 0;
     APTR window = NULL;
-    BOOL own;
+    BOOL own, allocates;
     BYTE err;
 
     if (!name || !mio || !m68k_in_mem(ctx, mio, 32))
@@ -1632,6 +1694,13 @@ IPTR m68k_OpenDevice(struct M68KEmuContext *ctx, void *cpu)
         io_in(ctx, slot);
     }
 
+    /* Only an open with a length asks for channels. */
+    allocates = kind == DEV_AUDIO && ((struct IOAudio *)io)->ioa_Length;
+    if (allocates && !m68k_paula_reserve(ctx, slot - ctx->ioreqs))
+    {
+        err = ADIOERR_ALLOCFAILED;
+        goto unbind;
+    }
     if (own)
         io_port_task(port, FindTask(NULL));
     err = OpenDevice((CONST_STRPTR)name, unit, io, M68KEmu_GetD(cpu, 1));
@@ -1654,12 +1723,7 @@ IPTR m68k_OpenDevice(struct M68KEmuContext *ctx, void *cpu)
     if (own)
         io_port_task(port, NULL);
     if (err)
-    {
-        memset(slot, 0, sizeof(*slot));
-        FreeVec(io);
-        if (own) FreeVec(port);
-        goto fail;
-    }
+        goto unbind;
     /* the program calls the device through io_Device: an m68k base with thunks */
     devbase = M68KEmu_FindLibBase(ctx, name);
     if (!devbase)
@@ -1685,12 +1749,25 @@ IPTR m68k_OpenDevice(struct M68KEmuContext *ctx, void *cpu)
     if (kind == DEV_AUDIO)
     {
         m68k_write16(ctx, mio + IOA_ALLOCKEY, (UWORD)((struct IOAudio *)io)->ioa_AllocKey);
-        if (io->io_Unit)
+        if (allocates && io->io_Unit)
+        {
+            /* A peer cannot close this open while Paula releases the lock. */
+            slot->draining = TRUE;
             m68k_paula_attach(ctx, io);
+            if (slot->native != io || slot->m68k != mio)
+                return (IPTR)(LONG)IOERR_OPENFAIL;
+            slot->draining = FALSE;
+        }
     }
     ctx->mem[mio + IO_ERROR] = 0;
     return 0;
 
+unbind:
+    FreeVec(slot->paula_spare);
+    FreeVec(io);
+    if (own)
+        FreeVec(port);
+    memset(slot, 0, sizeof(*slot));
 fail:
     if (m68k_in_mem(ctx, mio, 32) && !io_find(ctx, mio))
     {
@@ -1884,7 +1961,7 @@ BOOL m68k_release_copy(struct M68KEmuContext *ctx, struct M68KIoMap *m)
     ULONG addr = m->m68k;
     m->draining = TRUE;
     if (m68k_paula_holder(ctx, io))
-        m68k_paula_free(ctx);
+        m68k_paula_detach(ctx, io, m->audio_owner ? m->audio_owner->native : NULL);
     if (m->native != io || m->m68k != addr)
         return FALSE;
     m->draining = FALSE;
@@ -1892,6 +1969,8 @@ BOOL m68k_release_copy(struct M68KEmuContext *ctx, struct M68KIoMap *m)
         return FALSE;
     if (!audio_drain(m, FALSE))
         return FALSE;
+    if (m->pending)
+        m68k_paula_granted(ctx, io);
     io_release(ctx, m);
     return TRUE;
 }
@@ -1900,10 +1979,16 @@ static BOOL audio_close_finish(struct M68KEmuContext *ctx, struct M68KIoMap *m, 
 {
     if (!audio_drain(m, teardown))
         return FALSE;
+    if (m->pending)
+        m68k_paula_granted(ctx, m->native);
     if (!m->audio_owner)
     {
         struct IORequest *io = m->native;
         struct MsgPort *temporary = NULL;
+
+        /* A reused request can have allocated more than one key. */
+        if (!m68k_paula_retire(ctx, m - ctx->ioreqs))
+            return FALSE;
 
         /* Native close can issue ADCMD_FREE and wait on the request. */
         if (!io_port_wakes_me(io->io_Message.mn_ReplyPort))
@@ -1951,7 +2036,7 @@ static void audio_close(struct M68KEmuContext *ctx, struct M68KIoMap *m, BOOL te
 
     m->draining = TRUE;
     if (m68k_paula_holder(ctx, io))
-        m68k_paula_free(ctx);
+        m68k_paula_detach(ctx, io, NULL);
     if (m->native != io || m->m68k != addr)
         return;
     if (m68k_task_removed(ctx))
@@ -2045,7 +2130,17 @@ static BOOL io_drain_bounded(struct M68KEmuContext *ctx, struct M68KIoMap *m,
 
     m->draining = TRUE;
     if (kind == DEV_AUDIO && m68k_paula_holder(ctx, io))
-        m68k_paula_free(ctx);
+    {
+        /* Collecting a reply at task exit does not delete the request. Its
+           allocation stays with the open. */
+        const struct M68KIoMap *open = m->audio_owner ? m->audio_owner : m;
+        BOOL retained = FALSE;
+        for (int ch = 0; task && ch < 4; ch++)
+            if (open->paula_key[ch])
+                retained = TRUE;
+        if (!retained)
+            m68k_paula_detach(ctx, io, NULL);
+    }
     if (m->native != io || m->m68k != addr)
         return TRUE;
     if (m->lost_process_port || m->waiting || !m->queued ||
@@ -2116,6 +2211,8 @@ static BOOL io_drain_bounded(struct M68KEmuContext *ctx, struct M68KIoMap *m,
             {
                 struct IOAudio *audio = (struct IOAudio *)io;
 
+                if (m->pending)
+                    m68k_paula_granted(ctx, io);
                 if (!port_targets_other(audio->ioa_WriteMsg.mn_ReplyPort, task, proc_port))
                     audio_discard_write_msg(&audio->ioa_WriteMsg);
                 if (release_gil && m68k_in_mem(ctx, addr, IOA_SIZE))
@@ -3348,6 +3445,8 @@ IPTR m68k_DoIO(struct M68KEmuContext *ctx, void *cpu)
             if (m68k_task_removed(ctx))
             {
                 m->result_pending = !m->audio_owner && m->pending;
+                if (m->pending)
+                    m68k_paula_granted(ctx, io);
                 m->pending = FALSE;
             }
             else if (m->pending)
@@ -3530,8 +3629,11 @@ IPTR m68k_WaitIO(struct M68KEmuContext *ctx, void *cpu)
         if (stopped)
         {
             /* Collection has happened, even though the stopped task skips
-               copy-out. Another task's CheckIO can have published already. */
+               copy-out. Another task's CheckIO can have published already.
+               An allocation still needs the record of its grant. */
             m->result_pending = !m->audio_owner && m->pending;
+            if (m->pending && m->kind == DEV_AUDIO)
+                m68k_paula_granted(ctx, io);
             m->pending = FALSE;
         }
         else if (m->kind != DEV_AUDIO || m->pending)
