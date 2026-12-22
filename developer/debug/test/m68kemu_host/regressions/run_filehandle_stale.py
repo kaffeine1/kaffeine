@@ -13,6 +13,7 @@ import tempfile
 
 from run_exec_ports import function
 from run_lock_boundary import extract_define, extract_struct
+from run_filehandle_packets import file_wait_api, packet_api
 
 
 def run(args, output):
@@ -28,6 +29,9 @@ def run(args, output):
     dos = root / 'compiler/include/dos'
 
     constants = (
+        (root / 'compiler/include/exec/tasks.h', ('SIGB_DOS',)),
+        (root / 'compiler/include/exec/nodes.h', ('NT_PROCESS', 'NT_MSGPORT')),
+        (root / 'compiler/include/exec/ports.h', ('PA_SIGNAL',)),
         (header, ('M68KEMU_HANDLE_BASE', 'M68KEMU_MAX_HANDLES', 'M68KEMU_MAX_SHADOWS',
                   'M68KEMU_LOCK_OWNED', 'M68KEMU_LOCK_BORROWED',
                   'M68KEMU_HEAP_BASE')),
@@ -46,7 +50,7 @@ def run(args, output):
                          'DOS_FIB', 'ERROR_ACTION_NOT_KNOWN', 'ERROR_BAD_NUMBER',
                          'ERROR_INVALID_LOCK', 'ERROR_NO_FREE_STORE',
                          'ERROR_OBJECT_IN_USE')),
-        (dos / 'dosextens.h', ('ACTION_READ', 'ACTION_WRITE', 'ACTION_SEEK',
+        (dos / 'dosextens.h', ('ACTION_WAIT_CHAR', 'ACTION_READ', 'ACTION_WRITE', 'ACTION_SEEK',
                                'ACTION_SET_FILE_SIZE', 'ACTION_END')),
         (offsets, ('M68K_SIZEOF_MSGPORT', 'M68K_SIZEOF_MESSAGE', 'M68K_SIZEOF_PROCESS',
                    'M68K_SIZEOF_DOSPACKET', 'M68K_SIZEOF_FILEHANDLE',
@@ -67,7 +71,7 @@ def run(args, output):
             606: 'SystemTagList',
         }),
         'dos_gen': (generated, {
-            204: 'WaitForChar', 216: 'IsInteractive', 270: 'LockRecord',
+            216: 'IsInteractive', 270: 'LockRecord',
             282: 'UnLockRecord', 294: 'SelectInput', 300: 'SelectOutput',
             306: 'FGetC', 312: 'FPutC', 318: 'UnGetC', 324: 'FRead',
             330: 'FWrite', 336: 'FGets', 360: 'Flush', 366: 'SetVBuf',
@@ -77,7 +81,8 @@ def run(args, output):
         }),
     }
     output.mkdir(parents=True, exist_ok=True)
-    api = []
+    packet_api(header, output)
+    api = [file_wait_api(bridge, output)]
     for table, (path, vectors) in entries.items():
         source = path.read_text()
         body = source.split(f'm68kemu_thunks_{table}[] = {{', 1)[1].split('};', 1)[0]
@@ -102,7 +107,7 @@ def run(args, output):
                          'handle_slot_release', 'lock_slot_end', 'lock_hold_end', 'm68k_bptr_drop',
                          'm68k_bptr_drop_native', 'm68k_lock_in', 'fh_refused_line', 'm68k_fh_in',
                          'm68k_fh_project', 'm68k_fh_stream', 'm68k_fh_close',
-                         'm68k_fh_port', 'm68k_port_in')
+                         'm68k_fh_port', 'm68k_fh_handler', 'm68k_port_in')
     (output / 'handles.inc').write_text(''.join(function(runtime, n) for n in runtime_functions))
     (output / 'tags.inc').write_text(
         ''.join(function(tags, n) for n in ('item_ok', 'next_item', 'm68k_next_tag')) +

@@ -185,6 +185,7 @@ void  m68k_chipset_irq_task_drop(struct M68KEmuContext *ctx, struct Task *task);
 void  m68k_chipset_close(struct M68KEmuContext *ctx);
 void  m68k_blitter_free_nodes(struct M68KBlitNode *node);
 void  m68k_blitter_task_drop(struct M68KEmuContext *ctx, struct Task *task);
+void  m68k_blitter_resume(struct M68KEmuContext *ctx, void *cpu);
 BOOL  m68k_vbl_due(struct M68KEmuContext *ctx);
 void  m68k_vbl_close(struct M68KEmuContext *ctx);
 ULONG m68k_eclock_now(struct M68KEmuContext *ctx, ULONG *freq);
@@ -192,6 +193,7 @@ ULONG m68k_cia_vector(struct M68KEmuContext *ctx, int chip, ULONG bit, ULONG ser
 UBYTE m68k_cia_able(struct M68KEmuContext *ctx, int chip, ULONG mask);
 UBYTE m68k_cia_set(struct M68KEmuContext *ctx, int chip, ULONG mask);
 BOOL  m68k_chipset_wait_armed(struct M68KEmuContext *ctx, void *cpu);
+BOOL  m68k_chipset_peer_out(const struct M68KEmuContext *ctx);
 ULONG m68k_chipset_wait_us(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl);
 unsigned m68k_chipset_wait_irq(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl);
 

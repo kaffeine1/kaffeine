@@ -40,6 +40,9 @@ BOOL engine_busy_wait_req(struct M68KTaskState *ts);
 struct MsgPort *engine_busy_reply_port(void);
 enum M68KPacketStatus engine_busy_packet(struct M68KEmuContext *ctx, struct M68KPacketResult *result);
 void engine_busy_packet_answer(void);
+void engine_busy_control_wait(void);
+void engine_busy_control_obtain(struct M68KEmuContext *ctx);
+void engine_busy_control_release(struct M68KEmuContext *ctx);
 void *shadow_lookup(struct M68KEmuContext *ctx, ULONG m68k_addr);
 
 #ifdef __cplusplus

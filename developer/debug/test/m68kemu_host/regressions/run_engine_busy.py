@@ -59,6 +59,10 @@ def write_packet(bridge, tasks, output):
         "packet_arrived", "collect_packet", "m68k_file_packet",
     ))
     (output / "packet.inc").write_text(code)
+    code = "".join(extract_function(bridge / "m68kemu_devices.c", name) for name in (
+        "input_control_obtain", "input_control_release",
+    ))
+    (output / "input-control.inc").write_text(code)
 
 
 def prepare(bridge, output):

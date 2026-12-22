@@ -3770,6 +3770,82 @@ static IPTR thunk_dos_PutStr(struct M68KEmuContext *ctx, void *cpu)
     return (IPTR)PutStr(str);
 }
 
+static BOOL dos_packet_caller(struct M68KEmuContext *ctx, void *cpu, BPTR native,
+                              struct Task *me, struct M68KTaskState *ts)
+{
+    struct Process *proc = (struct Process *)me;
+
+    if (!me || me->tc_Node.ln_Type != NT_PROCESS || !ts || ts->task != me ||
+        !ts->process || ts->exec_task || !cpu || ts->cur_cpu != cpu ||
+        ts->nest_depth || ts->cause_depth ||
+        __atomic_load_n(&ctx->gil.owner, __ATOMIC_RELAXED) != me || ctx->gil.depth != 1 ||
+        m68k_chipset_irq_active_for(&ctx->chipset, me) || m68k_chipset_peer_out(ctx))
+        return FALSE;
+    if (proc->pr_PktWait || proc->pr_MsgPort.mp_Node.ln_Type != NT_MSGPORT ||
+        proc->pr_MsgPort.mp_Flags != PA_SIGNAL ||
+        proc->pr_MsgPort.mp_SigBit != SIGB_DOS || proc->pr_MsgPort.mp_SigTask != me)
+        return FALSE;
+    /* A resolved low D1 already names an Open projection. Check opaque
+       aliases before asking DOS to inspect the FileHandle. */
+    if (THUNK_D(1) >= M68KEMU_HANDLE_BASE && native != proc->pr_CIS && native != proc->pr_COS)
+    {
+        struct M68KFileHandle *file = ctx->files;
+        while (file && file->native != native)
+            file = file->next;
+        if (!file)
+            return FALSE;
+    }
+    return IsInteractive(native);
+}
+
+/* -204: WaitForChar(D1=file, D2=timeout in microseconds) */
+static IPTR thunk_dos_WaitForChar_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    BPTR native = m68k_fh_in(ctx, THUNK_D(1), "WaitForChar");
+    LONG timeout = (LONG)THUNK_D(2);
+    struct Task *me = FindTask(NULL);
+    struct M68KTaskState *ts = me ? m68k_ts_find(ctx, me) : NULL;
+
+    if (ctx->faulted || m68k_task_removed(ctx) ||
+        (ts && (ts->file_packet_out || !ts->running || (me == ctx->emu_task && !ctx->running))))
+        return DOSFALSE;
+
+    BOOL eligible = native && dos_packet_caller(ctx, cpu, native, me, ts);
+    struct MsgPort *dest = eligible ? m68k_fh_handler(native) : NULL;
+    if (!dest)
+        return (IPTR)WaitForChar(native, timeout);
+
+    SIPTR saved = IoErr();
+    m68k_window_flags_in(ctx);
+    struct M68KPacketResult result;
+    enum M68KPacketStatus status = m68k_file_packet(ctx, dest, ACTION_WAIT_CHAR,
+                                                   (SIPTR)timeout, &result);
+    if (status == M68K_PKT_NO_PORT)
+    {
+        /* Nothing was sent. DOS can still use the Process port. */
+        SetIoErr(saved);
+        return (IPTR)WaitForChar(native, timeout);
+    }
+    if (status != M68K_PKT_REPLIED)
+    {
+        if (status == M68K_PKT_BAD_DEST)
+            m68k_log(ctx, "WaitForChar: task '%s' BAD handler port %p (action %ld)",
+                     me->tc_Node.ln_Name ? me->tc_Node.ln_Name : "?",
+                     (void *)dest, (long)ACTION_WAIT_CHAR);
+        SetIoErr(saved);
+        return DOSFALSE;
+    }
+    if (result.no_timer && !ctx->packet_timer_said)
+    {
+        ctx->packet_timer_said = TRUE;
+        m68k_log(ctx, "WaitForChar: no timer, collected without interrupt service");
+    }
+    if (result.protocol_error)
+        m68k_log(ctx, "WaitForChar: unexpected message on the private reply port");
+    SetIoErr(result.res2);
+    return (IPTR)(LONG)result.res1;
+}
+
 /* -48: Write(D1=file, D2=buffer, D3=length) -> D0=actual */
 static IPTR thunk_dos_Write(struct M68KEmuContext *ctx, void *cpu)
 {
@@ -5885,6 +5961,7 @@ const struct M68KThunkEntry m68kemu_thunks_dos[] = {
     { 948, thunk_dos_PutStr },
     {  48, thunk_dos_Write },
     {  42, thunk_dos_Read },
+    { 204, thunk_dos_WaitForChar_m },
     {  30, thunk_dos_Open },
     {  36, thunk_dos_Close },
     {  66, thunk_dos_Seek },
@@ -13922,6 +13999,22 @@ static void blit_drain(struct M68KEmuContext *ctx, void *cpu)
     blit_release_owner(blt);
 }
 
+/* QBlit() and DisownBlitter() may not wait in an interrupt server. While one
+   runs during a private DOS wait, only a task that needs the program lock
+   could end a blit without DMA. Leave the queue to m68k_blitter_resume(). */
+static void blit_start_queue(struct M68KEmuContext *ctx, void *cpu)
+{
+    if (!ctx->packet_held)
+        blit_drain(ctx, cpu);
+}
+
+/* A private DOS wait has given back its hold on the program lock. Run the
+   nodes that its interrupt servers queued. Other tasks can run meanwhile. */
+void m68k_blitter_resume(struct M68KEmuContext *ctx, void *cpu)
+{
+    blit_drain(ctx, cpu);
+}
+
 static void blit_withdraw(struct M68KBlitter *blt, struct M68KBlitWaiter *waiter)
 {
     struct M68KBlitWaiter **at = &blt->wait_head, *prev = NULL;
@@ -13981,7 +14074,7 @@ static IPTR thunk_gfx_DisownBlitter(struct M68KEmuContext *ctx, void *cpu)
     if (blt->owner == FindTask(NULL) && !blt->draining)
     {
         blt->owner = NULL;
-        if (blt->queue[0].head || blt->queue[1].head)
+        if (!ctx->packet_held && (blt->queue[0].head || blt->queue[1].head))
             blit_drain(ctx, cpu);
         else
             blit_release_owner(blt);
@@ -13999,14 +14092,14 @@ static IPTR thunk_gfx_WaitBlit(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_gfx_QBlit(struct M68KEmuContext *ctx, void *cpu)
 {
     if (blit_enqueue(ctx, &ctx->chipset.blitter.queue[0], THUNK_A(1), THUNK_A(6)))
-        blit_drain(ctx, cpu);
+        blit_start_queue(ctx, cpu);
     return THUNK_D(0);
 }
 
 static IPTR thunk_gfx_QBSBlit(struct M68KEmuContext *ctx, void *cpu)
 {
     if (blit_enqueue(ctx, &ctx->chipset.blitter.queue[1], THUNK_A(1), THUNK_A(6)))
-        blit_drain(ctx, cpu);
+        blit_start_queue(ctx, cpu);
     return THUNK_D(0);
 }
 

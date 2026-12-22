@@ -750,10 +750,11 @@ that waits only changes the depth. `ctx->packet_held` keeps
 on the waiting task. The other tasks of the program and its input
 handlers wait for the lock.
 
-Signal waits, timer-backed `Delay()` and pending timer device waits share
-`wait_until()`. It tests the caller's condition under the GIL before sleep
-and after each wake unless a fault or removal ends the wait. A private
-wake alone cannot satisfy a program signal mask.
+Signal waits, timer-backed `Delay()`, pending timer device waits and
+private `WaitForChar()` calls with a timer share `wait_until()`. It tests
+the caller's condition under the GIL before sleep and after each wake
+unless a fault or removal ends the wait. A private wake alone cannot
+satisfy a program signal mask.
 
 Chipset waits register under the GIL before releasing it for native `Wait()`.
 An arming change or the release of an abandoned interrupt level detaches and
@@ -788,6 +789,7 @@ when there is no timer deadline.
   semaphore, and the 68k semaphore and port waits.
   A serviced timer request releases the lock for each sleep. The completed
   reply of any request is collected under the lock.
+  A private `WaitForChar()` keeps the lock, as the native call does.
   `RemTask` of another AddTask runner releases the lock while waiting for
   teardown or detachment.
 - `Forbid`/`Permit` count `ctx->forbid`; `Disable`/`Enable` count both
@@ -1185,7 +1187,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | Table | Library | Entries | File |
 |-------|---------|---------|------|
 | `m68kemu_thunks_exec` | exec.library | 96 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_dos` | dos.library | 82 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_dos` | dos.library | 83 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_intuition_manual` | intuition.library | 52 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_graphics_manual` | graphics.library | 47 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_gadtools_manual` | gadtools.library | 15 | `m68kemu_thunks.c` |
@@ -1205,7 +1207,9 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `boopsi_tab` | "boopsi" pseudo-library | 1 | `m68kemu_boopsi.c` |
 | `clib_plain`, `clib_layout`, `clib_nodes`, `clib_listbrowser` | class libraries | 1, 3, 5, 6 | `m68kemu_boopsi.c` |
 
-The library tables together hold 480 entries.
+The library tables together hold 481 entries.
+The manual DOS entry at -204 takes precedence over the generated
+`WaitForChar()` entry.
 
 ### Handling Families
 
@@ -1285,6 +1289,44 @@ The library tables together hold 480 entries.
 - File handles, locks and seglists travel as native BPTR handles
   (`Open`, `Close`, `Read`, `Write`, `Seek`, `Lock`, `UnLock`, `CurrentDir`,
   `LoadSeg`, `UnLoadSeg`, `NewLoadSeg`, `Input`, `Output`)
+- `WaitForChar()` resolves D1 once. A live Process can wait privately on
+  a projected file, its opaque alias or a selected input or output stream.
+  It must be on its current CPU with the program lock held once, outside
+  callbacks, `Cause()` and interrupt service. Its native port must signal
+  that task on `SIGB_DOS` and `pr_PktWait` must be null.
+  `m68k_chipset_peer_out()` must find no other task inside native audio I/O,
+  an engine call or an input handler command. The last one holds the
+  `input_control` semaphore, and `ctx->input_controls` also counts the tasks
+  that wait for it. An interrupt handler that needs any of them would have to
+  give up the lock until that task is done.
+- `IsInteractive()` tests the handle's interactive flag.
+  Streams that do not report interactive keep the native call.
+  AROS `PIPE:` sets the flag on open and on open from a lock, so eligible
+  pipe waits go through the private port. Its handler takes the default
+  case for `ACTION_WAIT_CHAR`. Both paths give the program zero in D0 and
+  `ERROR_ACTION_NOT_KNOWN` in `IoErr()`.
+- For a stopped or faulted caller or a task with a private packet out,
+  the thunk returns zero without sending or changing `IoErr()`.
+  Otherwise the thunk uses native DOS for null handles, streams without
+  a handler and callers ineligible for a private wait.
+- `m68k_file_packet()` sends `ACTION_WAIT_CHAR` to the native `fh_Type`
+  with signed D2 in microseconds, including zero. The handler decides
+  readiness and timeout. The wait consumes no input. The sender leaves
+  the Process queue alone and never dereferences the FileHandle after
+  submission. The busy flag still belongs to program packets.
+- Only interrupt handlers run during a private wait. Another task that
+  calls DOS, on this stream or another, gets the lock after the wait, so
+  the program has at most one private DOS wait at a time.
+- The console handler sends CTRL-C to the task whose `Open()`, `Read()` or
+  `Write()` it saw last. `WaitForChar()` does not change that task, on the
+  private or on the native path. If another task of the program wrote last
+  and ended before the wait began, CTRL-C can signal a task that no longer
+  exists.
+- A bad port or failed packet allocation returns zero with the old
+  `IoErr()`. Failure to create the private port releases the unsent
+  packet, restores the old error and calls native `WaitForChar()`.
+  After submission there is no retry. The reply supplies D0 and
+  `IoErr()`. Missing timer service is logged once per context.
 - After checking for a `LoadSeg()` or `NewLoadSeg()` record, `UnLoadSeg()`
   leaves the image with m68kemu and logs an Information entry only for a
   nonzero BPTR below `M68KEMU_HANDLE_BASE` with room for its four-byte
@@ -2962,6 +3004,21 @@ DMA is active, and no reload is pending. Custom register tracing
   or `ctx->mem_size`) return 0; out-of-range or `low_guard`-protected writes are
   dropped; successful writes call `m68k_planar_touch()` only when
   `ctx->plane_base` is set. Completion sets `INTF_BLIT` in `intreq`.
+- **Blit queue**: `QBlit()`, `QBSBlit()` and `DisownBlitter()` run the queue
+  at once and wait for a blit that has no DMA. In an interrupt server that runs
+  during a private DOS wait (`ctx->packet_held`) they only queue the node or
+  release the blitter, also when DMA is on. `m68k_file_packet()` gives back its
+  hold on the program lock and then calls `m68k_blitter_resume()`, which runs
+  the queue in the usual order: nodes of `QBSBlit()` before those of `QBlit()`.
+  A `QBSBlit()` node queued later in the wait can therefore run before an
+  earlier `QBlit()` node. If a blit still waits for DMA, the DOS call returns
+  when another task has enabled it. If only the waiting task would enable it,
+  after the call, the call never returns. A native call does not help such a
+  program: the server then runs on that task as soon as DOS has returned, and
+  its `QBlit()` waits there. While a task owns the blitter, its
+  `DisownBlitter()` runs the queue. Completion of a blit does not. After a
+  fault or a removal the queue does not run any further, and the cleanup
+  routines of the nodes left in it may never be called.
 - **Paula audio**: uses the program's `audio.device` allocation when attached
   via `m68k_paula_attach()`, or opens a private 4-channel `audio.device`
   allocation (node priority `ADALLOC_MINPREC`, request flag `ADIOF_NOWAIT`) for
@@ -3186,7 +3243,8 @@ wait and task-exit definitions from the selected source tree.
 - The hunk loaders, the seglist copy and the 68k library loader are tested on the
   host only, through the extracted functions above, not on AROS
 - No tests for the heap regions, `AllocAbs`, pools or heap exhaustion
-- No tests for tasks, the program lock, 68k semaphores or ports
+- The child IRQ and file packet fixtures use simulated scheduling and
+  replies. Console timing and SMP need target coverage.
 - No tests for the shadow engine, the taglist translation or device I/O
 
 ## Known Bugs and Limitations
@@ -3558,7 +3616,11 @@ Further limitations visible in the code:
     return early, and sending the request again can damage memory.
 - A task waiting in `WaitIO()` or `DoIO()` on a device other than
   timer.device, or in a DOS call that blocks, is not served chipset
-  interrupts until the call returns.
+  interrupts until the call returns, except during a private `WaitForChar()`
+  with timer service before a drain. Handlers that require the
+  Process port or retain a reply port after replying are unsupported.
+  A handler that never replies stops every task of the program, as during
+  the native call.
 - `Cause()` runs the software interrupt before it returns, also under
   `Disable()`: it is not queued behind a pending interrupt of a higher
   level, as exec does.

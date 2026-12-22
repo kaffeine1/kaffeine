@@ -5,6 +5,7 @@
     Recording DOS and Exec for the 68k FileHandle packet path.
 */
 #include <assert.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,7 +43,7 @@ enum {
 #define bug(...) do { } while (0)
 
 struct Registers { ULONG a[8], d[8]; };
-struct Task { SIPTR ioerr; ULONG pending; };
+struct Task { SIPTR ioerr; ULONG pending; struct { UBYTE ln_Type; char *ln_Name; } tc_Node; };
 struct TagItem { ULONG ti_Tag; IPTR ti_Data; };
 struct MsgPort;
 struct Message {
@@ -58,6 +59,12 @@ struct MsgPort {
     struct List mp_MsgList;
 };
 #include "packet-types.inc"
+struct Process {
+    struct Task pr_Task;
+    struct MsgPort pr_MsgPort;
+    APTR pr_PktWait;
+    BPTR pr_CIS, pr_COS;
+};
 struct IntuiMessage { struct Message ExecMessage; };
 struct NotifyMessage { struct Message msg; ULONG nm_Class, nm_Code; };
 struct WBStartup { struct Message msg; };
@@ -65,7 +72,18 @@ struct WBArg { LONG stub; };
 struct M68KStructLayout { UWORD shadow_type; ULONG m68k_size; };
 struct FileHandle { struct MsgPort *fh_Type; };
 
+#include "irq-levels.inc"
+struct M68KChipset {
+    UBYTE irq_active;
+    struct { struct Task *owner; } irq[M68KEMU_IRQ_LEVELS + 1];
+};
+
 struct M68KEmuContext {
+    BOOL packet_timer_said;
+    struct Task *emu_task;
+    struct { struct Task *owner; ULONG depth; } gil;
+    BOOL running;
+    struct M68KChipset chipset;
     struct M68KChipsetWaiter *chipset_waiters;
     UBYTE *mem;
     ULONG mem_size;
@@ -92,6 +110,7 @@ struct M68KEmuContext {
 
 static unsigned checks, failures, opens, closes, reads, writes, seeks, resizes;
 static unsigned releases, obtains, freed;
+static unsigned timer_logs, protocol_logs, bad_port_logs;
 static unsigned foreign_port_logs;
 static unsigned sendpkt_logs, signals, live_allocations, native_sends, pins;
 static unsigned process_port_sendpkt_logs;
@@ -100,15 +119,17 @@ static unsigned gil_nested;         /* holds beyond the first */
 static BOOL gil = TRUE, interactive = TRUE, fail_close, fail_heap, probe_close, console_ended;
 static BPTR active_native, last_file;
 static UBYTE contents[48];
-static struct Task caller, peer, handler;
+static struct Process main_proc, peer_proc;
+#define caller main_proc.pr_Task
+#define peer peer_proc.pr_Task
+#define main_proc_port main_proc.pr_MsgPort
+#define peer_proc_port peer_proc.pr_MsgPort
+static struct Task handler;
 static struct Task *running = &caller;
 static const BPTR legacy_out = UINT64_C(0x103009010);
 /* The native files and the handler ports in their fh_Type */
 static struct MsgPort console_port, second_port, old_console, boot_fs;
-/* pr_MsgPort of the program's main process, of another process and of a
-   handler's process */
-static struct MsgPort main_proc_port = { .mp_SigTask = &caller };
-static struct MsgPort peer_proc_port = { .mp_SigTask = &peer };
+/* The handler's Process is outside the program. */
 static struct MsgPort handler_proc_port = { .mp_SigTask = &handler };
 /* ports that signal no task: none to signal, a soft interrupt, ignored */
 static struct MsgPort untasked_port;
@@ -138,6 +159,15 @@ static void m68k_log(struct M68KEmuContext *ctx, const char *fmt, ...)
     (void)ctx;
     if (strstr(fmt, "outside the program"))
         foreign_port_logs++;
+    if (strstr(fmt, ": no timer"))
+        timer_logs++;
+    if (strstr(fmt, ": unexpected message"))
+        protocol_logs++;
+    if (strstr(fmt, "BAD handler port"))
+    {
+        bad_port_logs++;
+        running->ioerr = 104;
+    }
     if (strstr(fmt, "SendPkt"))
         sendpkt_logs++;
     if (strstr(fmt, "pr_MsgPort is not served as a SendPkt port"))
@@ -233,9 +263,13 @@ static BOOL Close(BPTR file)
     SetIoErr(fail_close ? ERROR_SEEK_ERROR : 0);
     return !fail_close;
 }
-static LONG IsInteractive(BPTR file) { return file == opened && interactive ? DOSTRUE : DOSFALSE; }
-static BPTR Input(void) { return legacy; }
-static BPTR Output(void) { return legacy_out; }
+static LONG IsInteractive(BPTR file)
+{
+    return interactive && (file == opened || file == main_proc.pr_CIS || file == main_proc.pr_COS)
+        ? DOSTRUE : DOSFALSE;
+}
+static BPTR Input(void) { return main_proc.pr_CIS ? main_proc.pr_CIS : legacy; }
+static BPTR Output(void) { return main_proc.pr_COS ? main_proc.pr_COS : legacy_out; }
 
 static struct M68KEmuContext *current_ctx;
 static ULONG current_handle;
@@ -294,9 +328,11 @@ static LONG Read(BPTR file, void *buffer, LONG len)
     SetIoErr(0);
     return len;
 }
+static struct Task *break_task;     /* the console sends CTRL-C to its last writer */
 static LONG Write(BPTR file, const void *buffer, LONG len)
 {
     last_file = file;
+    break_task = running;
     writes++;
     assert(file == active_native || file == legacy);
     assert(len >= 0 && position + len <= (LONG)sizeof(contents));
@@ -384,6 +420,8 @@ enum PacketCase {
     IMMEDIATE, PERIODS, DELAYED, FOREIGN, FOREIGN_WAKE, OLD_REPLY, STALE_WAKE,
     REMOVED, FAULT, NO_TIMER, NO_PACKET, NO_PORT, BAD_MEMORY, BAD_TYPE, NULL_DEST, STOPPED
 };
+/* What a second task of the program does in DOS once it has the lock */
+enum PeerCall { PEER_IDLE, PEER_WRITES_AND_ENDS, PEER_CLOSES, PEER_WAITS, PEER_READS };
 struct PacketScript {
     enum PacketCase scenario;
     struct M68KEmuContext *ctx;
@@ -393,6 +431,12 @@ struct PacketScript {
     unsigned allocations, ports, sends, collected, frees;
     unsigned waits, sleeps, periods, irqs, timers;
     BOOL removed, armed, marked_at_reply;
+    BPTR native;
+    ULONG handle;
+    LONG timeout;
+    SIPTR result, error;
+    enum PeerCall peer_call;
+    BOOL peer_done, peer_ended;
     const BOOL *packet_out;
 };
 static struct PacketScript *script;
@@ -516,23 +560,26 @@ struct timerequest {
     struct { ULONG tv_secs, tv_micro; } tr_time;
 };
 struct M68KTaskState {
+    struct Task *task;
+    BOOL running, process, exec_task;
+    UWORD nest_depth, cause_depth;
     ULONG handler_port[2];
     struct MsgPort *handler_native[2];
     void *cur_cpu;
-    struct Task *task;
     struct timerequest *cia_req, *delay_req;
     struct MsgPort *file_reply, *cia_port;
     BOOL file_packet_out;
 };
-static struct M68KTaskState main_state = { .task = &caller };
-static struct M68KTaskState other_state = { .task = &peer };
+static struct M68KTaskState main_state = { .task = &caller, .running = TRUE, .process = TRUE };
+static struct M68KTaskState other_state = { .task = &peer, .running = TRUE, .process = TRUE };
 static struct M68KTaskState *current_state = &main_state;
 static struct M68KTaskState *m68k_ts(struct M68KEmuContext *ctx) { return current_state; }
-/* The program's task is the caller; peer and handler are outside it. As in
-   the real one, a NULL task matches a free slot. */
+/* Peer joins the program only while running its own scripted call. */
 static struct M68KTaskState *m68k_ts_find(struct M68KEmuContext *ctx, struct Task *task)
 {
     (void)ctx;
+    if (task == &peer && current_state == &other_state)
+        return &other_state;
     return task == &caller || !task ? &main_state : NULL;
 }
 static BOOL m68k_port_remembered(const struct M68KEmuContext *ctx, ULONG port)
@@ -613,6 +660,16 @@ static ULONG idcmp_head(struct M68KEmuContext *ctx, struct MsgPort *port, BOOL t
 static void idcmp_collected(struct M68KEmuContext *ctx, ULONG mi) { (void)ctx; (void)mi; }
 
 #include "packet-api.inc"
+/* The queued blits run once per collected packet, after the hold. */
+static unsigned blitter_resumes;
+static void m68k_blitter_resume(struct M68KEmuContext *ctx, const void *cpu)
+{
+    CHECK(gil && !gil_nested && !ctx->packet_held && cpu);
+    blitter_resumes++;
+}
+/* Another task is in native audio I/O or an engine call */
+static BOOL peer_busy;
+static BOOL m68k_chipset_peer_out(const struct M68KEmuContext *ctx) { return peer_busy; }
 #include "thunks.inc"
 
 /* Offsets of the 68k wire layout used by the caller. */
@@ -639,11 +696,13 @@ static void check_direct_wait(struct M68KEmuContext *ctx, ULONG handle, BPTR fil
 {
     struct Registers cpu = { .d = {0, handle, (ULONG)timeout} };
     struct WaitControl native = {file, timeout, result, error, 0};
+    unsigned before = native_sends;
 
     control = &native;
     SetIoErr(IOERR_SEED);
-    CHECK((ULONG)thunk_dos_WaitForChar(ctx, &cpu) == (ULONG)result);
+    CHECK((ULONG)thunk_dos_WaitForChar_m(ctx, &cpu) == (ULONG)result);
     CHECK(native.calls == 1 && IoErr() == error);
+    CHECK(native_sends == before);
     control = NULL;
 }
 
@@ -736,10 +795,12 @@ static void test_process_ports(struct M68KEmuContext *ctx, ULONG port, ULONG tok
     ctx->shadow_map[shadows].native_ptr = &handler_proc_port;
     ctx->shadow_map[shadows].type = 193;
     ctx->shadow_map[shadows + 1].m68k_addr = PEER_PROC + M68K_PR_MSGPORT;
-    ctx->shadow_map[shadows + 1].native_ptr = &peer_proc_port;
+    ctx->shadow_map[shadows + 1].native_ptr =
+        (unsigned char *)&peer_proc + offsetof(struct Process, pr_MsgPort);
     ctx->shadow_map[shadows + 1].type = 193;
     ctx->shadow_map[shadows + 2].m68k_addr = own;
-    ctx->shadow_map[shadows + 2].native_ptr = &main_proc_port;
+    ctx->shadow_map[shadows + 2].native_ptr =
+        (unsigned char *)&main_proc + offsetof(struct Process, pr_MsgPort);
     ctx->shadow_map[shadows + 2].type = 193;
     ctx->num_shadows = shadows + 3;
     for (unsigned i = 0; i < sizeof(foreign) / sizeof(*foreign); i++)
@@ -1573,7 +1634,8 @@ static void test_sendpkt_program_packet(struct M68KEmuContext *ctx)
     CHECK(port && token);
     ctx->low_guard = TRUE;
     ctx->shadow_map[0].m68k_addr = SIGNAL_TASK;
-    ctx->shadow_map[0].native_ptr = &caller;
+    ctx->shadow_map[0].native_ptr =
+        (unsigned char *)&main_proc + offsetof(struct Process, pr_Task);
     ctx->shadow_map[1].m68k_addr = NATIVE_REPLY;
     ctx->shadow_map[1].native_ptr = &created_port;
     ctx->shadow_map[1].type = 193;
@@ -1590,7 +1652,8 @@ static void test_sendpkt_program_packet(struct M68KEmuContext *ctx)
     ctx->shadow_map[5].native_ptr = &twin_target_port;
     ctx->shadow_map[5].type = SHADOW_PORT_TWIN;
     ctx->shadow_map[6].m68k_addr = MAIN_PROC + M68K_PR_MSGPORT;
-    ctx->shadow_map[6].native_ptr = &main_proc_port;
+    ctx->shadow_map[6].native_ptr =
+        (unsigned char *)&main_proc + offsetof(struct Process, pr_MsgPort);
     ctx->shadow_map[6].type = 193;
     ctx->shadow_map[7].m68k_addr = HANDLER_PORT;
     ctx->shadow_map[7].native_ptr = &handler_proc_port;
@@ -1675,6 +1738,10 @@ static unsigned ports_live, ports_freed;
 static ULONG TypeOfMem(APTR address)
 {
     assert(address == &handler_proc_port);
+    if (script->native)
+    {
+        SetIoErr(101);
+    }
     return (script->scenario == BAD_MEMORY) ? 0 : MEMF_PUBLIC;
 }
 
@@ -1684,6 +1751,14 @@ static APTR AllocDosObject(ULONG type, const struct TagItem *tags)
     script->allocations++;
     if (script->scenario == NO_PACKET)
         return NULL;
+    /* Make every omitted argument or result store visible at SendPkt. */
+    if (script->native)
+    {
+        struct DosPacket *dp = &script->packet;
+        dp->dp_Arg1 = dp->dp_Arg2 = dp->dp_Arg3 = -2;
+        dp->dp_Arg4 = dp->dp_Arg5 = dp->dp_Arg6 = dp->dp_Arg7 = -2;
+        dp->dp_Res1 = dp->dp_Res2 = -2;
+    }
     script->packet.dp_Link = &script->carrier;
     script->carrier.mn_Node.ln_Name = (char *)&script->packet;
     return &script->packet;
@@ -1693,6 +1768,10 @@ static void FreeDosObject(ULONG type, APTR packet)
 {
     assert(gil && type == DOS_STDPKT && packet == &script->packet && !script->frees);
     CHECK(script->collected == script->sends);
+    if (script->native)
+    {
+        SetIoErr(102);
+    }
     script->frees++;
     script->packet.dp_Res1 = script->packet.dp_Res2 = 0;
 }
@@ -1732,8 +1811,8 @@ static void packet_reply(void)
     struct MsgPort *port = dp->dp_Port;
 
     assert(script->sends == 1 && !script->frees);
-    dp->dp_Res1 = ((running == &caller) ? -7 : 13);
-    dp->dp_Res2 = (SIPTR)running;
+    dp->dp_Res1 = script->native ? script->result : ((running == &caller) ? -7 : 13);
+    dp->dp_Res2 = script->native ? script->error : (SIPTR)running;
     if (script->scenario != IMMEDIATE)
         dp->dp_Port = &handler_proc_port;
     PutMsg(port, dp->dp_Link);
@@ -1750,7 +1829,8 @@ static void handle_packet(struct DosPacket *dp, struct MsgPort *port, struct Msg
     CHECK(reply->mp_SigBit == SIGB_M68KEMU && reply->mp_MsgList.initialized);
     CHECK(GetMsg(port) == &script->carrier && script->carrier.mn_ReplyPort == reply);
     CHECK(dp->dp_Port == reply);
-    CHECK(dp->dp_Type == ACTION_WAIT_CHAR && dp->dp_Arg1 == -23);
+    CHECK(dp->dp_Type == ACTION_WAIT_CHAR);
+    CHECK(dp->dp_Arg1 == (script->native ? (SIPTR)script->timeout : -23));
     CHECK(!dp->dp_Arg2 && !dp->dp_Arg3);
     CHECK(!dp->dp_Arg4 && !dp->dp_Arg5 && !dp->dp_Arg6 && !dp->dp_Arg7);
     CHECK(!dp->dp_Res1 && !dp->dp_Res2 && script->timers == 1);
@@ -1773,12 +1853,12 @@ static BOOL cia_wait_req(const struct M68KTaskState *ts)
 
 static ULONG M68KEmu_GetVBR(const void *cpu)
 {
-    assert(cpu == current_state->cur_cpu && cpu == running);
+    assert(cpu == current_state->cur_cpu && (!script || script->native || cpu == running));
     return 0;
 }
 static UWORD M68KEmu_GetSR(const void *cpu)
 {
-    assert(cpu == current_state->cur_cpu && cpu == running);
+    assert(cpu == current_state->cur_cpu && (!script || script->native || cpu == running));
     return 0;
 }
 static ULONG m68k_chipset_wait_us(const struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
@@ -1808,7 +1888,8 @@ static void timer_reap(const struct IORequest *io, BOOL cancel)
 static void M68KEmu_ServiceWaitIRQs(const struct M68KEmuContext *ctx, const void *cpu)
 {
     assert(gil && ctx == script->ctx && cpu == current_state->cur_cpu && !script->armed);
-    CHECK(cpu == running);
+    if (!script->native)
+        CHECK(cpu == running);
     CHECK(!ctx->faulted && !script->removed && !script->collected && !script->frees);
     /* The wake is serviced before the collector sees the foreign message. */
     if (script->scenario == FOREIGN_WAKE)
@@ -1843,6 +1924,7 @@ static ULONG SetSignal(ULONG value, ULONG mask)
     return old;
 }
 
+static void peer_turn(struct PacketScript *s);
 static ULONG Wait(ULONG mask)
 {
     struct PacketScript *s = script;
@@ -1850,6 +1932,7 @@ static ULONG Wait(ULONG mask)
     assert(mask == SIGF_M68KEMU && !s->frees && s->waits < 4);
     /* No other task may enter the program, as during a native call. */
     CHECK(gil && s->ctx->packet_held && current_state->file_packet_out);
+    peer_turn(s);
     s->waits++;
     if ((s->scenario == REMOVED || s->scenario == FAULT) && s->waits == 1)
     {
@@ -1875,7 +1958,12 @@ static ULONG Wait(ULONG mask)
         running->pending |= SIGF_M68KEMU;
     }
     else if (!(running->pending & mask))
+    {
         packet_reply();
+        /* The reply is there, but the waiter has not run yet. */
+        peer_turn(s);
+        CHECK(!s->peer_ended || break_task != &peer);
+    }
     assert(running->pending & mask);
     running->pending &= ~mask;
     return mask;
@@ -1932,7 +2020,9 @@ static void run_packet(struct M68KEmuContext *ctx, enum PacketCase scenario,
     running->ioerr = IOERR_SEED;
     current_state->cur_cpu = running;
     current_state->cia_req = (scenario == NO_TIMER) ? NULL : &timer;
+    blitter_resumes = 0;
     CHECK(m68k_file_packet(ctx, dest, ACTION_WAIT_CHAR, -23, &result) == expected);
+    CHECK(blitter_resumes == (unsigned)sent);
     CHECK(gil && !gil_nested && !ctx->packet_held);
     CHECK(ctx->chipset_waiters == outer && !s.armed && IoErr() == IOERR_SEED);
     CHECK((running->pending & ~SIGF_M68KEMU) == pending);
@@ -2022,11 +2112,303 @@ static void test_private_packets(struct M68KEmuContext *ctx)
     fifo->lh_Head = fifo->following = NULL;
 }
 
+/* Use the installed manual entry with real packet preparation and collection.
+   The native doubles change IoErr during preparation and cleanup. */
+static void run_char(struct M68KEmuContext *ctx, ULONG handle, BPTR native,
+                     enum PacketCase scenario, enum PeerCall peer_call,
+                     LONG timeout, SIPTR result, SIPTR error)
+{
+    struct Registers cpu = { .d = {0, handle, (ULONG)timeout, 0xdeadbeef} };
+    struct PacketScript s = { .ctx = ctx, .scenario = scenario, .native = native,
+        .handle = handle, .timeout = timeout, .result = result, .error = error,
+        .packet_out = &current_state->file_packet_out, .removed = scenario == STOPPED,
+        .peer_call = peer_call,
+    };
+    struct M68KChipsetWaiter *waiters = ctx->chipset_waiters;
+    struct timerequest timer = {0};
+    ULONG pending = SIGF_DOS | SIGBREAKF_CTRL_C | (1UL << 21);
+    BOOL sent = scenario != BAD_MEMORY && scenario != BAD_TYPE && scenario != NO_PACKET &&
+                scenario != STOPPED;
+    SIPTR seed = (SIPTR)UINT64_C(0x1234567800000141);
+    LONG old_position = position;
+    unsigned old_reads = reads;
+    unsigned old_timer_logs = timer_logs, old_protocol_logs = protocol_logs;
+    unsigned old_bad_ports = bad_port_logs, old_closes = closes;
+    BOOL warned = ctx->packet_timer_said;
+    UBYTE saved[sizeof(contents)];
+
+    memcpy(saved, contents, sizeof(saved));
+    script = &s;
+    handler_proc_port.mp_Node.ln_Type = scenario == BAD_TYPE ? NT_MESSAGE : NT_MSGPORT;
+    current_state->cur_cpu = &cpu;
+    current_state->cia_req = scenario == NO_TIMER ? NULL : &timer;
+    running->pending = scenario == PERIODS ? pending & ~SIGBREAKF_CTRL_C : pending;
+    SetIoErr(seed);
+    CHECK(thunk_dos_WaitForChar_m(ctx, &cpu) == (IPTR)(LONG)result);
+    CHECK(IoErr() == (sent ? error : seed));
+    CHECK(cpu.d[1] == handle && cpu.d[2] == (ULONG)timeout && cpu.d[3] == 0xdeadbeef);
+    CHECK(position == old_position && reads == old_reads && !memcmp(saved, contents, sizeof(saved)));
+    CHECK(gil && ctx->chipset_waiters == waiters);
+    CHECK(!current_state->file_packet_out);
+    CHECK(bad_port_logs == old_bad_ports + (scenario == BAD_TYPE || scenario == BAD_MEMORY));
+    CHECK(closes == old_closes && !s.peer_done);
+    CHECK((running->pending & ~SIGF_M68KEMU) == pending);
+    CHECK(s.sends == (unsigned)sent && s.collected == s.sends && s.frees == s.sends);
+    CHECK(s.allocations == (unsigned)(sent || scenario == NO_PACKET));
+    CHECK(!sent || current_state->file_reply == s.reply);
+    CHECK(s.marked_at_reply == sent);
+    CHECK(timer_logs == old_timer_logs + (scenario == NO_TIMER && !warned));
+    CHECK(protocol_logs == old_protocol_logs + (scenario == FOREIGN));
+    if (scenario == PERIODS)
+        CHECK(s.irqs == 2 && s.sleeps == 3 && s.waits == 3);
+    if (scenario == DELAYED)
+        CHECK(s.waits == 1 && s.sleeps == 1);
+    if (scenario == NO_TIMER)
+        CHECK(s.waits == 1 && !s.sleeps && !s.irqs);
+    if (scenario == FAULT || scenario == REMOVED)
+        CHECK(s.waits == 2 && s.sleeps == 1 && !s.irqs);
+    CHECK(ctx->faulted == (scenario == FAULT));
+    ctx->faulted = FALSE;
+    current_state->cia_req = NULL;
+    current_state->cur_cpu = NULL;
+    script = NULL;
+    if (peer_call != PEER_IDLE)
+    {
+        /* The caller goes on until it gives the lock away. */
+        m68k_gil_release(ctx);
+        peer_turn(&s);
+        CHECK(s.peer_done);
+        m68k_gil_obtain(ctx);
+    }
+}
+
+/* The second task has been asking for the lock since the call began. */
+static void peer_turn(struct PacketScript *s)
+{
+    struct M68KEmuContext *ctx = s->ctx;
+    struct PacketScript *waiting = script;
+    struct Registers cpu = { .d = {0, s->handle, NAME, 1} };
+
+    if (gil || s->peer_call == PEER_IDLE || s->peer_done)
+        return;
+    s->peer_done = TRUE;
+    running = &peer;
+    current_state = &other_state;
+    m68k_gil_obtain(ctx);
+    ctx->gil.owner = running;
+    switch (s->peer_call)
+    {
+    case PEER_WRITES_AND_ENDS:
+        position = 0;
+        CHECK(thunk_dos_Write(ctx, &cpu) == 1 && last_file == s->native);
+        s->peer_ended = TRUE;
+        break;
+    case PEER_CLOSES:
+        CHECK(thunk_dos_Close(ctx, &cpu) && last_file == s->native);
+        break;
+    case PEER_WAITS:
+        run_char(ctx, s->handle, s->native, IMMEDIATE, PEER_IDLE, 1000, DOSTRUE, 0);
+        drop_reply(&other_state);
+        break;
+    default:
+        /* Blocks in DOS with the lock: a waiter could not collect its reply. */
+        CHECK(!waiting);
+        m68k_bptr_drop(ctx, m68k_bptr_out(ctx, legacy));    /* was a lock before */
+        cpu.d[1] = m68k_bptr_out(ctx, legacy);
+        position = 0;
+        CHECK(thunk_dos_Read(ctx, &cpu) == 1 && last_file == legacy);
+        break;
+    }
+    script = waiting;
+    m68k_gil_release(ctx);
+    current_state = &main_state;
+    ctx->gil.owner = running = &caller;
+}
+
+static void native_char(struct M68KEmuContext *ctx, struct Registers *cpu, BPTR native, LONG value)
+{
+    struct WaitControl dos = {native, INT32_MIN, value, IOERR_SEED, 0};
+    unsigned before = native_sends;
+
+    control = &dos;
+    cpu->d[2] = (ULONG)INT32_MIN;
+    SetIoErr(IOERR_SEED);
+    CHECK((LONG)thunk_dos_WaitForChar_m(ctx, cpu) == value && IoErr() == IOERR_SEED);
+    CHECK(dos.calls == 1 && before == native_sends);
+    control = NULL;
+}
+
+static void test_wait_char(struct M68KEmuContext *ctx)
+{
+    struct Registers cpu = {0};
+    struct WBStartup startup = {0};
+    struct Message next = {0};
+    struct FileHandle borrowed = { &handler_proc_port };
+    struct FileHandle nil = {0};
+    ULONG file = open_file(ctx), alias = m68k_bptr_out(ctx, opened);
+    ULONG port = m68k_read32(ctx, (file << 2) + M68K_FH_TYPE);
+    ULONG input, output;
+
+    CHECK(file && alias >= M68KEMU_HANDLE_BASE);
+    CHECK(main_state.task == &caller && main_state.running && main_state.process);
+    CHECK(other_state.task == &peer && other_state.running && other_state.process);
+    ctx->emu_task = &caller;
+    ctx->running = TRUE;
+    ctx->gil.owner = &caller;
+    ctx->gil.depth = 1;
+    caller.tc_Node.ln_Type = peer.tc_Node.ln_Type = NT_PROCESS;
+    caller.tc_Node.ln_Name = "reader";
+    main_proc_port.mp_Node.ln_Type = peer_proc_port.mp_Node.ln_Type = NT_MSGPORT;
+    main_proc_port.mp_SigBit = peer_proc_port.mp_SigBit = SIGB_DOS;
+    main_proc_port.mp_MsgList.lh_Head = &startup.msg;
+    main_proc_port.mp_MsgList.following = &next;
+    opened_fh.fh_Type = &handler_proc_port;
+    memcpy(contents, "untouched", 9);
+    position = 0;
+    file_size = 9;
+    handler_proc_port.mp_Node.ln_Type = NT_MSGPORT;
+    /* A noninteractive stream always takes the blocking path. */
+    main_state.cur_cpu = &cpu;
+    cpu.d[1] = file;
+    interactive = FALSE;
+    native_char(ctx, &cpu, opened, 3);
+    CHECK(!main_state.file_reply);
+    interactive = TRUE;
+    struct PacketScript no_port = { .ctx = ctx, .scenario = NO_PORT, .native = opened };
+    script = &no_port;
+    native_char(ctx, &cpu, opened, 3);
+    CHECK(no_port.ports == 1 && no_port.allocations == 1 && no_port.frees == 1 &&
+          !no_port.sends && !main_state.file_reply);
+    script = NULL;
+    run_char(ctx, file, opened, IMMEDIATE, PEER_IDLE, 0, (SIPTR)UINT64_C(0x100000007),
+             (SIPTR)UINT64_C(0x100000058));
+    struct MsgPort *reused = main_state.file_reply;
+    run_char(ctx, file, opened, IMMEDIATE, PEER_IDLE, 0, DOSFALSE, 0);
+    CHECK(reused && main_state.file_reply == reused);
+    run_char(ctx, alias, opened, IMMEDIATE, PEER_IDLE, INT32_MIN, DOSTRUE, 0);
+    run_char(ctx, file, opened, PERIODS, PEER_IDLE, 25000, DOSFALSE, 0);
+    /* PIPE: reports interactive but has no ACTION_WAIT_CHAR case.
+       Compare its reply with the same handle on the native fallback
+       (no bound CPU after run_char). Neither path may retry. */
+    CHECK(IsInteractive(opened));
+    run_char(ctx, file, opened, IMMEDIATE, PEER_IDLE, 1, DOSFALSE, ERROR_ACTION_NOT_KNOWN);
+    check_direct_wait(ctx, file, opened, 1, DOSFALSE, ERROR_ACTION_NOT_KNOWN);
+    run_char(ctx, file, opened, NO_TIMER, PEER_IDLE, 11, -7, 91);
+    run_char(ctx, file, opened, NO_TIMER, PEER_IDLE, 11, -7, 91);
+    run_char(ctx, file, opened, FOREIGN, PEER_IDLE, 11, 6, 94);
+    run_char(ctx, file, opened, FAULT, PEER_IDLE, 12, 0, 92);
+    run_char(ctx, file, opened, REMOVED, PEER_IDLE, 13, 0, 93);
+    run_char(ctx, file, opened, STOPPED, PEER_IDLE, 14, 0, 0);
+    run_char(ctx, file, opened, BAD_TYPE, PEER_IDLE, 15, 0, 0);
+    run_char(ctx, file, opened, BAD_MEMORY, PEER_IDLE, 16, 0, 0);
+    run_char(ctx, file, opened, NO_PACKET, PEER_IDLE, 17, 0, 0);
+
+    main_state.cur_cpu = &cpu;
+    cpu.d[1] = file;
+    main_proc.pr_PktWait = &next;
+    native_char(ctx, &cpu, opened, 3);
+    CHECK(main_proc.pr_PktWait == &next);
+    main_proc.pr_PktWait = NULL;
+    main_proc_port.mp_SigTask = &peer;
+    native_char(ctx, &cpu, opened, 3);
+    main_proc_port.mp_SigTask = &caller;
+    main_proc_port.mp_Flags = PA_IGNORE;
+    native_char(ctx, &cpu, opened, 3);
+    main_proc_port.mp_Flags = PA_SIGNAL;
+    main_proc_port.mp_SigBit = SIGB_M68KEMU;
+    native_char(ctx, &cpu, opened, 3);
+    main_proc_port.mp_SigBit = SIGB_DOS;
+    caller.tc_Node.ln_Type = NT_TASK;
+    native_char(ctx, &cpu, opened, 3);
+    caller.tc_Node.ln_Type = NT_PROCESS;
+    main_state.exec_task = TRUE;
+    native_char(ctx, &cpu, opened, 3);
+    main_state.exec_task = FALSE;
+    main_state.process = FALSE;
+    native_char(ctx, &cpu, opened, 3);
+    main_state.process = TRUE;
+    main_state.task = &peer;
+    native_char(ctx, &cpu, opened, 3);
+    main_state.task = &caller;
+    main_proc_port.mp_Node.ln_Type = NT_MESSAGE;
+    native_char(ctx, &cpu, opened, 3);
+    main_proc_port.mp_Node.ln_Type = NT_MSGPORT;
+    ctx->gil.depth = 2;
+    native_char(ctx, &cpu, opened, 3);
+    ctx->gil.depth = 1;
+    ctx->gil.owner = &peer;
+    native_char(ctx, &cpu, opened, 3);
+    ctx->gil.owner = &caller;
+    peer_busy = TRUE;
+    native_char(ctx, &cpu, opened, 3);
+    peer_busy = FALSE;
+    ctx->chipset.irq_active = 1U << 3;
+    ctx->chipset.irq[3].owner = &caller;
+    native_char(ctx, &cpu, opened, 3);
+    ctx->chipset.irq[3].owner = &peer;
+    run_char(ctx, file, opened, IMMEDIATE, PEER_IDLE, 10, DOSTRUE, 71);
+    ctx->chipset.irq_active = 0;
+    ctx->chipset.irq[3].owner = NULL;
+    main_state.cur_cpu = &cpu;
+    main_state.nest_depth = 1;
+    native_char(ctx, &cpu, opened, 3);
+    main_state.nest_depth = 0;
+    main_state.cause_depth = 1;
+    native_char(ctx, &cpu, opened, 3);
+    main_state.cause_depth = 0;
+    main_state.cur_cpu = NULL;
+    native_char(ctx, &cpu, opened, 3);
+    main_state.cur_cpu = &cpu;
+    /* A stopped caller must take neither route. */
+    SetIoErr(IOERR_SEED);
+    ctx->running = FALSE;
+    CHECK(thunk_dos_WaitForChar_m(ctx, &cpu) == DOSFALSE && IoErr() == IOERR_SEED);
+    ctx->running = TRUE;
+    ctx->faulted = TRUE;
+    CHECK(thunk_dos_WaitForChar_m(ctx, &cpu) == DOSFALSE && IoErr() == IOERR_SEED);
+    ctx->faulted = FALSE;
+    main_state.running = FALSE;
+    CHECK(thunk_dos_WaitForChar_m(ctx, &cpu) == DOSFALSE && IoErr() == IOERR_SEED);
+    main_state.running = TRUE;
+    main_state.file_packet_out = TRUE;
+    CHECK(thunk_dos_WaitForChar_m(ctx, &cpu) == DOSFALSE && IoErr() == IOERR_SEED);
+    main_state.file_packet_out = FALSE;
+    cpu.d[1] = m68k_bptr_out(ctx, MKBADDR(&borrowed));
+    native_char(ctx, &cpu, MKBADDR(&borrowed), 3);
+    main_proc.pr_CIS = MKBADDR(&borrowed);
+    main_proc.pr_COS = MKBADDR(&nil);
+    input = thunk_dos_Input(ctx, &cpu);
+    output = thunk_dos_Output(ctx, &cpu);
+    CHECK(input == cpu.d[1]);
+    cpu.d[1] = output;
+    native_char(ctx, &cpu, MKBADDR(&nil), TRUE);
+    main_proc.pr_CIS = BNULL;
+    main_proc.pr_COS = MKBADDR(&borrowed);
+    run_char(ctx, thunk_dos_Output(ctx, &cpu), MKBADDR(&borrowed), IMMEDIATE, PEER_IDLE, 0, 1, 0);
+    main_proc.pr_COS = BNULL;
+    m68k_bptr_drop(ctx, input);
+    m68k_bptr_drop(ctx, output);
+    break_task = &caller;
+    run_char(ctx, file, opened, DELAYED, PEER_WRITES_AND_ENDS, INT32_MAX, DOSFALSE, 0);
+    run_char(ctx, file, opened, DELAYED, PEER_READS, 50000, DOSFALSE, 0);
+    run_char(ctx, file, opened, DELAYED, PEER_WAITS, 50000, DOSTRUE, 0);
+    run_char(ctx, file, opened, DELAYED, PEER_CLOSES, INT32_MAX, DOSFALSE, 0);
+    CHECK(!active_native && !m68k_bptr_in(ctx, alias));
+    CHECK(m68k_fh_port(ctx, port) && !m68k_port_in(ctx, port));
+    CHECK(main_proc_port.mp_MsgList.lh_Head == &startup.msg &&
+          main_proc_port.mp_MsgList.following == &next && !main_proc.pr_PktWait);
+    main_proc_port.mp_MsgList.lh_Head = main_proc_port.mp_MsgList.following = NULL;
+    opened_fh.fh_Type = &console_port;
+    drop_reply(&main_state);
+}
+
 int main(void)
 {
     UBYTE mem[MEM_SIZE] = {0};
     struct M68KEmuContext ctx = { .mem = mem, .mem_size = sizeof(mem) };
 
+    main_proc_port.mp_SigTask = &caller;
+    peer_proc_port.mp_SigTask = &peer;
     memcpy(mem + NAME, "file", 5);
 #ifdef TEST_SENDPKT
     heap_next += RAM;
@@ -2041,6 +2423,7 @@ int main(void)
     test_error_report_args(&ctx);
     test_child_output(&ctx);
     test_legacy_and_locks(&ctx);
+    test_wait_char(&ctx);
     CHECK(!ctx.files);
     while (ctx.files_closed)
     {

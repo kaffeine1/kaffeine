@@ -23,7 +23,29 @@
 #define M68KEMU_HOST_CUSTOM_PORT_TWINS
 #define M68KEMU_HOST_CUSTOM_TASK_STATE
 #define M68KEMU_HOST_CUSTOM_TASK_REMOVED
+#define M68KEMU_HOST_NESTED_GIL
 #include "m68kemu_host_stubs.inc"
+/* The lock with its nesting: a release by a task that holds it twice keeps it. */
+extern "C" {
+void m68k_gil_obtain(M68KEmuContext *ctx)
+{
+    auto *me = FindTask(NULL);
+    if (ctx->gil.owner == me)
+    {
+        ++ctx->gil.depth;
+        return;
+    }
+    assert(!ctx->gil.owner);
+    ctx->gil.owner = me;
+    ctx->gil.depth = 1;
+}
+void m68k_gil_release(M68KEmuContext *ctx)
+{
+    if (ctx->gil.owner == FindTask(NULL) && !--ctx->gil.depth)
+        ctx->gil.owner = nullptr;
+}
+void m68k_gil_release_wait(M68KEmuContext *ctx) { m68k_gil_release(ctx); }
+}
 #include "m68kemu_memory.c"
 #include "m68kemu_moira.cpp"
 #include "timer_layout.inc"
@@ -43,13 +65,15 @@ static constexpr ULONG CLOCK_START = 1000, VBL_US = 20000;
 static constexpr ULONG ARM_AT = CLOCK_START + 5000;
 static constexpr ULONG CIA_LATCH = 1000, CIA_PAL_HZ = 709379;
 static constexpr ULONG CIA_US = ((CIA_LATCH + 1) * 1000000 + CIA_PAL_HZ - 1) / CIA_PAL_HZ;
-static struct Task parent_storage, child_storage;
+static struct Task parent_storage;
 static auto *const parent_task = &parent_storage;
-static auto *const child_task = &child_storage;
+static auto *const child_task = child_irq_task();
 
 enum class ArmInWait { none, vblank, intena, cia, earlier_cia };
 
-enum class TimerCase { none, single, shared, abort, ignored, foreign, predicate };
+enum class TimerCase {
+    none, single, shared, abort, ignored, foreign, predicate, packet_waitchar
+};
 static constexpr ULONG TIMER_IO = 0x3800;
 static constexpr ULONG REPLY_SIG = 1u << 17;
 static constexpr ULONG TIMER_US = 3 * VBL_US + 5000;
@@ -296,7 +320,19 @@ LONG DoIO(struct IORequest *io)
     io->io_Error = 0;
     return io->io_Error;
 }
-struct Message *GetMsg(struct MsgPort *) { return nullptr; }
+struct Message *GetMsg(const struct MsgPort *port)
+{
+    if (!child_packet_message || !host.complete || child_packet_message->mn_ReplyPort != port)
+        return nullptr;
+    auto *reply = child_packet_message;
+    if (host.timer_case == TimerCase::packet_waitchar)
+    {
+        assert(host.irq_times.size() == 2 && host.child->file_packet_out);
+        ++host.collections;
+    }
+    child_packet_message = nullptr;
+    return reply;
+}
 
 void BeginIO(struct IORequest *io)
 {
@@ -422,8 +458,16 @@ static void arm_while_waiting()
 ULONG Wait(ULONG sigs)
 {
     ++host.waits;
-    assert(host.waits <= host.max_waits && !host.ctx->gil.owner);
+    assert(host.waits <= host.max_waits);
     host.waiting_cpu = host.child->cur_cpu;
+    if (host.timer_case != TimerCase::packet_waitchar)
+        assert(!host.ctx->gil.owner);
+    else
+    {
+        assert(host.ctx->gil.owner == child_task && host.ctx->packet_held);
+        assert(child_packet_message && sigs == SIGF_M68KEMU && host.ctx->chipset_waiters);
+        assert(child_wait_sends == 1);
+    }
     if (host.timer_case == TimerCase::predicate)
         assert(sigs == SIGF_M68KEMU && host.ctx->chipset_waiters);
     if (host.program)
@@ -445,9 +489,12 @@ ULONG Wait(ULONG sigs)
         for (const auto &entry : host.timers)
             if (entry.at < earliest)
                 earliest = entry.at;
-        if (host.timer_case == TimerCase::predicate && earliest >= host.app_signal_at)
+        if ((host.timer_case == TimerCase::predicate || host.timer_case == TimerCase::packet_waitchar) &&
+            earliest >= host.app_signal_at)
         {
             host.now = host.app_signal_at;
+            if (host.timer_case == TimerCase::packet_waitchar)
+                child_irq_wait_reply();
             host.complete = TRUE;
             return SIGF_M68KEMU;
         }
@@ -510,6 +557,9 @@ static IPTR probe_irq(M68KEmuContext *ctx, void *cpu)
     unsigned depth = host.waiting_cpu ? 1 : 0;
     if (host.timer_case == TimerCase::predicate)
         assert(!host.complete && !host.returned && FindTask(NULL) == child_task);
+    if (host.timer_case == TimerCase::packet_waitchar)
+        assert(child_packet_message && host.child->file_packet_out &&
+               child_wait_sends == 1 && !host.collections && !host.complete);
     if (host.program)
     {
         assert(!host.returned && !host.collections && host.child->cur_cpu == cpu);
@@ -704,8 +754,47 @@ static bool run_predicate(M68KEmuContext *ctx)
     return ok;
 }
 
+static bool run_wait_char(M68KEmuContext *ctx)
+{
+    host.timer_case = TimerCase::packet_waitchar;
+    child_irq_wait_setup(ctx);
+    host.child->process = TRUE;
+    auto &dos = ctx->libs[ctx->num_libs++];
+    strcpy(dos.name, "dos.library");
+    dos.m68k_addr = 0x5400;
+    dos.jt_start = dos.m68k_addr - child_WaitForChar_m.lvo;
+    dos.thunks = &child_WaitForChar_m;
+    dos.num_thunks = 1;
+    m68k_write16(ctx, dos.jt_start, M68K_OP_ALINE);
+    guest_code(ctx, CHILD, {0x4eae, 0xff34, 0x4e75});
+    ULONG regs[15] = {};
+    regs[1] = 17;
+    regs[2] = 50000;
+    regs[14] = dos.m68k_addr;
+    m68kemu_host_task = child_task;
+    m68k_gil_obtain(ctx);
+    ctx->gil.depth = 1;
+    ULONG result = M68KEmu_RunTask(ctx, CHILD, CHILD_STACK, regs);
+    m68k_gil_release(ctx);
+    bool ok =
+        host.child->file_reply && child_WaitForChar_m.lvo == 204 &&
+        result == 0xffffffffu && child_wait_error == 73 &&
+        m68k_read32(ctx, COUNTER) == 2 &&
+        host.irq_times == std::vector<ULONG>{CLOCK_START + VBL_US, CLOCK_START + 2 * VBL_US} &&
+        host.irq_levels == std::vector<UWORD>{3, 3} && host.now == host.app_signal_at &&
+        host.context_ok && host.complete && child_wait_sends == 1 && host.collections == 1 &&
+        !child_packet_message && !host.child->file_packet_out &&
+        !ctx->faulted && !ctx->chipset_waiters && !ctx->chipset.irq_active && host.timers.empty();
+    ctx->files = nullptr;
+    child_task->tc_Node.ln_Type = 0;
+    m68k_ts_timers_free(host.child);
+    return ok && !host.child->file_reply;
+}
+
 static bool run_timer(M68KEmuContext *ctx, TimerCase mode)
 {
+    if (mode == TimerCase::packet_waitchar)
+        return run_wait_char(ctx);
     if (mode == TimerCase::predicate)
         return run_predicate(ctx);
     struct MsgPort port = {};
@@ -1125,6 +1214,8 @@ int main(int argc, char **argv)
     bool saturated = test_case("blocked Wait with all user signals allocated", 0, true, true);
     bool nested = test_nested_delay();
     bool ok = vbl && wait && cia && saturated && nested;
+    ok &= test_case("WaitForChar with VBlank servers", 3, true, false, ArmInWait::none,
+                    TimerCase::packet_waitchar);
     ok &= test_case("predicate wait with late CIA-A", 0, true, true,
                     ArmInWait::earlier_cia, TimerCase::predicate);
     for (auto mode : {TimerCase::single, TimerCase::shared, TimerCase::abort,

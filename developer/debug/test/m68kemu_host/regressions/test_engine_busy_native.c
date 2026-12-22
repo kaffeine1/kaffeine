@@ -156,3 +156,29 @@ enum M68KPacketStatus engine_busy_packet(struct M68KEmuContext *ctx, struct M68K
 {
     return m68k_file_packet(ctx, &packet_dest, 1, 1, result);
 }
+
+/* The control semaphore of the input handlers. A task that finds it held
+   sleeps in the double of ObtainSemaphore() until the holder releases it. */
+static BOOL AttemptSemaphore(struct SignalSemaphore *sem)
+{
+    struct Task *none = NULL;
+
+    return __atomic_compare_exchange_n(&sem->ss_Owner, &none, engine_busy_find_task(NULL), FALSE,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+static void ObtainSemaphore(struct SignalSemaphore *sem)
+{
+    while (!AttemptSemaphore(sem))
+        engine_busy_control_wait();
+}
+
+static void ReleaseSemaphore(struct SignalSemaphore *sem)
+{
+    __atomic_store_n(&sem->ss_Owner, NULL, __ATOMIC_RELEASE);
+}
+
+#include "input-control.inc"
+
+void engine_busy_control_obtain(struct M68KEmuContext *ctx) { input_control_obtain(ctx); }
+void engine_busy_control_release(struct M68KEmuContext *ctx) { input_control_release(ctx); }

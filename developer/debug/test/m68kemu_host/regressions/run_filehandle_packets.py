@@ -31,6 +31,24 @@ def packet_api(header, output):
     (output / 'packet-api.inc').write_text(source[start:end + 1] + '\n')
 
 
+def file_wait_api(bridge, output):
+    thunks = bridge / 'm68kemu_thunks.c'
+    chipset = bridge / 'm68kemu_chipset.h'
+    body = thunks.read_text().split('m68kemu_thunks_dos[] = {', 1)[1].split('};', 1)[0]
+    if re.findall(r'\{\s*204\s*,\s*(\w+)\s*\}', body) != ['thunk_dos_WaitForChar_m']:
+        raise ValueError('expected one manual WaitForChar override at -204')
+    dispatch = (bridge / 'm68kemu_moira.cpp').read_text()
+    manual = dispatch.index('for (ULONG j = 0; j < lib->num_thunks; j++)')
+    generated = dispatch.index('for (ULONG j = 0; j < lib->num_gen_thunks; j++)')
+    if 'return;' not in dispatch[manual:generated]:
+        raise ValueError('manual dispatch must return before generated lookup')
+    (output / 'irq-levels.inc').write_text(
+        extract_define(chipset.read_text(), 'M68KEMU_IRQ_LEVELS', chipset.name))
+    return (function(chipset, 'm68k_chipset_irq_active_for') +
+            function(thunks, 'dos_packet_caller') +
+            function(thunks, 'thunk_dos_WaitForChar_m'))
+
+
 def packet_wait(tasks, dos, output):
     types = (dos / 'dosextens.h').read_text(encoding='latin1')
     (output / 'packet-types.inc').write_text(extract_struct(types, 'DosPacket', 'dosextens.h'))
@@ -57,7 +75,7 @@ def run(args, output):
         (header, ('SIGB_M68KEMU', 'SIGF_M68KEMU')),
         (dos / 'dos.h', ('DOS_STDPKT', 'SIGBREAKB_CTRL_C', 'SIGBREAKF_CTRL_C')),
         (root / 'compiler/include/exec/tasks.h', ('SIGB_DOS', 'SIGF_DOS')),
-        (root / 'compiler/include/exec/nodes.h', ('NT_MSGPORT',)),
+        (root / 'compiler/include/exec/nodes.h', ('NT_MSGPORT', 'NT_PROCESS', 'NT_TASK')),
         (root / 'compiler/include/exec/ports.h', ('PA_SIGNAL',)),
         (root / 'compiler/include/exec/memory.h', ('MEMB_PUBLIC', 'MEMF_PUBLIC',
                                                   'MEMB_CLEAR', 'MEMF_CLEAR')),
@@ -91,11 +109,11 @@ def run(args, output):
         'dos': (thunks, {30: 'Open', 36: 'Close', 42: 'Read', 48: 'Write',
                          54: 'Input', 60: 'Output', 66: 'Seek', 606: 'SystemTagList',
                          792: 'CheckSignal_m'}),
-        'dos_gen': (generated, {204: 'WaitForChar', 216: 'IsInteractive', 264: 'AbortPkt',
+        'dos_gen': (generated, {216: 'IsInteractive', 264: 'AbortPkt',
                                 438: 'ReadLink', 456: 'SetFileSize'}),
     }
     output.mkdir(parents=True, exist_ok=True)
-    api = []
+    api = [file_wait_api(bridge, output)]
     if args.sendpkt:
         constants += (
             (header, ('M68KEMU_ROM_BASE', 'M68KEMU_ROM_SIZE')),
@@ -136,7 +154,7 @@ def run(args, output):
                          'handle_slot_release', 'lock_slot_end', 'lock_hold_end',
                          'm68k_bptr_drop', 'm68k_bptr_drop_native', 'fh_refused_line',
                          'm68k_fh_in', 'm68k_fh_project', 'm68k_fh_stream', 'm68k_fh_close',
-                         'm68k_fh_port', 'm68k_port_in',
+                         'm68k_fh_port', 'm68k_fh_handler', 'm68k_port_in',
                          'm68k_lock_read', 'lock_refused_line',
                          'm68k_lock_read_refused')
     (output / 'handles.inc').write_text(''.join(function(runtime, n) for n in runtime_functions))
