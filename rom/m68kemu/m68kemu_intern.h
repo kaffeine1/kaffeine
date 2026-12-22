@@ -135,6 +135,8 @@ struct M68KTaskState
     void   *nest_cpu[M68KEMU_MAX_NEST];   /* CPUs for calls from native code into 68k code */
     UWORD   nest_depth;
     struct WindowClose *window_dispose;  /* current window destructor on this task */
+    struct MsgPort *file_reply;           /* Private to this task until teardown */
+    BOOL    file_packet_out;              /* From SendPkt through exact reply collection */
     struct { ULONG m68k; APTR native; APTR obj; } msgstack[16];   /* methods passed to 68k dispatchers */
     UWORD   msgdepth;
     struct { APTR cl; ULONG obj; UWORD depth; } gnewstack[16];   /* guest NewObjectA requests */
@@ -482,6 +484,7 @@ struct M68KEmuContext
     BOOL    lock_refused_said;
     BOOL    lock_read_refused_said;   /* one refusal line for calls that read a lock */
     BOOL    fh_refused_said;          /* one refusal line for a value that is not a live file handle */
+    BOOL    packet_held;              /* a private DOS wait keeps the program lock until its reply */
     BPTR    home_kept;                /* run in the caller's process: the program directory the caller puts back and frees by its value */
     BPTR    curdir_kept;              /* run in the caller's process: the caller's current directory, restored at exit and never owned by the program */
     struct Task *curdir_caller_task;  /* run in the caller's process: the caller's native Task */
@@ -653,6 +656,29 @@ void  m68k_screen_bitmap_flush(struct M68KEmuContext *ctx);
 void  m68k_window_flags_in(struct M68KEmuContext *ctx);
 ULONG m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG sigs);        /* m68kemu_tasks.c */
 BOOL  m68k_wait_timer(struct M68KEmuContext *ctx, const struct M68KIoMap *m);
+enum M68KPacketStatus
+{
+    M68K_PKT_REPLIED,
+    M68K_PKT_BAD_DEST,
+    M68K_PKT_NO_PACKET,
+    M68K_PKT_NO_PORT,
+    M68K_PKT_STOPPED
+};
+
+struct M68KPacketResult
+{
+    SIPTR res1, res2;
+    struct Message *protocol_error;  /* First unexpected message, for diagnosis only. */
+    BOOL no_timer;
+};
+
+/* Send one native file packet for the bound Process with the GIL held once.
+   The lock stays held until the reply is collected, as in a native call:
+   interrupt handlers run on this task, no other task of the program does.
+   Only M68K_PKT_REPLIED means it was sent. The caller handles IoErr. */
+enum M68KPacketStatus m68k_file_packet(struct M68KEmuContext *ctx, struct MsgPort *dest,
+                                       LONG action, SIPTR arg1,
+                                       struct M68KPacketResult *result);
 BOOL  m68k_task_removed(struct M68KEmuContext *ctx);
 const BOOL *m68k_task_stop_flag(struct M68KEmuContext *ctx);
 void  m68k_exec_detach(struct M68KEmuContext *ctx, struct Task *task);

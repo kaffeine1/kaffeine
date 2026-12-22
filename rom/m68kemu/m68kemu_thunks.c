@@ -3729,6 +3729,13 @@ static IPTR thunk_dos_Output(struct M68KEmuContext *ctx, void *cpu)
     return (IPTR)m68k_fh_stream(ctx, Output());
 }
 
+/* -792: CheckSignal(D1=mask) -> D0=signals that were set, now cleared.
+   SIGF_M68KEMU belongs to the bridge, as in Signal(), SetSignal() and Wait() */
+static IPTR thunk_dos_CheckSignal_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    return (IPTR)CheckSignal(THUNK_D(1) & ~SIGF_M68KEMU);
+}
+
 /* -948: PutStr(D1=str) -> D0=result */
 static IPTR thunk_dos_PutStr(struct M68KEmuContext *ctx, void *cpu)
 {
@@ -5832,6 +5839,7 @@ const struct M68KThunkEntry m68kemu_thunks_dos[] = {
     { 354, thunk_dos_VFPrintf },
     {  54, thunk_dos_Input },
     {  60, thunk_dos_Output },
+    { 792, thunk_dos_CheckSignal_m },
     { 948, thunk_dos_PutStr },
     {  48, thunk_dos_Write },
     {  42, thunk_dos_Read },

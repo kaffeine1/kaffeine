@@ -296,6 +296,17 @@ extern "C" void m68k_context_release(struct M68KEmuContext *ctx)
 
 #include "reuse.inc"
 
+extern "C" {
+BOOL engine_busy_wait_until(struct M68KEmuContext *ctx, struct M68KTaskState *ts,
+                            struct M68KWait *wait, BOOL (*ready)(struct M68KWait *, void *),
+                            void *data)
+{
+    return wait_until(ctx, ts, wait, ready, data);
+}
+BOOL engine_busy_wait_req(struct M68KTaskState *ts) { return cia_wait_req(ts); }
+struct MsgPort *engine_busy_reply_port(void) { return packet_reply_port(); }
+}
+
 static bool is_task_waiting(HostTask &ht, ULONG mask, unsigned min_count = 1)
 {
     std::lock_guard<std::mutex> lk(ht.mu);
@@ -5204,6 +5215,60 @@ static void group12_mementry_cleanup()
     finish_group("group12 AddTask tc_MemEntry cleanup");
 }
 
+/* A second task asks for the lock while a private DOS wait sleeps, wakes for
+   nothing and gets its reply. As in a native call it must not get in before
+   the waiter has the result, whether it would then write, end or block. */
+static void private_packet_keeps_lock(bool timer)
+{
+    M68KEmuLibBase base = {};
+    TestDomain domain;
+    setup_delay_timer(timer ? DelayTimer::pending : DelayTimer::disabled);
+    reset_host_task(main_host_task);
+    auto *ctx = make_ctx(&base, &domain);
+    HostTask reader, peer;
+    std::atomic<bool> peer_in{false}, peer_waited{false};
+    bool kept = false, held = false;
+    enum M68KPacketStatus status = M68K_PKT_STOPPED;
+    struct M68KPacketResult result = {};
+
+    WorkerThread wait_thread([&] {
+        tls_task = &reader;
+        m68k_gil_obtain(ctx);
+        {
+            AROSMoira cpu(ctx);
+            auto *ts = m68k_ts(ctx);
+            ts->cur_cpu = &cpu;
+            status = engine_busy_packet(ctx, &result);
+            kept = !peer_in.load();
+            held = ctx->gil.owner == &reader.task && ctx->gil.depth == 1 && !ctx->packet_held;
+            ts->cur_cpu = nullptr;
+            m68k_ts_timers_free(ts);
+        }
+        m68k_gil_release(ctx);
+    });
+    wait_for_checkpoint([&] { return is_task_waiting(reader, SIGF_M68KEMU); });
+    WorkerThread peer_thread([&] {
+        tls_task = &peer;
+        m68k_gil_obtain(ctx);
+        publish_checkpoint(peer_in);
+        m68k_gil_release(ctx);
+    });
+    wait_for_checkpoint([&] { return peer_in.load() || is_task_waiting(peer, SIGF_M68KEMU); });
+    peer_waited = !peer_in.load();
+    engine_busy_signal(&reader.task, SIGF_M68KEMU);
+    wait_for_checkpoint([&] { return is_task_waiting(reader, SIGF_M68KEMU, 2); });
+    check(peer_waited && !peer_in.load(), "a private DOS wait keeps the lock while it sleeps");
+    engine_busy_packet_answer();
+    wait_thread.join();
+    peer_thread.join();
+    check(status == M68K_PKT_REPLIED && result.res1 == 5 && result.res2 == 6 &&
+          result.no_timer == !timer, "the private DOS wait returns the handler's reply");
+    check(kept && held, "the waiter has its result before another task runs");
+    check(peer_in.load(), "the other task runs after the private DOS wait");
+    setup_delay_timer(DelayTimer::disabled);
+    destroy_ctx_clean(ctx);
+}
+
 static void check_task_callback(bool orphan)
 {
     M68KEmuLibBase base = {};
@@ -5226,7 +5291,13 @@ static void check_task_callback(bool orphan)
     {
         m68k_ts_main(ctx);
         m68k_gil_obtain(ctx);
+        auto *ts = m68k_ts(ctx);
+        ts->file_reply = packet_reply_port();
+        assert(ts->file_reply && !ts->cia_req);
+        SetSignal(SIGF_M68KEMU, SIGF_M68KEMU);
         m68k_ts_drop(ctx);
+        check(!ts->file_reply && !(SetSignal(0, 0) & SIGF_M68KEMU),
+              "task drop releases the private port and clears its wake before reuse");
         m68k_process_forget(ctx, FindTask(NULL));
         m68k_gil_release(ctx);
         ctx->tasks[1].task = FindTask(NULL);
@@ -5285,6 +5356,9 @@ int main()
     remote_remtask_peers(false);
     remote_remtask_peers(true);
     group12_mementry_cleanup();
+    private_packet_keeps_lock(true);
+    private_packet_keeps_lock(false);
+    finish_group("private DOS wait and the program lock");
     check_task_callback(false);
     check_task_callback(true);
     finish_group("First task address reuse and orphan state");

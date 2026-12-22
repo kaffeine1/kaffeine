@@ -24,6 +24,24 @@ def sendpkt_ports(shadow):
     return functions, text
 
 
+def packet_api(header, output):
+    source = header.read_text()
+    start = source.index('enum M68KPacketStatus\n{')
+    end = source.index(';', source.index('enum M68KPacketStatus m68k_file_packet(', start))
+    (output / 'packet-api.inc').write_text(source[start:end + 1] + '\n')
+
+
+def packet_wait(tasks, dos, output):
+    types = (dos / 'dosextens.h').read_text(encoding='latin1')
+    (output / 'packet-types.inc').write_text(extract_struct(types, 'DosPacket', 'dosextens.h'))
+    task_source = tasks.read_text()
+    code = ''.join(extract_struct(task_source, name, tasks.name)
+                    for name in ('M68KChipsetWaiter', 'M68KWait', 'PacketWait'))
+    names = ('chipset_wait_begin', 'chipset_wait_end', 'wait_cycle', 'wait_until',
+             'm68k_ts_timers_free', 'packet_reply_port', 'packet_arrived', 'collect_packet', 'm68k_file_packet')
+    (output / 'packet-wait.inc').write_text(code + ''.join(function(tasks, n) for n in names))
+
+
 def run(args, output):
     root = args.source_root
     bridge = root / 'rom/m68kemu'
@@ -36,6 +54,15 @@ def run(args, output):
     utility = root / 'compiler/include/utility/tagitem.h'
     dos = root / 'compiler/include/dos'
     constants = (
+        (header, ('SIGB_M68KEMU', 'SIGF_M68KEMU')),
+        (dos / 'dos.h', ('DOS_STDPKT', 'SIGBREAKB_CTRL_C', 'SIGBREAKF_CTRL_C')),
+        (root / 'compiler/include/exec/tasks.h', ('SIGB_DOS', 'SIGF_DOS')),
+        (root / 'compiler/include/exec/nodes.h', ('NT_MSGPORT',)),
+        (root / 'compiler/include/exec/ports.h', ('PA_SIGNAL',)),
+        (root / 'compiler/include/exec/memory.h', ('MEMB_PUBLIC', 'MEMF_PUBLIC',
+                                                  'MEMB_CLEAR', 'MEMF_CLEAR')),
+        (root / 'compiler/include/exec/io.h', ('CMD_NONSTD',)),
+        (root / 'compiler/include/devices/timer.h', ('TR_ADDREQUEST',)),
         (header, ('M68KEMU_HANDLE_BASE', 'M68KEMU_MAX_HANDLES', 'M68KEMU_LOCK_OWNED', 'M68KEMU_LOCK_BORROWED', 'M68KEMU_HEAP_BASE')),
         (tasks, ('LN_TYPE', 'MP_FLAGS', 'MP_SIGBIT', 'MP_SIGTASK', 'MP_LIST')),
         (utility, ('TAG_DONE', 'TAG_IGNORE', 'TAG_MORE', 'TAG_SKIP', 'TAG_USER')),
@@ -45,7 +72,7 @@ def run(args, output):
         (dos / 'dos.h', ('DOSFALSE', 'DOSTRUE', 'ERROR_ACTION_NOT_KNOWN',
                          'ERROR_BAD_NUMBER', 'ERROR_INVALID_LOCK', 'ERROR_NO_FREE_STORE',
                          'ERROR_OBJECT_IN_USE', 'ERROR_SEEK_ERROR')),
-        (dos / 'dosextens.h', ('ACTION_READ', 'ACTION_WRITE', 'ACTION_SEEK',
+        (dos / 'dosextens.h', ('ACTION_WAIT_CHAR', 'ACTION_READ', 'ACTION_WRITE', 'ACTION_SEEK',
                               'ACTION_SET_FILE_SIZE', 'ACTION_END', 'REPORT_STREAM',
                               'REPORT_LOCK', 'REPORT_VOLUME', 'REPORT_INSERT',
                               'REPORT_TASK')),
@@ -61,7 +88,8 @@ def run(args, output):
     entries = {
         'exec': (thunks, {366: 'PutMsg_m', 372: 'GetMsg', 384: 'WaitPort'}),
         'dos': (thunks, {30: 'Open', 36: 'Close', 42: 'Read', 48: 'Write',
-                         54: 'Input', 60: 'Output', 66: 'Seek', 606: 'SystemTagList'}),
+                         54: 'Input', 60: 'Output', 66: 'Seek', 606: 'SystemTagList',
+                         792: 'CheckSignal_m'}),
         'dos_gen': (generated, {204: 'WaitForChar', 216: 'IsInteractive', 264: 'AbortPkt',
                                 438: 'ReadLink', 456: 'SetFileSize'}),
     }
@@ -92,6 +120,8 @@ def run(args, output):
                 raise ValueError(f'{table} vector -{offset} does not install {thunk}')
             api.append(function(path, thunk))
 
+    packet_api(header, output)
+    packet_wait(tasks, dos, output)
     (output / 'constants.inc').write_text(
         ''.join(extract_define(path.read_text(encoding='latin1'), name, path.name)
                 .split('/*', 1)[0].rstrip() + '\n'

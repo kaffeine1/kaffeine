@@ -99,3 +99,60 @@ IPTR engine_busy_thunk_AllocEntry(struct M68KEmuContext *ctx, void *cpu)
 {
     return thunk_exec_AllocEntry_m(ctx, cpu);
 }
+
+/* A DOS handler that answers one packet when the test tells it to */
+#include "packet-types.inc"
+static struct MsgPort packet_dest = { .mp_Node.ln_Type = NT_MSGPORT };
+static struct Message packet_carrier;
+static struct DosPacket packet;
+static struct MsgPort *packet_port;
+static BOOL packet_answered;
+
+static struct DosPacket *AllocDosObject(ULONG type, const void *tags)
+{
+    (void)type;
+    (void)tags;
+    packet.dp_Link = &packet_carrier;
+    packet_carrier.mn_Node.ln_Name = (char *)&packet;
+    return &packet;
+}
+
+static void FreeDosObject(ULONG type, struct DosPacket *dp)
+{
+    (void)type;
+    (void)dp;
+}
+
+static void SendPkt(struct DosPacket *dp, struct MsgPort *dest, struct MsgPort *reply)
+{
+    (void)dp;
+    (void)dest;
+    __atomic_store_n(&packet_port, reply, __ATOMIC_RELEASE);
+}
+
+static struct Message *packet_message(struct MsgPort *port)
+{
+    if (port != packet_port || !__atomic_exchange_n(&packet_answered, FALSE, __ATOMIC_ACQ_REL))
+        return NULL;
+    return &packet_carrier;
+}
+
+void engine_busy_packet_answer(void)
+{
+    packet.dp_Res1 = 5;
+    packet.dp_Res2 = 6;
+    __atomic_store_n(&packet_answered, TRUE, __ATOMIC_RELEASE);
+    engine_busy_signal(packet_port->mp_SigTask, 1UL << packet_port->mp_SigBit);
+}
+
+#define GetMsg(port) packet_message(port)
+#define TypeOfMem(address) TRUE
+#define wait_until engine_busy_wait_until
+#define cia_wait_req engine_busy_wait_req
+#define packet_reply_port engine_busy_reply_port
+#include "packet.inc"
+
+enum M68KPacketStatus engine_busy_packet(struct M68KEmuContext *ctx, struct M68KPacketResult *result)
+{
+    return m68k_file_packet(ctx, &packet_dest, 1, 1, result);
+}

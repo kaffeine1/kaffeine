@@ -687,6 +687,8 @@ the program's code has a `struct M68KTaskState` (`m68kemu_intern.h`,
 |-------|---------|
 | `task` | the native task; NULL marks a free slot |
 | `cur_cpu`, `nest_cpu[8]`, `nest_depth` | the CPU whose library call is running, and the CPUs for nested calls into 68k code |
+| `file_reply` | private DOS reply port allocated on first use and released at task teardown |
+| `file_packet_out` | set from private send through exact reply collection, including drain |
 | `msgstack[16]`, `msgdepth` | BOOPSI methods passed to 68k dispatchers, so a superclass call gets the native method back |
 | `tail_pc`, `tail_d0/a0/a6` | 68k code to run after a thunk, as if the caller had called it |
 | `ccr_valid`, `ccr_val` | condition codes set by a thunk |
@@ -700,8 +702,8 @@ the program's code has a `struct M68KTaskState` (`m68kemu_intern.h`,
 Normal runner return and self-removal use nested CPU flags.
 
 `m68k_ts_drop()` drains
-eligible device requests before freeing the task's nested CPUs, timer requests
-and stash (see [Device I/O Path](#device-io-path)).
+eligible device requests before freeing the task's nested CPUs, timer requests,
+private DOS reply port and stash (see [Device I/O Path](#device-io-path)).
 It also releases any chipset interrupt levels the task still owns.
 Idle task timer requests have a zero message node type after setup or reply collection.
 
@@ -715,18 +717,38 @@ it clears `emu_task` and sets `main_task_reused`, keeping slot 0 reserved.
 Engine and nested callback checks use `ctx->running` only for a non-NULL
 `emu_task` match. Other states use their own `running`, including the orphan.
 
-The reply port belongs to the native task in that state and uses the
-Exec-reserved `SIGB_M68KEMU`. Guest semaphore handovers use the same bit and
-check the queued request for the grant. Native Exec semaphores use
-`SIGB_SINGLE` independently.
+The timer and private DOS reply ports belong to the native task in
+that state and use the Exec-reserved `SIGB_M68KEMU`. Program semaphore
+handovers use the same bit and check the queued request for the grant.
+Native Exec semaphores use `SIGB_SINGLE` independently.
 
 ### The Program Lock
 
 The emulator's state (memory, shadow registry, maps) is shared, so a CPU runs
 68k code only while its task holds `ctx->gil`. Its FIFO wait queue uses
 `SIGF_M68KEMU`. Each waiter checks its own grant after a wake because chipset
-timers and guest semaphore handovers share the bit. Guest `Signal`, `SetSignal`
-and `Wait` mask the bit at the thunk boundary.
+timers, private DOS replies and program semaphore handovers share the bit.
+Program calls to `Signal`, `SetSignal`, `Wait` and `CheckSignal` mask the
+bit at the thunk boundary.
+
+The private file packet sender allocates a reply port on first use and
+keeps it in the task state until `m68k_ts_timers_free()`, even if timer
+setup fails. The port shares the private signal bit. A wake is only a
+reason to check its queue. Collection requires the original message,
+its link to the packet and the packet's link back. A fault, removal or
+missing timer switches to a drain without interrupt service. Even one
+foreign message ends interrupt service for the rest of this call. The
+collector discards it without replying and drains until the exact reply
+arrives. The handler must reply exactly once. A missing reply can keep
+the task alive indefinitely.
+
+The program lock stays with the sending task until the reply has been
+collected, as during a native call. `m68k_file_packet()` holds it a
+second time, so a release in `wait_until()` or in an interrupt handler
+that waits only changes the depth. `ctx->packet_held` keeps
+`paula_drop_gil()` from giving up the whole depth. Interrupt handlers run
+on the waiting task. The other tasks of the program and its input
+handlers wait for the lock.
 
 Signal waits, timer-backed `Delay()` and pending timer device waits share
 `wait_until()`. It tests the caller's condition under the GIL before sleep
@@ -1163,7 +1185,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | Table | Library | Entries | File |
 |-------|---------|---------|------|
 | `m68kemu_thunks_exec` | exec.library | 90 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_dos` | dos.library | 80 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_dos` | dos.library | 81 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_intuition_manual` | intuition.library | 49 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_graphics_manual` | graphics.library | 44 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_gadtools_manual` | gadtools.library | 15 | `m68kemu_thunks.c` |
@@ -1182,7 +1204,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `boopsi_tab` | "boopsi" pseudo-library | 1 | `m68kemu_boopsi.c` |
 | `clib_plain`, `clib_layout`, `clib_nodes`, `clib_listbrowser` | class libraries | 1, 3, 5, 6 | `m68kemu_boopsi.c` |
 
-The library tables together hold 454 entries.
+The library tables together hold 455 entries.
 
 ### Handling Families
 
