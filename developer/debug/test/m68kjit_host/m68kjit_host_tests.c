@@ -3349,6 +3349,86 @@ static void t_immediate_patch(void)
     m_close(&m);
 }
 
+/* The failed fetch after the ADDs counts as one translated instruction
+   but retires nothing. Its end is clipped to the allocation size. */
+static void interval_run(struct M *m, ULONG pc, unsigned d0, unsigned d1,
+                         unsigned blocks, unsigned comparisons)
+{
+    struct M68KEngStats s = { .size_of = sizeof(s) };
+    struct M68KEngExit x;
+    unsigned n = (m->h.size - pc) / 2;
+
+    set(m->c, R_D(0), 0);
+    set(m->c, R_D(1), 0);
+    x = run_at(m->c, pc);
+    CHECK(x.reason == M68KENG_STOP_PC_OUTSIDE && x.pc == pc + 2 * n &&
+          x.address == x.pc && x.retired == n);
+    CHECK(reg(m->c, R_D(0)) == d0 && reg(m->c, R_D(1)) == d1);
+    CHECK(m->d->comparisons == comparisons);
+    CHECK(ops->get_stats(m->d, &s) == M68KENG_OK);
+    CHECK(s.blocks_translated == blocks && s.insns_translated == blocks * (n + 1) &&
+          s.invalidations == 0 && s.code_resets == 0);
+}
+
+static void patch_interval(unsigned length, unsigned offset)
+{
+    unsigned n = length / 2, blocks = 1, comparisons = 0;
+    const struct
+    {
+        UBYTE byte;
+        unsigned d0, d1;
+    } patch[] = {
+        { 0xD2, n - 1, 1 },                 /* ADD.B (A0),D1 */
+        { 0x11, n + 1, 0 },                 /* ADD.B (A1),D0 */
+        { 2,    2 * n, 0 }                  /* odd tail read through A0 */
+    };
+    struct M m;
+    ULONG pc = L_DATA + offset;
+    ULONG src = (length & 1) ? pc + 2 * n : L_ENTRY;
+    unsigned before = failures;
+    int opened = m_open(&m, pc + length, 0, 0);
+
+    CHECK(opened);
+    if (!opened)
+    {
+        printf("  length %u, start mod 8 = %u, setup failed before byte 0\n", length, offset);
+        m_close(&m);
+        return;
+    }
+    CHECK(((uintptr_t)(m.d->base + pc) & 7) == offset);
+    for (unsigned i = 0; i < n; i++)
+        put16(&m, pc + 2 * i, 0xD010);       /* ADD.B (A0),D0 */
+    m.h.mem[src] = 1;
+    m.h.mem[L_ENTRY + 1] = 2;
+    set(m.c, R_A(0), src);
+    set(m.c, R_A(1), L_ENTRY + 1);
+    interval_run(&m, pc, n, 0, blocks, comparisons);
+    for (unsigned pos = 0; pos < length; pos++)
+    {
+        unsigned k = (pos == 2 * n) ? 2 : (pos & 1);
+        UBYTE old = m.h.mem[pc + pos];
+
+        interval_run(&m, pc, n, 0, blocks, ++comparisons);
+        m.h.mem[pc + pos] = patch[k].byte;
+        interval_run(&m, pc, patch[k].d0, patch[k].d1, ++blocks, ++comparisons);
+        m.h.mem[pc + pos] = old;
+        interval_run(&m, pc, n, 0, ++blocks, ++comparisons);
+        if (failures != before)
+            printf("  length %u, byte %u, start mod 8 = %u\n", length, pos, offset);
+        before = failures;
+    }
+    m_close(&m);
+}
+
+static void t_patch_intervals(void)
+{
+    for (unsigned length = 2; length <= 20; length++)
+    {
+        patch_interval(length, 0);
+        patch_interval(length, 2);
+    }
+}
+
 /* A read callback can change code at an unrelated address. */
 static ULONG patch_read(APTR domain, APTR cpu, ULONG addr, ULONG width, ULONG pc, ULONG *value)
 {
@@ -5052,6 +5132,7 @@ int main(int argc, char **argv)
     group("invalidation", t_invalidation);           /* 11 */
     group("code-changes", t_code_changes);           /* 11, legacy */
     group("immediate-patch", t_immediate_patch);
+    group("patch-intervals", t_patch_intervals);
     group("patch-stores", t_patch_stores);
     group("patch-extension", t_patch_extension);
     group("patch-helpers", t_patch_helpers);

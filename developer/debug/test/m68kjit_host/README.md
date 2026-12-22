@@ -161,6 +161,7 @@ memory as 0), and dispatches the few library calls the test programs make.
 | `immediate-patch`, `patch-stores`, `patch-extension` | patches without a flush between runs and within one run, odd and crossing stores, a page holding only an extension word |
 | `patch-running`, `patch-cpus`, `patch-wrap` | changes to the running block on the same pass, shared translations and generation wrap during a store |
 | `patch-helpers`, `shared-data` | FPU and host writes, a read callback, stores beside code without calling C, saved byte comparisons and page flags after reset |
+| `patch-intervals` | the comparison of a block with its saved bytes: every interval length the translator saves from two to twenty bytes, every byte changed in turn and restored, at two alignments and with the interval at the end of memory |
 | `growth` | the code memory, the block table and the guest bytes doubling up to their largest sizes and no further, with each allocation of the next size made to fail once; no growth for a program that only translates the same code again |
 | `word-division`, `long-division`, `zero-divisor-state`, `div-host-read` | the word and the long divisions against an oracle worked out in the checks, their overflows among them; a zero divisor; and a divisor the engine would have to read through the host |
 | `dbcc-targets`, `full-index`, `encoder`, `output-buffers-and-counters` | DBcc and its branch targets, the full index addressing modes, the self test of the AArch64 encoder, the exit and counter buffers |

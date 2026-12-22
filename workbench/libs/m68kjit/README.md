@@ -202,7 +202,7 @@ check and is a little slower.
 ## Memory
 
 A domain (one for each program) starts with about 1.5 MiB: 1 MiB of code
-memory, a table for 2048 blocks (112 KiB), 256 KiB for the guest bytes of
+memory, a table for 2048 blocks (96 KiB), 256 KiB for the guest bytes of
 the translated blocks, and about 105 KiB of fixed buffers. When the code
 memory, the block table or the guest bytes are full, all three double and
 the translations made so far are dropped (a code reset). They double four
