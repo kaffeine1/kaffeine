@@ -21,6 +21,7 @@ typedef uint16_t UWORD;
 typedef uint32_t ULONG;
 typedef int32_t LONG;
 typedef uintptr_t IPTR;
+typedef intptr_t SIPTR;
 typedef uintptr_t BPTR;
 typedef int BOOL;
 typedef void *APTR;
@@ -49,7 +50,7 @@ enum {
 #define bug(...) do { } while (0)
 
 struct Registers { ULONG a[8], d[8]; };
-struct Task { LONG ioerr; };
+struct Task { SIPTR ioerr; };
 struct Process { struct Task pr_Task; };
 struct TagItem { ULONG ti_Tag; IPTR ti_Data; };
 struct Message { struct { char *ln_Name; } mn_Node; UWORD mn_Length; };
@@ -66,7 +67,6 @@ struct WBArg { LONG stub; };
 struct FileInfoBlock { LONG fib_Size; };
 struct FileHandle { struct MsgPort *fh_Type; };
 struct M68KStructLayout { UWORD shadow_type; ULONG m68k_size; };
-struct M68KGuestSeg { ULONG entry; };
 
 struct M68KEmuContext {
     UBYTE *mem;
@@ -81,12 +81,8 @@ struct M68KEmuContext {
     UWORD handle_owned[M68KEMU_MAX_HANDLES];
     UBYTE handle_lent[M68KEMU_MAX_HANDLES];
     struct M68KFileHandle *files;
-#if HAVE_FILE_PORTS
     struct M68KFileHandle *files_closed;
     ULONG file_token;
-#else
-    ULONG file_port, file_token;
-#endif
     UWORD num_shadows;
     struct Task *emu_task;
     struct { struct Task *task; } tasks[1];
@@ -120,7 +116,7 @@ static const BPTR returned_lock = UINT64_C(0x10300b010);
     }                                                                             \
 } while (0)
 
-static void m68k_low_write_trap(struct M68KEmuContext *ctx, ULONG addr, const char *who)
+static void m68k_low_write_trap(const struct M68KEmuContext *ctx, ULONG addr, const char *who)
 {
     abort();
 }
@@ -190,8 +186,13 @@ static const struct M68KStructLayout *shadow_find_layout(const char *name)
     return !strcmp(name, "MsgPort") ? &port : NULL;
 }
 
-static LONG IoErr(void) { return caller.ioerr; }
-static void SetIoErr(LONG err) { caller.ioerr = err; }
+static SIPTR IoErr(void) { return caller.ioerr; }
+static SIPTR SetIoErr(SIPTR err)
+{
+    SIPTR old = IoErr();
+    caller.ioerr = err;
+    return old;
+}
 static struct Task *FindTask(void *name) { (void)name; return &caller; }
 static void Forbid(void) {}
 static void Permit(void) {}
@@ -634,7 +635,6 @@ int main(void)
     CHECK(last_np_in == BNULL && last_np_home == owned_lock);
     CHECK(m68k_bptr_in(&ctx, lock_h) == BNULL); /* NP_HomeDir ownership dropped */
 
-#if HAVE_FILE_PORTS
     while (ctx.files_closed)
     {
         struct M68KFileHandle *file = ctx.files_closed;
@@ -642,7 +642,6 @@ int main(void)
         ctx.files_closed = file->next;
         FreeVec(file);
     }
-#endif
     FreeVec(ctx.handles);
     printf("filehandle_stale: %u checks, %u failed\n", checks, failures);
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;

@@ -46,7 +46,6 @@
 #include "m68kemu_intern.h"
 #include "m68kemu_offsets.h"
 #include "m68kemu_thunks.h"
-#include "config.inc"
 #include "test_engine_busy_native.h"
 
 #include <proto/exec.h>
@@ -954,11 +953,7 @@ static LONG eng_fpu_step(M68KEngCPU *cpu, M68KEngFPUStep *step)
             mmio_val = d->mmio_fpu_val;
             d->mmio_fpu_pc = 0;
             d->saw_active_in_fpu_step = (ctx->eng_active != FALSE);
-#if HAVE_ENG_WAIT_IDLE
             d->saw_caller_in_fpu_step = (ctx->eng_caller == FindTask(NULL));
-#else
-            d->saw_caller_in_fpu_step = false;
-#endif
         }
         d->log_event("fpu_step:enter");
     }
@@ -1910,10 +1905,8 @@ static void group4_fault_and_stop()
               d.count(&TestDomain::err_state_count) == 0,
               "4a: neither waiter attached or called the engine after waking on fault");
         check(c_ret == 0, "4a: child waiter did not execute FPU or return 42");
-#if HAVE_ENG_WAIT_IDLE
         check(ctx->eng_waiters == nullptr && ctx->eng_caller == nullptr,
               "4a: eng_waiters drained and eng_caller cleared");
-#endif
         destroy_ctx_clean(ctx);
     }
 
