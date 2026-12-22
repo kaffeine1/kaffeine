@@ -63,6 +63,7 @@
 #define VBL_HZ          50
 #define INT_CONTROL_BITS 0x7FFF
 #define CIA_ECLOCK      709379
+#define PAULA_CLOCK     (5 * CIA_ECLOCK)
 #define CIA_ICR_SOURCES 0x1F
 #define CIA_ICR_IRQ     0x80
 #define CIA_CR_LOAD     0x10
@@ -475,15 +476,20 @@ void m68k_chipset_close(struct M68KEmuContext *ctx)
     m68k_vbl_close(ctx);
 }
 
-/* CIA and short timeouts use only the low word of the shared E clock. */
-ULONG m68k_eclock_now(struct M68KEmuContext *ctx, ULONG *freq)
+static UQUAD chipset_eclock_now(struct M68KEmuContext *ctx, ULONG *freq)
 {
     struct M68KChipset *chip = &ctx->chipset;
     UQUAD now = vbl_clock(chip);
 
     if (freq)
         *freq = (chip->vbl_timerio) ? chip->vbl_efreq : CIA_ECLOCK;
-    return (ULONG)now;
+    return now;
+}
+
+/* CIA and short timeouts use only the low word of the shared E clock. */
+ULONG m68k_eclock_now(struct M68KEmuContext *ctx, ULONG *freq)
+{
+    return (ULONG)chipset_eclock_now(ctx, freq);
 }
 
 /* CIA /IRQ holds until ICR is read. Paula latches the request separately. */
@@ -679,6 +685,7 @@ static UWORD irq_pending(struct M68KEmuContext *ctx)
     return chip->intena & chip->intreq;
 }
 
+static ULONG paula_sync_words(struct M68KEmuContext *ctx, UWORD wait_mask);
 static void paula_poll(struct M68KEmuContext *ctx, UWORD dispatchable);
 
 static void poll_vblank(struct M68KEmuContext *ctx)
@@ -729,7 +736,7 @@ static UWORD irq_owned(const struct M68KChipset *chip, UWORD pending)
     return owned;
 }
 
-static void irq_ack(struct M68KChipset *chip, UWORD bit);
+static void irq_ack(struct M68KEmuContext *ctx, UWORD bit);
 
 ULONG m68k_chipset_irq_vector(struct M68KEmuContext *ctx, int vector, ULONG addr)
 {
@@ -750,11 +757,14 @@ ULONG m68k_chipset_irq_vector(struct M68KEmuContext *ctx, int vector, ULONG addr
        empty chain only acknowledges the request; VERTB is latched every
        frame whatever INTENA says, so enabling it must not stop the program.
        Cause runs synchronously, so an explicit SOFTINT request with no
-       handler also has no work left for Exec. */
-    empty = pending & (IRQ_SERVER_SOURCES | INTF_SOFTINT);
+       handler also has no work left for Exec. audio.device owns the audio
+       vectors when no program does. It switches off a source that
+       interrupts a channel without a write. */
+    empty = pending & (IRQ_SERVER_SOURCES | INTF_SOFTINT | irq_level_mask[PAULA_IRQ_LEVEL]);
     if (!empty)
         return M68KEMU_FAULT_STUB;
-    irq_ack(&ctx->chipset, empty);
+    ctx->chipset.intena &= ~(empty & irq_level_mask[PAULA_IRQ_LEVEL]);
+    irq_ack(ctx, empty);
     return M68KEMU_RTE_ADDR;
 }
 
@@ -779,8 +789,13 @@ void m68k_chipset_irq_start(struct M68KEmuContext *ctx, unsigned level)
 }
 
 /* The Paula request latch and the CIA IRQ line are separate. */
-static void irq_ack(struct M68KChipset *chip, UWORD bit)
+static void irq_ack(struct M68KEmuContext *ctx, UWORD bit)
 {
+    struct M68KChipset *chip = &ctx->chipset;
+
+    /* A word that ended during a handler must see the old request bit. */
+    if (bit & irq_level_mask[PAULA_IRQ_LEVEL])
+        paula_sync_words(ctx, 0);
     chip->intreq &= ~bit;
     chip->cia_requests &= ~bit;
     if (bit & (INTF_PORTS | INTF_EXTER))
@@ -832,7 +847,7 @@ BOOL m68k_chipset_irq_next(struct M68KEmuContext *ctx, unsigned level, ULONG res
         }
         if (irq->shared)
         {
-            irq_ack(chip, irq->shared);
+            irq_ack(ctx, irq->shared);
             irq->shared = 0;
         }
         if (!irq->pending)
@@ -854,7 +869,7 @@ BOOL m68k_chipset_irq_next(struct M68KEmuContext *ctx, unsigned level, ULONG res
         if (vector->owner)
         {
             /* The sole handler receives an already acknowledged request. */
-            irq_ack(chip, bit);
+            irq_ack(ctx, bit);
             call->code = vector->code;
             call->data = vector->data;
             return TRUE;
@@ -913,7 +928,7 @@ void m68k_chipset_irq_task_drop_levels(struct M68KEmuContext *ctx, struct Task *
         if (irq->cia >= 0)
             chip->cia[(unsigned)irq->cia].icr_running = 0;
         if (irq->shared)
-            irq_ack(chip, irq->shared);
+            irq_ack(ctx, irq->shared);
         irq->next = NULL;
         irq->owner = NULL;
         irq->mask = 0;
@@ -983,6 +998,8 @@ struct M68KPaulaChan
     UWORD len, per, vol;
     BOOL have_length;
     BOOL dma, reload;
+    UQUAD word_last_e;
+    UQUAD word_left;             /* zero outside interrupt driven playback */
     struct IOAudio *one, *rep, *ctl;
     struct IOAudio *old;         /* repeat that ends before rep starts */
 };
@@ -1402,6 +1419,118 @@ static void paula_stop(struct M68KEmuContext *ctx, struct M68KPaula *p, struct M
     c->dma = c->reload = FALSE;
 }
 
+/* audio.device plays shorter periods as 124. */
+static ULONG paula_dma_period(UWORD per)
+{
+    if (!per)
+        return 65536;
+    return per < 124 ? 124 : per;
+}
+
+/* Keep fractions of a native E tick. One tick advances PAULA_CLOCK units,
+   one colour clock lasts freq units and a word takes two periods. */
+static UQUAD paula_word_time(const struct M68KPaulaChan *c, ULONG freq)
+{
+    return 2ULL * paula_dma_period(c->per) * freq;
+}
+
+static UWORD paula_channels(UWORD dmacon)
+{
+    return (dmacon & DMA_MASTER) ? dmacon & DMA_AUDIO : 0;
+}
+
+static BOOL paula_write_active(struct IOAudio *io)
+{
+    return io && io->ioa_Request.io_Message.mn_Node.ln_Type &&
+        (!CheckIO(&io->ioa_Request) || !io->ioa_Request.io_Error);
+}
+
+/* Snapshot all falling edges before reclaiming any native write. A flush
+   can release the program lock and let another task read INTREQR. */
+static void paula_dma_edges(struct M68KEmuContext *ctx, UWORD old)
+{
+    struct M68KPaula *p = ctx->chipset.paula;
+    UWORD active = paula_channels(ctx->chipset.dmacon);
+    UWORD changed = paula_channels(old) ^ active;
+    UQUAD now = 0;
+    ULONG freq = 0;
+
+    if (!p || !changed)
+        return;
+    for (int ch = 0; ch < 4; ch++)
+    {
+        struct M68KPaulaChan *c = &p->ch[ch];
+        UWORD bit = 1U << ch;
+
+        if (!(changed & bit))
+            continue;
+        if (active & bit)
+        {
+            c->word_left = 0;
+            continue;
+        }
+        /* An attached channel can have DMA selected but no valid buffer.
+           A private channel awaiting reload is still playing. */
+        if (!c->dma || !(c->reload || paula_write_active(c->one) || paula_write_active(c->rep)))
+            continue;
+        if (!freq)
+            now = chipset_eclock_now(ctx, &freq);
+        c->word_last_e = now;
+        c->word_left = paula_word_time(c, freq);
+    }
+    if (freq)
+        m68k_chipset_wake_waiters(ctx);
+}
+
+/* At most two word ends can matter between observations. The first
+   requests an interrupt if clear, the next sees it pending and stops. */
+static ULONG paula_sync_words(struct M68KEmuContext *ctx, UWORD wait_mask)
+{
+    struct M68KChipset *chip = &ctx->chipset;
+    struct M68KPaula *p = chip->paula;
+    UQUAD now = 0;
+    ULONG freq = 0, us = 0xFFFFFFFFu;
+    UWORD old = chip->intreq;
+
+    if (!p)
+        return us;
+    for (int ch = 0; ch < 4; ch++)
+    {
+        struct M68KPaulaChan *c = &p->ch[ch];
+        UWORD bit = INTF_AUD0 << ch;
+        UQUAD elapsed;
+
+        if (!c->word_left)
+            continue;
+        if (!freq)
+            now = chipset_eclock_now(ctx, &freq);
+        elapsed = now - c->word_last_e;
+        c->word_last_e = now;
+        /* Even at the highest 32-bit frequency, two maximum words take
+           less than a full low-word wrap. Bound the product for long gaps. */
+        if (elapsed > 0xFFFFFFFFu)
+            elapsed = 0xFFFFFFFFu;
+        elapsed *= PAULA_CLOCK;
+        if (elapsed >= c->word_left && !(chip->intreq & bit))
+        {
+            elapsed -= c->word_left;
+            chip->intreq |= bit;
+            c->word_left = paula_word_time(c, freq);
+        }
+        c->word_left = elapsed >= c->word_left ? 0 : c->word_left - elapsed;
+        if (c->word_left && (wait_mask & bit))
+        {
+            UQUAD ticks = (c->word_left + PAULA_CLOCK - 1) / PAULA_CLOCK;
+            ULONG left = (ticks * 1000000ULL + freq - 1) / freq;
+            if (left < us)
+                us = left;
+        }
+    }
+    if (chip->intreq & ~old)
+        m68k_chipset_wake_waiters(ctx);
+    return us;
+}
+
 static void paula_check_allocation(struct M68KEmuContext *ctx, struct M68KPaula *p, UWORD active)
 {
     for (int ch = 0; ch < 4; ch++)
@@ -1436,8 +1565,7 @@ static void paula_check_allocation(struct M68KEmuContext *ctx, struct M68KPaula 
 static void paula_update_dma(struct M68KEmuContext *ctx)
 {
     struct M68KPaula *p = ctx->chipset.paula;
-    UWORD dmacon = ctx->chipset.dmacon;
-    UWORD active = (dmacon & DMA_MASTER) ? dmacon & DMA_AUDIO : 0;
+    UWORD active = paula_channels(ctx->chipset.dmacon);
     BOOL started = FALSE;
 
     if (!p)
@@ -1494,6 +1622,7 @@ static void paula_poll(struct M68KEmuContext *ctx, UWORD dispatchable)
     struct M68KChipset *chip = &ctx->chipset;
     struct M68KPaula *p = chip->paula;
 
+    paula_sync_words(ctx, 0);
     if (!p || !p->owned || p->port->mp_SigTask)
         return;
     for (int ch = 0; ch < 4; ch++)
@@ -1534,14 +1663,22 @@ static void paula_poll(struct M68KEmuContext *ctx, UWORD dispatchable)
     }
 }
 
+static UWORD paula_wait_sources(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
+{
+    UWORD mask = ctx->chipset.intena & irq_level_mask[PAULA_IRQ_LEVEL];
+
+    if (!(ctx->chipset.intena & INTF_INTEN) || !mask ||
+        !wait_owns_level(ctx, PAULA_IRQ_LEVEL, vbr, ipl))
+        return 0;
+    return irq_owned(&ctx->chipset, mask);
+}
+
 static UWORD paula_wait_pending(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
 {
-    UWORD pending = irq_pending(ctx) & irq_level_mask[PAULA_IRQ_LEVEL];
-
     /* A program can set INTREQ without opening audio.device. */
-    if (!pending || !wait_owns_level(ctx, PAULA_IRQ_LEVEL, vbr, ipl))
-        return 0;
-    return irq_owned(&ctx->chipset, pending);
+    UWORD pending = ctx->chipset.intreq & irq_level_mask[PAULA_IRQ_LEVEL];
+
+    return pending ? pending & paula_wait_sources(ctx, vbr, ipl) : 0;
 }
 
 static UWORD blit_wait_pending(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
@@ -1647,16 +1784,22 @@ BOOL m68k_chipset_wait_source(struct M68KEmuContext *ctx, ULONG vbr, unsigned ip
                 return TRUE;
         }
     }
-    if (p && p->owned && wait_owns_level(ctx, PAULA_IRQ_LEVEL, vbr, ipl))
+    if (p)
+    {
+        UWORD audio = paula_wait_sources(ctx, vbr, ipl);
+
         for (int ch = 0; ch < 4; ch++)
         {
             const struct M68KPaulaChan *c = &p->ch[ch];
-            UWORD bit = INTF_AUD0 << ch;
 
-            if (c->dma && (c->reload || c->one->ioa_Request.io_Message.mn_Node.ln_Type) &&
-                irq_owned(chip, chip->intena & bit))
+            if (!(audio & (INTF_AUD0 << ch)))
+                continue;
+            /* A stopped channel still has word ends to come. */
+            if (c->word_left || (p->owned && c->dma &&
+                (c->reload || c->one->ioa_Request.io_Message.mn_Node.ln_Type)))
                 return TRUE;
         }
+    }
     return FALSE;
 }
 
@@ -1665,6 +1808,12 @@ ULONG m68k_chipset_wait_us(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
     const struct M68KPaula *p = ctx->chipset.paula;
     ULONG us = cia_next_us(ctx, vbr, ipl);
 
+    if (p)
+    {
+        ULONG audio_us = paula_sync_words(ctx, paula_wait_sources(ctx, vbr, ipl));
+        if (audio_us < us)
+            us = audio_us;
+    }
     if (vbl_wait_owns(ctx, vbr, ipl))
     {
         ULONG vbl_us = vbl_wait_us(ctx);
@@ -1727,6 +1876,8 @@ static void paula_write(struct M68KEmuContext *ctx, UWORD reg, UWORD val)
             break;
         case 6:
             if (c->per == val) break;
+            if (c->word_left)
+                paula_sync_words(ctx, 0);
             c->per = val;
             if (c->dma && !c->reload) paula_control(ctx, p, c, ADCMD_PERVOL);
             break;
@@ -2058,6 +2209,7 @@ UWORD m68k_chipset_read16(struct M68KEmuContext *ctx, UWORD reg)
             return ctx->chipset.intena | ctx->chipset.intena_os;
         case 0x01E: /* INTREQR */
             cia_sync(ctx);
+            paula_sync_words(ctx, 0);
             return ctx->chipset.intreq;
         case 0x002: /* DMACONR */
             return ctx->chipset.dmacon |
@@ -2075,13 +2227,20 @@ void m68k_chipset_write16(struct M68KEmuContext *ctx, UWORD reg, UWORD val)
     switch (reg)
     {
         case CUSTOM_DMACON:
+        {
+            UWORD old;
+
             if (!paula_wait_idle(ctx))
                 break;
-            ctx->chipset.dmacon = custom_setclr(ctx->chipset.dmacon, val, DMA_CONTROL_BITS);
+            paula_sync_words(ctx, 0);
+            old = ctx->chipset.dmacon;
+            ctx->chipset.dmacon = custom_setclr(old, val, DMA_CONTROL_BITS);
+            paula_dma_edges(ctx, old);
             /* Paula can release the GIL while servicing the same write. */
             blit_run(ctx);
             paula_update_dma(ctx);
             break;
+        }
         case CUSTOM_INTENA:
         {
             UWORD old = ctx->chipset.intena;
@@ -2097,6 +2256,7 @@ void m68k_chipset_write16(struct M68KEmuContext *ctx, UWORD reg, UWORD val)
             UWORD old;
 
             cia_sync(ctx);
+            paula_sync_words(ctx, 0);
             old = ctx->chipset.intreq;
             ctx->chipset.intreq = custom_setclr(old, val, INT_CONTROL_BITS);
             ctx->chipset.cia_requests &= ctx->chipset.intreq;

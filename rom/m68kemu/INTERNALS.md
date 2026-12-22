@@ -647,7 +647,10 @@ the stub, a level already in service or with nothing pending returns through
 the RTE at 0x100, and
 a pending PORTS, COPER, VERTB or EXTER request with no handler is an empty
 server chain, acknowledged before the same RTE. An unhandled SOFTINT also
-gets acknowledged there. Other unhandled vector sources go to the FAULT
+gets acknowledged there. An audio request with no vector is acknowledged and
+its `INTENA` bit cleared, as `audio.device` does on Amiga hardware for a
+channel without a write. A program can therefore restore an empty vector
+before it masks the source. Other unhandled vector sources go to the FAULT
 stub. Otherwise the stub runs. At IRQ_FIRST and
 IRQ_RETURN `stepChipsetIRQ()` asks `m68k_chipset_irq_next()` for the next
 call and loads D1 = the pending request mask, A0 = $DFF000, A1 = `is_Data`,
@@ -3067,7 +3070,7 @@ there if the program had not cleared it through INTENA. All four CIA timer count
 | 0x010 | ADKCONR | stored `adkcon` (bits 0-14; stored bits have no effect yet) |
 | 0x016 | POTGOR | `POTGOR_DEFAULT` (`0x5500`, no buttons pressed) |
 | 0x01C | INTENAR | `intena` OR `intena_os` (bit 14 enables interrupts, bits 0-13 select sources) |
-| 0x01E | INTREQR | syncs CIAs (`cia_sync()`), then returns `intreq` (bits 0-14) |
+| 0x01E | INTREQR | syncs CIAs (`cia_sync()`) and Paula word ends after DMA stops, then returns `intreq` (bits 0-14) |
 | other | - | 0 (includes `JOY*DAT`, `CLXDAT`, `DSK*`, `SERDATR`, `POT0/1DAT`, and `0x200-0xFFE`) |
 
 Every read calls `beam_advance(ctx, 2)`: 2 colour clocks per register access.
@@ -3088,9 +3091,9 @@ Every read calls `beam_advance(ctx, 2)`: 2 colour clocks per register access.
 | 0x05E | BLTSIZH | ECS start: `width = val & 0x7FF` (`0 -> 2048`; if `height == 0` uses `32768`), sets `busy = zero = TRUE`, runs `blit_run()` if `DMAEN \| BLTEN` enabled |
 | 0x060-0x066 | BLTxMOD | signed 16-bit word-aligned modulo `(WORD)(val & 0xFFFE)` for C, B, A, D (`0x068-0x06E` ignored) |
 | 0x070-0x074 | BLTxDAT | stores data word for C (`0x070`), B (`0x072`, also updates shifted `b_hold`), A (`0x074`) |
-| 0x096 | DMACON | set/clear (bit 15) on bits 0-10 (`0x07FF`); waits for Paula port idle, runs any pending blit if `DMAEN \| BLTEN` are now set, updates Paula audio DMA channels 0-3. Other DMA bits are stored for readback only |
+| 0x096 | DMACON | waits for Paula port idle and settles due word ends before set/clear (bit 15) on bits 0-10 (`0x07FF`). Starts word timing when a playing channel loses DMA and ends it when DMA resumes. Runs any pending blit if `DMAEN \| BLTEN` are now set, updates Paula audio DMA channels 0-3. Other DMA bits are stored for readback only |
 | 0x09A | INTENA | set/clear (bit 15) on bits 0-14 (`0x7FFF`); wakes chipset waiters if any bit became newly enabled |
-| 0x09C | INTREQ | syncs CIAs, set/clear (bit 15) on bits 0-14 (`0x7FFF`), masks `cia_requests &= intreq`, re-asserts active CIA `/IRQ` lines, wakes chipset waiters if any bit became newly set |
+| 0x09C | INTREQ | syncs CIAs and settles due Paula word ends before set/clear (bit 15) on bits 0-14 (`0x7FFF`), masks `cia_requests &= intreq`, re-asserts active CIA `/IRQ` lines, wakes chipset waiters for new requests |
 | 0x09E | ADKCON | set/clear (bit 15) on bits 0-14 (`0x7FFF`); stored for `ADKCONR` readback only, no hardware effect yet |
 | 0x0A0-0x0DF | AUD0-3 LCH/LCL/LEN/PER/VOL | per channel `ch = 0..3` at `0x0A0 + ch * 0x10`: `+0` `LCH` (bits 4-0 -> 21-bit chip addr), `+2` `LCL` (`val & 0xFFFE`; reevaluates DMA start if no guest holder, DMA off, and `LEN` written), `+4` `LEN` (stores raw word, marks valid; if guest-held with DMA on, submits a repeat write for the next pass unless the last one sent has the same pointer and length and still plays or waits, else reevaluates DMA start if DMA off; `0 -> 65536` words), `+6` `PER` (stores raw word, `0 -> 0xFFFF` in native requests), `+8` `VOL` (`val & 0x7F` clamped to 64); `+0xA` (`AUDxDAT`), `+0xC`, `+0xE` ignored |
 | other | - | ignored (includes copper `COP*`, disk `DSK*`, serial `SER*`, `POTGO`, display/bitplane `BPL*`/`DIW*`/`DDF*`/`FMODE`, sprites `SPR*`, `COLOR00-31`, and `0x200-0xFFE`) |
@@ -3130,8 +3133,8 @@ DMA is active, and no reload is pending. Custom register tracing
   via `m68k_paula_attach()`, or opens a private 4-channel `audio.device`
   allocation (node priority `ADALLOC_MINPREC`, request flag `ADIOF_NOWAIT`) for
   register-only players. Both paths submit a `cycles = 1` write on DMA start,
-  but `paula_poll()` only polls the private allocation, latching `INTF_AUD0..3`
-  in `intreq` after a successful completion.
+  but `paula_poll()` checks native completions only on the private allocation,
+  latching `INTF_AUD0..3` in `intreq` after a successful completion.
   On a program allocation the `LEN` write submits the loop as a `cycles = 0`
   write behind the first pass (`paula_repeat()`). Writing the same `LC` and
   `LEN` again does not touch that request, as players refresh them on every
@@ -3139,7 +3142,7 @@ DMA is active, and no reload is pending. Custom register tracing
   the period and volume that the channel has when it starts. Another loop
   replaces a waiting one. If a loop plays, the new one is queued behind it and
   `ADCMD_FINISH` with `ADIOF_SYNCCYCLE` ends the playing one with its pass.
-  A failed write clears that channel's `DMACONR` bit and leaves `INTREQR`
+  A failed private write clears that channel's `DMACONR` bit and leaves `INTREQR`
   unchanged. Polling does not retry it. The program can set the channel bit
   again in `DMACON` with or without clearing it first. On the next valid start,
   `ADIOERR_NOALLOCATION` requires a fresh open. After `IOERR_ABORTED`,
@@ -3163,6 +3166,29 @@ DMA is active, and no reload is pending. Custom register tracing
   The worker completes earlier commands
   and cycle ends before it applies a collected AHI error. The error fails
   outstanding writes and later audio commands until the device reopens.
+
+  On either allocation, clearing a playing channel or the DMA master in
+  `DMACON` stops native output and starts interrupt-driven word timing.
+  A word takes two periods. `AUDxPER` gives the period in colour clocks,
+  with zero counting as 65536, less than 124 counting as 124 like in the
+  device, and five clocks per PAL E tick. At each
+  word end Paula sets `INTF_AUDx` if it is clear. If it was already set,
+  the channel goes idle and leaves the request pending. Enabling DMA
+  again ends this mode and preserves any pending request.
+
+  `paula_sync_words()` advances all due words on `INTREQR` reads, before
+  `INTREQ` and `DMACON` writes, on clock polls and during chipset waits.
+  If a channel has a word in progress, a write that changes `AUDxPER`
+  settles due words at the old period before storing the new value.
+  Exec also settles due words before clearing an audio request for a
+  sole vector or at the end of a shared chain, even if the task exits.
+  A clear acknowledges any request already due. A clear before the first
+  word ends lets that word request an interrupt. An eligible level 4
+  handler gives a parked task a deadline at the next word end.
+
+  Allocation changes, failed writes and teardown do not start word timing.
+  On an attached channel a failed repeat leaves DMA selected. If the
+  initial write succeeded, a later DMA stop still starts word timing.
 
 ### Beam Counter
 
@@ -3693,6 +3719,16 @@ Further limitations visible in the code:
   device requests that queue a new loop and end the old one, the old loop
   plays once more. If the loop that waits starts to play just as another one
   replaces it, its pass is cut and the newest loop starts at once.
+- After DMA stops, Paula models interrupt timing only. The channel stays
+  silent and does not replay the data register. Timing starts with a full
+  word at the `DMACON` write. A period change applies to the next word.
+  A running program sees a word end at its next clock poll or `INTREQR`
+  read. With a short period the following word can end before the handler
+  has cleared the request. The channel then goes idle after one request,
+  and a program that waits for a second one can wait forever.
+- A buffer of private playback can end and the program stop its DMA before
+  the next clock poll. That end then sets no request of its own. The next
+  word end sets one, unless DMA starts again first.
 - Replacing a lost private Paula allocation stops the other voices sharing
   it. Selected voices restart from their registers only if all four channels
   can be allocated together. If that allocation is refused, the channel

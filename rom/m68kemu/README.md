@@ -132,9 +132,12 @@ are served by `m68kemu_chipset.c`:
   forwarded to native `audio.device` (either the program's allocated channels or
   a private allocation for register-only players); on the private allocation,
   single-buffer completion latches `INTF_AUD0..3` in `INTREQ`. `AUDxDAT` (PIO
-  audio) is ignored. A failed write clears the channel bit in `DMACONR`
+  audio) is ignored. A failed private write clears the channel bit in `DMACONR`
   without changing `INTREQR`. To restart, the program sets that bit again
-  in `DMACON`. On the native mixer, the interrupt marks logical
+  in `DMACON`. Clearing a playing channel or the DMA master stops sound.
+  Each subsequent word end requests the channel interrupt until a word
+  ends with the request still pending or DMA resumes.
+  On the native mixer, the interrupt marks logical
   sample consumption. The nominal delay over direct AHI playback is 65 ms,
   and a late handover can cause a gap.
   The mixer requires `ahi.device` V6 or later for 32-bit stereo output.
@@ -485,6 +488,10 @@ within the emulator.
   private `WaitForChar()` and `Read()` waits with timer service before a
   drain.
   Blocking native DOS transfers can delay delivery.
+- The CPU samples timed chipset requests on clock polls. A program can
+  also observe an audio word end after DMA stops by reading `INTREQR`.
+  At short periods this delay can leave a stopped channel idle after a
+  single request.
 - Several missed vertical blanks produce only one interrupt request.
 - Single-threaded: one m68k instruction at a time, no cycle counting
 
