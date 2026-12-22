@@ -3137,8 +3137,8 @@ gets a byte.
 The timer `WaitIO()` and `DoIO()` cases run with all user signals allocated.
 They check `DoIO()` submission through `BeginIO()` and quick return,
 VBlank deadlines inside the call, outer registers, quick and completed
-requests, stale and shared signals, ignored and foreign ports, reuse from a server
-and `AbortIO()`.
+requests, stale and shared signals, a port that loses its shadow after the
+reply, ignored and foreign ports, reuse from a server and `AbortIO()`.
 
 ## Chipset sources armed during Wait
 
@@ -3257,7 +3257,9 @@ target unwinds. Separate instructions witness the inner and outer callback
 frames and the skipped finalPC. The check observes no loop increment after
 removal. Empty 68k ports and native ports signalling their
 own runner exercise both bridge `WaitPort()` paths with post-wait and finalPC
-markers. Two removers can pin one runner, and removing a waiting remover
+markers. A peer also deletes or replaces the port during the wait, also one
+that signals another task. The call must return zero although the old
+native queue holds a message. Two removers can pin one runner, and removing a waiting remover
 drops its pin while leaving the first stop pending. A held native Paula call
 lets the caller continue at the deadline, including on the orphan state
 and during a held `CMD_FLUSH` after the previous reclaim returns. The

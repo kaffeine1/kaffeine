@@ -680,7 +680,7 @@ void  m68k_screen_bitmap_flush(struct M68KEmuContext *ctx);
 void  m68k_window_flags_in(struct M68KEmuContext *ctx);
 ULONG m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG sigs);        /* m68kemu_tasks.c */
 BOOL  m68k_wait_timer(struct M68KEmuContext *ctx, const struct M68KIoMap *m);
-void  m68k_wait_native_port(struct M68KEmuContext *ctx, struct MsgPort *port);
+void  m68k_wait_native_port(struct M68KEmuContext *ctx, ULONG mp, const struct MsgPort *port);
 BOOL  m68k_service_softints(struct M68KEmuContext *ctx, void *cpu);  /* m68kemu_thunks.c */
 BOOL  m68k_soft_reply_expected(const struct M68KEmuContext *ctx);    /* m68kemu_thunks.c */
 BOOL  m68k_soft_delay_ready(struct M68KEmuContext *ctx);              /* m68kemu_tasks.c */

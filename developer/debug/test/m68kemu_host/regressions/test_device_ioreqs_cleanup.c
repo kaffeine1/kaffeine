@@ -1021,8 +1021,6 @@ static void m68k_blitter_resume(struct M68KEmuContext *ctx, const void *cpu) { (
 #define IsListEmpty list_is_empty
 static ULONG m68k_port_wait(const struct M68KEmuContext *ctx, ULONG addr)
 { (void)ctx; (void)addr; abort(); }
-static struct Message *WaitPort(const struct MsgPort *port)
-{ (void)port; abort(); }
 static ULONG M68KEmu_Call68k(struct M68KEmuContext *ctx, const void *cpu, ULONG entry,
                              const ULONG regs[15]);
 static UWORD M68KEmu_GetSR(const void *cpu) { (void)cpu; return 0; }
@@ -2523,7 +2521,7 @@ static void check_timer_port_loss(struct M68KEmuContext *ctx, struct M68KIoMap *
 {
     struct Task *caller = FindTask(NULL);
     struct TimerWait timer = {m, m->native, m->m68k, m->native->io_Message.mn_ReplyPort,
-                              m68k_ts_find(ctx, caller)};
+                              m68k_ts_find(ctx, caller), ctx, 0};
     struct M68KWait wait = {0};
 
     CHECK(!timer_ready(&wait, &timer) && !wait.sigs,

@@ -168,12 +168,12 @@ def prepare(root, output):
 
     parts.append(extract_function(bridge / 'm68kemu_shadow.c', 'm68k_msgport_destroy'))
     task_text = tasks.read_text()
-    for name in ('M68KWait', 'TimerWait', 'PacketWait'):
+    for name in ('M68KWait', 'TimerWait', 'PortWait', 'PacketWait'):
         parts.append(re.search(r'^struct ' + name + r'\n\{[^}]*\};', task_text, re.M)[0])
     for name in ('exec_cause', 'soft_reply', 'm68k_soft_reply_expected', 'm68k_service_softints',
                  'thunk_exec_GetMsg'):
         parts.append(extract_function(thunks, name))
-    for name in ('timer_lost', 'timer_ready', 'chipset_wait_begin', 'chipset_wait_end',
+    for name in ('timer_lost', 'timer_port', 'timer_ready', 'chipset_wait_begin', 'chipset_wait_end',
                  'timer_reap', 'wait_cycle', 'wait_until', 'wait_requested', 'wait_core',
                  'm68k_wait_sigs', 'port_filled', 'm68k_wait_native_port',
                  'm68k_chipset_wait_armed', 'delay_native', 'm68k_soft_delay_ready',

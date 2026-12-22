@@ -800,6 +800,17 @@ cannot be opened, both stay native. Such a native wait, `WaitIO()` and
 `DoIO()` on the timer device and native calls that block leave these
 interrupts to the outer loops.
 
+`WaitPort()` on a native port waits in the bridge on the port's signal bit,
+also when the port signals another task or none. When it resumes, the same
+program address must still name the same native port. A missing or replaced
+binding returns zero before the queue is read. Deleting a port does not
+wake a waiter that sleeps on the port's own signal. The binding is then
+checked only once that signal arrives. The check compares the
+two addresses. If a port from `CreateMsgPort()` is deleted and created again
+with both the program block and the native port at the same addresses, the
+new port cannot be told from the old one. A freed twin stays allocated until
+the context ends, so this cannot happen to a port the program built.
+
 The server runs on the waiting task with the program lock held. A
 blocking DOS thunk would keep the server from ending, and the wait from
 serving other interrupts. A second private wait would share the first
@@ -1031,8 +1042,7 @@ from starting removal.
 
 The private signal wakes the bridge wait after a full lock release and
 scheduling of the target. This covers `Wait()`, timer-backed `Delay()`, and
-`WaitPort()` on a program port or a native port with `mp_Flags == PA_SIGNAL`
-signalling the target. A stopped timer-backed Delay reaps its timer request.
+`WaitPort()` on a program port or a native port. A stopped timer-backed Delay reaps its timer request.
 A serviced timer request also wakes, then resumes the device's native stop
 and collection path.
 An AddTask runner with its own task state normally uses its `UNIT_MICROHZ`
@@ -1070,8 +1080,8 @@ retook the lock following an earlier call. A full bridge-wait release marks
 the wait as exempt. On timeout the bridge logs the native wait and
 detaches the runner. A call returning at the last
 sample can still be reported before the runner registers for the lock.
-Native device I/O, native semaphore acquisition and native `WaitPort()`
-outside the bridge's signal path can ignore the private signal.
+Native device I/O and native semaphore acquisition can ignore the private
+signal.
 
 At either this bound or the polling `WaitIO()` bound, the bridge removes
 the shadow and clears the runner's Task address under the lock. `RemTask()`
@@ -2688,7 +2698,10 @@ interrupt dispatch as Exec `Wait()`. It checks the exact request before
 sleeping and after each wake. It includes a caller-owned signal port's bit
 and probes at least every 20 ms of scheduled sleep, since even a live port
 can be disarmed. Native `WaitIO()` removes only that reply. If other messages
-remain on the port, the bridge restores a consumed reply signal. A nested
+remain on the port, the bridge restores a consumed reply signal. A program
+port can lose its shadow during the wait. The bridge then goes on polling
+the request, but does not inspect or signal that queue again. A port that
+belongs to the request itself has no shadow and stays valid. A nested
 `WaitIO()` on the marked timer returns `IOERR_NOCMD`. Submissions cannot
 reuse the slot. If a program `GetMsg()` takes the reply first, it marks the
 native message free and leaves the slot hold for the waiter.

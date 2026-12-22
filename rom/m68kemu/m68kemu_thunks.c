@@ -2621,22 +2621,18 @@ static IPTR thunk_exec_WaitPort(struct M68KEmuContext *ctx, void *cpu)
         struct Message *m;
         ULONG linked = idcmp_head(ctx, port, FALSE);
         if (linked) return linked;
-        if (port->mp_SigTask == FindTask(NULL) && port->mp_Flags == PA_SIGNAL)
+        /* As Exec does, wait on the port's bit whichever task it signals. The
+           native call would read the queue of a port that a peer deleted. */
+        while (!ctx->faulted && !m68k_task_removed(ctx) && IsListEmpty(&port->mp_MsgList))
         {
-            while (!ctx->faulted && !m68k_task_removed(ctx) && IsListEmpty(&port->mp_MsgList))
-                m68k_wait_native_port(ctx, port);
-            if (m68k_task_removed(ctx) || IsListEmpty(&port->mp_MsgList))
-                return 0;
-            m = (struct Message *)port->mp_MsgList.lh_Head;
-        }
-        else
-        {
-            m68k_gil_release(ctx);
-            m = WaitPort(port);
-            m68k_gil_obtain(ctx);
-            if (m68k_task_removed(ctx))
+            m68k_wait_native_port(ctx, mp, port);
+            /* A peer can delete the port while the lock is released. */
+            if (shadow_lookup(ctx, mp) != port)
                 return 0;
         }
+        if (m68k_task_removed(ctx) || IsListEmpty(&port->mp_MsgList))
+            return 0;
+        m = (struct Message *)port->mp_MsgList.lh_Head;
         if (ctx->trace_calls) bug("[m68kemu] WaitPort: woke with %p (sigbit %d task %p)\n", m, port->mp_SigBit, port->mp_SigTask);
         ULONG req = m68k_ioreq_of(ctx, m);
         return req ? (IPTR)req : m ? (IPTR)mp : 0;

@@ -398,7 +398,7 @@ static void m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG mask)
     fprintf(stderr, "reply queue empty (signal mask %u)\n", mask);
     exit(2);
 }
-static void m68k_wait_native_port(struct M68KEmuContext *ctx, const struct MsgPort *port)
+static void m68k_wait_native_port(struct M68KEmuContext *ctx, ULONG mp, const struct MsgPort *port)
 {
     m68k_wait_sigs(ctx, 1U << port->mp_SigBit);
 }
@@ -494,11 +494,6 @@ static void SendPkt(struct DosPacket *dp, struct MsgPort *port, struct MsgPort *
     PutMsg(port, dp->dp_Link);
     if (script)
         handle_packet(dp, port, reply);
-}
-static struct Message *WaitPort(struct MsgPort *port)
-{
-    assert(port->mp_MsgList.lh_Head);
-    return port->mp_MsgList.lh_Head;
 }
 static struct Message *GetMsg(struct MsgPort *port)
 {
