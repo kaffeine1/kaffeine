@@ -362,7 +362,7 @@ static void collect_packet(struct M68KEmuContext *ctx, struct M68KTaskState *ts,
 }
 
 enum M68KPacketStatus m68k_file_packet(struct M68KEmuContext *ctx, struct MsgPort *dest,
-                                       LONG action, SIPTR arg1,
+                                       LONG action, SIPTR arg1, SIPTR arg2, SIPTR arg3,
                                        struct M68KPacketResult *result)
 {
     *result = (struct M68KPacketResult){0};
@@ -390,7 +390,8 @@ enum M68KPacketStatus m68k_file_packet(struct M68KEmuContext *ctx, struct MsgPor
     result->no_timer = !cia_wait_req(ts);
     dp->dp_Type = action;
     dp->dp_Arg1 = arg1;
-    dp->dp_Arg2 = dp->dp_Arg3 = 0;
+    dp->dp_Arg2 = arg2;
+    dp->dp_Arg3 = arg3;
     dp->dp_Arg4 = dp->dp_Arg5 = dp->dp_Arg6 = dp->dp_Arg7 = 0;
     dp->dp_Res1 = dp->dp_Res2 = 0;
     /* A native call would keep the program lock until it returns. So does

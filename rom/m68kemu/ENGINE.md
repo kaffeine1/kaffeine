@@ -791,8 +791,8 @@ Nesting: a native call that runs 68k code (`M68KEmu_Call68k`, the CIA
 timer and `Cause()` paths, hooks) uses another CPU of the same domain and
 runs it to its sentinel while the outer CPU waits between runs. The engine
 is never reentered; the depth limit stays the host's (`M68KEMU_MAX_NEST`).
-This includes interrupt servers called during a private `WaitForChar()`
-with timer service, before any packet drain.
+This includes interrupt servers called during a private `WaitForChar()` or
+`Read()` with timer service, before any packet drain.
 
 ## 8. Invalidation
 

@@ -3795,7 +3795,41 @@ static BOOL dos_packet_caller(struct M68KEmuContext *ctx, void *cpu, BPTR native
         if (!file)
             return FALSE;
     }
-    return IsInteractive(native);
+    return TRUE;
+}
+
+/* The task has no answer to wait for: the program faulted, the task is
+   being removed, or its previous packet is still out */
+static BOOL dos_caller_stopped(struct M68KEmuContext *ctx, struct Task *me,
+                               const struct M68KTaskState *ts)
+{
+    return ctx->faulted || m68k_task_removed(ctx) ||
+        (ts && (ts->file_packet_out || !ts->running || (me == ctx->emu_task && !ctx->running)));
+}
+
+/* Give the program the outcome of m68k_file_packet(), IoErr() last. Without
+   a reply IoErr() is what it was before the call. */
+static IPTR dos_packet_done(struct M68KEmuContext *ctx, struct Task *me, const char *name,
+                            struct MsgPort *dest, LONG action, enum M68KPacketStatus status,
+                            const struct M68KPacketResult *result, SIPTR saved, IPTR stopped)
+{
+    if (status != M68K_PKT_REPLIED)
+    {
+        if (status == M68K_PKT_BAD_DEST)
+            m68k_log(ctx, "%s: task '%s' BAD handler port %p (action %ld)", name,
+                     me->tc_Node.ln_Name ? me->tc_Node.ln_Name : "?", (void *)dest, (long)action);
+        SetIoErr(saved);
+        return status == M68K_PKT_STOPPED ? stopped : 0;
+    }
+    if (result->no_timer && !ctx->packet_timer_said)
+    {
+        ctx->packet_timer_said = TRUE;
+        m68k_log(ctx, "%s: no timer, collected without interrupt service", name);
+    }
+    if (result->protocol_error)
+        m68k_log(ctx, "%s: unexpected message on the private reply port", name);
+    SetIoErr(result->res2);
+    return (IPTR)(LONG)result->res1;
 }
 
 /* -204: WaitForChar(D1=file, D2=timeout in microseconds) */
@@ -3806,11 +3840,10 @@ static IPTR thunk_dos_WaitForChar_m(struct M68KEmuContext *ctx, void *cpu)
     struct Task *me = FindTask(NULL);
     struct M68KTaskState *ts = me ? m68k_ts_find(ctx, me) : NULL;
 
-    if (ctx->faulted || m68k_task_removed(ctx) ||
-        (ts && (ts->file_packet_out || !ts->running || (me == ctx->emu_task && !ctx->running))))
+    if (dos_caller_stopped(ctx, me, ts))
         return DOSFALSE;
 
-    BOOL eligible = native && dos_packet_caller(ctx, cpu, native, me, ts);
+    BOOL eligible = native && dos_packet_caller(ctx, cpu, native, me, ts) && IsInteractive(native);
     struct MsgPort *dest = eligible ? m68k_fh_handler(native) : NULL;
     if (!dest)
         return (IPTR)WaitForChar(native, timeout);
@@ -3819,31 +3852,15 @@ static IPTR thunk_dos_WaitForChar_m(struct M68KEmuContext *ctx, void *cpu)
     m68k_window_flags_in(ctx);
     struct M68KPacketResult result;
     enum M68KPacketStatus status = m68k_file_packet(ctx, dest, ACTION_WAIT_CHAR,
-                                                   (SIPTR)timeout, &result);
+                                                   (SIPTR)timeout, 0, 0, &result);
     if (status == M68K_PKT_NO_PORT)
     {
         /* Nothing was sent. DOS can still use the Process port. */
         SetIoErr(saved);
         return (IPTR)WaitForChar(native, timeout);
     }
-    if (status != M68K_PKT_REPLIED)
-    {
-        if (status == M68K_PKT_BAD_DEST)
-            m68k_log(ctx, "WaitForChar: task '%s' BAD handler port %p (action %ld)",
-                     me->tc_Node.ln_Name ? me->tc_Node.ln_Name : "?",
-                     (void *)dest, (long)ACTION_WAIT_CHAR);
-        SetIoErr(saved);
-        return DOSFALSE;
-    }
-    if (result.no_timer && !ctx->packet_timer_said)
-    {
-        ctx->packet_timer_said = TRUE;
-        m68k_log(ctx, "WaitForChar: no timer, collected without interrupt service");
-    }
-    if (result.protocol_error)
-        m68k_log(ctx, "WaitForChar: unexpected message on the private reply port");
-    SetIoErr(result.res2);
-    return (IPTR)(LONG)result.res1;
+    return dos_packet_done(ctx, me, "WaitForChar", dest, ACTION_WAIT_CHAR, status,
+                           &result, saved, DOSFALSE);
 }
 
 /* -48: Write(D1=file, D2=buffer, D3=length) -> D0=actual */
@@ -3856,14 +3873,64 @@ static IPTR thunk_dos_Write(struct M68KEmuContext *ctx, void *cpu)
     return (IPTR)Write(fh, buf, length);
 }
 
+/* Prove that a DOS handler may write [addr, addr + size) while interrupt
+   handlers of the program run. The fixed stack lives with the context and
+   needs no pin. Any other buffer must lie in one heap block (a loaded hunk
+   and the stack of a child are heap blocks too), which stays allocated until
+   the unpin. */
+static BOOL dos_buffer_pin(struct M68KEmuContext *ctx, struct M68KHeapPin *pin,
+                           ULONG addr, ULONG size)
+{
+    if (!m68k_in_mem(ctx, addr, size) || m68k_guest_write_guarded(ctx, addr, size))
+        return FALSE;
+    if (addr >= ctx->stack_bottom && addr < ctx->stack_top && size <= ctx->stack_top - addr)
+        return TRUE;
+    return m68k_heap_pin(ctx, pin, addr, size);
+}
+
 /* -42: Read(D1=file, D2=buffer, D3=length) -> D0=actual */
 static IPTR thunk_dos_Read(struct M68KEmuContext *ctx, void *cpu)
 {
-    BPTR fh     = m68k_fh_in(ctx, THUNK_D(1), "Read");
-    void *buf   = m68k_to_host(ctx, THUNK_D(2));
+    BPTR native = m68k_fh_in(ctx, THUNK_D(1), "Read");
+    ULONG addr = THUNK_D(2);
+    void *buf = m68k_to_host(ctx, addr);
     LONG length = (LONG)THUNK_D(3);
-    if (!buf) return -1;
-    return (IPTR)Read(fh, buf, length);
+    struct Task *me = FindTask(NULL);
+    struct M68KTaskState *ts = me ? m68k_ts_find(ctx, me) : NULL;
+
+    if (!buf || dos_caller_stopped(ctx, me, ts))
+        return -1;
+
+    /* A negative length has no span to protect. DOS decides what it means.
+       A file answers without help, so it takes the packet only while an
+       interrupt handler of the program is waiting to run. The choice is made
+       once: a handler installed during a native Read() waits for its end.
+       A console or a pipe keeps the native call. */
+    BOOL eligible = native && length >= 0 && dos_packet_caller(ctx, cpu, native, me, ts) &&
+        !IsInteractive(native) &&
+        m68k_chipset_wait_source(ctx, M68KEmu_GetVBR(cpu), (M68KEmu_GetSR(cpu) >> 8) & 7);
+    struct MsgPort *dest = eligible ? m68k_fh_handler(native) : NULL;
+    struct M68KHeapPin pin = {0};
+    if (dest && length && !dos_buffer_pin(ctx, &pin, addr, length))
+        dest = NULL;
+    if (!dest)
+        return (IPTR)Read(native, buf, length);
+
+    SIPTR arg1 = ((struct FileHandle *)BADDR(native))->fh_Arg1;
+    SIPTR saved = IoErr();
+    m68k_window_flags_in(ctx);
+    struct M68KPacketResult result;
+    enum M68KPacketStatus status = m68k_file_packet(ctx, dest, ACTION_READ, arg1,
+                                                   (SIPTR)buf, length, &result);
+    if (pin.allocation)
+        m68k_heap_unpin(ctx, &pin);
+    if (status == M68K_PKT_NO_PORT)
+    {
+        /* Nothing was sent. DOS can still use the Process port. */
+        SetIoErr(saved);
+        return (IPTR)Read(native, buf, length);
+    }
+    return dos_packet_done(ctx, me, "Read", dest, ACTION_READ, status, &result, saved, (IPTR)-1);
 }
 
 /* -30: Open(D1=name, D2=accessMode) -> D0=filehandle */

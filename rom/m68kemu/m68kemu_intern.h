@@ -693,7 +693,7 @@ struct M68KPacketResult
    interrupt handlers run on this task, no other task of the program does.
    Only M68K_PKT_REPLIED means it was sent. The caller handles IoErr. */
 enum M68KPacketStatus m68k_file_packet(struct M68KEmuContext *ctx, struct MsgPort *dest,
-                                       LONG action, SIPTR arg1,
+                                       LONG action, SIPTR arg1, SIPTR arg2, SIPTR arg3,
                                        struct M68KPacketResult *result);
 ULONG m68k_refuse_packet_call(struct M68KEmuContext *ctx, ULONG lvo);
 BOOL  m68k_task_removed(struct M68KEmuContext *ctx);

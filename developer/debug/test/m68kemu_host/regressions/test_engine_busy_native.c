@@ -154,7 +154,7 @@ void engine_busy_packet_answer(void)
 
 enum M68KPacketStatus engine_busy_packet(struct M68KEmuContext *ctx, struct M68KPacketResult *result)
 {
-    return m68k_file_packet(ctx, &packet_dest, 1, 1, result);
+    return m68k_file_packet(ctx, &packet_dest, 1, 1, 0, 0, result);
 }
 
 /* The control semaphore of the input handlers. A task that finds it held

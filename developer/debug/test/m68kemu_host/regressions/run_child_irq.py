@@ -56,6 +56,7 @@ def packet_code(bridge, output):
     (output / "packet-types.inc").write_text(
         extract_record(types, "DosPacket", "dosextens.h")
         + extract_define(types, "ACTION_WAIT_CHAR", "dosextens.h")
+        + extract_define(types, "ACTION_READ", "dosextens.h")
         + extract_define(signals, "SIGB_DOS", "tasks.h")
         + extract_define(constants, "DOSFALSE", "dos.h"))
     (output / "packet-policy.inc").write_text("".join(
@@ -72,9 +73,10 @@ def packet_code(bridge, output):
     table = exec_source.read_text().split("m68kemu_thunks_exec[] = {", 1)[1]
     entry, = re.findall(r"\{\s*180\s*,\s*thunk_exec_Cause\s*\}", table.split("};", 1)[0])
     code += f"const struct M68KThunkEntry child_Cause = {entry};\n"
-    for name in ("dos_packet_caller", "datestamp_in"):
+    for name in ("dos_packet_caller", "dos_caller_stopped", "dos_packet_done", "dos_buffer_pin",
+                 "datestamp_in"):
         code += extract_function(exec_source, name)
-    for suffix, name in (("", "WaitForChar_m"), ("", "IoErr"), ("_gen", "FGetC"),
+    for suffix, name in (("", "WaitForChar_m"), ("", "Read"), ("", "IoErr"), ("_gen", "FGetC"),
                          ("", "DateStamp_m"), ("", "CompareDates_m"), ("_gen", "FilePart"),
                          ("_gen", "UnLockDosList")):
         source = bridge / f"m68kemu_thunks{suffix}.c"

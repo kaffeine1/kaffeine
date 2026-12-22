@@ -1574,6 +1574,52 @@ unsigned m68k_chipset_wait_irq(struct M68KEmuContext *ctx, ULONG vbr, unsigned i
     return 0;
 }
 
+/* TRUE when an armed source has a program handler that m68k_chipset_wait_irq()
+   could start during a wait. m68k_chipset_wait_us() does not answer that: its
+   deadline also covers polling for private audio and CIA requests that no
+   handler of the program takes. Only looks; it starts no clock. */
+BOOL m68k_chipset_wait_source(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
+{
+    const struct M68KChipset *chip = &ctx->chipset;
+    const struct M68KPaula *p = chip->paula;
+
+    if (ctx->disable || !(chip->intena & INTF_INTEN))
+        return FALSE;
+    if (vbl_wait_owns(ctx, vbr, ipl) || blit_wait_pending(ctx, vbr, ipl) ||
+        paula_wait_pending(ctx, vbr, ipl))
+        return TRUE;
+    for (int c = 0; c < 2; c++)
+    {
+        const struct M68KCia *cia = &chip->cia[c];
+        const struct M68KIntVector *v = &chip->vectors[c ? INTB_EXTER : INTB_PORTS];
+        UWORD bit = cia_irq_bit[c];
+
+        if (!cia_wait_owns(ctx, c, vbr, ipl))
+            continue;
+        if ((chip->intreq & bit) && (v->owner || v->servers))
+            return TRUE;
+        for (unsigned k = 0; k < 5; k++)
+        {
+            if (!(cia->icr_enable & (1U << k)) || !cia_has_client(ctx, c, k))
+                continue;
+            if (((chip->cia_requests & bit) && (cia->icr_pending & (1U << k))) ||
+                (k < 2 && cia_timer_deadline(cia, k)))
+                return TRUE;
+        }
+    }
+    if (p && p->owned && wait_owns_level(ctx, PAULA_IRQ_LEVEL, vbr, ipl))
+        for (int ch = 0; ch < 4; ch++)
+        {
+            const struct M68KPaulaChan *c = &p->ch[ch];
+            UWORD bit = INTF_AUD0 << ch;
+
+            if (c->dma && (c->reload || c->one->ioa_Request.io_Message.mn_Node.ln_Type) &&
+                irq_owned(chip, chip->intena & bit))
+                return TRUE;
+        }
+    return FALSE;
+}
+
 ULONG m68k_chipset_wait_us(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
 {
     const struct M68KPaula *p = ctx->chipset.paula;

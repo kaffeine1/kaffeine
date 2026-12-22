@@ -194,6 +194,7 @@ UBYTE m68k_cia_able(struct M68KEmuContext *ctx, int chip, ULONG mask);
 UBYTE m68k_cia_set(struct M68KEmuContext *ctx, int chip, ULONG mask);
 BOOL  m68k_chipset_wait_armed(struct M68KEmuContext *ctx, void *cpu);
 BOOL  m68k_chipset_peer_out(const struct M68KEmuContext *ctx);
+BOOL  m68k_chipset_wait_source(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl);
 ULONG m68k_chipset_wait_us(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl);
 unsigned m68k_chipset_wait_irq(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl);
 

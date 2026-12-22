@@ -75,10 +75,10 @@ struct Process {
     APTR pr_PktWait;
     BPTR pr_CIS, pr_COS;
 };
-struct FileHandle { struct MsgPort *fh_Type; };
+struct FileHandle { struct MsgPort *fh_Type; SIPTR fh_Arg1; };
 static struct Process waiter;
 static struct MsgPort wait_port;
-static struct FileHandle wait_file = { &wait_port };
+static struct FileHandle wait_file = { &wait_port, -27 };
 static struct M68KFileHandle projection;
 SIPTR child_wait_error;
 unsigned child_wait_sends;
@@ -123,8 +123,11 @@ static void SendPkt(struct DosPacket *dp, const struct MsgPort *dest, struct Msg
 {
     assert(dp == &packet && dest != reply && !child_packet_message);
     assert(dest == &wait_port && reply->mp_SigTask == &waiter.pr_Task);
-    assert(dp->dp_Type == ACTION_WAIT_CHAR && dp->dp_Arg1 == 50000 &&
-           !dp->dp_Arg2 && !dp->dp_Arg3);
+    if (dp->dp_Type == ACTION_READ)
+        assert(dp->dp_Arg1 == wait_file.fh_Arg1 && dp->dp_Arg2 && dp->dp_Arg3 == 4);
+    else
+        assert(dp->dp_Type == ACTION_WAIT_CHAR && dp->dp_Arg1 == 50000 &&
+               !dp->dp_Arg2 && !dp->dp_Arg3);
     assert(window_updates == 1);
     ++child_wait_sends;
     dp->dp_Port = reply;
@@ -136,6 +139,11 @@ void child_irq_wait_reply(void)
 {
     assert(child_packet_message == &carrier);
     packet.dp_Res1 = -1;
+    if (packet.dp_Type == ACTION_READ)
+    {
+        memcpy((void *)packet.dp_Arg2, "ab", 2);
+        packet.dp_Res1 = 2;
+    }
     packet.dp_Res2 = 73;
 }
 
@@ -152,7 +160,7 @@ static SIPTR IoErr(void)
 BPTR m68k_fh_in(struct M68KEmuContext *ctx, ULONG value, const char *what)
 {
     if (ctx->files == &projection && value == 17 &&
-        (!strcmp(what, "WaitForChar") || !strcmp(what, "FGetC")))
+        (!strcmp(what, "WaitForChar") || !strcmp(what, "Read") || !strcmp(what, "FGetC")))
         return projection.native;
     return BNULL;
 }
@@ -181,8 +189,10 @@ static SIPTR SetIoErr(SIPTR error)
     child_wait_error = error;
     return old;
 }
-static LONG IsInteractive(BPTR file) { assert(file == projection.native); return TRUE; }
+BOOL child_interactive;
+static LONG IsInteractive(BPTR file) { assert(file == projection.native); return child_interactive; }
 static LONG WaitForChar(BPTR file, LONG timeout) { abort(); }
+static LONG Read(BPTR file, APTR buffer, LONG length) { abort(); }
 static LONG FGetC(BPTR file)
 {
     assert(file == projection.native && !child_packet_message && FindTask(NULL) != child_irq_task());
