@@ -290,7 +290,7 @@ Device I/O is supported through the exec thunks. The full chain works:
 4. `DoIO`/`SendIO`/`WaitIO`/`CheckIO`/`AbortIO` operate on native requests.
    Timer `DoIO()` calls `BeginIO()` once and returns directly on quick completion.
    The E clock units and `ReadEClock()` count PAL ticks (709379 Hz) on every
-   native clock.
+   native clock. The program's `GfxBase` reports PAL to match.
    Pending `timer.device` `WaitIO()` and `DoIO()` serve interrupts between sleeps
    using the task's private timer. A missing CPU or private timer, a missing
    reply port or a recursive lock hold leaves the native wait in use.

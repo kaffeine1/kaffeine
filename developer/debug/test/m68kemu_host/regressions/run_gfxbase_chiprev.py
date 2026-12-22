@@ -24,15 +24,17 @@ def prepare(read):
                      'intern.h', 'offsets.h', 'thunks.h', 'shadow.h'))
     constants = re.findall(
         r'^#define (?:M68KEMU_(?:MAX_LIBS|LIBBASE_REGION|LIBBASE_SIZE)|M68K_SIZEOF_(?:LIBRARY|EXECBASE)|'
-        r'M68K_(?:GB_CHIPREVBITS0|JT_SLOT_SIZE|OP_ALINE|OP_NOP|LIB_VERSION|LIB_REVISION)|'
+        r'M68K_(?:GB_DISPLAYFLAGS|GB_CHIPREVBITS0|JT_SLOT_SIZE|OP_ALINE|OP_NOP|'
+        r'LIB_VERSION|LIB_REVISION)|PAL|REALLY_PAL|NTSC|GENLOC|'
         r'GFXF_\w+|SETCHIPREV_\w+|NT_LIBRARY|THUNK_D)(?=[ (\t])[^\n]*',
         '\n'.join((intern, offsets, thunks, read('compiler/include/graphics/gfxbase.h'),
                    read('compiler/include/exec/nodes.h'))), re.M)
     declarations = shadow_h.split('/* Field types */', 1)[1].split('struct M68KEmuContext;', 1)[0]
     declarations += re.search(r'(?ms)^struct M68KFakeLibBase\n\{.*?^\};', intern)[0]
     fields = layouts.split('shadow_fields_GfxBase[] = {', 1)[1].split('};', 1)[0]
-    rows = re.findall(r'^ +SHADOW_FIELD\([^\n]*, (?:ChipRevBits0|MemType)\),$', fields, re.M)
-    assert len(rows) == 2
+    rows = re.findall(r'^ +SHADOW_FIELD\([^\n]*, (?:DisplayFlags|ChipRevBits0|MemType)\),$',
+                      fields, re.M)
+    assert len(rows) == 3
     descriptor = re.search(r'(?m)^ +\{ "GfxBase",.*\},$', layouts)[0].strip().rstrip(',')
     definitions = [re.search(r'(?ms)^#define SHADOW_FIELD_TYPE\b.*?(?=\n\n)', layouts)[0],
                    'static const struct M68KFieldMap shadow_fields_GfxBase[] = {',
