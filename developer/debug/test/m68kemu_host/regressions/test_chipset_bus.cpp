@@ -898,6 +898,9 @@ static void test_cia_icr()
     expect("enabling a pending source asserts PORTS", cpu.read16(intreqr), INTF_PORTS);
     cpu.write16(intreq, INTF_PORTS);
     expect("active CIA line reasserts after Paula ack", cpu.read16(intreqr), INTF_PORTS);
+    expect("the wait path has a CIA line to acknowledge", m68k_chipset_wait_us(ctx.get(), 0, 0), 0);
+    expect("a CIA line without a handler is no wait source",
+           m68k_chipset_wait_source(ctx.get(), 0, 0), FALSE);
     expect("AbleICR sees the hardware mask", ciaa_AbleICR(ctx.get(), &cpu), 1);
     write(0, 13, 1);
     expect("ICR returns status and summary", read_cia(0, 13), 0x81);
@@ -1303,6 +1306,7 @@ static void test_wait_audio(AROSMoira &cpu, ULONG source, ULONG server)
     expect("the audio request is still pending", cpu.read16(0xDFF01E), bit);
 
     expect("audio IRQ is due without private audio", m68k_chipset_wait_us(ctx, 0, 0), 0);
+    expect("a pending audio server is a wait source", m68k_chipset_wait_source(ctx, 0, 0), TRUE);
     const unsigned level = m68k_chipset_wait_irq(ctx, 0, 0);
     expect("Wait dispatches the audio IRQ", level, 4);
     if (level == 4)
@@ -1660,6 +1664,14 @@ static void test_register_pcm()
     audio_poll();
     expect("active native requests do not raise an early IRQ", cpu.read16(intreqr) & audio_bits, 0);
     expect("the guest wait path polls in-flight PCM", m68k_cia_next_us(ctx.get(), 0), 1000);
+
+    expect("playing audio with a handler is a wait source",
+           m68k_chipset_wait_source(ctx.get(), 0, 0), TRUE);
+    expect("the CPU mask hides the audio source", m68k_chipset_wait_source(ctx.get(), 0, 4), FALSE);
+    cpu.write16(intena, INTF_AUD0);
+    expect("private audio still needs polling", m68k_chipset_wait_us(ctx.get(), 0, 0), 1000);
+    expect("polling alone is no wait source", m68k_chipset_wait_source(ctx.get(), 0, 0), FALSE);
+    cpu.write16(intena, INTF_SETCLR | INTF_AUD0);
 
     complete_audio(0);
     audio_poll();

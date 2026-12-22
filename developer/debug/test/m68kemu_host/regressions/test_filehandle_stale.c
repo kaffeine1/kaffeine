@@ -31,6 +31,7 @@ typedef APTR RAWARG;
 
 #include "constants.inc"
 #include "file-record.inc"
+#include "heap-pin.inc"
 
 enum {
     FALSE = 0, TRUE = 1, MEMF_ANY = 0, MEMF_CLEAR = 1, MEMF_PUBLIC = 2,
@@ -71,7 +72,7 @@ struct NotifyMessage { struct Message msg; ULONG nm_Class, nm_Code; };
 struct WBStartup { struct Message msg; };
 struct WBArg { LONG stub; };
 struct FileInfoBlock { LONG fib_Size; };
-struct FileHandle { struct MsgPort *fh_Type; };
+struct FileHandle { struct MsgPort *fh_Type; SIPTR fh_Arg1; };
 struct M68KStructLayout { UWORD shadow_type; ULONG m68k_size; };
 
 #include "irq-levels.inc"
@@ -82,7 +83,7 @@ struct M68KChipset {
 
 struct M68KEmuContext {
     UBYTE *mem;
-    ULONG mem_size;
+    ULONG mem_size, stack_bottom, stack_top;
     ULONG pc_ring[512];
     ULONG pc_ring_pos;
     BOOL trace_calls, trace_end, low_guard, fh_refused_said, faulted;
@@ -385,14 +386,22 @@ static ULONG idcmp_head(struct M68KEmuContext *ctx, struct MsgPort *port, BOOL t
 static void idcmp_collected(struct M68KEmuContext *ctx, ULONG mi) { (void)ctx; (void)mi; }
 
 /* No task is bound here. Even a live file must use native DOS. */
+static ULONG M68KEmu_GetVBR(const void *cpu) { abort(); }
+static UWORD M68KEmu_GetSR(const void *cpu) { abort(); }
+static BOOL m68k_chipset_wait_source(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl) { abort(); }
 #include "packet-api.inc"
 enum M68KPacketStatus m68k_file_packet(struct M68KEmuContext *ctx, struct MsgPort *dest,
-                                       LONG action, SIPTR arg1,
+                                       LONG action, SIPTR arg1, SIPTR arg2, SIPTR arg3,
                                        struct M68KPacketResult *result)
 {
     abort();
 }
 static BOOL m68k_chipset_peer_out(const struct M68KEmuContext *ctx) { abort(); }
+static BOOL m68k_heap_pin(struct M68KEmuContext *ctx, struct M68KHeapPin *pin, ULONG addr, ULONG size)
+{
+    abort();
+}
+static void m68k_heap_unpin(struct M68KEmuContext *ctx, struct M68KHeapPin *pin) { abort(); }
 #include "thunks.inc"
 
 enum {

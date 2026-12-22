@@ -2759,6 +2759,17 @@ reports interactive, so an eligible call uses the private port. The
 fixture models the pipe handler's unknown `ACTION_WAIT_CHAR` reply and
 checks both paths for zero in D0 and `ERROR_ACTION_NOT_KNOWN` in `IoErr()`.
 
+The `Read()` cases use a file while an interrupt handler of the program is
+armed. They check the packet arguments, the bytes and nothing else in
+program memory, both reply results and CTRL-C staying pending. A second task
+that wants to write to the same file, read from it, close it or block in a
+native `Read()` on a console gets its turn only after the read. The heap
+block of the buffer must be pinned from before the packet is sent until its
+reply is collected, also after a fault or a removal. Interactive streams, files without an armed handler, streams
+without a DOS handler, nested callers, negative lengths, a missing private
+port and buffers outside one heap block or the root stack must reach native
+`Read()`.
+
 Pass `--source-root /path/to/AROS` to select the source tree. The runners
 require the current file projections and port helpers. Use
 `--prepare-only --build-dir /tmp/filehandle-packets` to extract sources
@@ -2820,7 +2831,9 @@ low-word rollover and the remaining wait at 1 MHz and 709379 Hz.
 Forced PORTS, EXTER and AUD0 requests exercise server priority, masking,
 Z flag claims and vector precedence. For each of AUD0-AUD3, the wait path
 checks that a program's request is due immediately and dispatched once
-without a private audio allocation.
+without a private audio allocation. The query for a wait source must accept
+pending or playing audio with a handler and refuse a masked level, audio that
+only needs polling and a CIA line that no handler takes.
 Startup reads match the running PAL A1200 for INTENAR, DMACONR, ADKCONR
 and POTGOR. The program checks VERTB before adding a server, masks and
 resumes frame delivery, removes the server, reads INTENAR and adds it
@@ -2943,10 +2956,10 @@ two VBlank periods. It checks that a CIA-A timer armed during sleep and
 both VBlanks run on the waiting task before completion. It checks the
 timestamps, saved registers, pending program signal and empty waiter list.
 
-The child calls the installed manual `WaitForChar()` entry. A simulated
-interactive handler replies after two VBlank interrupts. The fixture
-checks both deliveries on the waiting child, the return value, the
-handler error and release of the private port at teardown.
+The child calls the installed manual `WaitForChar()` entry and, in a case of
+its own, the `Read()` entry with a heap buffer on a file. A simulated handler
+replies after two VBlank interrupts. The fixture checks both deliveries on the waiting child, the return value, the data
+read, the handler error and release of the private port at teardown.
 
 The runner checks the named DOS offsets against `dos.conf`. On each
 interrupt the server calls local DOS functions, a saved original

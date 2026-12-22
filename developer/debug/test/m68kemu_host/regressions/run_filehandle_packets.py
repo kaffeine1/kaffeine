@@ -44,9 +44,13 @@ def file_wait_api(bridge, output):
         raise ValueError('manual dispatch must return before generated lookup')
     (output / 'irq-levels.inc').write_text(
         extract_define(chipset.read_text(), 'M68KEMU_IRQ_LEVELS', chipset.name))
-    return (function(chipset, 'm68k_chipset_irq_active_for') +
-            function(thunks, 'dos_packet_caller') +
-            function(thunks, 'thunk_dos_WaitForChar_m'))
+    header = bridge / 'm68kemu_intern.h'
+    (output / 'heap-pin.inc').write_text(
+        extract_struct(header.read_text(), 'M68KHeapPin', header.name))
+    return function(chipset, 'm68k_chipset_irq_active_for') + ''.join(
+        function(thunks, name) for name in (
+            'dos_packet_caller', 'dos_caller_stopped', 'dos_packet_done',
+            'thunk_dos_WaitForChar_m', 'dos_buffer_pin'))
 
 
 def packet_wait(tasks, dos, output):

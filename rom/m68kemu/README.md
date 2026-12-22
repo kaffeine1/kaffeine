@@ -182,9 +182,19 @@ DOS port, outside nested calls and interrupt service.
 Only interrupt handlers gain from this. The other tasks of the program stand
 still until the call returns, as with the native call.
 Streams that do not report interactive keep the native call.
+A `Read()` from such a stream, a file for example, uses the same private
+port while the program has a chipset interrupt handler that can be delivered
+at the caller's current interrupt level. A `Read()` from a console or a pipe
+keeps the native call and runs no interrupt handler until it ends.
 AROS `PIPE:` reports interactive, so eligible pipe waits use the private
 port. The pipe handler does not implement `ACTION_WAIT_CHAR`. On either
 path the program gets zero and `IoErr()` returns `ERROR_ACTION_NOT_KNOWN`.
+
+A `Read()` buffer must lie in one allocated block of the program's memory or
+in its root stack. If an interrupt handler frees that block during the read,
+the free takes effect when the read ends. This covers the block as
+a whole: parts that the program manages in it with its own `Allocate()` and
+`Deallocate()` are not tracked. Other buffers keep the native call.
 
 If the bridge cannot allocate the private port it calls native DOS.
 After submission, a fault, removal, missing timer or unexpected message
@@ -232,7 +242,8 @@ and native AROS C functions. There are two kinds:
     `Supervisor` (68020 exception frame trampoline),
     `Forbid`/`Permit`/semaphores (no-ops — single-threaded)
   - **dos**: `Open`/`Close`/`Read`/`Write`/`Seek` (BPTR pass-through),
-    `WaitForChar` (private wait on interactive streams),
+    `WaitForChar` (private wait on interactive streams), `Read` (private wait
+    on files while an interrupt handler can be delivered at the caller's level),
     `ReadArgs`/`FreeArgs` (host-side array translation),
     `Lock`/`UnLock`/`CurrentDir`, `AllocDosObject`/`FreeDosObject`,
     `Execute`/`SystemTagList`/`RunCommand`, `VPrintf`/`VFPrintf`,
@@ -472,7 +483,8 @@ within the emulator.
   signal waits (including signal-based `WaitPort()`), timer-backed `Delay()`
   (also used by `WaitTOF()` and blitter waits), serviced timer device
   `WaitIO()` and `DoIO()` calls, sliced socket `WaitSelect()` calls and
-  private `WaitForChar()` waits with timer service before a drain.
+  private `WaitForChar()` and `Read()` waits with timer service before a
+  drain.
   Blocking native DOS transfers can delay delivery.
 - Several missed vertical blanks produce only one interrupt request.
 - Single-threaded: one m68k instruction at a time, no cycle counting

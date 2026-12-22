@@ -760,10 +760,10 @@ on the waiting task. The other tasks of the program and its input
 handlers wait for the lock.
 
 Signal waits, timer-backed `Delay()`, pending timer device waits and
-private `WaitForChar()` calls with a timer share `wait_until()`. It tests
-the caller's condition under the GIL before sleep and after each wake
-unless a fault or removal ends the wait. A private wake alone cannot
-satisfy a program signal mask.
+private `WaitForChar()` and `Read()` calls with a timer share
+`wait_until()`. It tests the caller's condition under the GIL before
+sleep and after each wake unless a fault or removal ends the wait. A
+private wake alone cannot satisfy a program signal mask.
 
 Chipset waits register under the GIL before releasing it for native `Wait()`.
 An arming change or the release of an abandoned interrupt level detaches and
@@ -791,6 +791,8 @@ held.
 access, buffer changes, conversions, list traversal, nonblocking list
 locks and memory management. The private wait owns the packet and port,
 and no longer needs the stream buffer or the Process's selected handles.
+A private `Read()` still lends its destination to the handler: the pin on
+that heap block delays a free by a server, which may see the data arrive.
 `FreeArgs` releases parse storage. `FreeDosObject` is local except for
 `DOS_CLI`, whose command path can require `UnLock` packets. `ReplyPkt`
 can queue a native reply without waiting. Its thunk still rejects a
@@ -870,7 +872,8 @@ overwrites it can expose the refusal. The outer reply sets its error last.
   semaphore, and the 68k semaphore and port waits.
   A serviced timer request releases the lock for each sleep. The completed
   reply of any request is collected under the lock.
-  A private `WaitForChar()` keeps the lock, as the native call does.
+  A private `WaitForChar()` or `Read()` keeps the lock, as the native call
+  does.
   `RemTask` of another AddTask runner releases the lock while waiting for
   teardown or detachment.
 - `Forbid`/`Permit` count `ctx->forbid`; `Disable`/`Enable` count both
@@ -1368,8 +1371,9 @@ The manual DOS entry at -204 takes precedence over the generated
 - File handles, locks and seglists travel as native BPTR handles
   (`Open`, `Close`, `Read`, `Write`, `Seek`, `Lock`, `UnLock`, `CurrentDir`,
   `LoadSeg`, `UnLoadSeg`, `NewLoadSeg`, `Input`, `Output`)
-- `WaitForChar()` resolves D1 once. A live Process can wait privately on
-  a projected file, its opaque alias or a selected input or output stream.
+- `WaitForChar()` and `Read()` resolve D1 once. A live Process can wait
+  privately on a projected file, its opaque alias or a selected input or
+  output stream.
   It must be on its current CPU with the program lock held once, outside
   callbacks, `Cause()` and interrupt service. Its native port must signal
   that task on `SIGB_DOS` and `pr_PktWait` must be null.
@@ -1378,15 +1382,24 @@ The manual DOS entry at -204 takes precedence over the generated
   `input_control` semaphore, and `ctx->input_controls` also counts the tasks
   that wait for it. An interrupt handler that needs any of them would have to
   give up the lock until that task is done.
-- `IsInteractive()` tests the handle's interactive flag.
-  Streams that do not report interactive keep the native call.
-  AROS `PIPE:` sets the flag on open and on open from a lock, so eligible
+- `IsInteractive()` tests the handle's interactive flag. `WaitForChar()`
+  waits privately only on streams that report interactive, `Read()` only on
+  streams that do not.
+- `Read()` takes the private port while `m68k_chipset_wait_source()` finds
+  an armed chipset interrupt with a program handler that a wait could
+  start. Music goes on while a file loads. The choice is made once per call,
+  with the interrupt mask of the reading task. If that task has raised its
+  level above the handler's, the call stays native and no handler runs,
+  even when another task could take the interrupt. A handler armed
+  after a native read has begun waits for its end.
+- `Read()` from a console or a pipe stays native and serves no interrupts.
+- AROS `PIPE:` sets the flag on open and on open from a lock, so eligible
   pipe waits go through the private port. Its handler takes the default
   case for `ACTION_WAIT_CHAR`. Both paths give the program zero in D0 and
   `ERROR_ACTION_NOT_KNOWN` in `IoErr()`.
 - For a stopped or faulted caller or a task with a private packet out,
-  the thunk returns zero without sending or changing `IoErr()`. The
-  dispatcher refuses a second `WaitForChar()` before it reaches the thunk.
+  the thunk returns zero, or -1 for `Read()`, without sending or changing
+  `IoErr()`. The dispatcher refuses a second call before it reaches the thunk.
   Otherwise the thunk uses native DOS for null handles, streams without
   a handler and callers ineligible for a private wait.
 - `m68k_file_packet()` sends `ACTION_WAIT_CHAR` to the native `fh_Type`
@@ -1394,6 +1407,15 @@ The manual DOS entry at -204 takes precedence over the generated
   readiness and timeout. The wait consumes no input. The sender leaves
   the Process queue alone and never dereferences the FileHandle after
   submission. The busy flag still belongs to program packets.
+- `Read()` sends `ACTION_READ` with `fh_Arg1`, the host address of the
+  buffer and the length. The handler writes to program memory while
+  interrupt handlers of the program run, so the whole span must lie in the
+  fixed root stack or in one live heap block, which `m68k_heap_pin()` keeps
+  allocated until the reply is collected. Loaded hunks, pool blocks and the
+  stacks of other tasks are heap blocks. Any other buffer and a negative
+  length keep the native call. So does a heap block without a record,
+  because the allocation table could not grow when the block was
+  allocated. A zero length needs no pin.
 - Only interrupt handlers run during a private wait. Another task that
   calls DOS, on this stream or another, gets the lock after the wait, so
   the program has at most one private DOS wait at a time.
@@ -1404,7 +1426,7 @@ The manual DOS entry at -204 takes precedence over the generated
   exists.
 - A bad port or failed packet allocation returns zero with the old
   `IoErr()`. Failure to create the private port releases the unsent
-  packet, restores the old error and calls native `WaitForChar()`.
+  packet, restores the old error and makes the native call.
   After submission there is no retry. The reply supplies D0 and
   `IoErr()`. Missing timer service is logged once per context.
 - After checking for a `LoadSeg()` or `NewLoadSeg()` record, `UnLoadSeg()`
@@ -3595,10 +3617,17 @@ Further limitations visible in the code:
 - A task waiting in `WaitIO()` or `DoIO()` on a device other than
   timer.device, or in a DOS call that blocks, is not served chipset
   interrupts until the call returns, except during a private `WaitForChar()`
-  with timer service before a drain. Handlers that require the
+  or `Read()` with timer service before a drain. Handlers that require the
   Process port or retain a reply port after replying are unsupported.
   A handler that never replies stops every task of the program, as during
   the native call.
+- `WaitForChar()`, `Read()`, `Write()`, `ReadArgs()` and the buffered calls
+  (`FGetC()`, `FGets()`, `FRead()`, `FPutC()` and the like) hold the program
+  lock until DOS returns. Until then no input handler and no other task of
+  the program runs, also when the call waits for a console. Interrupt
+  handlers run only during a private wait. A `Read()` from a console or a
+  pipe has none, nor has one from a file while no chipset interrupt can be
+  delivered at the caller's interrupt level.
 - `Cause()` runs the software interrupt before it returns, also under
   `Disable()`: it is not queued behind a pending interrupt of a higher
   level, as exec does.
