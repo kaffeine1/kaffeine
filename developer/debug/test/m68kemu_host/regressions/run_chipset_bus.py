@@ -82,7 +82,7 @@ def prepare(root, output):
                                 'io_wait io_release io_unlink_reply '
                                 'audio_drain audio_copy_idle m68k_release_copy '
                                 'io_copy_idle io_holds_clip io_free_slot io_open_slot m68k_OpenDevice '
-                                'audio_copy_done m68k_WaitIO '
+                                'audio_copy_done m68k_WaitIO m68k_AbortIO '
                                 'audio_copy_reply_port audio_open_owner io_refresh_reply_port '
                                 'io_copies io_copy_owner io_new_copy io_submit_map '
                                 'io_port_wakes_me audio_close_finish audio_copy_is_bound audio_close '
@@ -97,7 +97,7 @@ def prepare(root, output):
     (output / 'audio_result.inc').write_text(layout + copyout)
 
 
-def run(args, output, dma_enable=False):
+def run(args, output, dma_enable=False, vector_only=False):
     root = args.source_root.resolve()
     prepare(root, output)
     if args.prepare_only:
@@ -118,6 +118,8 @@ def run(args, output, dma_enable=False):
     test = [str(executable)]
     if dma_enable:
         test.append('dma-enable')
+    elif vector_only:
+        test.append('vector')
     elif args.paula_only:
         test.append('paula')
     return subprocess.run(test, timeout=15).returncode  # nosec B603

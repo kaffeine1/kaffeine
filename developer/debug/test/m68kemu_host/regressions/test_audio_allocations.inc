@@ -1597,7 +1597,12 @@ static void test_lock_exit(AROSMoira &cpu, unsigned first)
         /* Remove the runner with DMA active, including the last user. */
         removed_audio_task = departing == 0 ? FindTask(NULL) : nullptr;
         if (!departing && !step)
-            bind_port(ctx, release_port);
+            bind_port(ctx, [] {
+                expect("a stopped task keeps its registration while waiting for the port",
+                       io_find(port_context, 0x5000)->paula_task[0] == FindTask(NULL) &&
+                       io_find(port_context, 0x5100)->queued && playing({17, 17, 29, 0}), 1);
+                release_port();
+            });
         audio_events.clear();
         audio_free_hook = [](IORequest *io) {
             expect("native FREE targets only the departing lock",

@@ -2959,6 +2959,51 @@ task has the Paula port, and with a refused free. The open must survive them.
 At `cbfa7f45`, the device sees zero flags on writes and only IOF_QUICK on
 controls. No Moira checkout or native audio device is required.
 
+## Unlocked audio interrupts
+
+```sh
+make -C developer/debug/test/m68kemu_host test-audio-vector
+make -C developer/debug/test/m68kemu_host test-audio-vector-sanitize
+```
+
+These targets select the vector cases from the chipset bus fixture.
+`PYTHON` and `CXX` select the tools. The ordinary cases also run in
+`test` through `test-chipset-bus`.
+
+The unlocked mixer enables only AUD0 and starts all four channels on
+one key. It observes `INTREQ` during each write and checks that the handler
+finds AUD0 and all masked voices still pending on entry.
+It checks the `Wait()` deadline, changes the pointers and lengths and
+verifies that staggered completions reload the group together without
+an indefinite repeat, also for a length written during a pass. A channel
+outside the group must keep its repeat until its loop changes, and then until
+the end of the pass. Related cases cover stop, separate starts, holder
+teardown, key replacement, key loss and a pending lock on the only enabled
+vector. An older masked AUD2 must allow AUD1 to reload during AUD0 service.
+DMA started with `INTEN` off must deliver its first request when
+the program turns `INTEN` on.
+A peer taking level 3 during a native audio read must keep its dispatch.
+
+A separate case calls `m68k_OpenDevice()` for each unit. A recording
+device returns distinct keys. The case checks indefinite repeats with
+audio interrupts masked and single-cycle reloads with vectors enabled.
+The level 4 handler polls `INTREQR` with a bounded loop, including when
+peer completions arrive after entry. A second completion during a pointer
+and length update must wait for return. The case also checks a register
+stop through abort and flush, a mapped write through `audio_begin()` and
+`m68k_AbortIO()`, and isolation of surviving channels after close, abort,
+restart and key loss.
+
+The free case passes native `ADCMD_FREE` results through `m68k_ioreq_out()`
+for a copy and the holder. A voice stopped just before its free must leave
+no request for the handler. The case checks pending vector cancellation before
+polling, partial release and continued playback of the remaining channels.
+The command log must show no extra flush. With the Paula port bound,
+`audio_begin()` must wait before sending the free. Removing the waiter must
+leave the allocation intact. A subsequent free must cancel AUD0 while its
+own reply is still queued and AUD1 is playing. Native writes and replies
+are simulated.
+
 ## Chipset register histogram
 
 ```sh
