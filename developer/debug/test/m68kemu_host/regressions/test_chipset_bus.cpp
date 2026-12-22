@@ -117,6 +117,9 @@ static void (*audio_check_hook)();
 static bool audio_allocation_waits; /* the device keeps an ADCMD_ALLOCATE */
 static void (*audio_flush_hook)();
 static void (*audio_freed_hook)(IORequest *);
+static const M68KChipset *snapshot_chip;
+static UWORD snapshot_requests;
+static void (*audio_read_hook)();
 static void (*audio_free_hook)(IORequest *);
 static const Task *removed_audio_task;
 
@@ -168,6 +171,8 @@ static void record_audio(const struct IORequest *io)
     ULONG offset = io->io_Command == CMD_WRITE ?
         static_cast<ULONG>(reinterpret_cast<IPTR>(audio->ioa_Data) -
             reinterpret_cast<IPTR>(audio_memory)) : 0;
+    if (snapshot_chip && io->io_Command == CMD_WRITE)
+        snapshot_requests |= snapshot_chip->intreq;
     audio_events.push_back({io->io_Command, static_cast<ULONG>(reinterpret_cast<IPTR>(io->io_Unit)),
         static_cast<ULONG>(audio->ioa_AllocKey), io->io_Flags, offset, audio->ioa_Length,
         audio->ioa_Period, audio->ioa_Volume, audio->ioa_Cycles});
@@ -406,6 +411,8 @@ void BeginIO(struct IORequest *io)
         audio_flush_hook();
     if (io->io_Command == ADCMD_FREE && audio_freed_hook)
         audio_freed_hook(io);
+    if (io->io_Command == CMD_READ && audio_read_hook)
+        audio_read_hook();
     if (io->io_Command == ADCMD_FREE && audio_free_hook)
     {
         audio_free_hook(io);
@@ -1882,6 +1889,7 @@ static void test_register_pcm()
 }
 
 #include "test_audio_allocations.inc"
+#include "test_audio_vector.inc"
 
 static void test_paula_dma_stop()
 {
@@ -2335,6 +2343,28 @@ static void run_delayed_audio_case(struct M68KEmuContext *ctx, DelayedAudioOp op
     expect("the original GIL nesting depth is restored", ctx->gil.depth, 2);
 }
 
+static void test_delayed_group_stop(AROSMoira &cpu)
+{
+    IOAudio holder{};
+    start_mixer(cpu, holder, 3);
+    cpu.write16(0xDFF0A6, 200);
+    cpu.write16(0xDFF0B6, 200);
+    expect("the pair starts with both pass requests", cpu.read16(0xDFF01E) & mixer_bits,
+           INTF_AUD0 | INTF_AUD1);
+    cpu.write16(0xDFF09C, mixer_bits);
+
+    m68k_gil_obtain(cpu.ctx);
+    m68k_gil_obtain(cpu.ctx);
+    run_delayed_audio_case(cpu.ctx, DelayedAudioOp::flush, "the vector pair flush completes",
+                           [](M68KEmuContext *ctx) { m68k_chipset_write16(ctx, 0x096, 3); });
+    /* AUD1 left the group after the other task observed its word end. */
+    expect("the second group removal preserves the request raised during the first flush",
+           cpu.read16(0xDFF01E) & mixer_bits, INTF_AUD0 | INTF_AUD1);
+    m68k_paula_free(cpu.ctx);
+    m68k_gil_release(cpu.ctx);
+    m68k_gil_release(cpu.ctx);
+}
+
 static void test_delayed_paula_reply()
 {
     auto ctx = std::make_unique<M68KEmuContext>();
@@ -2507,6 +2537,12 @@ int main(int argc, char **argv)
         std::printf("%u/%u audio DMA observations matched\n", checks - failures, checks);
         return failures ? EXIT_FAILURE : EXIT_SUCCESS;
     }
+    if (argc == 2 && std::strcmp(argv[1], "vector") == 0)
+    {
+        test_audio_vector();
+        std::printf("%u/%u audio vector observations matched\n", checks - failures, checks);
+        return failures ? EXIT_FAILURE : EXIT_SUCCESS;
+    }
     const bool paula_only = argc == 2 && std::strcmp(argv[1], "paula") == 0;
     auto ctx = std::make_unique<M68KEmuContext>();
     auto other = std::make_unique<M68KEmuContext>();
@@ -2535,6 +2571,7 @@ int main(int argc, char **argv)
     test_paula_restart(IOERR_ABORTED, false, false);
     test_paula_restart(IOERR_ABORTED, true, true);
     test_delayed_paula_reply();
+    test_program_allocations(test_delayed_group_stop);
     test_paula_dma_stop();
     test_program_allocations(test_separate_keys);
     test_program_allocations([](AROSMoira &bus) { test_end_loops(bus, false); });
@@ -2601,6 +2638,7 @@ int main(int argc, char **argv)
     test_locked_audio(LockedEnd::free_channel);
     test_locked_audio(LockedEnd::stolen);
     test_locked_audio(LockedEnd::lost_key);
+    test_audio_vector();
     m68k_vbl_close(ctx.get());
     m68k_vbl_close(other.get());
     std::printf("%u/%u chipset observations matched\n", checks - failures, checks);

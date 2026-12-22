@@ -152,6 +152,11 @@ are served by `m68kemu_chipset.c`:
   repeat without a gap. `INTREQR` then shows the request of the start and of
   each later pass, timed from the length and period. The program collects
   the lock reply and frees the channel.
+  Without a lock, an enabled audio `SetIntVector()` handler can serve the
+  channels of one allocation started by the same `DMACON` write. They latch
+  their pointers and lengths before requesting interrupts and reload
+  together after the last write completes and interrupt service permits.
+  A handler can poll `INTREQR` as independent allocations finish their passes.
   On the native mixer, the interrupt marks logical
   sample consumption. The nominal delay over direct AHI playback is 65 ms,
   and a late handover can cause a gap.
@@ -597,7 +602,12 @@ within the emulator.
   first write at once, `INTREQR` does not show the request of the DMA start. A
   program that polls for it can wait forever
 - An unlocked audio channel that the program allocated shows no request in
-  `INTREQR` while it plays from its registers
+  `INTREQR` while it plays from its registers, unless it belongs to a group
+  served by a vector as above
+- Installing or enabling an audio vector after DMA starts does not change
+  ordinary unlocked playback. Each allocation needs an enabled vector
+  on a newly started channel to form a group. Otherwise a later `LEN` write
+  can queue an indefinite repeat.
 - Reopening a lost private Paula allocation interrupts other voices and
   requires all four audio channels to be available together.
 - Blitter executes synchronously when `DMAEN | BLTEN` are set; beam advances

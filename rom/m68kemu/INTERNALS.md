@@ -3143,7 +3143,7 @@ Every read calls `beam_advance(ctx, 2)`: 2 colour clocks per register access.
 | 0x09A | INTENA | set/clear (bit 15) on bits 0-14 (`0x7FFF`); wakes chipset waiters if any bit became newly enabled. If an audio source became enabled while a locked channel plays without passes and has not queued a repeat, the write then waits for Paula port idle, which can release the program lock, and can move locked channels to passes |
 | 0x09C | INTREQ | syncs CIAs and settles due Paula word ends and timed passes before set/clear (bit 15) on bits 0-14 (`0x7FFF`), keeps only still-latched bits in `irq_retry` and `cia_requests`, re-asserts active CIA `/IRQ` lines, wakes chipset waiters for new requests |
 | 0x09E | ADKCON | set/clear (bit 15) on bits 0-14 (`0x7FFF`); stored for `ADKCONR` readback only, no hardware effect yet |
-| 0x0A0-0x0DF | AUD0-3 LCH/LCL/LEN/PER/VOL | per channel `ch = 0..3` at `0x0A0 + ch * 0x10`: `+0` `LCH` (bits 4-0 -> 21-bit chip addr), `+2` `LCL` (`val & 0xFFFE`; reevaluates DMA start if this channel has no program holder, DMA off, and `LEN` written), `+4` `LEN` (settles due word ends and timed passes, stores raw word, marks valid; if this channel has a program holder with DMA on and is not played in passes, submits a repeat write for the next pass unless the last one sent has the same pointer and length and still plays or waits, else reevaluates DMA start if DMA off; `0 -> 65536` words), `+6` `PER` (stores raw word, `0 -> 0xFFFF` in native requests), `+8` `VOL` (`val & 0x7F` clamped to 64); `+0xA` (`AUDxDAT`), `+0xC`, `+0xE` ignored |
+| 0x0A0-0x0DF | AUD0-3 LCH/LCL/LEN/PER/VOL | per channel `ch = 0..3` at `0x0A0 + ch * 0x10`: `+0` `LCH` (bits 4-0 -> 21-bit chip addr), `+2` `LCL` (`val & 0xFFFE`; reevaluates DMA start if this channel has no program holder, DMA off, and `LEN` written), `+4` `LEN` (settles due word ends and timed passes, stores raw word, marks valid; if this channel has a program holder with DMA on and is played neither in passes nor in a vector group, submits a repeat write for the next pass unless the last one sent has the same pointer and length and still plays or waits, else reevaluates DMA start if DMA off; `0 -> 65536` words), `+6` `PER` (stores raw word, `0 -> 0xFFFF` in native requests), `+8` `VOL` (`val & 0x7F` clamped to 64); `+0xA` (`AUDxDAT`), `+0xC`, `+0xE` ignored |
 | other | - | ignored (includes copper `COP*`, disk `DSK*`, serial `SER*`, `POTGO`, display/bitplane `BPL*`/`DIW*`/`DDF*`/`FMODE`, sprites `SPR*`, `COLOR00-31`, and `0x200-0xFFE`) |
 
 `PER` and `VOL` send `ADCMD_PERVOL` only when the effective stored value changes,
@@ -3190,15 +3190,17 @@ DMA is active, and no reload is pending. Custom register tracing
   channels privately at `ADALLOC_MINPREC` with `ADIOF_NOWAIT`.
   Both paths submit a `cycles = 1` write on DMA start.
   On the private allocation, `paula_poll()` latches `INTF_AUD0..3`
-  in `intreq` after a successful completion.
-  On program channels not played in passes the `LEN` write submits the loop
-  as a `cycles = 0` write behind the first pass (`paula_repeat()`). Writing
-  the same `LC` and `LEN` again does not touch that request, as players
-  refresh them on every tick. Behind an active write it is sent without
-  `ADIOF_PERVOL`, so it keeps the period and volume that the channel has when
-  it starts. Another loop replaces a waiting one. If a loop plays, the new one
-  is queued behind it and `ADCMD_FINISH` with `ADIOF_SYNCCYCLE` ends the
-  playing one with its pass.
+  in `intreq` after a successful completion. The next write waits while that
+  request is set and enabled, whatever the priority level, or while level 4
+  is in service.
+  On program channels played neither in passes nor in a vector group the `LEN`
+  write submits the loop as a `cycles = 0` write behind the first pass
+  (`paula_repeat()`). Writing the same `LC` and `LEN` again does not touch
+  that request, as players refresh them on every tick. Behind an active write
+  it is sent without `ADIOF_PERVOL`, so it keeps the period and volume that
+  the channel has when it starts. Another loop replaces a waiting one. If a
+  loop plays, the new one is queued behind it and `ADCMD_FINISH` with
+  `ADIOF_SYNCCYCLE` ends the playing one with its pass.
   A failed private write clears that channel's `DMACONR` bit and leaves `INTREQR`
   unchanged. Polling does not retry it. The program can set the channel bit
   again in `DMACON` with or without clearing it first. On the next valid start,
@@ -3240,14 +3242,28 @@ DMA is active, and no reload is pending. Custom register tracing
   Losing the key or the pending lock
   retires the channel and clears its DMA and interrupt bits. The program
   collects the lock reply and must still free a contested allocation.
-  A `DMACON` stop leaves the request of a locked channel set and starts
-  word timing as below.
+  Without a lock, an audio `SetIntVector()` handler with its source enabled
+  at DMA start can serve several channels. `INTEN` may still be clear then.
+  The requests stay set until it is turned on, while the passes go on
+  without waiting for the handler. Unlocked
+  channels started by the same `DMACON` write with the same holder, device
+  and key form a group. Each pass latches all their `LC` and `LEN` values
+  before setting every accepted channel's `INTREQ` bit, including masked
+  sources, and sends one cycle per channel. The group reloads after its
+  last write completes, no enabled request of the group remains and level 4
+  service of the group has returned. An older masked request alone does not
+  hold another group, which can reload while a handler polls `INTREQR`.
+  A stopped, freed or lost channel leaves its group and the others go on.
+  Freeing or losing it clears its request. A write error stops only that
+  channel of the group.
+  A `DMACON` stop leaves the request of a locked or grouped channel set and
+  starts word timing as below.
   On a program allocation, polling checks both the initial write and the
   repeat for loss. For a write aborted with `IOERR_ABORTED`, `CMD_READ`
-  checks the key. Confirmed
-  loss removes only that channel from the allocation mask.
-  A parked `Wait()` polls private playback and playback in passes at
-  intervals of at most 1 ms when the wait timer is available.
+  checks the key. Confirmed loss removes only that channel from the
+  allocation mask.
+  A parked `Wait()` polls private playback, playback in passes and vector
+  groups at intervals of at most 1 ms when the wait timer is available.
   For `ADCMD_FREE` the bridge matches the device and key and uses the
   returned `io_Unit` mask, including the owned subset on
   `ADIOERR_NOALLOCATION`. A copy and the holder can both free channels.
@@ -3476,6 +3492,7 @@ wait and task-exit definitions from the selected source tree.
 | memory bounds | regressions/run_memory_bounds.py, test_memory_bounds.cpp | compiles `m68k_read16/32`, `m68k_write16/32` and `AROSMoira::read16/write16/read16OnReset/read16Dasm` extracted verbatim from the sources against a fixture; arenas of 0, 1, 2, 3, 4 and 17 bytes, the last complete word/longword, partial accesses, wrapping addresses near `UINT32_MAX`; rejected writes leave memory unchanged; custom-register dispatch, both sentinels and the low-vector guard; `--sanitize` adds ASan/UBSan |
 | device IORequests cleanup | regressions/run_device_ioreqs_cleanup.py, test_device_ioreqs_cleanup.c | task exit and teardown, peer submissions, audio reply routing and writeback, retained requests and late completion |
 | Paula allocations | regressions/run_chipset_bus.py, test_audio_allocations.inc | lock replies, reload after the handler, exit of a locking task, independent keys, partial frees and takeover |
+| unlocked audio vectors | regressions/run_audio_vector.py, test_audio_vector.inc | grouped DMA starts and reloads, level 4 dispatch, stop and key loss |
 | copied non-audio IORequests | regressions/run_io_copied_requests.py, test_io_copied_requests.c | timer, keyboard, console and input copies through the request paths, clipboard writes, update and reads across requests, clipboard, trackdisk and keyboard refusals with separate replies, unmatched copies, owner close with completing and stalled copies, slot pressure, saved results, address reuse and teardown |
 | input close and drain | regressions/run_input_close_drain_race.py, test_input_close_drain_race.c | a drain during handler removal, deferred close and replacement during a close delay |
 
@@ -3837,13 +3854,17 @@ Further limitations visible in the code:
   Hardware takes both for the next pass. If a pass ends just between the
   device requests that queue a new loop and end the old one, the old loop
   plays once more. If the loop that waits starts to play just as another one
-  replaces it, its pass is cut and the newest loop starts at once.
+  replaces it, its pass is cut and the newest loop starts at once. Channels in
+  passes and vector groups read both registers for each pass instead.
 - A `SetIntVector()` handler that returns without clearing its request
   leaves the bit latched. Hardware can interrupt again immediately. The
   bridge retries at the next clock poll or wait service pass with no level
   in service, allowing other tasks to run. An audio request left set also
   holds back the next buffer of that channel on the private allocation
   while the source is enabled.
+- The requests that a level serves are chosen when it is entered. If one of
+  its handlers masks another of them in `INTENA` without clearing its request,
+  the handler of that source still runs once. Hardware does not enter it.
 - After DMA stops, Paula models interrupt timing only. The channel stays
   silent and does not replay the data register. Timing starts with a full
   word at the `DMACON` write. A period change applies to the next word.
@@ -3902,8 +3923,13 @@ Further limitations visible in the code:
   channel whose DMA is off is noticed only when DMA starts again or the
   program frees it. Until then a request of its last word stays set.
 - An unlocked channel on a program allocation sets no bit in `INTREQ` while
-  it plays from its registers. A program that polls `INTREQR` for it waits
-  forever.
+  it plays from its registers outside a vector group. A program that polls
+  `INTREQR` for it waits forever.
+- Unlocked audio groups are selected only at `DMACON` start, among channels
+  whose `LEN` has been written. Setting it for the first time, installing a
+  vector or enabling it later leaves ordinary playback unchanged. A partial
+  restart cannot join channels already playing. The slowest native write
+  sets the earliest reload time for the group.
 - Replacing a lost private Paula allocation stops the other voices sharing
   it. Selected voices restart from their registers only if all four channels
   can be allocated together. If that allocation is refused, the channel

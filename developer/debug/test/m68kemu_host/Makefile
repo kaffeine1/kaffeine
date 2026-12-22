@@ -1312,6 +1312,14 @@ test-paula-beginio-sanitize:
 
 .PHONY: test-chipset-bus test-chipset-bus-sanitize test-paula-beginio test-paula-beginio-sanitize
 
+test-audio-vector:
+	CXX="$(CXX)" $(PYTHON) "$(TEST_DIR)/regressions/run_audio_vector.py"
+
+test-audio-vector-sanitize:
+	CXX="$(CXX)" $(PYTHON) "$(TEST_DIR)/regressions/run_audio_vector.py" --sanitize
+
+.PHONY: test-audio-vector test-audio-vector-sanitize
+
 # Per-program custom and CIA register access histogram.
 CHIPSET_REGTRACE_ARGS ?=
 test: test-chipset-regtrace
