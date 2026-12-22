@@ -12,7 +12,6 @@
 #include "m68kemu_intern.h"
 #include "m68kemu_offsets.h"
 #include "m68kemu_thunks.h"
-#include "config.inc"
 #include "test_engine_busy_native.h"
 
 #define M68KEMU_HOST_CUSTOM_IO

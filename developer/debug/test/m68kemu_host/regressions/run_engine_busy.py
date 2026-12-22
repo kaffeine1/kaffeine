@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-from run_execbase_private import extract_function, extract_gil_queue
+from run_execbase_private import extract_function
 from run_child_projection import extract_struct
 
 HERE = Path(__file__).resolve().parent
@@ -54,17 +54,12 @@ def prepare(bridge, output):
     thunks = bridge / "m68kemu_thunks.c"
 
     tasks_text = tasks.read_text()
-    has_eng_wait = bool(re.search(r"^BOOL m68k_eng_wait_idle\(", tasks_text, re.M))
-    (output / "config.inc").write_text(
-        f"#define HAVE_ENG_WAIT_IDLE {1 if has_eng_wait else 0}\n"
-    )
-
-    gil_code = extract_gil_queue(tasks)
-    names = ["m68k_gil_init", "m68k_gil_obtain", "m68k_gil_release", "m68k_gil_yield"]
-    if has_eng_wait:
-        names = ["m68k_eng_wake_waiters"] + names + ["m68k_eng_wait_idle"]
-    names.insert(names.index("m68k_gil_release"), "gil_release")
-    names.insert(names.index("m68k_gil_yield"), "m68k_gil_release_wait")
+    gil_code = extract_struct(tasks, "M68KGilWaiter") + extract_struct(tasks, "M68KEngWaiter")
+    names = ("gil_lock", "gil_unlock", "gil_enqueue", "gil_take", "gil_give",
+             "m68k_gil_hold", "m68k_gil_unhold", "eng_waiter_add", "gil_wait_engine_raw",
+             "m68k_eng_wake_waiters", "m68k_gil_init", "m68k_gil_obtain",
+             "gil_release", "m68k_gil_release", "m68k_gil_release_wait",
+             "m68k_gil_yield", "m68k_eng_wait_idle")
     gil_code += "".join(extract_function(tasks, name) for name in names)
     (output / "gil.inc").write_text(gil_code)
 

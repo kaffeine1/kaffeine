@@ -15,6 +15,7 @@ typedef uint16_t UWORD;
 typedef uint32_t ULONG;
 typedef int32_t LONG;
 typedef uintptr_t IPTR;
+typedef intptr_t SIPTR;
 typedef uintptr_t BPTR;
 typedef int BOOL;
 typedef void *APTR;
@@ -41,7 +42,7 @@ enum {
 #define bug(...) do { } while (0)
 
 struct Registers { ULONG a[8], d[8]; };
-struct Task { LONG ioerr; };
+struct Task { SIPTR ioerr; };
 struct TagItem { ULONG ti_Tag; IPTR ti_Data; };
 struct MsgPort;
 struct Message {
@@ -76,12 +77,8 @@ struct M68KEmuContext {
     UWORD handle_owned[M68KEMU_MAX_HANDLES];
     UBYTE handle_lent[M68KEMU_MAX_HANDLES];
     struct M68KFileHandle *files;
-#if HAVE_FILE_PORTS
     struct M68KFileHandle *files_closed;
     ULONG file_token;
-#else
-    ULONG file_port, file_token;
-#endif
     UWORD num_shadows;
     struct { ULONG m68k_addr; void *native_ptr; UWORD type; } shadow_map[8];
     struct MsgPort *owned_ports[1];
@@ -200,8 +197,13 @@ static const struct M68KStructLayout *shadow_find_layout(const char *name)
     return !strcmp(name, "MsgPort") ? &port : NULL;
 }
 
-static LONG IoErr(void) { return running->ioerr; }
-static void SetIoErr(LONG err) { running->ioerr = err; }
+static SIPTR IoErr(void) { return running->ioerr; }
+static SIPTR SetIoErr(SIPTR err)
+{
+    SIPTR old = IoErr();
+    running->ioerr = err;
+    return old;
+}
 
 static BPTR Open(const char *name, LONG access)
 {
@@ -445,7 +447,7 @@ static struct M68KTaskState *m68k_ts_find(struct M68KEmuContext *ctx, struct Tas
     (void)ctx;
     return task == &caller || !task ? &main_state : NULL;
 }
-static BOOL m68k_port_remembered(struct M68KEmuContext *ctx, ULONG port)
+static BOOL m68k_port_remembered(const struct M68KEmuContext *ctx, ULONG port)
 {
     return main_state.handler_port[0] == port || main_state.handler_port[1] == port ||
            other_state.handler_port[0] == port || other_state.handler_port[1] == port;
@@ -1131,13 +1133,11 @@ static void test_legacy_and_locks(struct M68KEmuContext *ctx)
     CHECK(thunk_dos_IsInteractive(ctx, &cpu) == DOSFALSE);
     CHECK(thunk_dos_Close(ctx, &cpu) != DOSFALSE && closes == before + 1 && last_file == legacy);
     CHECK(m68k_bptr_in(ctx, handle) == BNULL);
-#if HAVE_FILE_PROJECTION
     handle = m68k_bptr_out(ctx, legacy);
     ctx->handle_lock[(handle - M68KEMU_HANDLE_BASE) / 4] = M68KEMU_LOCK_OWNED;
     cpu.d[1] = handle;
     CHECK(thunk_dos_Close(ctx, &cpu) == DOSFALSE && closes == before + 1);
     CHECK(m68k_bptr_in(ctx, handle) == legacy);
-#endif
 }
 
 static void test_child_output(struct M68KEmuContext *ctx)
@@ -1555,7 +1555,6 @@ int main(void)
     test_child_output(&ctx);
     test_legacy_and_locks(&ctx);
     CHECK(!ctx.files);
-#if HAVE_FILE_PORTS
     while (ctx.files_closed)
     {
         struct M68KFileHandle *file = ctx.files_closed;
@@ -1563,7 +1562,6 @@ int main(void)
         ctx.files_closed = file->next;
         FreeVec(file);
     }
-#endif
     FreeVec(ctx.handles);
     printf("FileHandle packets: %u checks, %u failures\n", checks, failures);
 #endif

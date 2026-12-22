@@ -12,7 +12,7 @@ import subprocess  # nosec B404 - the developer selects a compiler
 import tempfile
 
 from run_exec_ports import function
-from run_lock_boundary import extract_define, extract_struct, file_record
+from run_lock_boundary import extract_define, extract_struct
 
 
 def run(args, output):
@@ -26,9 +26,6 @@ def run(args, output):
     shadow = bridge / 'm68kemu_shadow.c'
     utility = root / 'compiler/include/utility/tagitem.h'
     dos = root / 'compiler/include/dos'
-    runtime_text = runtime.read_text()
-    has_fh_in = 'BPTR m68k_fh_in(' in runtime_text
-    file_ports = 'struct MsgPort *m68k_port_in(' in runtime_text
 
     constants = (
         (header, ('M68KEMU_HANDLE_BASE', 'M68KEMU_MAX_HANDLES', 'M68KEMU_MAX_SHADOWS',
@@ -79,6 +76,7 @@ def run(args, output):
             456: 'SetFileSize',
         }),
     }
+    output.mkdir(parents=True, exist_ok=True)
     api = []
     for table, (path, vectors) in entries.items():
         source = path.read_text()
@@ -89,10 +87,8 @@ def run(args, output):
                 raise ValueError(f'{table} vector -{offset} does not install {thunk}')
             api.append(function(path, thunk))
 
-    output.mkdir(parents=True, exist_ok=True)
     (output / 'constants.inc').write_text(
-        f'#define HAVE_FH_IN {int(has_fh_in)}\n' +
-        f'#define HAVE_FILE_PORTS {int(file_ports)}\n' +
+        extract_struct(header.read_text(), 'M68KGuestSeg', header.name) +
         ''.join(extract_define(path.read_text(encoding='latin1'), name, path.name)
                 .split('/*', 1)[0].rstrip() + '\n'
                 for path, names in constants for name in names))
@@ -100,26 +96,17 @@ def run(args, output):
                  'm68k_read32', 'm68k_write_allowed',
                  'm68k_guest_write_guarded', 'm68k_write32')
     (output / 'accessors.inc').write_text(''.join(function(header, n) for n in accessors))
-    (output / 'file-record.inc').write_text(file_record(header))
-    runtime_functions = ('m68k_bptr_out', 'm68k_lock_out', 'm68k_bptr_in', 'handle_slot_release',
-                         'm68k_bptr_drop', 'm68k_bptr_drop_native')
-    # the program's last hold on a lock slot ends through these, when the
-    # tree has them (a lent lock or one a process still uses keeps its slot)
-    if re.search(r'(?m)^static\s+void\s+lock_hold_end\s*\(', runtime_text):
-        runtime_functions = runtime_functions[:-2] + ('lock_slot_end', 'lock_hold_end') + runtime_functions[-2:]
-    # create_proc() passes an owned lock handle on as the native lock
-    if re.search(r'(?m)^BPTR\s+m68k_lock_in\s*\(', runtime_text):
-        runtime_functions += ('m68k_lock_in',)
-    if has_fh_in:
-        runtime_functions += ('fh_refused_line', 'm68k_fh_in')
-    runtime_functions += ('m68k_fh_project', 'm68k_fh_stream', 'm68k_fh_close')
-    if file_ports:
-        runtime_functions += ('m68k_fh_port', 'm68k_port_in')
+    (output / 'file-record.inc').write_text(
+        extract_struct(header.read_text(), 'M68KFileHandle', header.name))
+    runtime_functions = ('m68k_bptr_out', 'm68k_lock_out', 'm68k_bptr_in',
+                         'handle_slot_release', 'lock_slot_end', 'lock_hold_end', 'm68k_bptr_drop',
+                         'm68k_bptr_drop_native', 'm68k_lock_in', 'fh_refused_line', 'm68k_fh_in',
+                         'm68k_fh_project', 'm68k_fh_stream', 'm68k_fh_close',
+                         'm68k_fh_port', 'm68k_port_in')
     (output / 'handles.inc').write_text(''.join(function(runtime, n) for n in runtime_functions))
     (output / 'tags.inc').write_text(
         ''.join(function(tags, n) for n in ('item_ok', 'next_item', 'm68k_next_tag')) +
-        (function(shadow, 'm68k_to_native_taglist_typed')
-         if re.search(r'(?m)^struct TagItem \*m68k_to_native_taglist_typed\s*\(', shadow.read_text(encoding='latin1')) else '') +
+        function(shadow, 'm68k_to_native_taglist_typed') +
         function(shadow, 'm68k_to_native_taglist'))
     task_source = tasks.read_text()
     carrier = ''.join(re.search(r'^static const char ' + n + r'\[\] = .+;$',
