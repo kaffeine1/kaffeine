@@ -224,6 +224,17 @@ A domain also uses five bytes per 4 KiB page of program memory.
 A CPU takes about 440 bytes and one byte for each 4 KiB page of program
 memory.
 
+These sizes leave out alignment. On AROS the engine assumes 4 KiB pages.
+On the supported 64-bit targets it rounds each allocation up to whole
+pages and requests one page plus 15 bytes more for alignment and the
+header. The total overhead is about 70 KiB for a domain with one CPU
+and a 32 MiB map of program memory.
+
+At 4 KiB granularity the data written at each block exit occupies pages
+separate from running code. On a kernel with larger pages the allocation
+still fits, but its first and last pages can be shared with other
+allocations, including code.
+
 ## Checks
 
 - **On a host.** `developer/debug/test/m68kjit_host` compiles the

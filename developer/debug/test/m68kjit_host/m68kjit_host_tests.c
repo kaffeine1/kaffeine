@@ -4964,6 +4964,7 @@ static void t_div_host_read(void)
     m_close(&m);
 }
 
+#include "regressions/test_pages.c"
 #include "regressions/test_fpu_fmove.c"
 #include "regressions/test_fpu_round.c"
 #include "regressions/test_fpu_arith.c"
@@ -5116,6 +5117,7 @@ int main(int argc, char **argv)
     group("fpu-profile-domain", t_fpu_profile_domain);
     group("fpu-state", t_fpu_state);
     check_fmove();
+    group("pages", t_pages);
     group("allocation-failure", t_alloc_failure);    /* 3 */
     group("lifecycle-and-leaks", t_lifecycle);       /* 4 */
     group("registers", t_registers);                 /* 5 */

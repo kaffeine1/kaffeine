@@ -77,6 +77,7 @@ $(BUILD)/asan/m68kjit_translate.o $(BUILD)/o2/m68kjit_translate.o: \
     $(ENGINE)/m68kjit_fpu_trig_table.h
 
 $(BUILD)/asan/m68kjit_host_tests.o $(BUILD)/o2/m68kjit_host_tests.o: \
+    regressions/test_pages.c $(ENGINE)/m68kjit_platform.c \
     regressions/test_fpu_fmove.c regressions/test_fpu_round.c regressions/test_fpu_arith.c \
     regressions/test_fpu_cond.c regressions/test_fpu_fmovem.c regressions/test_fpu_misc.c regressions/test_fpu_exc.c \
     regressions/test_fpu_delivery.c regressions/test_fpu_trans.c regressions/test_fpu_trig.c

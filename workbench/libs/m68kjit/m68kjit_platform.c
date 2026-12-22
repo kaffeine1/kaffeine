@@ -4,31 +4,83 @@
     m68kjit engine: its memory, its code memory and its dead end on
     AROS (m68kjit_platform.h).
 */
+#ifndef M68KJIT_TEST_SEAMS
 #include <exec/alerts.h>
 #include <exec/execbase.h>
 #include <exec/memory.h>
 #include <proto/exec.h>
+#endif
 
 #include "m68kjit_platform.h"
 
+/* Assume 4 KiB pages. On a machine with larger pages the allocation
+   still fits, but the first and last pages may be shared. */
+#define MJ_PAGE_SIZE 4096u
+
+/* The header just before the first whole page may share a page with
+   someone else's code. It is written once, even for data the engine
+   updates at every block exit. */
+struct MJPageHead
+{
+    APTR raw;
+    size_t total;
+};
+
+static void *page_alloc(size_t size, ULONG flags)
+{
+    const size_t mask = MJ_PAGE_SIZE - 1;
+    const size_t extra = sizeof(struct MJPageHead) + mask;
+    struct MJPageHead *head;
+    size_t total;
+    APTR raw;
+    IPTR page;
+
+    /* Round the available space down before rounding the request up. */
+    if (!size || size > ((SIZE_MAX - extra) & ~mask))
+        return NULL;
+    total = ((size + mask) & ~mask) + extra;
+    raw = AllocMem(total, flags);
+    if (!raw)
+        return NULL;
+
+    /* First page boundary at or after raw + sizeof(*head). */
+    page = ((IPTR)raw + extra) & ~(IPTR)mask;
+    head = (struct MJPageHead *)(page - sizeof(*head));
+    head->raw = raw;
+    head->total = total;
+    return (void *)page;
+}
+
+static void page_free(void *p)
+{
+    if (p)
+    {
+        struct MJPageHead *head = (struct MJPageHead *)((UBYTE *)p - sizeof(*head));
+
+        FreeMem(head->raw, head->total);
+    }
+}
+
+#ifndef M68KJIT_TEST_SEAMS
 void *m68kjit_plat_alloc(size_t size)
 {
-    return AllocVec(size, MEMF_ANY | MEMF_CLEAR);
+    return page_alloc(size, MEMF_ANY | MEMF_CLEAR);
 }
 
 void m68kjit_plat_free(void *p)
 {
-    FreeVec(p);
+    page_free(p);
 }
 
 void *m68kjit_plat_code_alloc(size_t size)
 {
-    return AllocMem(size, MEMF_PUBLIC | MEMF_EXECUTABLE);
+    return page_alloc(size, MEMF_PUBLIC | MEMF_EXECUTABLE);
 }
 
 void m68kjit_plat_code_free(void *code, size_t size)
 {
-    FreeMem(code, size);
+    (void)size;
+    page_free(code);
 }
 
 /* Ordinary RAM of native AROS can be written and run. Code that was
@@ -55,3 +107,4 @@ void m68kjit_plat_dead_end(void)
     for (;;)
         ;
 }
+#endif /* !M68KJIT_TEST_SEAMS */
