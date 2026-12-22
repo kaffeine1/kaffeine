@@ -3279,11 +3279,13 @@ static void group9_abandoned_irq_in_service()
         emit16(p, 0x7063);
         emit16(p, 0x4E75);
     }
-    /* Level-4 AUD0 handler: increment aud0_count; if exit_on_aud0 != 0, clear it,
+    /* Acknowledge AUD0, increment aud0_count and, if exit_on_aud0 != 0, clear it,
        call the optional handler gate (-150) and then dos/Exit(77); otherwise RTS. */
     ULONG aud0_code = code + 0x20;
     {
         ULONG p = aud0_code;
+        /* MOVE.W #AUD0,INTREQ(A0) */
+        emit16(p, 0x317C); emit16(p, INTF_AUD0); emit16(p, CUSTOM_INTREQ);
         emit16(p, 0x52B9); emit32(p, aud0_count);       /* ADDQ.L #1,(aud0_count).L */
         emit16(p, 0x4AB9); emit32(p, exit_on_aud0);     /* TST.L (exit_on_aud0).L */
         ULONG beq_at = p;
@@ -3932,6 +3934,7 @@ static void group10_addtask_engine_and_irq()
         ULONG aud0_code = code + 0x20;
         {
             ULONG p = aud0_code;
+            emit16(p, 0x317C); emit16(p, INTF_AUD0); emit16(p, CUSTOM_INTREQ);
             emit16(p, 0x52B9); emit32(p, aud0_count);
             emit16(p, 0x4AB9); emit32(p, exit_on_aud0);
             ULONG beq_at = p;

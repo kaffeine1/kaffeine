@@ -638,6 +638,7 @@ static void cia_ack(struct M68KChipset *chip, int c, UBYTE handled)
     cia->icr_irq = FALSE;
     chip->cia_requests &= ~cia_irq_bit[c];
     chip->intreq &= ~cia_irq_bit[c];
+    chip->irq_retry &= ~cia_irq_bit[c];
     cia_assert_irq(chip, c);
 }
 
@@ -685,6 +686,19 @@ static UWORD irq_pending(struct M68KEmuContext *ctx)
     return chip->intena & chip->intreq;
 }
 
+/* Leave a missed acknowledgement visible to the program. A clock poll or
+   a new wait service pass can retry it outside the current dispatch. */
+static void irq_retry_pending(struct M68KChipset *chip)
+{
+    if (!chip->irq_active)
+        chip->irq_retry = 0;
+}
+
+static UWORD irq_eligible(struct M68KEmuContext *ctx)
+{
+    return irq_pending(ctx) & ~ctx->chipset.irq_retry;
+}
+
 static ULONG paula_sync_words(struct M68KEmuContext *ctx, UWORD wait_mask);
 static void paula_poll(struct M68KEmuContext *ctx, UWORD dispatchable);
 
@@ -711,6 +725,7 @@ UBYTE m68k_chipset_poll_irq(struct M68KEmuContext *ctx, BOOL poll_clock, UWORD s
 
     if (poll_clock)
     {
+        irq_retry_pending(&ctx->chipset);
         poll_vblank(ctx);
         cia_sync(ctx);
         paula_poll(ctx, ((sr >> 8) & 7) < PAULA_IRQ_LEVEL ? irq_pending(ctx) : 0);
@@ -718,7 +733,7 @@ UBYTE m68k_chipset_poll_irq(struct M68KEmuContext *ctx, BOOL poll_clock, UWORD s
 
     /* A level in service owns its own dispatch state: neither it nor a
        lower level starts again before its RTE, whatever the SR says. */
-    level = custom_irq_level(irq_pending(ctx));
+    level = custom_irq_level(irq_eligible(ctx));
     return level && !(ctx->chipset.irq_active >> level) && !irq_deferred(ctx) ? level : 0;
 }
 
@@ -748,7 +763,7 @@ ULONG m68k_chipset_irq_vector(struct M68KEmuContext *ctx, int vector, ULONG addr
     level = vector - 24;
     if (ctx->chipset.irq_active & (1U << level))
         return M68KEMU_RTE_ADDR;
-    pending = irq_pending(ctx) & irq_level_mask[level];
+    pending = irq_eligible(ctx) & irq_level_mask[level];
     if (!pending)
         return M68KEMU_RTE_ADDR;
     if (irq_owned(&ctx->chipset, pending))
@@ -785,7 +800,7 @@ static void irq_start(struct M68KEmuContext *ctx, unsigned level, UWORD pending)
 
 void m68k_chipset_irq_start(struct M68KEmuContext *ctx, unsigned level)
 {
-    irq_start(ctx, level, irq_pending(ctx) & irq_level_mask[level]);
+    irq_start(ctx, level, irq_eligible(ctx) & irq_level_mask[level]);
 }
 
 /* The Paula request latch and the CIA IRQ line are separate. */
@@ -797,6 +812,7 @@ static void irq_ack(struct M68KEmuContext *ctx, UWORD bit)
     if (bit & irq_level_mask[PAULA_IRQ_LEVEL])
         paula_sync_words(ctx, 0);
     chip->intreq &= ~bit;
+    chip->irq_retry &= ~bit;
     chip->cia_requests &= ~bit;
     if (bit & (INTF_PORTS | INTF_EXTER))
         cia_assert_irq(chip, bit == INTF_EXTER);
@@ -868,8 +884,10 @@ BOOL m68k_chipset_irq_next(struct M68KEmuContext *ctx, unsigned level, ULONG res
         cia = NULL;
         if (vector->owner)
         {
-            /* The sole handler receives an already acknowledged request. */
-            irq_ack(ctx, bit);
+            /* An earlier handler may have cleared several requests at once. */
+            if (!(chip->intreq & bit))
+                continue;
+            chip->irq_retry |= bit;
             call->code = vector->code;
             call->data = vector->data;
             return TRUE;
@@ -962,7 +980,7 @@ static BOOL cia_has_client(struct M68KEmuContext *ctx, int c, unsigned bit)
     return vector->owner || vector->servers || irq_code_valid(ctx, ctx->chipset.cia[c].vector[bit].code);
 }
 
-static ULONG cia_next_us(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
+static ULONG cia_next_us(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl, UWORD *pending)
 {
     ULONG freq = cia_sync(ctx);
     unsigned long long best = 0, host_ticks, us;
@@ -972,8 +990,7 @@ static ULONG cia_next_us(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
         const struct M68KCia *cia = &ctx->chipset.cia[c];
 
         if (!cia_wait_owns(ctx, c, vbr, ipl)) continue;
-        if ((irq_pending(ctx) & cia_irq_bit[c]) && irq_owned(&ctx->chipset, cia_irq_bit[c]))
-            return 0;
+        *pending |= irq_owned(&ctx->chipset, irq_pending(ctx) & cia_irq_bit[c]);
         for (int k = 0; k < 2; k++)
         {
             unsigned long long left;
@@ -1703,7 +1720,7 @@ static ULONG vbl_wait_us(struct M68KEmuContext *ctx)
     struct M68KChipset *chip = &ctx->chipset;
 
     if (chip->intreq & INTF_VERTB)
-        return 0;
+        return (chip->irq_retry & INTF_VERTB) ? PAULA_WAIT_US : 0;
     UQUAD now = vbl_clock(chip);
     if (!chip->vbl_timerio)
         return 0xFFFFFFFFu;
@@ -1717,10 +1734,14 @@ static ULONG vbl_wait_us(struct M68KEmuContext *ctx)
 
 unsigned m68k_chipset_wait_irq(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
 {
-    BOOL vbl = vbl_wait_owns(ctx, vbr, ipl);
+    irq_retry_pending(&ctx->chipset);
+    return m68k_chipset_wait_irq_next(ctx, vbr, ipl);
+}
 
+unsigned m68k_chipset_wait_irq_next(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
+{
     cia_sync(ctx);
-    if (vbl)
+    if (vbl_wait_owns(ctx, vbr, ipl))
         poll_vblank(ctx);
     paula_poll(ctx, paula_wait_pending(ctx, vbr, ipl));
     for (unsigned level = 6; level >= 2; level--)
@@ -1731,7 +1752,8 @@ unsigned m68k_chipset_wait_irq(struct M68KEmuContext *ctx, ULONG vbr, unsigned i
         else if (level == 3)
         {
             pending = blit_wait_pending(ctx, vbr, ipl);
-            if (vbl)
+            /* Paula can release the program lock while it is polled. */
+            if (vbl_wait_owns(ctx, vbr, ipl))
                 pending |= irq_pending(ctx) & INTF_VERTB;
         }
         else if (level == 2 || level == 6)
@@ -1740,6 +1762,7 @@ unsigned m68k_chipset_wait_irq(struct M68KEmuContext *ctx, ULONG vbr, unsigned i
             pending = irq_pending(ctx) & cia_irq_bit[c];
             pending = cia_wait_owns(ctx, c, vbr, ipl) ? irq_owned(&ctx->chipset, pending) : 0;
         }
+        pending &= ~ctx->chipset.irq_retry;
         if (pending)
         {
             if (irq_deferred(ctx))
@@ -1806,7 +1829,8 @@ BOOL m68k_chipset_wait_source(struct M68KEmuContext *ctx, ULONG vbr, unsigned ip
 ULONG m68k_chipset_wait_us(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
 {
     const struct M68KPaula *p = ctx->chipset.paula;
-    ULONG us = cia_next_us(ctx, vbr, ipl);
+    UWORD pending = blit_wait_pending(ctx, vbr, ipl);
+    ULONG us = cia_next_us(ctx, vbr, ipl, &pending);
 
     if (p)
     {
@@ -1820,8 +1844,11 @@ ULONG m68k_chipset_wait_us(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
         if (vbl_us < us)
             us = vbl_us;
     }
-    if (paula_wait_pending(ctx, vbr, ipl) || blit_wait_pending(ctx, vbr, ipl))
+    pending |= paula_wait_pending(ctx, vbr, ipl);
+    if (pending & ~ctx->chipset.irq_retry)
         us = 0;
+    else if (pending && us > PAULA_WAIT_US)
+        us = PAULA_WAIT_US;  /* Let WaitSelect sleep between retries too. */
     /* A due request cannot run until engLeave(). Keep timer-based waits
        (including WaitSelect) from retrying with an immediate deadline. */
     if (!us && irq_deferred(ctx))
@@ -2259,6 +2286,7 @@ void m68k_chipset_write16(struct M68KEmuContext *ctx, UWORD reg, UWORD val)
             paula_sync_words(ctx, 0);
             old = ctx->chipset.intreq;
             ctx->chipset.intreq = custom_setclr(old, val, INT_CONTROL_BITS);
+            ctx->chipset.irq_retry &= ctx->chipset.intreq;
             ctx->chipset.cia_requests &= ctx->chipset.intreq;
             for (int c = 0; c < 2; c++)
                 cia_assert_irq(&ctx->chipset, c);

@@ -1568,6 +1568,10 @@ public:
         ULONG claimed = pc == M68KEMU_IRQ_RETURN && !(getSR() & 0x0004);
         if (!m68k_chipset_irq_next(ctx, level, claimed, &call))
         {
+            /* A long handler can overlap every periodic yield. Give queued
+               tasks a turn at the next safe boundary before a retry. */
+            if (irq.mask & chip.irq_retry)
+                ctx->eng_yield_needed = TRUE;
             engSetPC(M68KEMU_IRQ_EXIT);
             return;
         }
@@ -2246,7 +2250,8 @@ void M68KEmu_ServiceWaitIRQs(struct M68KEmuContext *ctx, void *cpu)
     const UWORD zero_flag = 1U << 2;
     for (unsigned n = 0; n < 4 && !ctx->faulted && !m68k_task_removed(ctx); n++)
     {
-        unsigned level = m68k_chipset_wait_irq(ctx, vbr, ipl);
+        unsigned level = (n == 0) ? m68k_chipset_wait_irq(ctx, vbr, ipl)
+                                  : m68k_chipset_wait_irq_next(ctx, vbr, ipl);
         if (!level)
             break;
         struct M68KIrqCall call;

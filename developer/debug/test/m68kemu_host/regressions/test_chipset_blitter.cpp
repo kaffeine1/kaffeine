@@ -105,6 +105,8 @@ static void copy_and_irq()
     expect("BLIT vector code", call.code, handler);
     expect("BLIT vector data", call.data, data);
     expect("BLIT vector mask", call.mask, INTF_BLIT);
+    expect("BLIT request is pending on entry", f.get(reg::irq) & INTF_BLIT, INTF_BLIT);
+    f.put(reg::req, INTF_BLIT);
     expect("BLIT vector finished", m68k_chipset_irq_next(f.ctx.get(), 3, 0, &call), FALSE);
     expect("BLIT acknowledged", f.get(reg::irq) & INTF_BLIT, 0);
     f.word(dst + 20, 0xBEEF);
@@ -537,6 +539,7 @@ static void odd_vbr_wait_dispatch()
     expect("odd VBR at end-of-RAM boundary wait_irq", m68k_chipset_wait_irq(f.ctx.get(), end_vbr, 0), 3);
     M68KIrqCall call{};
     expect("odd VBR dispatched BLIT callback", m68k_chipset_irq_next(f.ctx.get(), 3, 0, &call), TRUE);
+    f.put(reg::req, INTF_BLIT);
     expect("odd VBR BLIT callback finished", m68k_chipset_irq_next(f.ctx.get(), 3, 0, &call), FALSE);
 }
 

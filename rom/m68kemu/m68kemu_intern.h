@@ -581,7 +581,7 @@ struct M68KEmuContext
     UBYTE   eng_mode;               /* what M68KEMU_CPU asked for, 0 when it is not set */
     BOOL    eng_run;                /* this run uses the engine */
     BOOL    eng_active;             /* an engine call (run or fpu_step) is out */
-    BOOL    eng_yield_needed;       /* engLeave() queued waiters on ctx->gil: yield at next boundary */
+    BOOL    eng_yield_needed;       /* yield after engLeave() or an unacknowledged IRQ */
     struct Task *eng_caller;        /* task inside that engine call, NULL when none */
     struct M68KEngWaiter *eng_waiters; /* tasks that wait for that call to return */
     BOOL    eng_irq_deferred;       /* a chipset request held back during the call */

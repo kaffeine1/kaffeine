@@ -639,8 +639,8 @@ the remaining E ticks up to microseconds.
 The run loop advances the chipset clocks every 1024
 instructions and checks the interrupt level before every instruction:
 `m68k_chipset_poll_irq()` raises the IPL of the highest pending and
-enabled level, except a level at or below one already in service
-(`irq_active`). A poll that reports no level also clears the CPU's previous
+enabled level, excluding requests held for retry and levels at or below
+one already in service (`irq_active`). A poll that reports no level also clears the CPU's previous
 sample. When the CPU takes the autovector, `didJumpToVector()` asks
 `m68k_chipset_irq_vector()` where to go: a guest vector stays in control; at
 the stub, a level already in service or with nothing pending returns through
@@ -655,14 +655,22 @@ stub. Otherwise the stub runs. At IRQ_FIRST and
 IRQ_RETURN `stepChipsetIRQ()` asks `m68k_chipset_irq_next()` for the next
 call and loads D1 = the pending request mask, A0 = $DFF000, A1 = `is_Data`,
 A5 = `is_Code`, A6 = SysBase before `jsr (a5)`. As in Exec, a server returning
-with the Z flag clear ends its chain; a sole vector handler gets its request
-already acknowledged, and a chain acknowledges its request at the end. The
+with the Z flag clear ends its chain. The dispatcher acknowledges a chain
+at the end. A `SetIntVector()` handler sees its bit set in `INTREQR` and
+clears it by writing `INTREQ`. If it clears other channels too, the dispatcher
+skips their sole handlers. Clearing a bit also cancels its retry. The
 stub jumps to IRQ_EXIT when no call is left or when another task owns the
-level in service. A task parked in a native `Wait()`
-runs the same chains on a nested CPU (`M68KEmu_ServiceWaitIRQs()`). ExecBase's
+level in service. A task parked in a native `Wait()` runs handlers and
+chains on a nested CPU (`M68KEmu_ServiceWaitIRQs()`).
+`m68k_chipset_wait_irq()` starts a pass and `m68k_chipset_wait_irq_next()`
+selects further requests in that pass. A sole handler that leaves its
+request set gets a positive retry delay in a native wait. A different
+deliverable request still gives an immediate deadline. The waiter checks
+level 3 ownership again after polling audio, which can release the program
+lock. ExecBase's
 `VBlankFrequency` and `PowerSupplyFrequency` read 50.
 
-A parked task takes an enabled audio request (AUD0 to AUD3, level 4) as
+A parked task takes a new enabled audio request (AUD0 to AUD3, level 4) as
 soon as it is pending, also when the program set the bit in `INTREQ` itself
 and the library holds no audio allocation of its own (`paula_wait_pending()`
 in `m68kemu_chipset.c`).
@@ -678,7 +686,9 @@ as on an Amiga, where the system's own servers keep the chain enabled.
 SOFTINT enable and request. It neither sets nor clears INTREQ.
 
 If a task ends in a handler, its active shared request is acknowledged and
-the rest of its chain is skipped. Other pending requests can still be served,
+the rest of its chain is skipped. The request of a `SetIntVector()` handler
+stays set if the handler had not cleared it, and another task can take it
+again. Other pending requests can still be served,
 including CIA sources. A nested call drops only levels it took and still owns.
 
 No interrupt service starts while another task's engine call is out (see
@@ -3041,7 +3051,7 @@ Every read calls `beam_advance(ctx, 2)`: 2 colour clocks per register access.
 | 0x070-0x074 | BLTxDAT | stores data word for C (`0x070`), B (`0x072`, also updates shifted `b_hold`), A (`0x074`) |
 | 0x096 | DMACON | waits for Paula port idle and settles due word ends before set/clear (bit 15) on bits 0-10 (`0x07FF`). Starts word timing when a playing channel loses DMA and ends it when DMA resumes. Runs any pending blit if `DMAEN \| BLTEN` are now set, updates Paula audio DMA channels 0-3. Other DMA bits are stored for readback only |
 | 0x09A | INTENA | set/clear (bit 15) on bits 0-14 (`0x7FFF`); wakes chipset waiters if any bit became newly enabled |
-| 0x09C | INTREQ | syncs CIAs and settles due Paula word ends before set/clear (bit 15) on bits 0-14 (`0x7FFF`), masks `cia_requests &= intreq`, re-asserts active CIA `/IRQ` lines, wakes chipset waiters for new requests |
+| 0x09C | INTREQ | syncs CIAs and settles due Paula word ends before set/clear (bit 15) on bits 0-14 (`0x7FFF`), keeps only still-latched bits in `irq_retry` and `cia_requests`, re-asserts active CIA `/IRQ` lines, wakes chipset waiters for new requests |
 | 0x09E | ADKCON | set/clear (bit 15) on bits 0-14 (`0x7FFF`); stored for `ADKCONR` readback only, no hardware effect yet |
 | 0x0A0-0x0DF | AUD0-3 LCH/LCL/LEN/PER/VOL | per channel `ch = 0..3` at `0x0A0 + ch * 0x10`: `+0` `LCH` (bits 4-0 -> 21-bit chip addr), `+2` `LCL` (`val & 0xFFFE`; reevaluates DMA start if no guest holder, DMA off, and `LEN` written), `+4` `LEN` (stores raw word, marks valid; if guest-held with DMA on, submits a repeat write for the next pass unless the last one sent has the same pointer and length and still plays or waits, else reevaluates DMA start if DMA off; `0 -> 65536` words), `+6` `PER` (stores raw word, `0 -> 0xFFFF` in native requests), `+8` `VOL` (`val & 0x7F` clamped to 64); `+0xA` (`AUDxDAT`), `+0xC`, `+0xE` ignored |
 | other | - | ignored (includes copper `COP*`, disk `DSK*`, serial `SER*`, `POTGO`, display/bitplane `BPL*`/`DIW*`/`DDF*`/`FMODE`, sprites `SPR*`, `COLOR00-31`, and `0x200-0xFFE`) |
@@ -3128,8 +3138,9 @@ DMA is active, and no reload is pending. Custom register tracing
   `INTREQ` and `DMACON` writes, on clock polls and during chipset waits.
   If a channel has a word in progress, a write that changes `AUDxPER`
   settles due words at the old period before storing the new value.
-  Exec also settles due words before clearing an audio request for a
-  sole vector or at the end of a shared chain, even if the task exits.
+  A sole vector clears its request through `INTREQ`. Exec settles due
+  words before clearing a shared chain's audio request at the end of
+  the chain, even if the task exits.
   A clear acknowledges any request already due. A clear before the first
   word ends lets that word request an interrupt. An eligible level 4
   handler gives a parked task a deadline at the next word end.
@@ -3613,6 +3624,12 @@ Further limitations visible in the code:
   device requests that queue a new loop and end the old one, the old loop
   plays once more. If the loop that waits starts to play just as another one
   replaces it, its pass is cut and the newest loop starts at once.
+- A `SetIntVector()` handler that returns without clearing its request
+  leaves the bit latched. Hardware can interrupt again immediately. The
+  bridge retries at the next clock poll or wait service pass with no level
+  in service, allowing other tasks to run. An audio request left set also
+  holds back the next buffer of that channel on the private allocation
+  while the source is enabled.
 - After DMA stops, Paula models interrupt timing only. The channel stays
   silent and does not replay the data register. Timing starts with a full
   word at the `DMACON` write. A period change applies to the next word.

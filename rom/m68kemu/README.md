@@ -119,6 +119,8 @@ are served by `m68kemu_chipset.c`:
   reads `$602C` (INTEN, EXTER, VERTB, PORTS and SOFTINT). VERTB and SOFTINT
   are readback only until the program adds a server or writes the corresponding
   `INTENA` bit. Clearing VERTB masks delivery while frames still set `INTREQ`.
+  A `SetIntVector()` handler reads its pending bit in `INTREQR` and clears
+  it by writing `INTREQ`. Exec acknowledges server chains at the end.
 - **Vertical blank** follows a 50 Hz schedule from the native E clock.
   Late polls preserve the next boundary, including fractional E ticks.
   A parked program uses the same schedule when waiting for VERTB.
@@ -492,6 +494,8 @@ within the emulator.
   also observe an audio word end after DMA stops by reading `INTREQR`.
   At short periods this delay can leave a stopped channel idle after a
   single request.
+- If a vector handler leaves a request set, delivery retries at a later
+  clock poll or wait service pass.
 - Several missed vertical blanks produce only one interrupt request.
 - Single-threaded: one m68k instruction at a time, no cycle counting
 

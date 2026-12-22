@@ -49,6 +49,7 @@ def prepare(root, output):
     methods += INPUT_GUARDS + ' didJumpToVector stepChipsetIRQ pollChipsetIRQ'
     (output / 'methods.inc').write_text(device_methods(moira, methods))
     (output / 'irq_stub.inc').write_text(sections(moira, 'install_chipset_irq'))
+    (output / 'wait_irqs.inc').write_text(sections(moira, 'M68KEmu_ServiceWaitIRQs'))
     (output / 'engine.inc').write_text(sections(moira, 'M68KEmu_EngineRead M68KEmu_EngineWrite'))
     thunk_code = sections(thunks, 'cia_vector thunk_exec_SetIntVector thunk_exec_AddIntServer '
                                   'thunk_exec_RemIntServer thunk_exec_Cause ciaa_AddICRVector '
