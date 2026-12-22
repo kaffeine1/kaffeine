@@ -405,6 +405,7 @@ enum M68KPacketStatus m68k_file_packet(struct M68KEmuContext *ctx, struct MsgPor
     ctx->packet_held = FALSE;
     m68k_gil_release(ctx);
     FreeDosObject(DOS_STDPKT, dp);
+    m68k_blitter_resume(ctx, ts->cur_cpu);
     return M68K_PKT_REPLIED;
 }
 

@@ -238,6 +238,12 @@ void m68k_ts_main(struct M68KEmuContext *ctx)
 
 void m68k_gil_publish_task(struct M68KEmuContext *, struct Task *, ULONG) {}
 void m68k_blitter_task_drop(struct M68KEmuContext *, struct Task *) {}
+static unsigned blitter_resumes;
+void m68k_blitter_resume(struct M68KEmuContext *ctx, void *cpu)
+{
+    if (cpu && ctx->gil.owner == engine_busy_find_task(nullptr) && ctx->gil.depth == 1 && !ctx->packet_held)
+        blitter_resumes++;
+}
 /* Process layout for task exit and the extracted forget function. The reuse case has no shadows. */
 struct Process { struct Task pr_Task; struct MsgPort pr_MsgPort; };
 void m68k_devices_task_end(struct M68KEmuContext *, struct Task *, struct MsgPort *) {}
@@ -5228,6 +5234,7 @@ static void private_packet_keeps_lock(bool timer)
     HostTask reader, peer;
     std::atomic<bool> peer_in{false}, peer_waited{false};
     bool kept = false, held = false;
+    const unsigned resumes = blitter_resumes;
     enum M68KPacketStatus status = M68K_PKT_STOPPED;
     struct M68KPacketResult result = {};
 
@@ -5260,12 +5267,71 @@ static void private_packet_keeps_lock(bool timer)
     check(peer_waited && !peer_in.load(), "a private DOS wait keeps the lock while it sleeps");
     engine_busy_packet_answer();
     wait_thread.join();
+    check(blitter_resumes == resumes + 1, "the blit queue runs with a single hold of the lock");
     peer_thread.join();
     check(status == M68K_PKT_REPLIED && result.res1 == 5 && result.res2 == 6 &&
           result.no_timer == !timer, "the private DOS wait returns the handler's reply");
     check(kept && held, "the waiter has its result before another task runs");
     check(peer_in.load(), "the other task runs after the private DOS wait");
     setup_delay_timer(DelayTimer::disabled);
+    destroy_ctx_clean(ctx);
+}
+
+static std::atomic<bool> control_waits;
+void engine_busy_control_wait(void)
+{
+    publish_checkpoint(control_waits);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+/* One task is out in DoIO() for an input handler command: it has given up
+   the program lock but keeps the control semaphore, and must take the lock
+   back first. Another one has given up the lock to wait for the semaphore.
+   An interrupt server that needs it during a private DOS wait would never
+   get it from either, so the wait must not begin. */
+static void input_control_keeps_native_call(void)
+{
+    M68KEmuLibBase base = {};
+    TestDomain domain;
+    reset_host_task(main_host_task);
+    auto *ctx = make_ctx(&base, &domain);
+    HostTask holder, next;
+    std::atomic<bool> out{false}, taken{false}, finish_holder{false}, finish_next{false};
+    control_waits.store(false);
+
+    auto peer_out = [&] {
+        m68k_gil_obtain(ctx);
+        const bool seen = m68k_chipset_peer_out(ctx);
+        m68k_gil_release(ctx);
+        return seen;
+    };
+    auto command = [&](HostTask &task, std::atomic<bool> &reached, std::atomic<bool> &finish) {
+        tls_task = &task;
+        m68k_gil_obtain(ctx);
+        engine_busy_control_obtain(ctx);
+        m68k_gil_release(ctx);
+        publish_checkpoint(reached);
+        wait_for_checkpoint([&] { return finish.load(); });
+        m68k_gil_obtain(ctx);
+        engine_busy_control_release(ctx);
+        m68k_gil_release(ctx);
+    };
+    check(!peer_out(), "no input handler command is out before the test");
+    WorkerThread holder_thread([&] { command(holder, out, finish_holder); });
+    wait_for_checkpoint([&] { return out.load(); });
+    check(peer_out(), "a task that keeps the control semaphore in DoIO() is seen");
+    WorkerThread next_thread([&] { command(next, taken, finish_next); });
+    wait_for_checkpoint([&] { return control_waits.load(); });
+    m68k_gil_obtain(ctx);
+    check(ctx->input_controls == 2, "a task that waits for the control semaphore is counted");
+    m68k_gil_release(ctx);
+    publish_checkpoint(finish_holder);
+    wait_for_checkpoint([&] { return taken.load(); });
+    holder_thread.join();
+    check(peer_out(), "the next holder of the control semaphore is seen");
+    publish_checkpoint(finish_next);
+    next_thread.join();
+    check(!peer_out(), "nothing is out after the last command");
     destroy_ctx_clean(ctx);
 }
 
@@ -5358,6 +5424,7 @@ int main()
     group12_mementry_cleanup();
     private_packet_keeps_lock(true);
     private_packet_keeps_lock(false);
+    input_control_keeps_native_call();
     finish_group("private DOS wait and the program lock");
     check_task_callback(false);
     check_task_callback(true);

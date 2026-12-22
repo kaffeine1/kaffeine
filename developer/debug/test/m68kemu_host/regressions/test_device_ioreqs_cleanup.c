@@ -814,6 +814,7 @@ static void ReleaseSemaphore(BOOL *held)
     assert(*held);
     *held = FALSE;
 }
+static void input_control_release(struct M68KEmuContext *ctx) { ReleaseSemaphore(&ctx->input_control); }
 static BYTE input_handler_request(struct M68KEmuContext *ctx, const struct M68KIoMap *m)
 {
     assert(ctx->input_control && input_handler_command(m));

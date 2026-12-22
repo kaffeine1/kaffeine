@@ -34,8 +34,8 @@ typedef APTR RAWARG;
 
 enum {
     FALSE = 0, TRUE = 1, MEMF_ANY = 0, MEMF_CLEAR = 1, MEMF_PUBLIC = 2,
-    NT_MSGPORT = 4, NT_MESSAGE = 5, NT_REPLYMSG = 7,
-    PA_SIGNAL = 0, PA_IGNORE = 2, PF_ACTION = 3,
+    NT_MESSAGE = 5, NT_REPLYMSG = 7,
+    PA_IGNORE = 2, PF_ACTION = 3,
     NOTIFY_CLASS = 1, NOTIFY_CODE = 2,
     GSLI_68KHUNK = 5
 };
@@ -50,15 +50,21 @@ enum {
 #define bug(...) do { } while (0)
 
 struct Registers { ULONG a[8], d[8]; };
-struct Task { SIPTR ioerr; };
-struct Process { struct Task pr_Task; };
+struct Task { SIPTR ioerr; struct { UBYTE ln_Type; char *ln_Name; } tc_Node; };
 struct TagItem { ULONG ti_Tag; IPTR ti_Data; };
 struct Message { struct { char *ln_Name; } mn_Node; UWORD mn_Length; };
 struct List { struct Message *lh_Head; };
 struct MsgPort {
+    struct { UBYTE ln_Type; } mp_Node;
     struct Task *mp_SigTask;
     UBYTE mp_Flags, mp_SigBit;
     struct List mp_MsgList;
+};
+struct Process {
+    struct Task pr_Task;
+    struct MsgPort pr_MsgPort;
+    APTR pr_PktWait;
+    BPTR pr_CIS, pr_COS;
 };
 struct IntuiMessage { struct Message ExecMessage; };
 struct NotifyMessage { struct Message msg; ULONG nm_Class, nm_Code; };
@@ -67,6 +73,12 @@ struct WBArg { LONG stub; };
 struct FileInfoBlock { LONG fib_Size; };
 struct FileHandle { struct MsgPort *fh_Type; };
 struct M68KStructLayout { UWORD shadow_type; ULONG m68k_size; };
+
+#include "irq-levels.inc"
+struct M68KChipset {
+    UBYTE irq_active;
+    struct { struct Task *owner; } irq[M68KEMU_IRQ_LEVELS + 1];
+};
 
 struct M68KEmuContext {
     UBYTE *mem;
@@ -83,6 +95,10 @@ struct M68KEmuContext {
     struct M68KFileHandle *files;
     struct M68KFileHandle *files_closed;
     ULONG file_token;
+    BOOL packet_timer_said;
+    BOOL running;
+    struct M68KChipset chipset;
+    struct { struct Task *owner; ULONG depth; } gil;
     UWORD num_shadows;
     struct Task *emu_task;
     struct { struct Task *task; } tasks[1];
@@ -333,7 +349,14 @@ static BOOL m68k_lock_in_use(struct M68KEmuContext *ctx, BPTR b, BOOL taken)
 }
 
 /* create_proc() copies the creator's pair; this fixture has no task states */
-struct M68KTaskState { ULONG handler_port[2]; struct MsgPort *handler_native[2]; };
+struct M68KTaskState {
+    ULONG handler_port[2];
+    struct MsgPort *handler_native[2];
+    struct Task *task;
+    void *cur_cpu;
+    BOOL process, exec_task, running, file_packet_out;
+    UWORD nest_depth, cause_depth;
+};
 static BOOL m68k_port_remembered(struct M68KEmuContext *ctx, ULONG port) { (void)ctx; (void)port; return FALSE; }
 static struct M68KTaskState *m68k_ts_find(struct M68KEmuContext *ctx, struct Task *task)
 {
@@ -361,6 +384,15 @@ static ULONG idcmp_head(struct M68KEmuContext *ctx, struct MsgPort *port, BOOL t
 { (void)ctx; (void)port; (void)take; return 0; }
 static void idcmp_collected(struct M68KEmuContext *ctx, ULONG mi) { (void)ctx; (void)mi; }
 
+/* No task is bound here. Even a live file must use native DOS. */
+#include "packet-api.inc"
+enum M68KPacketStatus m68k_file_packet(struct M68KEmuContext *ctx, struct MsgPort *dest,
+                                       LONG action, SIPTR arg1,
+                                       struct M68KPacketResult *result)
+{
+    abort();
+}
+static BOOL m68k_chipset_peer_out(const struct M68KEmuContext *ctx) { abort(); }
 #include "thunks.inc"
 
 enum {
@@ -436,13 +468,13 @@ static void check_all_fh_calls(struct M68KEmuContext *ctx, ULONG fh, BPTR expect
     m68k_dos_CreateNewProc(ctx, &cpu);
     CHECK(last_np_in == expect && last_np_out == expect && last_np_err == expect);
 
-    /* Generated DOS FileHandle thunks */
+    /* Manual WaitForChar and generated DOS FileHandle thunks */
     memset(&cpu, 0, sizeof(cpu));
     cpu.d[1] = fh; cpu.d[2] = BUFFER; cpu.d[3] = 4; cpu.d[4] = 1;
     unsigned before_wait = native_calls;
     last_fh = (BPTR)-1;
     SetIoErr(321);
-    CHECK((LONG)thunk_dos_WaitForChar(ctx, &cpu) == (expect ? DOSTRUE : DOSFALSE));
+    CHECK((LONG)thunk_dos_WaitForChar_m(ctx, &cpu) == (expect ? DOSTRUE : DOSFALSE));
     CHECK(native_calls == before_wait + 1 && last_fh == expect && IoErr() == 321);
     last_fh = (BPTR)-1; thunk_dos_IsInteractive(ctx, &cpu); CHECK(last_fh == expect);
     last_fh = (BPTR)-1; thunk_dos_LockRecord(ctx, &cpu); CHECK(last_fh == expect);

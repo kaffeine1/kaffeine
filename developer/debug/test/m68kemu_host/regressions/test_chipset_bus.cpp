@@ -1776,6 +1776,7 @@ static void run_delayed_audio_case(struct M68KEmuContext *ctx, DelayedAudioOp op
     delayed_audio = &reply;
     struct Task other_task{};
     auto *waiting_task = FindTask(NULL);
+    BOOL peer_out = FALSE;
     std::thread device([&] {
         std::unique_lock lock(reply.lock);
         if (!reply.changed.wait_for(lock, audio_timeout, [&] { return reply.waiting || reply.timed_out; }) ||
@@ -1792,6 +1793,7 @@ static void run_delayed_audio_case(struct M68KEmuContext *ctx, DelayedAudioOp op
             m68k_chipset_write16(ctx, 0x09A, set_vertb);
             reply.guest_ran = (m68k_chipset_read16(ctx, 0x01C) & INTF_VERTB) != 0;
             m68k_chipset_write16(ctx, 0x09A, INTF_VERTB);
+            peer_out = m68k_chipset_peer_out(ctx);
             m68k_gil_release(ctx);
             m68kemu_host_task = waiting_task;
         }
@@ -1816,6 +1818,16 @@ static void run_delayed_audio_case(struct M68KEmuContext *ctx, DelayedAudioOp op
     expect("reply wakes the current waiter on the private bit", reply.signal, SIGF_M68KEMU);
     expect(guest_may_run ? "another 68k task executes while WaitIO blocks" :
            "no other 68k task runs while the lock must stay", reply.guest_ran, guest_may_run);
+    expect("another task sees the audio I/O of the waiter", peer_out, guest_may_run);
+    expect("no audio I/O or engine call is out afterwards", m68k_chipset_peer_out(ctx), 0);
+    struct Task engine_task{};
+    ctx->eng_active = TRUE;
+    ctx->eng_caller = &engine_task;
+    expect("the engine call of another task is seen", m68k_chipset_peer_out(ctx), 1);
+    ctx->eng_caller = waiting_task;
+    expect("the task's own engine call does not count", m68k_chipset_peer_out(ctx), 0);
+    ctx->eng_active = FALSE;
+    ctx->eng_caller = nullptr;
     expect("the original task owns the GIL after WaitIO", ctx->gil.owner == waiting_task, 1);
     expect("the original GIL nesting depth is restored", ctx->gil.depth, 2);
 }

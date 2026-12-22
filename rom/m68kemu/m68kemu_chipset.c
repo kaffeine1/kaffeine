@@ -1033,6 +1033,19 @@ static ULONG paula_drop_gil(struct M68KEmuContext *ctx)
     return paula_release_gil(ctx, FALSE);
 }
 
+/* TRUE while another task is inside native audio I/O, an input handler
+   command or an engine call. It takes the lock back before it lets go of
+   any of them, so a caller that must not give up the lock cannot wait for
+   them. With the lock held, no other task can get into this state. */
+BOOL m68k_chipset_peer_out(const struct M68KEmuContext *ctx)
+{
+    const struct M68KPaula *p = ctx->chipset.paula;
+    const struct Task *me = FindTask(NULL);
+
+    return (ctx->eng_active && ctx->eng_caller != me) || ctx->input_controls ||
+        (p && p->port->mp_SigTask && p->port->mp_SigTask != me);
+}
+
 static void paula_restore_gil(struct M68KEmuContext *ctx, ULONG depth)
 {
     for (ULONG i = 0; i < depth; i++)

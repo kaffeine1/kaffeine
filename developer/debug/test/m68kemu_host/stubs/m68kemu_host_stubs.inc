@@ -141,9 +141,11 @@ void  m68k_program_stop(struct M68KEmuContext *ctx, BOOL fault)
 #endif
 #ifndef M68KEMU_HOST_CUSTOM_GIL
 /* the program lock has an owner, so that a slice without it is refused */
+#ifndef M68KEMU_HOST_NESTED_GIL
 void  m68k_gil_obtain(struct M68KEmuContext *ctx) { ctx->gil.owner = FindTask(NULL); }
 void  m68k_gil_release(struct M68KEmuContext *ctx) { ctx->gil.owner = nullptr; }
 void  m68k_gil_release_wait(struct M68KEmuContext *ctx) { m68k_gil_release(ctx); }
+#endif
 void  m68k_gil_yield(struct M68KEmuContext *) {}
 BOOL  m68k_eng_wait_idle(struct M68KEmuContext *ctx)
 {

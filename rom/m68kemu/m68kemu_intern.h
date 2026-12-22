@@ -351,6 +351,7 @@ struct M68KEmuContext
     struct MsgPort *retired_twins;  /* disarmed port twins kept until context teardown */
     UWORD   num_port_twins;         /* port twins in shadow_map[], never fewer than there are */
     struct SignalSemaphore input_control;   /* registration, removal and input.device close */
+    ULONG   input_controls;           /* tasks that hold input_control or wait for it */
     struct M68KInputHandler *input_handlers;
     void *input_cpu;               /* native input task's bounded callback CPU */
     ULONG input_stack;
@@ -483,6 +484,7 @@ struct M68KEmuContext
     UBYTE   handle_lent[M68KEMU_MAX_HANDLES];
     BOOL    lock_refused_said;
     BOOL    lock_read_refused_said;   /* one refusal line for calls that read a lock */
+    BOOL    packet_timer_said;
     BOOL    fh_refused_said;          /* one refusal line for a value that is not a live file handle */
     BOOL    packet_held;              /* a private DOS wait keeps the program lock until its reply */
     BPTR    home_kept;                /* run in the caller's process: the program directory the caller puts back and frees by its value */
@@ -641,6 +643,7 @@ void  m68k_image_cache_free(struct M68KEmuContext *ctx);
 BPTR  m68k_bptr_in(struct M68KEmuContext *ctx, ULONG v);
 void  m68k_bptr_drop(struct M68KEmuContext *ctx, ULONG v);
 BPTR  m68k_fh_in(struct M68KEmuContext *ctx, ULONG v, const char *what);
+struct MsgPort *m68k_fh_handler(BPTR native);
 ULONG m68k_fh_project(struct M68KEmuContext *ctx, BPTR native);
 ULONG m68k_fh_stream(struct M68KEmuContext *ctx, BPTR native);
 BOOL  m68k_fh_close(struct M68KEmuContext *ctx, ULONG handle);

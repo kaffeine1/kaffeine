@@ -2735,6 +2735,19 @@ wait signal.
 The `SendPkt()` fixture seeks on a projected file during interrupt service
 and collects its own reply while the private wait is still pending.
 
+The manual `WaitForChar()` cases check interactive streams, signed D2,
+both reply results, native fallback before submission, retry on a later
+call and the warning for missing timer service. A second task tries to use
+DOS during the wait: it writes to the same console and ends, closes it,
+waits on it too, or blocks in a native `Read()` on another console when the
+reply is already there. Each call must run only after the wait, and CTRL-C
+must not find a task that is gone. The stale handle fixture has no bound Process and must
+stay on the native path.
+Streams that do not report interactive keep the native call. AROS `PIPE:`
+reports interactive, so an eligible call uses the private port. The
+fixture models the pipe handler's unknown `ACTION_WAIT_CHAR` reply and
+checks both paths for zero in D0 and `ERROR_ACTION_NOT_KNOWN` in `IoErr()`.
+
 Pass `--source-root /path/to/AROS` to select the source tree. The runners
 require the current file projections and port helpers. Use
 `--prepare-only --build-dir /tmp/filehandle-packets` to extract sources
@@ -2867,7 +2880,7 @@ compiling. The fixture needs no Moira checkout.
 make -C developer/debug/test/m68kemu_host test-chipset-blitter
 make -C developer/debug/test/m68kemu_host test-chipset-blitter-sanitize
 make -C developer/debug/test/m68kemu_host test-chipset-blitter \
-    CHIPSET_BLITTER_ARGS='--source-root /path/to/aros-at-a946d89f'
+    CHIPSET_BLITTER_ARGS='--source-root /path/to/AROS'
 ```
 
 The fixture exercises the production custom register callbacks against
@@ -2877,7 +2890,12 @@ chip and mapping boundaries, OCS/ECS size fields, DMA enable, BBUSY, BZERO
 and level-3 interrupt dispatch. The graphics tests select the guest LVOs from
 the production tables. A controlled nested callback stand-in checks
 ownership, queue order, guest callback registers, continuation through Z,
-cleanup and waiting. Both revisions run the same assertions.
+cleanup and waiting. During a private DOS wait `QBlit()`, `QBSBlit()` and
+`DisownBlitter()` must return while a blit has no DMA. After the wait their
+nodes must run once, or after the `DisownBlitter()` of the task that owns
+the blitter by then. After a fault or a removal the nodes stay queued for the
+teardown, and no cleanup call is expected. The source tree must have
+`m68k_blitter_resume()`.
 
 The ordinary target is part of `test`. It uses Python 3 and a C++20 compiler.
 Use `--prepare-only --build-dir /tmp/blitter` to prepare the fixture without
@@ -2907,12 +2925,17 @@ interrupt on a runnable child. The fixture checks the supervisor IPL,
 the guest lock owner, and the callback's CPU context. A deterministic host
 clock and timer replace the native timer device. The runner reports each
 case and exits 1 if any case fails. Both suites require a source tree
-with the predicate wait helper.
+with the predicate wait helper and the manual `WaitForChar()` entry.
 
 With all user signals allocated, the fixture holds a predicate false across
 two VBlank periods. It checks that a CIA-A timer armed during sleep and
 both VBlanks run on the waiting task before completion. It checks the
 timestamps, saved registers, pending program signal and empty waiter list.
+
+The child calls the installed manual `WaitForChar()` entry. A simulated
+interactive handler replies after two VBlank interrupts. The fixture
+checks both deliveries on the waiting child, the return value, the
+handler error and release of the private port at teardown.
 
 The timer `WaitIO()` and `DoIO()` cases run with all user signals allocated.
 They check `DoIO()` submission through `BeginIO()` and quick return,
@@ -3000,6 +3023,8 @@ the wake bit before reuse.
 A second task that asks for the lock during a private DOS wait must stay out
 while the waiter sleeps, after a stray wake and until the waiter has its
 result, with and without timer service. This runs on the real lock.
+A task that is out in an input handler command, or waits for the semaphore
+of these commands, must be seen before such a wait begins.
 The first-task reuse case uses the real drop and forget steps before placing
 the replacement task in a child slot. It checks engine eligibility and a
 nested interpreter callback. The same calls run with a NULL-task orphan when

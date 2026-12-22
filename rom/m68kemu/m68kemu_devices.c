@@ -3017,12 +3017,21 @@ void m68k_input_init(struct M68KEmuContext *ctx)
    Never wait for the control semaphore while holding the program lock. */
 static void input_control_obtain(struct M68KEmuContext *ctx)
 {
+    /* Counted before the lock drop: a private DOS wait must also see a task
+       that is about to take the semaphore. */
+    ctx->input_controls++;
     if (!AttemptSemaphore(&ctx->input_control))
     {
         m68k_gil_release(ctx);
         ObtainSemaphore(&ctx->input_control);
         m68k_gil_obtain(ctx);
     }
+}
+
+static void input_control_release(struct M68KEmuContext *ctx)
+{
+    ReleaseSemaphore(&ctx->input_control);
+    ctx->input_controls--;
 }
 
 static BYTE input_handler_io(struct M68KInputHandler *handler, UWORD command)
@@ -3078,7 +3087,7 @@ static void input_remove_handlers(struct M68KEmuContext *ctx, struct M68KIoMap *
         input_control_obtain(ctx);
         if (m && (m->native != io || m->m68k != addr || m->kind != DEV_INPUT))
         {
-            ReleaseSemaphore(&ctx->input_control);
+            input_control_release(ctx);
             return;
         }
     }
@@ -3111,7 +3120,7 @@ static void input_remove_handlers(struct M68KEmuContext *ctx, struct M68KIoMap *
     /* A CloseDevice caller still owns the GIL and can close its open
        before another control command can access the request. */
     if (lock)
-        ReleaseSemaphore(&ctx->input_control);
+        input_control_release(ctx);
 }
 
 void m68k_input_task_end(struct M68KEmuContext *ctx)
@@ -3202,7 +3211,7 @@ static void input_handler_complete(struct M68KEmuContext *ctx, struct M68KIoMap 
         }
         m68k_ioreq_out(ctx, io);
     }
-    ReleaseSemaphore(&ctx->input_control);
+    input_control_release(ctx);
 }
 
 /* Events written with IND_WRITEEVENT are translated before submission. */

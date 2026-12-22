@@ -14,7 +14,9 @@
 #include <devices/timer.h>
 #include <exec/errors.h>
 #include <exec/memory.h>
+#include <exec/tasks.h>
 #include <proto/alib.h>
+#include <utility/tagitem.h>
 
 #define M68KEMU_HOST_CUSTOM_IO
 #include <proto/exec.h>
@@ -30,8 +32,13 @@ static void AddTail(struct List *list, struct Node *node)
     list->lh_TailPred = node;
 }
 
-static void window_flags_in(struct M68KEmuContext *ctx) {}
 void m68k_console_refresh(struct M68KEmuContext *ctx) { assert(!ctx->num_console_units); }
+static unsigned window_updates;
+void m68k_window_flags_in(struct M68KEmuContext *ctx)
+{
+    (void)ctx;
+    ++window_updates;
+}
 static void m68k_process_curdir(struct M68KEmuContext *ctx, ULONG mproc, struct Task *task)
 { (void)ctx; (void)mproc; (void)task; }
 
@@ -58,6 +65,111 @@ static void idcmp_publish(struct M68KEmuContext *ctx) { (void)ctx; }
 
 #include "wait.inc"
 #undef ForeachNode
+
+#include "packet-types.inc"
+
+struct Process {
+    struct Task pr_Task;
+    struct MsgPort pr_MsgPort;
+    APTR pr_PktWait;
+    BPTR pr_CIS, pr_COS;
+};
+struct FileHandle { struct MsgPort *fh_Type; };
+static struct Process waiter;
+static struct MsgPort wait_port;
+static struct FileHandle wait_file = { &wait_port };
+static struct M68KFileHandle projection;
+SIPTR child_wait_error;
+unsigned child_wait_sends;
+
+struct Task *child_irq_task(void)
+{
+    return &waiter.pr_Task;
+}
+
+void child_irq_wait_setup(struct M68KEmuContext *ctx)
+{
+    waiter.pr_Task.tc_Node.ln_Type = NT_PROCESS;
+    waiter.pr_MsgPort.mp_Node.ln_Type = wait_port.mp_Node.ln_Type = NT_MSGPORT;
+    waiter.pr_MsgPort.mp_SigTask = &waiter.pr_Task;
+    waiter.pr_MsgPort.mp_SigBit = SIGB_DOS;
+    waiter.pr_MsgPort.mp_Flags = PA_SIGNAL;
+    projection.native = MKBADDR(&wait_file);
+    ctx->files = &projection;
+    child_wait_error = 0;
+    child_wait_sends = 0;
+    window_updates = 0;
+}
+
+static struct DosPacket packet;
+static struct Message carrier;
+struct Message *child_packet_message;
+
+static ULONG TypeOfMem(APTR address)
+{
+    return address != NULL;
+}
+
+static APTR AllocDosObject(ULONG type, const struct TagItem *tags)
+{
+    assert(type == DOS_STDPKT && !tags && !child_packet_message);
+    packet.dp_Link = &carrier;
+    carrier.mn_Node.ln_Name = (char *)&packet;
+    return &packet;
+}
+
+static void SendPkt(struct DosPacket *dp, const struct MsgPort *dest, struct MsgPort *reply)
+{
+    assert(dp == &packet && dest != reply && !child_packet_message);
+    assert(dest == &wait_port && reply->mp_SigTask == &waiter.pr_Task);
+    assert(dp->dp_Type == ACTION_WAIT_CHAR && dp->dp_Arg1 == 50000 &&
+           !dp->dp_Arg2 && !dp->dp_Arg3);
+    assert(window_updates == 1);
+    ++child_wait_sends;
+    dp->dp_Port = reply;
+    child_packet_message = dp->dp_Link;
+    child_packet_message->mn_ReplyPort = reply;
+}
+
+void child_irq_wait_reply(void)
+{
+    assert(child_packet_message == &carrier);
+    packet.dp_Res1 = -1;
+    packet.dp_Res2 = 73;
+}
+
+static void FreeDosObject(ULONG type, APTR object)
+{
+    assert(type == DOS_STDPKT && object == &packet && !child_packet_message);
+}
+
+static SIPTR IoErr(void)
+{
+    return child_wait_error;
+}
+
+BPTR m68k_fh_in(struct M68KEmuContext *ctx, ULONG value, const char *what)
+{
+    if (ctx->files == &projection && value == 17 && !strcmp(what, "WaitForChar"))
+        return projection.native;
+    return BNULL;
+}
+
+static SIPTR SetIoErr(SIPTR error)
+{
+    SIPTR old = IoErr();
+    child_wait_error = error;
+    return old;
+}
+static LONG IsInteractive(BPTR file) { assert(file == projection.native); return TRUE; }
+static LONG WaitForChar(BPTR file, LONG timeout) { abort(); }
+
+/* No case here queues a blit. The call comes with a single hold of the lock. */
+void m68k_blitter_resume(struct M68KEmuContext *ctx, void *cpu)
+{
+    assert(cpu && ctx->gil.depth == 1 && !ctx->packet_held);
+}
+#include "packet.inc"
 
 static BOOL predicate_ready(struct M68KWait *wait, void *data)
 {

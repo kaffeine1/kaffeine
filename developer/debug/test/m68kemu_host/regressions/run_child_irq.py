@@ -6,6 +6,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess  # nosec B404 - this developer test runs a selected compiler
 import sys
@@ -15,12 +16,40 @@ sys.dont_write_bytecode = True
 from run_memory_bounds import extract_function
 from device_commands import device_commands
 from run_child_projection import extract_struct
+from run_lock_boundary import extract_define, extract_struct as extract_record
 
 HERE = Path(__file__).resolve().parent
 BRIDGE = Path("rom/m68kemu")
 
+
+def packet_code(bridge, output):
+    dos = bridge.parents[1] / "compiler/include/dos"
+    types = (dos / "dosextens.h").read_text(encoding="latin1")
+    constants = (dos / "dos.h").read_text(encoding="latin1")
+    signals = (dos.parent / "exec/tasks.h").read_text(encoding="latin1")
+    (output / "packet-types.inc").write_text(
+        extract_record(types, "DosPacket", "dosextens.h")
+        + extract_define(types, "ACTION_WAIT_CHAR", "dosextens.h")
+        + extract_define(signals, "SIGB_DOS", "tasks.h")
+        + "".join(extract_define(constants, name, "dos.h") for name in
+                  ("DOS_STDPKT", "DOSFALSE")))
+    tasks = bridge / "m68kemu_tasks.c"
+    code = extract_struct(tasks, "PacketWait")
+    for name in ("packet_reply_port", "packet_arrived", "collect_packet", "m68k_file_packet"):
+        code += extract_function(tasks, name)
+    code += extract_function(bridge / "m68kemu_runtime.c", "m68k_fh_handler")
+    exec_source = bridge / "m68kemu_thunks.c"
+    code += extract_function(exec_source, "dos_packet_caller")
+    code += extract_function(exec_source, "thunk_dos_WaitForChar_m")
+    table = exec_source.read_text().split("m68kemu_thunks_dos[] = {", 1)[1]
+    entry, = re.findall(r"\{\s*204\s*,\s*thunk_dos_WaitForChar_m\s*\}", table.split("};", 1)[0])
+    code += f"const struct M68KThunkEntry child_WaitForChar_m = {entry};\n"
+    (output / "packet.inc").write_text(code)
+
+
 def prepare(bridge, output):
     output.mkdir(parents=True, exist_ok=True)
+    packet_code(bridge, output)
     tasks = bridge / "m68kemu_tasks.c"
     task_code = tasks.read_text()
     wait_functions = ("cia_wait_req", "timer_reap", "m68k_ts_timers_free",
@@ -38,10 +67,7 @@ def prepare(bridge, output):
         extract_function(thunks, name)
         for name in ("thunk_exec_Wait_m", "thunk_dos_Delay_m", "blit_wait_idle")
     )
-    # Route window synchronization in the extracted code to the fixture hook.
-    (output / "wait.inc").write_text(
-        "#define m68k_window_flags_in window_flags_in\n" + wait_code
-        + "#undef m68k_window_flags_in\n")
+    (output / "wait.inc").write_text(wait_code)
 
     devices = (bridge / "m68kemu_devices.c").read_text()
     (output / "timer_layout.inc").write_text(

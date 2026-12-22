@@ -174,6 +174,22 @@ flags.
 
 Unimplemented LVOs return 0 with a debug log message.
 
+A direct `WaitForChar()` on an interactive stream can run the program's
+interrupt handlers while waiting. The bridge sends one packet using a
+private reply port per task. The caller must be a Process with a normal
+DOS port, outside nested calls and interrupt service.
+Only interrupt handlers gain from this. The other tasks of the program stand
+still until the call returns, as with the native call.
+Streams that do not report interactive keep the native call.
+AROS `PIPE:` reports interactive, so eligible pipe waits use the private
+port. The pipe handler does not implement `ACTION_WAIT_CHAR`. On either
+path the program gets zero and `IoErr()` returns `ERROR_ACTION_NOT_KNOWN`.
+
+If the bridge cannot allocate the private port it calls native DOS.
+After submission, a fault, removal, missing timer or unexpected message
+leaves the task collecting the reply without running handlers.
+A handler that never replies stops the program and can prevent exit.
+
 An A-line word the dispatcher does not claim takes vector 10 in the
 program's vector table, with the stacked PC pointing at the word. If the
 slot is zero or still points at the startup RTE, the fault stub reports
@@ -194,7 +210,7 @@ and native AROS C functions. There are two kinds:
   RastPort resolution (63 uses), and `shadow_create_by_name` for return values
   that need shadow wrapping (34 uses).
 
-- **Manual thunks** (~101) for functions needing special handling:
+- **Manual thunks** (~102) for functions needing special handling:
   - **exec**: `OpenLibrary` (fake base creation + m68k library fallback),
     `AllocMem`/`FreeMem`/`AllocVec`/`FreeVec` (containment heap),
     `CreatePool`/`AllocPooled`/`FreePooled` (fake pool handle),
@@ -204,6 +220,7 @@ and native AROS C functions. There are two kinds:
     `Supervisor` (68020 exception frame trampoline),
     `Forbid`/`Permit`/semaphores (no-ops — single-threaded)
   - **dos**: `Open`/`Close`/`Read`/`Write`/`Seek` (BPTR pass-through),
+    `WaitForChar` (private wait on interactive streams),
     `ReadArgs`/`FreeArgs` (host-side array translation),
     `Lock`/`UnLock`/`CurrentDir`, `AllocDosObject`/`FreeDosObject`,
     `Execute`/`SystemTagList`/`RunCommand`, `VPrintf`/`VFPrintf`,
@@ -399,7 +416,7 @@ The following 17 libraries are natively thunked (m68k calls → native AROS):
 | Library | Auto | Manual | Total | Key Coverage |
 |---------|------|--------|-------|-------------|
 | exec.library | 77 | 37 | 114 | Memory, tasks, signals, semaphores, messages, devices, libraries |
-| dos.library | 111 | 49 | 159 | File I/O, locks, CLI, pattern matching, ReadArgs, packets |
+| dos.library | 111 | 50 | 159 | File I/O, locks, CLI, pattern matching, ReadArgs, packets |
 | intuition.library | 130 | 8 | 138 | Windows, screens, gadgets, menus, IDCMP, requesters |
 | graphics.library | 172 | 12 | 184 | Rendering, text, blitting, layers, fonts, colors |
 | layers.library | 40 | — | 40 | Layer management |
@@ -415,7 +432,7 @@ The following 17 libraries are natively thunked (m68k calls → native AROS):
 | iffparse.library | 40 | — | 40 | IFF file parsing |
 | keymap.library | 4 | — | 4 | Keyboard mapping |
 | locale.library | 34 | — | 34 | Localization |
-| **Total** | **810** | **~101** | **~910** | |
+| **Total** | **810** | **~102** | **~910** | |
 
 Libraries not in this list are loaded as m68k code and executed
 within the emulator.
@@ -442,7 +459,8 @@ within the emulator.
 - The program's interrupt handlers can run between instructions and during
   signal waits (including signal-based `WaitPort()`), timer-backed `Delay()`
   (also used by `WaitTOF()` and blitter waits), serviced timer device
-  `WaitIO()` and `DoIO()` calls and sliced socket `WaitSelect()` calls.
+  `WaitIO()` and `DoIO()` calls, sliced socket `WaitSelect()` calls and
+  private `WaitForChar()` waits with timer service before a drain.
   Blocking native DOS transfers can delay delivery.
 - Several missed vertical blanks produce only one interrupt request.
 - Single-threaded: one m68k instruction at a time, no cycle counting
@@ -558,7 +576,7 @@ within the emulator.
 | File | Description |
 |------|-------------|
 | `m68kemu_thunks.h` | THUNK_D/A/PTR/DPTR/SET_D/SET_A macros, thunk entry/table structs |
-| `m68kemu_thunks.c` | ~101 manual thunks, shadow registration, OpenLibrary with auto-registration |
+| `m68kemu_thunks.c` | ~102 manual thunks, shadow registration, OpenLibrary with auto-registration |
 | `m68kemu_thunks_gen.c` | 810 auto-generated type-aware thunks across 17 libraries |
 | `m68kemu_thunkgen.py` | Generator: reads FD files + NDK clib protos → emits C thunks with correct pointer translation |
 

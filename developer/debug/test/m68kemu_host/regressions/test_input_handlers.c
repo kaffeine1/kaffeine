@@ -111,6 +111,7 @@ struct M68KEmuContext
     struct M68KInputHandler *input_handlers;
     struct M68KGil gil;
     struct SignalSemaphore input_control;
+    ULONG input_controls;
     struct InputTestChipset chipset;
     struct Task *emu_task, *this_task;
     BOOL main_task_reused;
@@ -500,6 +501,8 @@ static LONG DoIO(struct IORequest *io)
           "handler command borrows the open on a reply port owned by its caller");
     if (context->gil.owner == current)
         ++controls_with_gil;
+    check(context->input_controls == (context->input_control.ss_Owner ? 1 : 0),
+          "a private DOS wait can see the holder of the control semaphore");
     if (control_peer)
         control_peer();
     if (dispatch_before_control)
