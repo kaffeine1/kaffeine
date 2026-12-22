@@ -216,9 +216,11 @@ static int g_checks, g_failed;
 #define CHECK(c) do { g_checks++; if (!(c)) { g_failed++; printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
 
 /* the call as the bridge dispatches it: the library's manual thunks first, then the generated ones (m68kemu_moira.cpp) */
+#define LOCALE_BASE 0x00005000U
 static IPTR call_lvo(struct M68KEmuContext *ctx, struct FakeCpu *cpu, ULONG lvo)
 {
     int i;
+    cpu->a[6] = LOCALE_BASE;
     for (i = 0; fixture_manual[i].thunk; i++) if (fixture_manual[i].lvo == lvo) return fixture_manual[i].thunk(ctx, cpu);
     for (i = 0; fixture_gen[i].thunk; i++) if (fixture_gen[i].lvo == lvo) return fixture_gen[i].thunk(ctx, cpu);
     printf("no thunk for -%u\n", (unsigned)lvo); exit(2);
@@ -231,7 +233,8 @@ static ULONG block_of(struct M68KEmuContext *ctx)
 {
     struct M68KTaskState *ts = m68k_ts(ctx);
     CHECK(ts->tail_pc && ts->tail_pc == ctx->pch_stub);
-    CHECK(ts->tail_a6 == ctx->m68k_sysbase);
+    CHECK(ts->tail_a6 == LOCALE_BASE);
+    CHECK(ts->tail_d0 == ctx->m68k_sysbase);
     return g_last_block;
 }
 static void reset(struct FakeCpu *cpu) { memset(cpu, 0, sizeof(*cpu)); memset(&g_ts, 0, sizeof(g_ts)); g_fs_locale = (const struct Locale *)-1; }
@@ -275,17 +278,18 @@ static void check_stub(struct M68KEmuContext *ctx, ULONG code)
 {
     static const UWORD expected[] =
     {
-        0x48E7, 0x2030,                 /* save D2/A2-A3 */
+        0x48E7, 0x2032,                 /* save D2/A2-A3/A6 */
+        0x2C40,                         /* ExecBase from D0 to A6 */
         0x2F08, 0x47E8, 0x0010,         /* push block, A3 = text */
-        0x7000, 0x101B, 0x2400, 0x2240, /* 10: byte to D0, D2 and A1 */
+        0x7000, 0x101B, 0x2400, 0x2240, /* 12: byte to D0, D2 and A1 */
         0x2057, 0x2468, 0x0008,         /* reload block, A2 = object */
         0x2068, 0x0004,                 /* A0 = hook */
-        0x487A, 0x0008,                 /* return to 30 + 8 = 38 */
+        0x487A, 0x0008,                 /* return to 32 + 8 = 40 */
         0x2F28, 0x0008, 0x4E75,         /* push h_Entry and enter it */
-        0x4A82, 0x66E0,                 /* test D2, branch to 42 - 32 = 10 */
+        0x4A82, 0x66E0,                 /* test D2, branch to 44 - 32 = 12 */
         0x225F, 0x2F29, 0x000C, 0x2011, /* pop block, push result, load size */
         0x4EAE, 0xFF2E, 0x201F,         /* FreeMem(-210), pop result */
-        0x4CDF, 0x0C04, 0x4E75          /* restore D2/A2-A3 and return */
+        0x4CDF, 0x4C04, 0x4E75          /* restore D2/A2-A3/A6 and return */
     };
     size_t i;
 
@@ -320,10 +324,10 @@ static struct delivery start_delivery(struct M68KEmuContext *ctx, ULONG lvo,
     CHECK(!ts->tail_pc);
     cpu.a[0] = locale; cpu.a[1] = tmpl; cpu.a[2] = data; cpu.a[3] = hook;
     CHECK(call_lvo(ctx, &cpu, lvo) == result);
-    CHECK(ts->tail_d0 == result);
     d.block = block_of(ctx);
     CHECK(ts->tail_a0 == d.block);
     CHECK(m68k_read32(ctx, d.block) == g_last_size);
+    CHECK(m68k_read32(ctx, d.block + PCH_DATA + 8) == result);
     ts->tail_pc = 0;
     return d;
 }
@@ -457,7 +461,6 @@ int main(void)
     CHECK(g_fs_locale == NULL);                                     /* a NULL locale stays NULL: the native call opens the default */
     CHECK(ret == D_ARGS + 10);
     CHECK(s != 0);
-    CHECK(g_ts.tail_d0 == D_ARGS + 10);
     CHECK(m68k_read32(ctx, s + PCH_DATA) == HOOK);
     CHECK(m68k_read32(ctx, s + PCH_DATA + 4) == 0);
     CHECK(m68k_read32(ctx, s + PCH_DATA + 8) == D_ARGS + 10);

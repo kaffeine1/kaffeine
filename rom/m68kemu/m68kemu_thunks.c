@@ -12225,12 +12225,14 @@ AROS_UFH3(static void, pch_collect_func,
 }
 
 /* Only the code is shared. Keep this call's block on the stack across
-   hook calls, including a hook that formats again. A6 is ExecBase. */
+   hook calls, including a hook that formats again. Save the caller's
+   A6 before loading ExecBase from D0 for the hooks and FreeMem. */
 static ULONG pch_stub(struct M68KEmuContext *ctx)
 {
     static const UWORD code[] =
     {
-        0x48E7, 0x2030,                 /* movem.l d2/a2-a3,-(sp)   */
+        0x48E7, 0x2032,                 /* movem.l d2/a2-a3/a6,-(sp) */
+        0x2C40,                         /* movea.l d0,a6             */
         0x2F08,                         /* move.l a0,-(sp)          */
         0x47E8, PCH_BUF,                /* lea buf(a0),a3           */
         0x7000,                         /* loop: moveq #0,d0        */
@@ -12250,7 +12252,7 @@ static ULONG pch_stub(struct M68KEmuContext *ctx)
         0x2011,                         /* move.l (a1),d0           */
         0x4EAE, 0xFF2E,                 /* jsr FreeMem(a6)          */
         0x201F,                         /* move.l (sp)+,d0          */
-        0x4CDF, 0x0C04,                 /* movem.l (sp)+,d2/a2-a3   */
+        0x4CDF, 0x4C04,                 /* movem.l (sp)+,d2/a2-a3/a6 */
         0x4E75                          /* rts                      */
     };
     ULONG s = ctx->pch_stub, i;
@@ -12271,7 +12273,7 @@ static ULONG pch_stub(struct M68KEmuContext *ctx)
 
 /* after the thunk, feed the collected characters to the 68k hook */
 static void pch_emit(struct M68KEmuContext *ctx, ULONG hook, ULONG object,
-                     struct pch_collect *c, ULONG result)
+                     ULONG caller_a6, struct pch_collect *c, ULONG result)
 {
     ULONG s = pch_stub(ctx), blk, size;
     struct M68KTaskState *ts;
@@ -12291,9 +12293,9 @@ static void pch_emit(struct M68KEmuContext *ctx, ULONG hook, ULONG object,
     m68k_write32(ctx, blk + PCH_DATA + 8, result);
     memcpy(ctx->mem + blk + PCH_BUF, c->buf, c->len);
     ts = m68k_ts(ctx);
-    ts->tail_d0 = result;
+    ts->tail_d0 = ctx->m68k_sysbase;
     ts->tail_a0 = blk;
-    ts->tail_a6 = ctx->m68k_sysbase;
+    ts->tail_a6 = caller_a6;
     ts->tail_pc = s;
 }
 
@@ -12324,7 +12326,7 @@ static IPTR thunk_locale_FormatDate_m(struct M68KEmuContext *ctx, void *cpu)
     FormatDate(loc, tmpl, &ds, &h);
     if (own)
         CloseLocale(own);
-    pch_emit(ctx, THUNK_A(3), THUNK_A(0), &c, 0);
+    pch_emit(ctx, THUNK_A(3), THUNK_A(0), THUNK_A(6), &c, 0);
     return 0;
 }
 
@@ -12510,7 +12512,7 @@ static IPTR thunk_locale_FormatString_m(struct M68KEmuContext *ctx, void *cpu)
     FormatString(loc, tmpl, (RAWARG)stream, &h);
     if (stream)
         FreeMem(stream, offn[max + 1]);
-    pch_emit(ctx, THUNK_A(3), THUNK_A(0), &c, result);
+    pch_emit(ctx, THUNK_A(3), THUNK_A(0), THUNK_A(6), &c, result);
     return result;
 }
 
