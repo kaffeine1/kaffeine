@@ -439,7 +439,11 @@ static void check_all_fh_calls(struct M68KEmuContext *ctx, ULONG fh, BPTR expect
     /* Generated DOS FileHandle thunks */
     memset(&cpu, 0, sizeof(cpu));
     cpu.d[1] = fh; cpu.d[2] = BUFFER; cpu.d[3] = 4; cpu.d[4] = 1;
-    last_fh = (BPTR)-1; thunk_dos_WaitForChar(ctx, &cpu); CHECK(last_fh == expect);
+    unsigned before_wait = native_calls;
+    last_fh = (BPTR)-1;
+    SetIoErr(321);
+    CHECK((LONG)thunk_dos_WaitForChar(ctx, &cpu) == (expect ? DOSTRUE : DOSFALSE));
+    CHECK(native_calls == before_wait + 1 && last_fh == expect && IoErr() == 321);
     last_fh = (BPTR)-1; thunk_dos_IsInteractive(ctx, &cpu); CHECK(last_fh == expect);
     last_fh = (BPTR)-1; thunk_dos_LockRecord(ctx, &cpu); CHECK(last_fh == expect);
     last_fh = (BPTR)-1; thunk_dos_UnLockRecord(ctx, &cpu); CHECK(last_fh == expect);
