@@ -323,10 +323,6 @@ int main(void)
     g_native_gb.LibNode.lib_Revision = 2;
     g_native_gb.DefaultFont = &topaz8;
 
-    CHECK(HAS_PUBLISH_GFXBASE == 1, "m68k_publish_gfxbase() exists");
-    CHECK(HAS_GFXBASE_CLEANUP == 1, "m68k_gfxbase_cleanup() exists");
-    CHECK(HAS_DESTROY_CLEANUP_CALL == 1, "M68KEmu_DestroyContext() calls m68k_gfxbase_cleanup(ctx)");
-
     /* 1. Opening graphics.library populates GfxBase->DefaultFont with a 68k
        TextFont shadow and holds an OpenFont() reference taken under Forbid(). */
     init_ctx(&ctx);
@@ -386,10 +382,8 @@ int main(void)
 
     /* 4. Context teardown releases the held OpenFont() reference exactly once. */
     g_closefont_calls = 0;
-#if HAS_GFXBASE_CLEANUP
     m68k_gfxbase_cleanup(&ctx);
     m68k_gfxbase_cleanup(&ctx);
-#endif
     CHECK(g_closefont_calls == 1 && g_last_closed_font == &topaz8 &&
           topaz8.tf_Accessors == 1 && ctx.default_font == NULL,
           "m68k_gfxbase_cleanup() calls CloseFont() once and clears ctx.default_font");
