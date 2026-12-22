@@ -67,6 +67,7 @@ static void idcmp_publish(struct M68KEmuContext *ctx) { (void)ctx; }
 #undef ForeachNode
 
 #include "packet-types.inc"
+#include "packet-policy.inc"
 
 struct Process {
     struct Task pr_Task;
@@ -150,9 +151,28 @@ static SIPTR IoErr(void)
 
 BPTR m68k_fh_in(struct M68KEmuContext *ctx, ULONG value, const char *what)
 {
-    if (ctx->files == &projection && value == 17 && !strcmp(what, "WaitForChar"))
+    if (ctx->files == &projection && value == 17 &&
+        (!strcmp(what, "WaitForChar") || !strcmp(what, "FGetC")))
         return projection.native;
     return BNULL;
+}
+
+struct DateStamp { LONG ds_Days, ds_Minute, ds_Tick; };
+static struct DateStamp *DateStamp(struct DateStamp *ds)
+{
+    assert(child_packet_message);
+    *ds = (struct DateStamp){5, 6, 7};
+    return ds;
+}
+static LONG CompareDates(const struct DateStamp *a, const struct DateStamp *b)
+{
+    assert(child_packet_message && a->ds_Minute == 6 && a->ds_Tick == 7);
+    return b->ds_Days - a->ds_Days;
+}
+static STRPTR FilePart(CONST_STRPTR path)
+{
+    assert(child_packet_message && !strcmp(path, "dir/file"));
+    return (STRPTR)path + 4;
 }
 
 static SIPTR SetIoErr(SIPTR error)
@@ -163,6 +183,19 @@ static SIPTR SetIoErr(SIPTR error)
 }
 static LONG IsInteractive(BPTR file) { assert(file == projection.native); return TRUE; }
 static LONG WaitForChar(BPTR file, LONG timeout) { abort(); }
+static LONG FGetC(BPTR file)
+{
+    assert(file == projection.native && !child_packet_message && FindTask(NULL) != child_irq_task());
+    return 'A';
+}
+
+unsigned child_unlocks;
+static void UnLockDosList(ULONG flags)
+{
+    assert(child_packet_message && flags == 17);
+    ++child_unlocks;
+    SetIoErr(0);
+}
 
 /* No case here queues a blit. The call comes with a single hold of the lock. */
 void m68k_blitter_resume(struct M68KEmuContext *ctx, void *cpu)

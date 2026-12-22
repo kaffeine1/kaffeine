@@ -484,7 +484,7 @@ struct M68KEmuContext
     UBYTE   handle_lent[M68KEMU_MAX_HANDLES];
     BOOL    lock_refused_said;
     BOOL    lock_read_refused_said;   /* one refusal line for calls that read a lock */
-    BOOL    packet_timer_said;
+    BOOL    packet_refused_said, packet_timer_said;
     BOOL    fh_refused_said;          /* one refusal line for a value that is not a live file handle */
     BOOL    packet_held;              /* a private DOS wait keeps the program lock until its reply */
     BPTR    home_kept;                /* run in the caller's process: the program directory the caller puts back and frees by its value */
@@ -682,6 +682,7 @@ struct M68KPacketResult
 enum M68KPacketStatus m68k_file_packet(struct M68KEmuContext *ctx, struct MsgPort *dest,
                                        LONG action, SIPTR arg1,
                                        struct M68KPacketResult *result);
+ULONG m68k_refuse_packet_call(struct M68KEmuContext *ctx, ULONG lvo);
 BOOL  m68k_task_removed(struct M68KEmuContext *ctx);
 const BOOL *m68k_task_stop_flag(struct M68KEmuContext *ctx);
 void  m68k_exec_detach(struct M68KEmuContext *ctx, struct Task *task);

@@ -123,6 +123,7 @@ struct M68KEmuContext
     struct MsgPort *owned_ports[1];
     UWORD num_owned_ports;
     BOOL running, faulted, low_guard, trace_calls, trace_end, eng_yield_needed;
+    BOOL packet_held;
 };
 
 static void m68k_low_write_trap(struct M68KEmuContext *ctx, ULONG addr, const char *what)

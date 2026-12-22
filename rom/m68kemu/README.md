@@ -161,10 +161,11 @@ the library base address. In the emulator, each library's jump table contains
 raises a Line-A exception. The exception handler:
 
 1. Determines which library and function (LVO) was called based on the PC
-2. Pops the JSR return address from the m68k stack
+2. Checks `dos.library` calls during a private wait and returns on refusal
 3. Looks up the thunk: manual thunks first, then auto-generated (manual override)
-4. Executes the corresponding native thunk function
-5. Returns control to the m68k code via an RTE instruction
+4. Pops the JSR return address from the m68k stack
+5. Executes the corresponding native thunk function
+6. Returns control to the m68k code via an RTE instruction
 
 After the call the program finds the result in D0 and the condition codes
 of `TST.L D0`, as it would after a 68k library function that ends by loading
@@ -172,7 +173,7 @@ its result. A thunk that computes its own codes (the math libraries) supplies
 them instead. X is preserved. Calls answered by 68k code keep that code's
 flags.
 
-Unimplemented LVOs return 0 with a debug log message.
+Unimplemented LVOs that reach lookup return 0 with a debug log message.
 
 A direct `WaitForChar()` on an interactive stream can run the program's
 interrupt handlers while waiting. The bridge sends one packet using a
@@ -189,6 +190,17 @@ If the bridge cannot allocate the private port it calls native DOS.
 After submission, a fault, removal, missing timer or unexpected message
 leaves the task collecting the reply without running handlers.
 A handler that never replies stops the program and can prevent exit.
+
+During a private wait, a server can call local DOS functions such as
+`IoErr()` and `DateStamp()`. The dispatcher refuses restricted `dos.library`
+vectors on that task with `ERROR_OBJECT_IN_USE`. A void call has no return
+value to tell the program it was refused. The outer reply sets its own
+error last. Program packets retain their existing checks.
+
+The guard only checks `dos.library`. Calls such as `OpenLibrary()` and
+`OpenDiskFont()` can still do DOS I/O in native code and delay the server.
+A file packet sent with `PutMsg()` or `SendPkt()` to a projected file port
+is answered with `ERROR_OBJECT_IN_USE` without any I/O.
 
 An A-line word the dispatcher does not claim takes vector 10 in the
 program's vector table, with the stacked PC pointing at the word. If the

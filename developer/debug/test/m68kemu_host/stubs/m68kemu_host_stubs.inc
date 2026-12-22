@@ -21,6 +21,7 @@ void  m68k_publish_base(struct M68KEmuContext *, ULONG, const char *) {}
 #ifndef M68KEMU_HOST_CUSTOM_TASK_REMOVED
 BOOL  m68k_task_removed(struct M68KEmuContext *) { return FALSE; }
 #endif
+ULONG m68k_refuse_packet_call(struct M68KEmuContext *, ULONG) { std::abort(); }
 void  m68k_log(struct M68KEmuContext *, const char *, ...) {}
 ULONG m68k_bptr_out(struct M68KEmuContext *, BPTR b) { return (ULONG)(IPTR)b; }
 #ifndef M68KEMU_HOST_CUSTOM_GIL

@@ -210,6 +210,7 @@ struct M68KEmuContext {
     UWORD num_port_twins;
     struct M68KTaskState tasks[M68KEMU_MAX_TASKS];
     char program_name[64];
+    BOOL packet_held;
 };
 
 struct FakeCpu {

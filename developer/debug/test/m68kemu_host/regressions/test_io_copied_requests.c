@@ -155,6 +155,7 @@ struct M68KEmuContext {
     ULONG pubports[4];
     ULONG num_shadows;
     struct { ULONG m68k_addr; UWORD type; APTR native_ptr; BOOL saved_addr_only; } shadow_map[32];
+    BOOL packet_held;
 };
 struct M68KThunkEntry {
     int vector;
@@ -1666,6 +1667,14 @@ static void test_short_clipboard(UWORD length)
     dev_BeginIO(&ctx, &cpu);
     CHECK(wait_io(&ctx, &cpu, req) == IOERR_BADLENGTH && begins == before,
           "a refused query during a read leaves the private read ID in place");
+    ctx.packet_held = TRUE;
+    command(&ctx, req, CMD_READ);
+    CHECK(do_io(&ctx, &cpu, req) == IOERR_UNITBUSY && begins == before && clipboard.unit_locks == 1,
+          "DoIO on the clipboard is refused during a private DOS wait");
+    send_io(&ctx, &cpu, req);
+    CHECK(memory[req + MSG_TYPE] == NT_REPLYMSG && wait_io(&ctx, &cpu, req) == IOERR_UNITBUSY &&
+          begins == before && clipboard.unit_locks == 1, "SendIO on the clipboard replies with the refusal");
+    ctx.packet_held = FALSE;
     command(&ctx, req, CMD_READ);
     m68k_write32(&ctx, req + IO_DATA, POOL + 3);
     CHECK(!do_io(&ctx, &cpu, req) && clipboard.input_id == id && clipboard.unit_locks == 1 &&

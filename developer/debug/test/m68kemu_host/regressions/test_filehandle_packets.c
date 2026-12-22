@@ -1700,9 +1700,11 @@ static void test_sendpkt_program_packet(struct M68KEmuContext *ctx)
     test_sendpkt_refusals(ctx, port, token);
     test_sendpkt_native(ctx);
 
-    /* A server sends a program packet while the private reply is pending. */
+    /* A server sends file packets while the private reply is pending. */
     unsigned old_seeks = seeks;
     run_packet(ctx, PERIODS, M68K_PKT_REPLIED, 3, 3);
+    CHECK(seeks == old_seeks);
+    file_sendpkt(ctx, port, REPLY, token, ACTION_SEEK, 0, 0, position, 0, TRUE);
     CHECK(seeks == old_seeks + 1);
     drop_reply(&main_state);
 
@@ -1900,8 +1902,20 @@ static void M68KEmu_ServiceWaitIRQs(const struct M68KEmuContext *ctx, const void
 #ifdef TEST_SENDPKT
     if (active_native && !script->irqs)
     {
-        file_sendpkt(script->ctx, current_port, REPLY, current_token,
-                     ACTION_SEEK, 0, 0, position, 0, TRUE);
+        const LONG actions[] = {ACTION_READ, ACTION_WRITE, ACTION_SEEK, ACTION_SET_FILE_SIZE};
+        unsigned before = reads + writes + seeks + resizes;
+
+        /* Native DOS would collect from the Process port, where a device
+           reply of the program can be queued. */
+        for (unsigned i = 0; i < sizeof(actions) / sizeof(*actions); i++)
+        {
+            file_sendpkt(script->ctx, current_port, REPLY, current_token,
+                         actions[i], BUFFER, 4, -1, ERROR_OBJECT_IN_USE, FALSE);
+            packet(script->ctx, current_port, REPLY, current_token,
+                   actions[i], BUFFER, 4, -1, ERROR_OBJECT_IN_USE, FALSE);
+        }
+        CHECK(reads + writes + seeks + resizes == before);
+        test_sendpkt_program_port(script->ctx, REPLY);
         CHECK(*script->packet_out && !script->collected && !script->reply->mp_MsgList.lh_Head);
     }
 #endif
