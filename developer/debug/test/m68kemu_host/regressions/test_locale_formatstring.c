@@ -35,13 +35,13 @@ struct M68KEmuContext { UBYTE *mem; ULONG mem_size; ULONG pch_stub; ULONG m68k_s
 struct M68KThunkEntry { ULONG lvo; IPTR (*thunk)(struct M68KEmuContext *ctx, void *cpu); };
 
 static UBYTE g_mem[0x40000];
-static struct M68KTaskState g_ts;
+static struct M68KTaskState g_ts, *g_current = &g_ts;
 static struct Locale g_default_locale, g_locale_x;
 static APTR g_handles[4];
 #define HANDLE_BASE 0x7F000000U
 
 /* the context side */
-static struct M68KTaskState *m68k_ts(struct M68KEmuContext *ctx) { (void)ctx; return &g_ts; }
+static struct M68KTaskState *m68k_ts(struct M68KEmuContext *ctx) { (void)ctx; return g_current; }
 /* as the bridge's own: NULL for 0 and for an address past the program's memory */
 static void *m68k_to_host(struct M68KEmuContext *ctx, ULONG addr) { return (!addr || addr >= ctx->mem_size) ? NULL : ctx->mem + addr; }
 static void *m68k_to_host_or_shadow(struct M68KEmuContext *ctx, ULONG addr)
@@ -61,12 +61,20 @@ static BOOL m68k_in_mem(struct M68KEmuContext *ctx, ULONG a, ULONG n) { return a
 static void m68k_engine_invalidate(struct M68KEmuContext *ctx) { (void)ctx; g_invalidated++; }
 #define HEAP_START 0x10000U
 #define HEAP_END   0x20000U
-static ULONG g_heap = HEAP_START;
+static ULONG g_wild, g_wild_cleared, g_heap = HEAP_START, g_last_block, g_last_size, g_stub_size;
 static ULONG M68KEmu_HeapAlloc(struct M68KEmuContext *ctx, ULONG size, ULONG flags)
 {
     ULONG a = g_heap;
+    if (g_wild)                     /* as after a program damaged the free list */
+    {
+        if (flags & MEMF_CLEAR) g_wild_cleared++;   /* the real allocator clears the span itself */
+        return g_wild;
+    }
+    if (size > HEAP_END - a) return 0;
+    if (a == HEAP_START) g_stub_size = size;
+    g_last_block = a;
+    g_last_size = size;
     size = (size + 3) & ~3U;
-    if (a + size > HEAP_END) return 0;
     g_heap += size;
     if (flags & MEMF_CLEAR) memset(ctx->mem + a, 0, size);
     return a;
@@ -107,7 +115,7 @@ static struct Locale *OpenLocale(CONST_STRPTR name) { (void)name; g_locale_opene
 static void CloseLocale(struct Locale *l) { if (l) g_locale_closed++; }
 static void put_char(const struct Hook *hook, const struct Locale *loc, UBYTE ch)
 {
-    ((void (*)(const struct Hook *, APTR, ULONG))hook->h_Entry)(hook, (APTR)loc, ch);
+    ((void (*)(struct Hook *, APTR, ULONG))hook->h_Entry)((struct Hook *)hook, (APTR)loc, ch);
 }
 static int bad_hook(const struct Hook *hook)
 {
@@ -190,7 +198,7 @@ static APTR FormatString(const struct Locale *loc, CONST_STRPTR tmpl, RAWARG str
         if (sp.left) for (i = n; i < sp.width; i++) put_char(hook, loc, (UBYTE)sp.fill);
     }
     put_char(hook, loc, 0);
-    return (APTR)((const UBYTE *)stream + (max ? off[max] + size[max] : 0));
+    return max ? (APTR)((const UBYTE *)stream + off[max] + size[max]) : stream;
 }
 static void FormatDate(const struct Locale *loc, CONST_STRPTR tmpl, const struct DateStamp *ds, const struct Hook *hook)
 {
@@ -217,8 +225,15 @@ static IPTR call_lvo(struct M68KEmuContext *ctx, struct FakeCpu *cpu, ULONG lvo)
 }
 static void put32(ULONG a, ULONG v) { g_mem[a] = v >> 24; g_mem[a + 1] = (UBYTE)(v >> 16); g_mem[a + 2] = (UBYTE)(v >> 8); g_mem[a + 3] = (UBYTE)v; }
 static void put16(ULONG a, UWORD v) { g_mem[a] = v >> 8; g_mem[a + 1] = (UBYTE)v; }
-/* the address of the routine that gives the program's hook its characters, as the last call left it */
-static ULONG stub_of(const struct M68KEmuContext *ctx) { return ctx->pch_stub; }
+/* Observe the storage independently of the tail registers. The last heap
+   allocation holds the text even when the code and text share a block. */
+static ULONG block_of(struct M68KEmuContext *ctx)
+{
+    struct M68KTaskState *ts = m68k_ts(ctx);
+    CHECK(ts->tail_pc && ts->tail_pc == ctx->pch_stub);
+    CHECK(ts->tail_a6 == ctx->m68k_sysbase);
+    return g_last_block;
+}
 static void reset(struct FakeCpu *cpu) { memset(cpu, 0, sizeof(*cpu)); memset(&g_ts, 0, sizeof(g_ts)); g_fs_locale = (const struct Locale *)-1; }
 
 #define T_ARGS  0x1000   /* "N=%ld S=%s W=%d" */
@@ -253,12 +268,133 @@ static void reset(struct FakeCpu *cpu) { memset(cpu, 0, sizeof(*cpu)); memset(&g
 #define S_ABC   0x2800
 #define HOOK    0x3000   /* the program's 68k struct Hook: MinNode (8), h_Entry (4), h_SubEntry (4), h_Data (4) */
 #define S_BIG   0x30000
+#define OTHER_HOOK 0x3100
+
+/* Check the routine independently of the C model and the source offsets. */
+static void check_stub(struct M68KEmuContext *ctx, ULONG code)
+{
+    static const UWORD expected[] =
+    {
+        0x48E7, 0x2030,                 /* save D2/A2-A3 */
+        0x2F08, 0x47E8, 0x0010,         /* push block, A3 = text */
+        0x7000, 0x101B, 0x2400, 0x2240, /* 10: byte to D0, D2 and A1 */
+        0x2057, 0x2468, 0x0008,         /* reload block, A2 = object */
+        0x2068, 0x0004,                 /* A0 = hook */
+        0x487A, 0x0008,                 /* return to 30 + 8 = 38 */
+        0x2F28, 0x0008, 0x4E75,         /* push h_Entry and enter it */
+        0x4A82, 0x66E0,                 /* test D2, branch to 42 - 32 = 10 */
+        0x225F, 0x2F29, 0x000C, 0x2011, /* pop block, push result, load size */
+        0x4EAE, 0xFF2E, 0x201F,         /* FreeMem(-210), pop result */
+        0x4CDF, 0x0C04, 0x4E75          /* restore D2/A2-A3 and return */
+    };
+    size_t i;
+
+    CHECK(code == HEAP_START);
+    CHECK(g_stub_size == sizeof(expected));
+    if (code != HEAP_START || g_stub_size != sizeof(expected))
+        return;
+    for (i = 0; i < sizeof(expected) / sizeof(expected[0]); i++)
+    {
+        UWORD word = m68k_read16(ctx, code + 2 * i);
+        if (word != expected[i])
+            printf("stub +%zu: got %04X, expected %04X\n", 2 * i, (unsigned)word, (unsigned)expected[i]);
+        CHECK(word == expected[i]);
+    }
+}
+
+/* Model the reads the loop makes, keeping only the block address and the
+   position across calls. A task consumes tail_pc before the hook runs. */
+struct delivery
+{
+    ULONG block, pos;
+    void (*on_char)(struct M68KEmuContext *, ULONG, ULONG, UBYTE);
+};
+
+static struct delivery start_delivery(struct M68KEmuContext *ctx, ULONG lvo,
+                                      ULONG locale, ULONG tmpl, ULONG data, ULONG hook, ULONG result)
+{
+    struct FakeCpu cpu = { 0 };
+    struct M68KTaskState *ts = m68k_ts(ctx);
+    struct delivery d = { 0 };
+
+    CHECK(!ts->tail_pc);
+    cpu.a[0] = locale; cpu.a[1] = tmpl; cpu.a[2] = data; cpu.a[3] = hook;
+    CHECK(call_lvo(ctx, &cpu, lvo) == result);
+    CHECK(ts->tail_d0 == result);
+    d.block = block_of(ctx);
+    CHECK(ts->tail_a0 == d.block);
+    CHECK(m68k_read32(ctx, d.block) == g_last_size);
+    ts->tail_pc = 0;
+    return d;
+}
+
+static void character(struct M68KEmuContext *ctx, struct delivery *d, ULONG hook, ULONG object, UBYTE ch)
+{
+    ULONG a0 = m68k_read32(ctx, d->block + PCH_DATA);
+    ULONG a2 = m68k_read32(ctx, d->block + PCH_DATA + 4);
+    UBYTE a1 = ctx->mem[d->block + PCH_BUF + d->pos++];
+    CHECK(a0 == hook);
+    CHECK(a2 == object);
+    CHECK(a1 == ch);
+    if (d->on_char)
+        d->on_char(ctx, a0, a2, a1);
+}
+
+static void finish_delivery(struct M68KEmuContext *ctx, struct delivery *d, ULONG hook,
+                            ULONG object, const char *rest, ULONG result)
+{
+    do
+        character(ctx, d, hook, object, (UBYTE)*rest);
+    while (*rest++);
+    CHECK(m68k_read32(ctx, d->block + PCH_DATA + 8) == result);
+    CHECK(m68k_read32(ctx, d->block) == PCH_BUF + d->pos);
+}
+
+/* The first character of the outer string calls a hook that formats a date
+   on the same task and lets its own hook finish before returning. */
+static void formatting_hook(struct M68KEmuContext *ctx, ULONG hook, ULONG object, UBYTE ch)
+{
+    struct delivery inner;
+    ULONG outer = g_last_block;
+
+    if (ch != 'p')
+        return;
+    CHECK(hook == HOOK && object == 0);
+    inner = start_delivery(ctx, 60, HANDLE_BASE + 1, T_DATE, D_DATE, OTHER_HOOK, 0);
+    CHECK(inner.block != outer);
+    finish_delivery(ctx, &inner, OTHER_HOOK, HANDLE_BASE + 1, "DATE", 0);
+}
+
+static void overlapping_calls(struct M68KEmuContext *ctx)
+{
+    struct M68KTaskState peer = { 0 };
+    struct delivery a, b;
+    int dates = g_fd_calls;
+
+    a = start_delivery(ctx, 66, 0, T_PLAIN, D_ARGS, HOOK, D_ARGS);
+    a.on_char = formatting_hook;
+    finish_delivery(ctx, &a, HOOK, 0, "plain", D_ARGS);
+    CHECK(g_fd_calls == dates + 1);
+
+    /* A yields in its loop. B starts, A finishes, then B resumes. */
+    a = start_delivery(ctx, 66, HANDLE_BASE + 1, T_POS, D_POS, HOOK, D_POS + 8);
+    character(ctx, &a, HOOK, HANDLE_BASE + 1, 't');
+    g_current = &peer;
+    b = start_delivery(ctx, 66, 0, T_ARGS, D_ARGS, OTHER_HOOK, D_ARGS + 10);
+    CHECK(a.block != b.block);
+    character(ctx, &b, OTHER_HOOK, 0, 'N');
+    g_current = &g_ts;
+    finish_delivery(ctx, &a, HOOK, HANDLE_BASE + 1, "wo: one", D_POS + 8);
+    g_current = &peer;
+    finish_delivery(ctx, &b, OTHER_HOOK, 0, "=123456 S=abc W=7", D_ARGS + 10);
+    g_current = &g_ts;
+}
 
 int main(void)
 {
     struct M68KEmuContext cx, *ctx = &cx;
     struct FakeCpu cpu;
-    ULONG s, ret;
+    ULONG s, ret, code;
     int calls, i;
 
     setvbuf(stdout, NULL, _IONBF, 0);       /* a tree whose thunk crashes still shows how far it got */
@@ -294,33 +430,46 @@ int main(void)
     put32(D_LONG, S_BIG);
     memset(g_mem + S_BIG, 'x', 5000);
     put32(HOOK + 8, 0x00004000);                                    /* its h_Entry, 68k code */
+    put32(OTHER_HOOK + 8, 0x00004100);
     g_handles[1] = &g_locale_x;
 
-    /* 1: the program's hook never reaches native code; the characters wait for it in the stub, the result is the 68k stream end */
+    /* The shared routine is not there yet: a span past the end of memory is neither cleared, written nor kept for later. */
+    g_wild = (ULONG)sizeof(g_mem) - 8;
+    put32(g_wild, 0x12345678);
+    reset(&cpu); cpu.a[1] = T_ARGS; cpu.a[2] = D_ARGS; cpu.a[3] = HOOK;
+    CHECK(call_lvo(ctx, &cpu, 66) == D_ARGS + 10);
+    CHECK(!cx.pch_stub && !g_ts.tail_pc && !g_wild_cleared);
+    reset(&cpu); cpu.a[1] = T_DATE; cpu.a[2] = D_DATE; cpu.a[3] = HOOK;
+    CHECK(call_lvo(ctx, &cpu, 60) == 0);
+    CHECK(!cx.pch_stub && !g_ts.tail_pc && !g_wild_cleared);
+    CHECK(m68k_read32(ctx, g_wild) == 0x12345678 && !g_invalidated);
+    CHECK(g_locale_opened == g_locale_closed);
+    g_wild = 0;
+    g_fs_calls = g_fd_calls = g_locale_opened = g_locale_closed = 0;
+
+    /* 1: the program's hook never reaches native code; the characters wait in the call's block, the result is the 68k stream end */
     reset(&cpu); cpu.a[1] = T_ARGS; cpu.a[2] = D_ARGS; cpu.a[3] = HOOK;
     ret = (ULONG)call_lvo(ctx, &cpu, 66);
-    s = stub_of(ctx);
+    s = block_of(ctx);
     CHECK(g_guest_hook_seen == 0);
     CHECK(g_null_hook_seen == 0);
     CHECK(g_fs_calls == 1);
     CHECK(g_fs_locale == NULL);                                     /* a NULL locale stays NULL: the native call opens the default */
     CHECK(ret == D_ARGS + 10);
     CHECK(s != 0);
-    CHECK(g_ts.tail_pc == s && s != 0);
-    CHECK(g_ts.tail_a0 == HOOK);
     CHECK(g_ts.tail_d0 == D_ARGS + 10);
-    CHECK(g_ts.tail_a6 == cx.m68k_sysbase);
     CHECK(m68k_read32(ctx, s + PCH_DATA) == HOOK);
     CHECK(m68k_read32(ctx, s + PCH_DATA + 4) == 0);
     CHECK(m68k_read32(ctx, s + PCH_DATA + 8) == D_ARGS + 10);
     CHECK(strcmp((char *)g_mem + s + PCH_BUF, "N=123456 S=abc W=7") == 0);
-    CHECK(m68k_read16(ctx, s) == 0x48E7);                           /* the 68k routine FormatDate uses, written once */
+    code = cx.pch_stub;
+    check_stub(ctx, code);
     CHECK(g_invalidated == 1);
 
     /* 2: a locale the program got from OpenLocale: native code gets the native one, the hook gets the program's value back */
     reset(&cpu); cpu.a[0] = HANDLE_BASE + 1; cpu.a[1] = T_ARGS; cpu.a[2] = D_ARGS; cpu.a[3] = HOOK;
     ret = (ULONG)call_lvo(ctx, &cpu, 66);
-    s = stub_of(ctx);
+    s = block_of(ctx);
     CHECK(ret == D_ARGS + 10);
     CHECK(g_fs_locale == &g_locale_x);
     CHECK(m68k_read32(ctx, s + PCH_DATA + 4) == HANDLE_BASE + 1);
@@ -352,12 +501,12 @@ int main(void)
     CHECK(ret == 10);
     CHECK(g_guest_hook_seen == 0);
 
-    /* 6: more text than the stub's buffer: cut at its size, closed by a NUL, nothing written past it */
+    /* 6: more text than the collector holds: cut at its size, closed by a NUL, nothing written past it */
     reset(&cpu); cpu.a[1] = T_LONG; cpu.a[2] = D_LONG; cpu.a[3] = HOOK;
     ret = (ULONG)call_lvo(ctx, &cpu, 66);
-    s = stub_of(ctx);
+    s = block_of(ctx);
     CHECK(ret == D_LONG + 4);
-    CHECK(g_ts.tail_pc == s && s != 0);
+    CHECK(g_last_size == PCH_BUF + PCH_BUFLEN);
     for (i = 0; i < PCH_BUFLEN - 1 && g_mem[s + PCH_BUF + i] == 'x'; i++) ;
     CHECK(i == PCH_BUFLEN - 1);
     CHECK(g_mem[s + PCH_BUF + PCH_BUFLEN - 1] == 0);
@@ -367,7 +516,7 @@ int main(void)
     /* 7: a template without arguments needs no stream */
     reset(&cpu); cpu.a[1] = T_PLAIN; cpu.a[2] = D_ARGS; cpu.a[3] = HOOK; calls = g_fs_calls;
     ret = (ULONG)call_lvo(ctx, &cpu, 66);
-    s = stub_of(ctx);
+    s = block_of(ctx);
     CHECK(g_fs_calls == calls + 1);
     CHECK(ret == D_ARGS);
     CHECK(strcmp((char *)g_mem + s + PCH_BUF, "plain") == 0);
@@ -376,11 +525,11 @@ int main(void)
     /* 8: control, FormatDate, which has had its manual thunk all along: same mechanism */
     reset(&cpu); cpu.a[1] = T_DATE; cpu.a[2] = D_DATE; cpu.a[3] = HOOK; i = g_guest_hook_seen;
     (void)call_lvo(ctx, &cpu, 60);
-    CHECK(cx.pch_stub == s);                                        /* the routine FormatString used */
+    s = block_of(ctx);
+    CHECK(cx.pch_stub == code);                                     /* the routine FormatString used */
     CHECK(g_fd_calls == 1);
     CHECK(g_guest_hook_seen == i);
-    CHECK(g_ts.tail_pc == s && s != 0);
-    CHECK(g_ts.tail_a0 == HOOK);
+    CHECK(m68k_read32(ctx, s + PCH_DATA) == HOOK);
     CHECK(strcmp((char *)g_mem + s + PCH_BUF, "DATE") == 0);
     CHECK(g_locale_opened == 1 && g_locale_closed == 1);
 
@@ -394,11 +543,10 @@ int main(void)
     /* 11: a literal percent sign takes no argument: with no data stream the text is still formatted */
     reset(&cpu); cpu.a[1] = T_PCT; cpu.a[2] = 0; cpu.a[3] = HOOK; calls = g_fs_calls;
     ret = (ULONG)call_lvo(ctx, &cpu, 66);
-    s = stub_of(ctx);
+    s = block_of(ctx);
     CHECK(g_fs_calls == calls + 1);
     CHECK(ret == 0);
     CHECK(strcmp((char *)g_mem + s + PCH_BUF, "100% done") == 0);
-    CHECK(g_ts.tail_pc == s && s != 0);
 
     /* 12: a data stream that does not start inside the program's memory: a template that takes arguments is not formatted */
     reset(&cpu); cpu.a[1] = T_ARGS; cpu.a[2] = OUTSIDE; cpu.a[3] = HOOK; calls = g_fs_calls;
@@ -409,7 +557,7 @@ int main(void)
     /* and one that takes none is, with no stream */
     reset(&cpu); cpu.a[1] = T_PLAIN; cpu.a[2] = OUTSIDE; cpu.a[3] = HOOK; calls = g_fs_calls;
     ret = (ULONG)call_lvo(ctx, &cpu, 66);
-    s = stub_of(ctx);
+    s = block_of(ctx);
     CHECK(g_fs_calls == calls + 1);
     CHECK(ret == OUTSIDE);
     CHECK(strcmp((char *)g_mem + s + PCH_BUF, "plain") == 0);
@@ -417,35 +565,35 @@ int main(void)
     /* 13: positions: a reordered template reads each argument by its position, and the result is behind the highest one */
     reset(&cpu); cpu.a[1] = T_POS; cpu.a[2] = D_POS; cpu.a[3] = HOOK;
     ret = (ULONG)call_lvo(ctx, &cpu, 66);
-    s = stub_of(ctx);
+    s = block_of(ctx);
     CHECK(ret == D_POS + 8);
     CHECK(strcmp((char *)g_mem + s + PCH_BUF, "two: one") == 0);
 
     /* 14: sizes as locale has them: %D is a WORD, %lU a LONG, %s a 68k address, %ld a LONG */
     reset(&cpu); cpu.a[1] = T_SIZES; cpu.a[2] = D_SIZES; cpu.a[3] = HOOK;
     ret = (ULONG)call_lvo(ctx, &cpu, 66);
-    s = stub_of(ctx);
+    s = block_of(ctx);
     CHECK(ret == D_SIZES + 14);
     CHECK(strcmp((char *)g_mem + s + PCH_BUF, "-5 70000 x|-1") == 0);
 
     /* 15: %i takes the program's IPTR, 4 bytes, widened with its sign; %p takes 4 bytes and prints the program's value */
     reset(&cpu); cpu.a[1] = T_IPTR; cpu.a[2] = D_IPTR; cpu.a[3] = HOOK;
     ret = (ULONG)call_lvo(ctx, &cpu, 66);
-    s = stub_of(ctx);
+    s = block_of(ctx);
     CHECK(ret == D_IPTR + 8);
     CHECK(strcmp((char *)g_mem + s + PCH_BUF, "-3 12345") == 0);
 
     /* 16: positions with different sizes: the 68k offsets follow the positions, the result the highest one */
     reset(&cpu); cpu.a[1] = T_POSSZ; cpu.a[2] = D_POSSZ; cpu.a[3] = HOOK;
     ret = (ULONG)call_lvo(ctx, &cpu, 66);
-    s = stub_of(ctx);
+    s = block_of(ctx);
     CHECK(ret == D_POSSZ + 6);
     CHECK(strcmp((char *)g_mem + s + PCH_BUF, "9 7") == 0);
 
     /* 17: width, fill and side do not change what is read */
     reset(&cpu); cpu.a[1] = T_WIDTH; cpu.a[2] = D_WIDTH; cpu.a[3] = HOOK;
     ret = (ULONG)call_lvo(ctx, &cpu, 66);
-    s = stub_of(ctx);
+    s = block_of(ctx);
     CHECK(ret == D_WIDTH + 8);
     CHECK(strcmp((char *)g_mem + s + PCH_BUF, "[bc  ][00042]") == 0);
 
@@ -453,7 +601,7 @@ int main(void)
     put32(D_LONG + 8, OUTSIDE);
     reset(&cpu); cpu.a[1] = T_LONG; cpu.a[2] = D_LONG + 8; cpu.a[3] = HOOK;
     ret = (ULONG)call_lvo(ctx, &cpu, 66);
-    s = stub_of(ctx);
+    s = block_of(ctx);
     CHECK(ret == D_LONG + 12);
     CHECK(g_mem[s + PCH_BUF] == 0);
 
@@ -474,21 +622,21 @@ int main(void)
     /* 20: the other lengths and types: %lld 8 bytes, %c in its three sizes, %U and %X as WORDs, %P as 4 bytes */
     reset(&cpu); cpu.a[1] = T_MORE; cpu.a[2] = D_MORE; cpu.a[3] = HOOK;
     ret = (ULONG)call_lvo(ctx, &cpu, 66);
-    s = stub_of(ctx);
+    s = block_of(ctx);
     CHECK(ret == D_MORE + 30);
     CHECK(strcmp((char *)g_mem + s + PCH_BUF, "-2 A B C 65535 1234 98765") == 0);
 
     /* 21: %iu widens without the sign, %id with it */
     reset(&cpu); cpu.a[1] = T_IU; cpu.a[2] = D_IU; cpu.a[3] = HOOK;
     ret = (ULONG)call_lvo(ctx, &cpu, 66);
-    s = stub_of(ctx);
+    s = block_of(ctx);
     CHECK(ret == D_IU + 8);
     CHECK(strcmp((char *)g_mem + s + PCH_BUF, "2147483649 -2147483647") == 0);
 
     /* 22: one position read twice, and a limit on a string */
     reset(&cpu); cpu.a[1] = T_REP; cpu.a[2] = D_REP; cpu.a[3] = HOOK;
     ret = (ULONG)call_lvo(ctx, &cpu, 66);
-    s = stub_of(ctx);
+    s = block_of(ctx);
     CHECK(ret == D_REP + 6);
     CHECK(strcmp((char *)g_mem + s + PCH_BUF, "-9 -9 ab") == 0);
 
@@ -497,9 +645,33 @@ int main(void)
     put32(D_LONG + 16, (ULONG)sizeof(g_mem) - 8);
     reset(&cpu); cpu.a[1] = T_LONG; cpu.a[2] = D_LONG + 16; cpu.a[3] = HOOK;
     ret = (ULONG)call_lvo(ctx, &cpu, 66);
-    s = stub_of(ctx);
+    s = block_of(ctx);
     CHECK(ret == D_LONG + 20);
     CHECK(g_mem[s + PCH_BUF] == 0);
+
+    reset(&cpu);
+    overlapping_calls(ctx);
+    CHECK(g_invalidated == 1 && cx.pch_stub == code);
+
+    check_stub(ctx, code);
+
+    /* With no room for a block, neither thunk may enter the previous loop. */
+    g_heap = HEAP_END;
+    reset(&cpu); cpu.a[1] = T_ARGS; cpu.a[2] = D_ARGS; cpu.a[3] = HOOK;
+    CHECK(call_lvo(ctx, &cpu, 66) == D_ARGS + 10);
+    CHECK(!g_ts.tail_pc);
+    reset(&cpu); cpu.a[1] = T_DATE; cpu.a[2] = D_DATE; cpu.a[3] = HOOK;
+    CHECK(call_lvo(ctx, &cpu, 60) == 0);
+    CHECK(!g_ts.tail_pc);
+    CHECK(g_locale_opened == g_locale_closed);
+
+    /* A block that would run past the end of memory is not written or used. */
+    g_wild = (ULONG)sizeof(g_mem) - PCH_BUF - 2;
+    put32(g_wild, 0x12345678);
+    reset(&cpu); cpu.a[1] = T_ARGS; cpu.a[2] = D_ARGS; cpu.a[3] = HOOK;
+    CHECK(call_lvo(ctx, &cpu, 66) == D_ARGS + 10);
+    CHECK(!g_ts.tail_pc);
+    CHECK(m68k_read32(ctx, g_wild) == 0x12345678 && !g_wild_cleared);
 
     /* 9: every native block was given back with its own size */
     CHECK(g_alloc_bytes == 0);
