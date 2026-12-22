@@ -284,16 +284,21 @@ error:
 #define HBORDER 2
 #define VBORDER 2
 
+struct TextOutput
+{
+    STRPTR next;
+    STRPTR end;
+};
+
+/* Characters that do not fit in the buffer are dropped. */
 AROS_UFH2 (void, puttostr,
     AROS_UFHA(UBYTE, chr, D0),
-    AROS_UFHA(STRPTR *,strPtrPtr,A3)
+    AROS_UFHA(struct TextOutput *, out, A3)
 )
 {
     AROS_USERFUNC_INIT
-    D(bug("Putting character %c into buffer at adress %p\n",
-        chr, *strPtrPtr));
-    *(*strPtrPtr)= chr;
-    (*strPtrPtr) ++;
+    if (out->next < out->end)
+        *out->next++ = chr;
     AROS_USERFUNC_EXIT
 }
 
@@ -302,7 +307,7 @@ AROS_UFH2 (void, puttostr,
 IPTR GTText__GM_RENDER(Class *cl, struct Gadget *g, struct gpRender *msg)
 {
     UWORD               *pens = msg->gpr_GInfo->gi_DrInfo->dri_Pens;
-    UBYTE               textbuf[256], *str;
+    UBYTE               textbuf[256];
     struct TextData     *data = INST_DATA(cl, g);
     WORD                left, left2, top, width, height, numchars, tlength;
     struct TextFont     *oldfont;
@@ -336,17 +341,18 @@ IPTR GTText__GM_RENDER(Class *cl, struct Gadget *g, struct gpRender *msg)
         oldfont = rp->Font;
         SetFont(rp, data->font);
 
-        str = textbuf;
         if (data->gadgetkind == TEXT_KIND)
         {
-            strncpy(str, (char *)data->toprint, sizeof(textbuf));
-            textbuf[sizeof(textbuf) - 1] = '\0';
+            strncpy(textbuf, (char *)data->toprint, sizeof(textbuf));
         }
-        else /* NUMERIC_KIND or label of SLIDER_KIND */
+        else /* NUMBER_KIND or level of SLIDER_KIND */
         {
+            struct TextOutput out = { textbuf, textbuf + sizeof(textbuf) };
             ULONG value = data->toprint;
-            RawDoFmt(data->format, (RAWARG)&value, (VOID_FUNC)AROS_ASMSYMNAME(puttostr), &str);
+
+            RawDoFmt(data->format, (RAWARG)&value, (VOID_FUNC)AROS_ASMSYMNAME(puttostr), &out);
         }
+        textbuf[sizeof(textbuf) - 1] = '\0';
 
         D(bug("Text formatted into: %s\n", textbuf));
         numchars = strlen(textbuf);

@@ -1,0 +1,12 @@
+# Copyright (C) 2026, The AROS Development Team. All rights reserved.
+
+include $(SRCDIR)/config/aros.cfg
+
+#MM- test : test-gadtools
+#MM- test-quick : test-gadtools-quick
+#MM test-gadtools : includes linklibs
+
+%build_progs mmake=test-gadtools \
+    files=gtformat targetdir=$(AROS_TESTS)/gadtools
+
+%common
