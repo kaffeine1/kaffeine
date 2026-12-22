@@ -3127,6 +3127,9 @@ Further limitations visible in the code:
   count, pens, pointer dimensions and offsets, GZZ fields and `MoreFlags` are
   snapshots at open. A native class that calls `ModifyIDCMP` directly, such as
   `window.class` setting `WA_IDCMP` on an open window, bypasses the mask update.
+- `WaitPort` returns the address of the port, not of the message, when
+  the first message is a native one that has no copy yet and is no
+  device reply. Take the message with `GetMsg`.
 - The bridge ignores `GTLV_CallBack` and uses the native listview renderer.
   An unrecognized `GTLV_ShowSelected` gadget becomes `NULL`.
 - `m68kjit` sees current memory where uninterrupted execution in Moira
