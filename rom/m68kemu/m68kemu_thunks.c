@@ -13828,8 +13828,8 @@ static IPTR thunk_diskfont_DisposeFontContents_m(struct M68KEmuContext *ctx, voi
    the thunk (tail_pc) calls the 68k hook once per character, the closing NUL
    included, with A0 = hook, A2 = object, A1 = character, then returns the
    call's result in D0. ── */
-#define PCH_DATA    0x60            /* hook, object, result */
-#define PCH_BUF     0x70
+#define PCH_DATA    4               /* after the block size: hook, object, result */
+#define PCH_BUF     (PCH_DATA + 12)
 #define PCH_BUFLEN  2048
 
 struct pch_collect
@@ -13851,24 +13851,32 @@ AROS_UFH3(static void, pch_collect_func,
     AROS_USERFUNC_EXIT
 }
 
+/* Only the code is shared. Keep this call's block on the stack across
+   hook calls, including a hook that formats again. A6 is ExecBase. */
 static ULONG pch_stub(struct M68KEmuContext *ctx)
 {
     static const UWORD code[] =
     {
         0x48E7, 0x2030,                 /* movem.l d2/a2-a3,-(sp)   */
-        0x267C, 0x0000, 0x0000,         /* movea.l #buf,a3          */
+        0x2F08,                         /* move.l a0,-(sp)          */
+        0x47E8, PCH_BUF,                /* lea buf(a0),a3           */
         0x7000,                         /* loop: moveq #0,d0        */
         0x101B,                         /* move.b (a3)+,d0          */
         0x2400,                         /* move.l d0,d2             */
         0x2240,                         /* movea.l d0,a1            */
-        0x2079, 0x0000, 0x0000,         /* movea.l hook,a0          */
-        0x2479, 0x0000, 0x0000,         /* movea.l object,a2        */
+        0x2057,                         /* movea.l (sp),a0          */
+        0x2468, PCH_DATA + 4,           /* movea.l object(a0),a2    */
+        0x2068, PCH_DATA,               /* movea.l hook(a0),a0      */
         0x487A, 0x0008,                 /* pea ret(pc)              */
         0x2F28, 0x0008,                 /* move.l h_Entry(a0),-(sp) */
         0x4E75,                         /* rts: call the hook       */
         0x4A82,                         /* ret: tst.l d2            */
-        0x66DE,                         /* bne.b loop               */
-        0x2039, 0x0000, 0x0000,         /* move.l result,d0         */
+        0x66E0,                         /* bne.b loop               */
+        0x225F,                         /* movea.l (sp)+,a1         */
+        0x2F29, PCH_DATA + 8,           /* move.l result(a1),-(sp)  */
+        0x2011,                         /* move.l (a1),d0           */
+        0x4EAE, 0xFF2E,                 /* jsr FreeMem(a6)          */
+        0x201F,                         /* move.l (sp)+,d0          */
         0x4CDF, 0x0C04,                 /* movem.l (sp)+,d2/a2-a3   */
         0x4E75                          /* rts                      */
     };
@@ -13876,14 +13884,13 @@ static ULONG pch_stub(struct M68KEmuContext *ctx)
 
     if (s)
         return s;
-    if (!(s = M68KEmu_HeapAlloc(ctx, PCH_BUF + PCH_BUFLEN, MEMF_CLEAR)))
+    /* A program can damage its free list. Check the whole span before
+       anything is written: MEMF_CLEAR would write inside the allocator. */
+    s = M68KEmu_HeapAlloc(ctx, sizeof(code), 0);
+    if (!s || !m68k_in_mem(ctx, s, sizeof(code)))
         return 0;
     for (i = 0; i < sizeof(code) / sizeof(code[0]); i++)
         m68k_write16(ctx, s + i * 2, code[i]);
-    m68k_write32(ctx, s + 6, s + PCH_BUF);
-    m68k_write32(ctx, s + 20, s + PCH_DATA);
-    m68k_write32(ctx, s + 26, s + PCH_DATA + 4);
-    m68k_write32(ctx, s + 46, s + PCH_DATA + 8);
     m68k_engine_invalidate(ctx);
     ctx->pch_stub = s;
     return s;
@@ -13893,22 +13900,28 @@ static ULONG pch_stub(struct M68KEmuContext *ctx)
 static void pch_emit(struct M68KEmuContext *ctx, ULONG hook, ULONG object,
                      struct pch_collect *c, ULONG result)
 {
-    ULONG s = pch_stub(ctx);
+    ULONG s = pch_stub(ctx), blk, size;
     struct M68KTaskState *ts;
 
     if (!s || !hook)
         return;
     if (!c->len || c->buf[c->len - 1])
         c->buf[c->len++] = 0;
-    memcpy(ctx->mem + s + PCH_BUF, c->buf, c->len);
-    m68k_write32(ctx, s + PCH_DATA, hook);
-    m68k_write32(ctx, s + PCH_DATA + 4, object);
-    m68k_write32(ctx, s + PCH_DATA + 8, result);
+    size = PCH_BUF + c->len;
+    /* The same check as for the shared routine. */
+    blk = M68KEmu_HeapAlloc(ctx, size, 0);
+    if (!blk || !m68k_in_mem(ctx, blk, size))
+        return;                     /* no tail call, keep the thunk's result */
+    m68k_write32(ctx, blk, size);
+    m68k_write32(ctx, blk + PCH_DATA, hook);
+    m68k_write32(ctx, blk + PCH_DATA + 4, object);
+    m68k_write32(ctx, blk + PCH_DATA + 8, result);
+    memcpy(ctx->mem + blk + PCH_BUF, c->buf, c->len);
     ts = m68k_ts(ctx);
-    ts->tail_pc = s;
     ts->tail_d0 = result;
-    ts->tail_a0 = hook;
+    ts->tail_a0 = blk;
     ts->tail_a6 = ctx->m68k_sysbase;
+    ts->tail_pc = s;
 }
 
 /* locale -60: FormatDate(A0=locale, A1=template, A2=date, A3=hook) */

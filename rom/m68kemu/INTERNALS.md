@@ -2330,7 +2330,19 @@ memory; `CallHookPkt` calls a 68k hook; `SDivMod32`, `UDivMod32`, `SMult64`,
 
 **locale.library**: `FormatDate` and `FormatString` use the character-hook
 mechanism (the native call collects the characters; a 68k stub run through
-`tail_pc` calls the program's hook once per character, NUL included);
+`tail_pc` calls the program's hook once per character, NUL included).
+Each call keeps its hook, object, result and bounded text in a separate
+block so a hook can format again and other tasks can format concurrently.
+The stub frees the block after the hook returns from the closing NUL.
+It takes the first zero character as the closing one, so `%c` with a zero
+argument ends delivery there. Native locale continues to the end of the
+format.
+If the hook never returns to the stub, the block stays allocated in the
+program's heap until the context ends. If the allocation of the block or
+of the shared routine fails, or gives a span that does not lie whole in
+program memory, the thunk writes nothing there, skips the hook and returns
+its usual result. A damaged heap that gives a span inside program memory is
+not detected.
 `FormatString` reads its template with locale's own grammar (positions
 `%n$`, lengths `l`, `ll` and `i`), lays the arguments out by position in the
 program's stream and in a native one, returns the program's stream behind the
