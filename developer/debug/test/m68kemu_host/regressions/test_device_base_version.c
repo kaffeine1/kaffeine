@@ -180,6 +180,7 @@ static BOOL m68k_paula_reserve(struct M68KEmuContext *ctx, unsigned slot)
 static void m68k_paula_attach(struct M68KEmuContext *ctx, struct IORequest *io)
 { (void)ctx; (void)io; }
 static void io_port_task(struct MsgPort *p, struct Task *t) { (void)p; (void)t; }
+static BOOL io_port_usable(struct M68KEmuContext *ctx, ULONG mp) { (void)ctx; (void)mp; return TRUE; }
 static void io_in(struct M68KEmuContext *ctx, struct M68KIoMap *slot)
 { (void)ctx; (void)slot; }
 static struct MsgPort *io_reply_port(struct M68KEmuContext *ctx, ULONG mp, BOOL *own)

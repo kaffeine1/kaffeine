@@ -2721,7 +2721,8 @@ keep other foreign destinations alive. The bridge cannot observe a port
 freed outside these paths or collection by an independent native consumer.
 
 `OpenDevice` does not follow a non-zero `mn_ReplyPort` that is not 34 bytes
-inside the program's memory: a program may store the port only after the
+inside the program's memory, or that has the shadow of something other than
+a port: a program may store the port only after the
 open, and the field can hold stale bytes until then. Such a request gets the
 private queue too, marked `retry_reply_port`, and the next submission that
 finds a port in the program's memory moves the request to it and frees the
@@ -2742,11 +2743,12 @@ Asynchronous dispatch sets `pending`. Copy-out or collection by a stopped
 waiter clears it. A port the program set since, or a
 new port built where a freed one was (whose old twin is disarmed), then gets
 the reply. A request opened with a zero port keeps its private queue.
-A zero or out-of-range program port or a failed lookup leaves a live
+A zero, out-of-range or non-port address or a failed lookup leaves a live
 destination unchanged. After deletion or window detach, an open with
 no usable destination gets a private queue on its next submission and
 retries the program port on later submissions. Allocation failure leaves
-the request unsubmitted. Audio copies use `audio_copy_reply_port()`.
+the request unsubmitted. Audio copies use `audio_copy_reply_port()`, which
+refuses the submission if the address is out of range or not a port.
 An audio original normally keeps its open port. After losing a Process
 port on task exit it can require close and reopen.
 

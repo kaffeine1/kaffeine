@@ -228,6 +228,13 @@ static struct M68KIoMap *io_open_slot(struct M68KEmuContext *ctx, ULONG addr)
 }
 
 #include "no_console_window.h"
+
+static const struct M68KStructLayout *shadow_find_layout(const char *name)
+{
+    static const struct M68KStructLayout port = { 193 };
+    return !strcmp(name, "MsgPort") ? &port : NULL;
+}
+
 #include "audio_bridge.inc"
 
 

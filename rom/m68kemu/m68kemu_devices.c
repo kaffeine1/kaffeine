@@ -329,6 +329,26 @@ ULONG m68k_ioreq_getmsg(struct M68KEmuContext *ctx, struct Message *msg)
 
 ULONG shadow_register(struct M68KEmuContext *ctx, ULONG m68k_addr, void *native, UWORD type);
 
+/* A recycled address can still carry the shadow of another kind of object. */
+static BOOL port_shadow_type(UWORD type)
+{
+    if (type == SHADOW_PORT_TWIN || type == 4)  /* Window->UserPort */
+        return TRUE;
+    const struct M68KStructLayout *layout = shadow_find_layout("MsgPort");
+    return layout && type == layout->shadow_type;
+}
+
+/* A reply port the bridge can follow: a stale field can hold anything. */
+static BOOL io_port_usable(struct M68KEmuContext *ctx, ULONG mport)
+{
+    if (!m68k_in_mem(ctx, mport, 34))
+        return FALSE;
+    for (ULONG i = 0; i < (ULONG)ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == mport)
+            return port_shadow_type(ctx->shadow_map[i].type);
+    return TRUE;
+}
+
 /* the native side of a program's reply port: a port it made itself in m68k
    memory (CreatePort, AllocSignal + AddPort) gets a native twin on the same
    task and signal bit, registered as its shadow so WaitPort/GetMsg find it */
@@ -342,8 +362,9 @@ struct MsgPort *m68k_port_twin(struct M68KEmuContext *ctx, ULONG mport, BOOL *ow
         *own = TRUE;
         return CreateMsgPort();
     }
-    if ((port = (struct MsgPort *)shadow_lookup(ctx, mport)))
-        return port;
+    for (ULONG i = 0; i < (ULONG)ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == mport)
+            return port_shadow_type(ctx->shadow_map[i].type) ? ctx->shadow_map[i].native_ptr : NULL;
     port = AllocVec(sizeof(struct MsgPort), MEMF_PUBLIC | MEMF_CLEAR);
     if (!port)
         return NULL;
@@ -793,7 +814,7 @@ static BOOL audio_copy_reply_port(struct M68KEmuContext *ctx, struct M68KIoMap *
 
     if (!addr && m->ownport)
         return TRUE;
-    if (addr && !m68k_in_mem(ctx, addr, 34))
+    if (addr && !io_port_usable(ctx, addr))
         return FALSE;
     twin = io_reply_port(ctx, addr, &own);
     if (!twin)
@@ -857,7 +878,7 @@ static void io_refresh_reply_port(struct M68KEmuContext *ctx, struct M68KIoMap *
     if (m->ownport && m->ownport->mp_MsgList.lh_Head == &m->native->io_Message.mn_Node)
         return;
     addr = m68k_read32(ctx, m->m68k + IO_REPLYPORT);
-    if (!addr || !m68k_in_mem(ctx, addr, 34))
+    if (!addr || !io_port_usable(ctx, addr))
         return;
     port = m68k_port_twin(ctx, addr, &own);
     if (port && port != m->native->io_Message.mn_ReplyPort)
@@ -925,7 +946,7 @@ static struct M68KIoMap *io_new_copy(struct M68KEmuContext *ctx, ULONG addr, str
     if (!io)
         return NULL;
     mport = m68k_read32(ctx, addr + IO_REPLYPORT);
-    retry = mport && !m68k_in_mem(ctx, mport, 34);
+    retry = mport && !io_port_usable(ctx, mport);
     port = io_reply_port(ctx, retry ? 0 : mport, &own);
     if (!port)
     {
@@ -984,7 +1005,7 @@ static struct M68KIoMap *io_submit_map(struct M68KEmuContext *ctx, ULONG addr)
                    ports. Secure the destination before retiring the reply. */
                 ULONG rp = m68k_read32(ctx, addr + IO_REPLYPORT);
                 BOOL own = TRUE;
-                if (rp && !m68k_in_mem(ctx, rp, 34))
+                if (rp && !io_port_usable(ctx, rp))
                     rp = 0;
                 struct MsgPort *port = !rp && m->ownport ? m->ownport : io_reply_port(ctx, rp, &own);
                 if (!port)
@@ -1647,9 +1668,10 @@ IPTR m68k_OpenDevice(struct M68KEmuContext *ctx, void *cpu)
 
     /* A program may store mn_ReplyPort only after the device is open: the
        field can still hold whatever was in that memory before. A value that
-       is not a port in the program's memory is not followed. */
+       is not a port in the program's memory is not followed, nor is one
+       that names another kind of object the bridge knows. */
     mport = m68k_read32(ctx, mio + IO_REPLYPORT);
-    slot->retry_reply_port = mport && !m68k_in_mem(ctx, mport, 34);
+    slot->retry_reply_port = mport && !io_port_usable(ctx, mport);
     port = io_reply_port(ctx, slot->retry_reply_port ? 0 : mport, &own);
     if (!port)
     {

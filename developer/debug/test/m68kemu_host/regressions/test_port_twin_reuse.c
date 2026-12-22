@@ -623,6 +623,13 @@ static BOOL m68k_release_copy(struct M68KEmuContext *ctx, struct M68KIoMap *m)
 static BOOL m68k_idcmp_delete(struct M68KEmuContext *ctx, struct MsgPort *port)
 { (void)ctx; (void)port; return FALSE; }
 
+struct M68KStructLayout { UWORD shadow_type; };
+static const struct M68KStructLayout *shadow_find_layout(const char *name)
+{
+    static const struct M68KStructLayout port = { 193 };
+    return !strcmp(name, "MsgPort") ? &port : NULL;
+}
+
 #include "production.inc"
 
 /* -- Fixture helpers -- */
@@ -988,6 +995,9 @@ static void test_scope_and_non_twin_shadows_untouched(void)
           "registered type-4 UserPort shadow inside b1");
     CHECK(shadow_register(&ctx, b1 + 80, &fake_created_port, 193) == b1 + 80,
           "registered layout MsgPort shadow inside b1");
+    CHECK(m68k_port_twin(&ctx, b1 + 40, &own) == &fake_userport && !own &&
+          m68k_port_twin(&ctx, b1 + 80, &own) == &fake_created_port && !own,
+          "both kinds of native port remain borrowed reply destinations");
 
     /* Invalid frees must not disturb live twins. */
     M68KEmu_HeapFree(&ctx, 0, 128);
