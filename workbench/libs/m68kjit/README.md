@@ -235,6 +235,12 @@ separate from running code. On a kernel with larger pages the allocation
 still fits, but its first and last pages can be shared with other
 allocations, including code.
 
+Before returning memory to Exec, the engine clears the entire rounded
+body of a code allocation and leaves data allocations alone. Under QEMU
+without hardware virtualisation, stores to a stack that reused pages of
+executed code were slow enough to cause gaps in audio playback.
+Overwriting the code before release greatly reduced the time lost to gaps.
+
 ## Checks
 
 - **On a host.** `developer/debug/test/m68kjit_host` compiles the

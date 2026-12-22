@@ -4,6 +4,8 @@
     m68kjit engine: its memory, its code memory and its dead end on
     AROS (m68kjit_platform.h).
 */
+#include <string.h>
+
 #ifndef M68KJIT_TEST_SEAMS
 #include <exec/alerts.h>
 #include <exec/execbase.h>
@@ -26,10 +28,12 @@ struct MJPageHead
     size_t total;
 };
 
+#define MJ_PAGE_EXTRA (sizeof(struct MJPageHead) + (MJ_PAGE_SIZE - 1))
+
 static void *page_alloc(size_t size, ULONG flags)
 {
     const size_t mask = MJ_PAGE_SIZE - 1;
-    const size_t extra = sizeof(struct MJPageHead) + mask;
+    const size_t extra = MJ_PAGE_EXTRA;
     struct MJPageHead *head;
     size_t total;
     APTR raw;
@@ -51,17 +55,32 @@ static void *page_alloc(size_t size, ULONG flags)
     return (void *)page;
 }
 
-static void page_free(void *p)
+static void page_release(void *p, int clear)
 {
     if (p)
     {
         struct MJPageHead *head = (struct MJPageHead *)((UBYTE *)p - sizeof(*head));
+        APTR raw = head->raw;
+        size_t total = head->total;
 
-        FreeMem(head->raw, head->total);
+        /* Under QEMU, stores to a page that held running code can stay
+           slow for its next owner. Overwrite just the whole code pages. */
+        if (clear)
+            memset(p, 0, total - MJ_PAGE_EXTRA);
+        FreeMem(raw, total);
     }
 }
 
-#ifndef M68KJIT_TEST_SEAMS
+static void page_free(void *p)
+{
+    page_release(p, 0);
+}
+
+static void page_code_free(void *p)
+{
+    page_release(p, 1);
+}
+
 void *m68kjit_plat_alloc(size_t size)
 {
     return page_alloc(size, MEMF_ANY | MEMF_CLEAR);
@@ -80,9 +99,10 @@ void *m68kjit_plat_code_alloc(size_t size)
 void m68kjit_plat_code_free(void *code, size_t size)
 {
     (void)size;
-    page_free(code);
+    page_code_free(code);
 }
 
+#ifndef M68KJIT_TEST_SEAMS
 /* Ordinary RAM of native AROS can be written and run. Code that was
    written still has to be published through the cache call. */
 void m68kjit_plat_code_write_begin(void *code, size_t size)
