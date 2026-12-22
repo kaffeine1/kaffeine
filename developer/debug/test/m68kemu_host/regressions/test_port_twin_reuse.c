@@ -201,6 +201,15 @@ static void m68k_heap_track_del(struct M68KEmuContext *ctx, ULONG blk)
     (void)blk;
 }
 
+/* Nothing pins a block here */
+static BOOL heap_free_pinned(struct M68KEmuContext *ctx, ULONG addr, ULONG size)
+{
+    (void)ctx;
+    (void)addr;
+    (void)size;
+    return FALSE;
+}
+
 static void NEWLIST(struct List *list)
 {
     list->lh_Head = (struct Node *)&list->lh_Tail;

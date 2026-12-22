@@ -91,6 +91,15 @@ static void m68k_heap_track_del(struct M68KEmuContext *ctx, ULONG blk)
     (void)blk;
 }
 
+/* Nothing pins a block here */
+static BOOL heap_free_pinned(struct M68KEmuContext *ctx, ULONG addr, ULONG size)
+{
+    (void)ctx;
+    (void)addr;
+    (void)size;
+    return 0;
+}
+
 static void bug(const char *format, ...)
 {
     (void)format;

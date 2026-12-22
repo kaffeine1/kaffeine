@@ -119,6 +119,14 @@ and `AllocPooled`, and calls `Allocate` on a private `MemHeader` built
 inside an `AllocMem(0x4000)` block after a four-byte allocation. It checks
 that `AllocAbs` returns the requested address, preserves a leading
 eight-byte chunk, and restores the free list and `AvailMem` counts on free.
+
+It also pins blocks as a call does while native code fills them. A free
+from `FreeMem`, `FreeVec`, `FreePooled` or `DeletePool` must wait for the
+last pin, happen once and leave the neighbours alone. An address inside
+the pinned block must be ignored even if the data there looks like a block
+header. The lookup is checked from the start and the inside of a block,
+after frees, after the allocation table has grown, and with spans that
+leave their block.
 `HEAP_ALIGNMENT_ARGS` accepts runner options such as `--source-root` for a
 baseline or `--prepare-only --build-dir /tmp/heap-alignment` for extraction.
 

@@ -286,6 +286,80 @@ BOOL M68KEmu_HeapIsExact(const struct M68KEmuContext *ctx, ULONG addr, ULONG siz
     return FALSE;
 }
 
+/* Take the pin if this record's block holds the whole span */
+static BOOL heap_pin_slot(struct M68KEmuContext *ctx, struct M68KHeapPin *pin,
+                          ULONG i, ULONG addr, ULONG size)
+{
+    const struct M68KHeapAlloc *a = &ctx->heap_allocs[i];
+
+    if (a->blk <= 1 || addr < a->addr || size > a->size || addr - a->addr > a->size - size)
+        return FALSE;
+    ctx->heap_pin_hint = i;
+    pin->start = a->blk;
+    pin->end = a->addr + a->size;
+    pin->allocation = a->addr;
+    pin->free_pending = FALSE;
+    pin->next = ctx->heap_pins;
+    ctx->heap_pins = pin;
+    return TRUE;
+}
+
+BOOL m68k_heap_pin(struct M68KEmuContext *ctx, struct M68KHeapPin *pin, ULONG addr, ULONG size)
+{
+    ULONG cap = ctx->heap_alloc_cap;
+    ULONG blk, i;
+
+    if (!cap || addr < ctx->heap_start + M68KEMU_HEAP_HDR || addr >= ctx->heap_end)
+        return FALSE;
+    /* A loop often reads into the same block. The hint is an index and the
+       table may have been rebuilt, so the record is checked again. */
+    if (ctx->heap_pin_hint < cap && heap_pin_slot(ctx, pin, ctx->heap_pin_hint, addr, size))
+        return TRUE;
+
+    /* Try the start of a block before scanning for an interior address */
+    blk = (addr - M68KEMU_HEAP_HDR) & ~(ULONG)MEM_BLOCKMASK;
+    i = heap_alloc_hash(blk) & (cap - 1);
+    for (ULONG n = 0; n < cap && ctx->heap_allocs[i].blk; n++, i = (i + 1) & (cap - 1))
+        if (ctx->heap_allocs[i].blk == blk)
+            return heap_pin_slot(ctx, pin, i, addr, size);
+    for (i = 0; i < cap; i++)
+        if (heap_pin_slot(ctx, pin, i, addr, size))
+            return TRUE;
+    return FALSE;
+}
+
+/* TRUE when a free at addr must not go ahead because it touches a pinned
+   block. Only the block's own address asks for a free at the unpin. With
+   block_size 0 the header at addr has not been read yet: it may be part of
+   the data being written. */
+static BOOL heap_free_pinned(struct M68KEmuContext *ctx, ULONG addr, ULONG block_size)
+{
+    ULONG blk = (addr - M68KEMU_HEAP_HDR) & ~(ULONG)MEM_BLOCKMASK;
+    ULONG end = block_size ? blk + block_size : addr + 1;
+
+    for (struct M68KHeapPin *p = ctx->heap_pins; p; p = p->next)
+        if (blk < p->end && p->start < end)
+        {
+            if (addr == p->allocation && blk == p->start)
+                p->free_pending = TRUE;
+            return TRUE;
+        }
+    return FALSE;
+}
+
+void m68k_heap_unpin(struct M68KEmuContext *ctx, struct M68KHeapPin *pin)
+{
+    struct M68KHeapPin **link = &ctx->heap_pins;
+
+    while (*link != pin)
+        link = &(*link)->next;
+    *link = pin->next;
+    /* Another pin on the same block takes the request over. FreePooled() has
+       already unlinked a pool block, so only the heap is left to update. */
+    if (pin->free_pending)
+        M68KEmu_HeapFree(ctx, pin->allocation, pin->end - pin->allocation);
+}
+
 BOOL M68KEmu_HeapFreeExact(struct M68KEmuContext *ctx, ULONG addr, ULONG size)
 {
     if (!M68KEmu_HeapIsExact(ctx, addr, size))
@@ -584,6 +658,8 @@ void M68KEmu_HeapFree(struct M68KEmuContext *ctx, ULONG addr, ULONG size)
         if (ctx->trace_calls) bug("[m68kemu] FreeMem of %08lx (size %lu): not heap memory, ignored\n", (unsigned long)addr, (unsigned long)size);
         return;
     }
+    if (heap_free_pinned(ctx, addr, 0))
+        return;
     r = M68KEmu_HeapRegion(ctx, blk);
     blk_size = m68k_read32(ctx, blk);
     if (blk_size < M68KEMU_HEAP_HDR || (blk_size & MEM_BLOCKMASK) || blk_size > r->end - blk)
@@ -591,6 +667,8 @@ void M68KEmu_HeapFree(struct M68KEmuContext *ctx, ULONG addr, ULONG size)
         if (ctx->trace_calls) bug("[m68kemu] FreeMem of %08lx: bad block header %08lx, ignored\n", (unsigned long)addr, (unsigned long)blk_size);
         return;
     }
+    if (heap_free_pinned(ctx, addr, blk_size))
+        return;
     for (cur = r->free; cur; cur = m68k_read32(ctx, cur + FB_NEXT))
     {
         ULONG cs = m68k_read32(ctx, cur + FB_SIZE);
