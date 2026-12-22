@@ -114,10 +114,11 @@ def _extract(root, output):
             raise ValueError(f'#define {name} not found in m68kemu_intern.h')
         defines.append(located(header, match.start(), match.end(), 'm68kemu_intern.h'))
     offsets = (root / 'm68kemu_offsets.h').read_text(encoding='latin-1')
-    match = re.search(r'(?m)^#define M68K_SIZEOF_PROCESS\b.*$', offsets)
-    if not match:
-        raise ValueError('#define M68K_SIZEOF_PROCESS not found in m68kemu_offsets.h')
-    defines.append(located(offsets, match.start(), match.end(), 'm68kemu_offsets.h'))
+    for name in ('M68K_SIZEOF_PROCESS', 'M68K_PR_EXITCODE', 'M68K_PR_EXITDATA'):
+        match = re.search(r'(?m)^#define ' + name + r'\b.*$', offsets)
+        if not match:
+            raise ValueError(f'#define {name} not found in m68kemu_offsets.h')
+        defines.append(located(offsets, match.start(), match.end(), 'm68kemu_offsets.h'))
     thunks = (root / 'm68kemu_thunks.c').read_text(encoding='latin-1')
     match = re.search(r'(?m)^#define SHADOW_DEVPROC\b.*$', thunks)
     if not match:

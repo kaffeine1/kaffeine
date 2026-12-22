@@ -59,6 +59,7 @@ def prepare(source, output):
         return source / 'rom/m68kemu' / name
     header = path('m68kemu_intern.h')
     offsets = path('m68kemu_offsets.h')
+    abi = path('m68k_offsets.txt')
     devices = path('m68kemu_devices.c')
     thunks = path('m68kemu_thunks.c')
     shadow = path('m68kemu_shadow.c')
@@ -87,7 +88,10 @@ def prepare(source, output):
              'NP_Priority', 'NP_HomeDir', 'NP_Cli', 'NP_WindowPtr', 'NP_ExitCode', 'NP_ExitData',
              'NP_UserData', 'GSLI_Dummy', 'GSLI_68KHUNK', 'GSLI_68KRELOCS', 'NT_PROCESS',
              'NT_MSGPORT', 'NT_MESSAGE', 'MEMF_ANY', 'MEMB_CLEAR', 'MEMF_CLEAR')
-    constants = []
+    constants = re.findall(r'^#define M68K_PR_EXIT\w+[ \t]+.*$', offsets.read_text(), re.M)
+    # Read the expected location independently of the bridge's named offsets.
+    data = re.search(r'^OFF\|Process\|pr_ExitData\|(\d+)\|4\|', abi.read_text(), re.M)
+    constants.append('#define ABI_PR_EXITDATA ' + data[1])
     for name in names:
         found = re.findall(r'^[ \t]*#define\s+' + re.escape(name) +
                            r'\s+([^\n]+)', text, re.M)
@@ -203,7 +207,7 @@ def prepare(source, output):
     def sha(p):
         return hashlib.sha256(p.read_bytes()).hexdigest()
     record = dict(
-        source_inputs={str(p): sha(p) for p in (header, offsets, devices, thunks, shadow,
+        source_inputs={str(p): sha(p) for p in (header, offsets, abi, devices, thunks, shadow,
                                                 tasks, tags, memory, runtime, *native,
                                                 doshunks, bptr)},
         actual_functions=(children + ['m68k_devices_take_hold', 'm68k_process_of',

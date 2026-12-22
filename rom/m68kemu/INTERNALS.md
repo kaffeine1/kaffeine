@@ -972,6 +972,14 @@ program's memory (up to 12 tags are passed on):
   `NP_FreeSeglist` pass through (every `NP_FreeSeglist`, in its order; only the
   first active one decides who owns a copied 68k seglist).
 
+While the parent holds the program's lock, `create_proc` also writes
+`NP_ExitCode` and `NP_ExitData` to `pr_ExitCode` and `pr_ExitData` in the
+68k Process of a child running 68k code. The program can read both fields as
+data from its first instruction, with or without an exit code. The bridge
+uses the values saved in its child record for the exit call, so later changes
+to either field by the program have no effect on that call. Native children
+receive the bridge's own exit hook and context data.
+
 The parent counts the child in `ctx->num_children` before it runs and takes a
 hold on the context (below). `Cli()` decodes the caller's guest `pr_CLI` BPTR
 to the byte address of its CLI structure. `FindTask()` returns one m68k
@@ -3520,7 +3528,7 @@ wait and task-exit definitions from the selected source tree.
 | library loading bounds | regressions/run_library_loading_bounds.py, test_library_loading_bounds.cpp | the 68k disk library loader and its image helpers extracted from the sources, on well-formed libraries and malformed images (sizes, init tables, function tables, a Resident outside its hunk); a refused attempt gives back every block it took and no other; 27 cases |
 | hunk file loader | regressions/run_hunk_file_loader.py, test_hunk_file_loader.cpp | `M68KEmu_LoadHunksFromMemory()` and `rd32()` extracted from the sources, on well-formed and malformed hunk files; 33 cases |
 | seglist copy | regressions/run_seglist_copy.py, test_seglist_copy.cpp | `M68KEmu_LoadHunks()`, `M68KEmu_ImageHunk()` and `M68KEmu_FreeHunks()` extracted from the sources, on seglists in order and not, with the relocation list of `dos/doshunks.h`; 22 cases |
-| child projection | regressions/run_child_projection.py, test_child_projection.c | `create_proc`, `child_entry`, the `CreateNewProc` and `CreateProc` entries, the tag walker, the Process registry and the seglist copy extracted from the sources with a recording fixture: 191 checks in eight groups, among them a cancelled child, an owned copy and duplicate `NP_FreeSeglist` tags |
+| child projection | regressions/run_child_projection.py, test_child_projection.c | `create_proc`, `child_entry`, the `CreateNewProc` and `CreateProc` entries, the tag walker, the Process registry and the seglist copy extracted from the sources with a recording fixture: 193 checks in eight groups, among them a cancelled child, an owned copy and duplicate `NP_FreeSeglist` tags |
 | memory bounds | regressions/run_memory_bounds.py, test_memory_bounds.cpp | compiles `m68k_read16/32`, `m68k_write16/32` and `AROSMoira::read16/write16/read16OnReset/read16Dasm` extracted verbatim from the sources against a fixture; arenas of 0, 1, 2, 3, 4 and 17 bytes, the last complete word/longword, partial accesses, wrapping addresses near `UINT32_MAX`; rejected writes leave memory unchanged; custom-register dispatch, both sentinels and the low-vector guard; `--sanitize` adds ASan/UBSan |
 | device IORequests cleanup | regressions/run_device_ioreqs_cleanup.py, test_device_ioreqs_cleanup.c | task exit and teardown, peer submissions, audio reply routing and writeback, retained requests and late completion |
 | Paula allocations | regressions/run_chipset_bus.py, test_audio_allocations.inc | lock replies, reload after the handler, exit of a locking task, independent keys, partial frees and takeover |
@@ -3748,6 +3756,10 @@ Further limitations visible in the code:
 - On SMP a sender on another CPU may already hold a port pointer when
   the bridge clears `UserPort`. The queue lock protects list operations
   and cannot keep that pointer alive across deletion.
+- `create_proc` stops reading `CreateNewProc()` tags once it has twelve
+  to pass on, so an exit tag after them is missed. If `NP_ExitCode` or
+  `NP_ExitData` appears twice, the last value counts. Native dos uses the
+  first.
 - The Window copy leaves `NextWindow`, `FirstRequest`, `DMRequest`,
   `BorderRPort`, `Parent`, `Descendant`, `Pointer`, `WindowPort`, `MessageKey`,
   `CheckMark`, `ScreenTitle`, `ExtData` and `IFont` untranslated and initially

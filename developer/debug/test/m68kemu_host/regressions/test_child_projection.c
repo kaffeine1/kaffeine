@@ -159,7 +159,7 @@ static unsigned create_calls, creates;
 static BOOL native_refuse;
 
 /* every run of guest code */
-static struct { ULONG entry, stacktop, d0, d1, a6, found; struct Task *task, *lock; BOOL watched_live; } runs[RUNS];
+static struct { ULONG entry, stacktop, d0, d1, a6, found, exitcode, exitdata; struct Task *task, *lock; BOOL watched_live; } runs[RUNS];
 static unsigned guest_runs;
 static ULONG run_result;
 
@@ -418,6 +418,12 @@ static ULONG M68KEmu_RunTask(struct M68KEmuContext *ctx, ULONG entry, ULONG stac
     runs[guest_runs].task = current;
     runs[guest_runs].lock = lock_owner;
     runs[guest_runs].found = guest_of(ctx, current);
+    if (runs[guest_runs].found)
+    {
+        ULONG data = runs[guest_runs].found + ABI_PR_EXITDATA;
+        runs[guest_runs].exitcode = m68k_read32(ctx, data - 4);
+        runs[guest_runs].exitdata = m68k_read32(ctx, data);
+    }
     runs[guest_runs].watched_live = watch_row >= 0 && blocks[watch_row].live && blocks[watch_row + 1].live;
     ++guest_runs;
     if (guest_probe)
@@ -761,10 +767,9 @@ static void child_tags(struct M68KEmuContext *ctx, ULONG entry, ULONG stack, ULO
     tag(ctx, (ULONG)NP_StackSize, stack);
     tag(ctx, (ULONG)NP_Name, NAME);
     if (exitcode)
-    {
         tag(ctx, (ULONG)NP_ExitCode, exitcode);
+    if (exitdata)
         tag(ctx, (ULONG)NP_ExitData, exitdata);
-    }
     tag(ctx, (ULONG)TAG_DONE, 0);
 }
 
@@ -831,6 +836,8 @@ static BOOL ran(ULONG entry)
     return FALSE;
 }
 
+static ULONG create_new(struct M68KEmuContext *ctx);
+
 static void test_creation(struct M68KEmuContext *ctx)
 {
     unsigned before = failures;
@@ -857,6 +864,8 @@ static void test_creation(struct M68KEmuContext *ctx)
           stack && runs[0].stacktop == stack + 65536 && runs[0].a6 == ctx->m68k_sysbase,
           "the child runs its entry once, as itself, holding the lock, on its own stack, with ExecBase in A6");
     check(r && runs[0].found == r, "the child finds the guest Process that its parent was given");
+    check(runs[0].exitcode == EXITCODE && runs[0].exitdata == 0x1234,
+          "the child's Process holds the program's exit code and data at entry");
     check(runs[1].entry == EXITCODE && runs[1].d0 == 7 && runs[1].d1 == 0x1234 && stack && runs[1].stacktop == stack + 65536,
           "its exit code runs afterwards with the entry's result and the exit data");
     check(rc == 7, "the native process ends with the entry's result");
@@ -866,6 +875,13 @@ static void test_creation(struct M68KEmuContext *ctx)
     check(ts_drops == 1 && gil_obtains == 1 && gil_releases == 1 && !lock_owner && !lock_violations,
           "it took the lock once, dropped its task state and let the lock go");
     check(r && shadow_lookup(ctx, r) == &pool[0].pr_Task && heap_live() == 1, "its guest Process stays where the program can find it");
+    reset(ctx);
+    child_tags(ctx, ENTRY, 16384, 0, 0x89abcdefu);
+    r = create_new(ctx);
+    (void)run_child(0);
+    check(r && guest_runs == 1 && runs[0].entry == ENTRY && runs[0].found == r &&
+          !runs[0].exitcode && runs[0].exitdata == 0x89abcdefu,
+          "NP_ExitData alone sets pr_ExitData at entry without an exit call");
     /* a program that faulted */
     reset(ctx);
     child_tags(ctx, ENTRY, 16384, EXITCODE, 0x1234);
