@@ -242,6 +242,23 @@ static BOOL probe_sendpkt;
 static void sendpkt_in_flight(void);
 #endif
 
+enum { IOERR_SEED = 321 };
+static struct WaitControl {
+    BPTR file;
+    LONG timeout, result, error;
+    unsigned calls;
+} *control;
+
+static LONG WaitForChar(BPTR file, LONG timeout)
+{
+    assert(control);
+    control->calls++;
+    CHECK(file == control->file && timeout == control->timeout);
+    if (control->error != IOERR_SEED)
+        SetIoErr(control->error);
+    return control->result;
+}
+
 static LONG Read(BPTR file, void *buffer, LONG len)
 {
     LONG available = file_size > position ? file_size - position : 0;
@@ -545,6 +562,36 @@ static ULONG open_file(struct M68KEmuContext *ctx)
     return thunk_dos_Open(ctx, &cpu);
 }
 
+static void check_direct_wait(struct M68KEmuContext *ctx, ULONG handle, BPTR file,
+                              LONG timeout, LONG result, LONG error)
+{
+    struct Registers cpu = { .d = {0, handle, (ULONG)timeout} };
+    struct WaitControl native = {file, timeout, result, error, 0};
+
+    control = &native;
+    SetIoErr(IOERR_SEED);
+    CHECK((ULONG)thunk_dos_WaitForChar(ctx, &cpu) == (ULONG)result);
+    CHECK(native.calls == 1 && IoErr() == error);
+    control = NULL;
+}
+
+static void test_direct_wait(struct M68KEmuContext *ctx, ULONG handle)
+{
+    struct Registers cpu = {0};
+    struct FileHandle nil = {0};
+    ULONG empty = m68k_bptr_out(ctx, MKBADDR(&nil));
+    ULONG input = thunk_dos_Input(ctx, &cpu);
+
+    check_direct_wait(ctx, 0, BNULL, 17, DOSFALSE, IOERR_SEED);
+    check_direct_wait(ctx, empty, MKBADDR(&nil), 17, TRUE, IOERR_SEED);
+    m68k_bptr_drop(ctx, empty);
+    check_direct_wait(ctx, input, legacy, 0, DOSTRUE, 73);
+    m68k_bptr_drop(ctx, input);
+    check_direct_wait(ctx, handle, opened, 25000, DOSFALSE, 87);
+    check_direct_wait(ctx, handle, opened, 1, DOSFALSE, 0);
+    check_direct_wait(ctx, handle, opened, INT32_MIN, 7, 88);
+}
+
 static void make_packet(struct M68KEmuContext *ctx, ULONG reply, LONG action,
                         ULONG token, ULONG arg2, LONG arg3)
 {
@@ -713,6 +760,7 @@ static void test_open_and_packets(struct M68KEmuContext *ctx)
     cpu.d[2] = BUFFER;
     cpu.d[3] = 3;
     CHECK(thunk_dos_Read(ctx, &cpu) == 3 && last_file == opened);
+    test_direct_wait(ctx, handle);
 
     m68k_write32(ctx, REPLY + 20, REPLY + 24);
     m68k_write32(ctx, REPLY + 28, REPLY + 20);

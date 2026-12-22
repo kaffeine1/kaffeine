@@ -63,7 +63,7 @@ def run(args, output):
         'exec': (thunks, {366: 'PutMsg_m', 372: 'GetMsg', 384: 'WaitPort'}),
         'dos': (thunks, {30: 'Open', 36: 'Close', 42: 'Read', 48: 'Write',
                          54: 'Input', 60: 'Output', 66: 'Seek', 606: 'SystemTagList'}),
-        'dos_gen': (generated, {216: 'IsInteractive', 264: 'AbortPkt',
+        'dos_gen': (generated, {204: 'WaitForChar', 216: 'IsInteractive', 264: 'AbortPkt',
                                 438: 'ReadLink', 456: 'SetFileSize'}),
     }
     output.mkdir(parents=True, exist_ok=True)
