@@ -2336,7 +2336,8 @@ memory in 68k layout (its own allocation, or the one `CreateIORequest` makes
 there, of the size asked for); a native twin is kept in `ctx->ioreqs[64]`
 (`struct M68KIoMap { m68k, native, kind, refused, pending, queued, result_pending,
 waiting, draining, close_deferred, lost_process_port, retry_reply_port, private_clip, submitter, departed, ownport,
-audio_owner, copy_owner, open_device, open_unit, console_window, console_window_addr }`).
+audio_owner, copy_owner, open_device, open_unit, console_window, console_window_addr,
+paula_grants, paula_key }`).
 For a submission, `io_prepare()` reads `io_Command` and checks it against
 the device kind saved at open. For commands that pass, `io_in()` copies
 `io_Flags` and, according to the kind, `tr_time`, the `IOAudio` fields or
@@ -2344,9 +2345,9 @@ the device kind saved at open. For commands that pass, `io_in()` copies
 `IND_SETPERIOD` of `input.device` carry `tr_time` too. The native
 `io_Error` starts at zero, since `input.device` leaves it alone for
 several commands. After the call `m68k_ioreq_out()` copies back
-`io_Error`, `io_Flags` and the count, time or audio key and length, plus
-the offset and any clip ID for clipboard requests. A runner stopped
-during native `DoIO()` or `WaitIO()`
+`io_Error`, `io_Flags` and the count, time or audio unit mask, key and
+length, plus the offset and any clip ID for clipboard requests. A runner
+stopped during native `DoIO()` or `WaitIO()`
 skips the result copy on return and clears pending on the matching binding.
 Before releasing the program lock for native `DoIO()`, the bridge sets
 `IOF_QUICK` and clears the node type. A peer closing the device then sees
@@ -2358,6 +2359,30 @@ once, so the program sees that a request the device kept was not quick.
 to its queue, and an abort in between would unlink a node that is on no
 list. For a synchronous console read the bridge calls the device's
 `BeginIO()` before it releases the program lock, then waits.
+
+A successful audio open or `ADCMD_ALLOCATE` attaches the returned channels.
+The original slot stays marked during initial attachment. The open keeps
+each key it was granted in `paula_grants` until that key is freed, even if a
+copy allocated it or the request later changes. `paula_key` names the key that
+seems to have each unit now. Attachment can wait for the Paula port. It checks
+each saved key again before it writes the holder, and leaves a channel that
+another open took or that a free released meanwhile. Deleting the copy that
+made an allocation passes its channels to the original request, and they play
+on. Close sends `ADCMD_FREE` for each key on record before native close, also
+one that the program never collected, as `m68k_paula_granted()` has saved it.
+The device frees only the units that still have that key, so a grant that lost
+its unit does no harm. A key that two opens were granted is freed by the last
+of them. `m68k_paula_reserve()` gets the memory for the record before the
+device sees an `ADCMD_ALLOCATE` or an open with a length, and keeps it in the
+request's slot as `paula_spare`. One submission is granted one key at most, so
+a grant never lacks its record. Without that memory the command or the open
+fails with `ADIOERR_ALLOCFAILED`, without a unit and with the key that the
+program submitted, and nothing reaches the device. The program's request shows
+this before the reply, since a stopped wait copies no result. An allocation
+that fails or is aborted drops its record, and so does a released slot. A
+grant to a stopped wait is recorded too. A completed program `ADCMD_FREE`
+removes only the returned subset matching the device and key. Collecting a
+reply at task exit leaves an allocation attached while its open keeps a key.
 
 For an `IOStdReq`, a device that rejects a command such as `NSCMD_DEVICEQUERY`
 by setting only `io_Error` leaves the program's count intact. If the device
@@ -2831,7 +2856,8 @@ operation. If the address names live native work, these calls can
 observe that work.
 
 An original audio request is visible before its Paula attachment
-finishes, and submissions on it check the waiting and draining marks. An
+finishes. The draining mark defers a close by another task until then, and
+submissions on it check the waiting and draining marks. An
 already-dequeued native reply can be returned by a collector while
 Paula work is still in progress. The program lock arbitrates between a
 program's `GetMsg()` and the `WaitIO()` of a single waiter removing the same
@@ -2931,6 +2957,8 @@ m68k: CloseDevice(io)                     ignores non-audio copies, moves them t
                                           binding (deferred close waits for CloseDevice retry or
                                           teardown); an audio original stays open if it still has
                                           copies after the close attempt
+                                          frees audio channels still allocated through this open
+                                          under their saved keys before the native close
                                           The last native audio close waits for worker exit.
 ```
 
@@ -3105,7 +3133,7 @@ Every read calls `beam_advance(ctx, 2)`: 2 colour clocks per register access.
 | 0x09A | INTENA | set/clear (bit 15) on bits 0-14 (`0x7FFF`); wakes chipset waiters if any bit became newly enabled |
 | 0x09C | INTREQ | syncs CIAs and settles due Paula word ends before set/clear (bit 15) on bits 0-14 (`0x7FFF`), keeps only still-latched bits in `irq_retry` and `cia_requests`, re-asserts active CIA `/IRQ` lines, wakes chipset waiters for new requests |
 | 0x09E | ADKCON | set/clear (bit 15) on bits 0-14 (`0x7FFF`); stored for `ADKCONR` readback only, no hardware effect yet |
-| 0x0A0-0x0DF | AUD0-3 LCH/LCL/LEN/PER/VOL | per channel `ch = 0..3` at `0x0A0 + ch * 0x10`: `+0` `LCH` (bits 4-0 -> 21-bit chip addr), `+2` `LCL` (`val & 0xFFFE`; reevaluates DMA start if no guest holder, DMA off, and `LEN` written), `+4` `LEN` (stores raw word, marks valid; if guest-held with DMA on, submits a repeat write for the next pass unless the last one sent has the same pointer and length and still plays or waits, else reevaluates DMA start if DMA off; `0 -> 65536` words), `+6` `PER` (stores raw word, `0 -> 0xFFFF` in native requests), `+8` `VOL` (`val & 0x7F` clamped to 64); `+0xA` (`AUDxDAT`), `+0xC`, `+0xE` ignored |
+| 0x0A0-0x0DF | AUD0-3 LCH/LCL/LEN/PER/VOL | per channel `ch = 0..3` at `0x0A0 + ch * 0x10`: `+0` `LCH` (bits 4-0 -> 21-bit chip addr), `+2` `LCL` (`val & 0xFFFE`; reevaluates DMA start if this channel has no program holder, DMA off, and `LEN` written), `+4` `LEN` (stores raw word, marks valid; if this channel has a program holder with DMA on, submits a repeat write for the next pass unless the last one sent has the same pointer and length and still plays or waits, else reevaluates DMA start if DMA off; `0 -> 65536` words), `+6` `PER` (stores raw word, `0 -> 0xFFFF` in native requests), `+8` `VOL` (`val & 0x7F` clamped to 64); `+0xA` (`AUDxDAT`), `+0xC`, `+0xE` ignored |
 | other | - | ignored (includes copper `COP*`, disk `DSK*`, serial `SER*`, `POTGO`, display/bitplane `BPL*`/`DIW*`/`DDF*`/`FMODE`, sprites `SPR*`, `COLOR00-31`, and `0x200-0xFFE`) |
 
 `PER` and `VOL` send `ADCMD_PERVOL` only when the effective stored value changes,
@@ -3139,12 +3167,20 @@ DMA is active, and no reload is pending. Custom register tracing
   `DisownBlitter()` runs the queue. Completion of a blit does not. After a
   fault or a removal the queue does not run any further, and the cleanup
   routines of the nodes left in it may never be called.
-- **Paula audio**: uses the program's `audio.device` allocation when attached
-  via `m68k_paula_attach()`, or opens a private 4-channel `audio.device`
-  allocation (node priority `ADALLOC_MINPREC`, request flag `ADIOF_NOWAIT`) for
-  register-only players. Both paths submit a `cycles = 1` write on DMA start,
-  but `paula_poll()` checks native completions only on the private allocation,
-  latching `INTF_AUD0..3` in `intreq` after a successful completion.
+- **Paula audio** records the holder request, device and allocation key on
+  each channel. `m68k_paula_attach()` updates only the channels in the
+  returned mask. Native writes and controls use that channel's saved key
+  and single unit bit. Separate opens can play together. At every audio
+  submission and collection `m68k_paula_granted()` saves the keys the device
+  has granted since the last one, so the program can collect the replies in any
+  order. A reply attaches only the channels whose saved key is still its own.
+  If several grants are new, the one with the higher precedence is taken for
+  the later. That guess decides only which open the sound is attached to.
+  With no program allocation, register-only playback requests all four
+  channels privately at `ADALLOC_MINPREC` with `ADIOF_NOWAIT`.
+  Both paths submit a `cycles = 1` write on DMA start.
+  On the private allocation, `paula_poll()` latches `INTF_AUD0..3`
+  in `intreq` after a successful completion.
   On a program allocation the `LEN` write submits the loop as a `cycles = 0`
   write behind the first pass (`paula_repeat()`). Writing the same `LC` and
   `LEN` again does not touch that request, as players refresh them on every
@@ -3158,6 +3194,23 @@ DMA is active, and no reload is pending. Custom register tracing
   `ADIOERR_NOALLOCATION` requires a fresh open. After `IOERR_ABORTED`,
   `CMD_READ` checks whether the key still owns the channel. If ownership
   cannot be confirmed, the same private open is attempted again.
+  On a program allocation, polling checks both the initial write and the
+  repeat for loss. For a write aborted with `IOERR_ABORTED`, `CMD_READ` checks the key. Confirmed
+  loss removes only that channel from the allocation mask.
+  For `ADCMD_FREE` the bridge matches the device and key and uses the
+  returned `io_Unit` mask, including the owned subset on
+  `ADIOERR_NOALLOCATION`. A copy and the holder can both free channels.
+  A free that overlaps an attached allocation waits for the Paula port
+  before native submission. The slot stays marked during the wait. Removal
+  during that wait leaves the command unsent. The native worker resets the
+  owned channels before acknowledging the free, so the bridge collects the
+  write replies without another flush. Partial release retains `LC`, `LEN`,
+  the length-valid flag, `PER` and `VOL`. Freeing a channel or losing it to
+  another open withdraws its interrupt request, also one from a word that
+  ended after DMA was stopped. A handler that has already been entered runs
+  to its end.
+  If the command has completed at `BeginIO()` return, the bridge applies
+  the result immediately, leaving any asynchronous reply for collection.
   `audio.device` writes one 32-bit stereo stream (`AHIST_S32S`) to shared
   `ahi.device` unit 0 (V6 or later). Each side holds the sum of two channels
   without clipping. The mixer halves each contribution to leave room for
@@ -3198,8 +3251,9 @@ DMA is active, and no reload is pending. Custom register tracing
   handler gives a parked task a deadline at the next word end.
 
   Allocation changes, failed writes and teardown do not start word timing.
-  On an attached channel a failed repeat leaves DMA selected. If the
-  initial write succeeded, a later DMA stop still starts word timing.
+  On an attached channel a failed repeat leaves DMA selected if the key
+  still owns the channel. If the initial write succeeded, a later DMA stop
+  still starts word timing.
 
 ### Beam Counter
 
@@ -3368,6 +3422,7 @@ wait and task-exit definitions from the selected source tree.
 | child projection | regressions/run_child_projection.py, test_child_projection.c | `create_proc`, `child_entry`, the `CreateNewProc` and `CreateProc` entries, the tag walker, the Process registry and the seglist copy extracted from the sources with a recording fixture: 191 checks in eight groups, among them a cancelled child, an owned copy and duplicate `NP_FreeSeglist` tags |
 | memory bounds | regressions/run_memory_bounds.py, test_memory_bounds.cpp | compiles `m68k_read16/32`, `m68k_write16/32` and `AROSMoira::read16/write16/read16OnReset/read16Dasm` extracted verbatim from the sources against a fixture; arenas of 0, 1, 2, 3, 4 and 17 bytes, the last complete word/longword, partial accesses, wrapping addresses near `UINT32_MAX`; rejected writes leave memory unchanged; custom-register dispatch, both sentinels and the low-vector guard; `--sanitize` adds ASan/UBSan |
 | device IORequests cleanup | regressions/run_device_ioreqs_cleanup.py, test_device_ioreqs_cleanup.c | task exit and teardown, peer submissions, audio reply routing and writeback, retained requests and late completion |
+| Paula allocations | regressions/run_chipset_bus.py, test_audio_allocations.inc | independent keys, partial frees, channel takeover and close after key reuse |
 | copied non-audio IORequests | regressions/run_io_copied_requests.py, test_io_copied_requests.c | timer, keyboard, console and input copies through the request paths, clipboard writes, update and reads across requests, clipboard, trackdisk and keyboard refusals with separate replies, unmatched copies, owner close with completing and stalled copies, slot pressure, saved results, address reuse and teardown |
 | input close and drain | regressions/run_input_close_drain_race.py, test_input_close_drain_race.c | a drain during handler removal, deferred close and replacement during a close delay |
 
@@ -3746,6 +3801,22 @@ Further limitations visible in the code:
 - A buffer of private playback can end and the program stop its DMA before
   the next clock poll. That end then sets no request of its own. The next
   word end sets one, unless DMA starts again first.
+- Two opens can wait for the same channel. If a native program takes it between
+  their two grants, the one with the lower precedence can come last. The bridge
+  then attaches the sound to the wrong open, and the channel is silent until
+  the program allocates it again. The reservations are not affected.
+- The bridge cannot tell a key that lost its channel from a new allocation with
+  the same number. The device numbers its keys with 16 bits. If a native
+  program gets a number that is still on record in an open, closing that open
+  frees the channel of the native program.
+- A stopped wait copies no result to the program's request. If the device
+  reported an error to it, a surviving task that looks at the request, mainly
+  a copy of one, can still see the result from before the command.
+- The saved keys cover allocations made through the bridge. If a native program
+  takes a channel before the reply is collected, the older allocation is still
+  attached, and the loss is noticed only when a write is refused.
+- A partial program allocation leaves the other channels silent. The
+  private open cannot fill gaps while any program allocation is attached.
 - Replacing a lost private Paula allocation stops the other voices sharing
   it. Selected voices restart from their registers only if all four channels
   can be allocated together. If that allocation is refused, the channel

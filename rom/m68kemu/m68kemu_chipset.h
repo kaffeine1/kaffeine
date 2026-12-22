@@ -202,8 +202,16 @@ ULONG m68k_chipset_wait_us(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl);
 unsigned m68k_chipset_wait_irq(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl);
 unsigned m68k_chipset_wait_irq_next(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl);
 
-void  m68k_paula_attach(struct M68KEmuContext *ctx, struct IORequest *io);
-BOOL  m68k_paula_holder(struct M68KEmuContext *ctx, struct IORequest *io);
+void  m68k_paula_attach(struct M68KEmuContext *ctx, const struct IORequest *io);
+void  m68k_paula_granted(struct M68KEmuContext *ctx, const struct IORequest *io);
+void  m68k_paula_detach(struct M68KEmuContext *ctx, const struct IORequest *io,
+                        const struct IORequest *heir);
+BOOL  m68k_paula_wait_free(struct M68KEmuContext *ctx, const struct IORequest *io);
+void  m68k_paula_release(struct M68KEmuContext *ctx, const struct IORequest *io);
+unsigned m68k_paula_key_slot(const struct M68KEmuContext *ctx, UWORD key);
+BOOL  m68k_paula_reserve(struct M68KEmuContext *ctx, unsigned slot);
+BOOL  m68k_paula_retire(struct M68KEmuContext *ctx, unsigned slot);
+BOOL  m68k_paula_holder(struct M68KEmuContext *ctx, const struct IORequest *io);
 void  m68k_paula_free(struct M68KEmuContext *ctx);
 
 #ifdef __cplusplus

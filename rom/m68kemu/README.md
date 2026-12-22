@@ -132,7 +132,11 @@ are served by `m68kemu_chipset.c`:
   completion.
 - **Paula audio**: **AUD0..3 LCH/LCL/LEN/PER/VOL** (`$DFF0A0-$DFF0D8`),
   forwarded to native `audio.device` (either the program's allocated channels or
-  a private allocation for register-only players); on the private allocation,
+  a private allocation for register-only players). Each channel keeps its own
+  allocation key, so independent opens can play together. Freeing or losing
+  one channel leaves the others playing. If two opens wait for one channel and a
+  native program takes it between their grants, the bridge can take the wrong
+  open for the last, and the channel stays silent. On the private allocation,
   single-buffer completion latches `INTF_AUD0..3` in `INTREQ`. `AUDxDAT` (PIO
   audio) is ignored. A failed private write clears the channel bit in `DMACONR`
   without changing `INTREQR`. To restart, the program sets that bit again

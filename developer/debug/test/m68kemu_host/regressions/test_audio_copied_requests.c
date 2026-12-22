@@ -386,6 +386,44 @@ static void m68k_paula_free(struct M68KEmuContext *ctx)
 {
     ctx->paula_holder = NULL;
 }
+
+static BOOL m68k_paula_reserve(struct M68KEmuContext *ctx, unsigned slot)
+{ (void)ctx; (void)slot; return TRUE; }
+/* The chipset bus fixture covers key retirement. */
+static unsigned m68k_paula_key_slot(const struct M68KEmuContext *ctx, UWORD key)
+{ (void)ctx; (void)key; return M68KEMU_MAX_IOREQS; }
+static void m68k_paula_granted(struct M68KEmuContext *ctx, const struct IORequest *io)
+{ (void)ctx; (void)io; }
+static BOOL m68k_paula_retire(struct M68KEmuContext *ctx, unsigned slot)
+{
+    (void)ctx;
+    (void)slot;
+    return TRUE;
+}
+
+static void m68k_paula_detach(struct M68KEmuContext *ctx, const struct IORequest *io,
+                              const struct IORequest *heir)
+{
+    (void)heir;
+    if (ctx->paula_holder == io)
+        m68k_paula_free(ctx);
+}
+
+static unsigned releases;
+static BOOL m68k_paula_wait_free(struct M68KEmuContext *ctx, const struct IORequest *io)
+{
+    (void)ctx;
+    (void)io;
+    return TRUE;
+}
+
+static void m68k_paula_release(struct M68KEmuContext *ctx, const struct IORequest *io)
+{
+    (void)ctx;
+    if (io->io_Command == ADCMD_FREE)
+        releases++;
+}
+
 BOOL m68k_release_copy(struct M68KEmuContext *ctx, struct M68KIoMap *m);
 IPTR m68k_AbortIO(struct M68KEmuContext *ctx, void *cpu);
 static void Delay(ULONG ticks)
@@ -707,6 +745,15 @@ static void test_copied_requests(void)
     cpu.a[1] = REQ;
     CHECK(m68k_DoIO(&ctx, &cpu) == 0);
     CHECK(last_flags == IOF_QUICK);
+
+    memcpy(mem + COPY, mem + REQ, IOA_SIZE);
+    m68k_write16(&ctx, COPY + IO_COMMAND, ADCMD_FREE);
+    mem[COPY + IO_FLAGS] = 0;
+    cpu.a[1] = COPY;
+    m68k_SendIO(&ctx, &cpu);
+    CHECK(releases == 1 && io_find(&ctx, COPY)->queued && !io_find(&ctx, COPY)->pending);
+    cpu.a[0] = DONE_PORT;
+    CHECK(thunk_exec_GetMsg(&ctx, &cpu) == COPY && releases == 1);
 
     test_copy_lifecycle(&ctx, &cpu);
 

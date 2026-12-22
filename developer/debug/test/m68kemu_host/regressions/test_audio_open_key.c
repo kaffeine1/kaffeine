@@ -141,6 +141,8 @@ static void CloseDevice(const struct IORequest *io) { abort(); }
 static struct MsgPort *CreateMsgPort(void) { return AllocVec(sizeof(struct MsgPort), MEMF_CLEAR); }
 static void DeleteMsgPort(struct MsgPort *port) { free(port); }
 void m68k_paula_attach(struct M68KEmuContext *ctx, struct IORequest *io) { attached = io; }
+static BOOL m68k_paula_reserve(struct M68KEmuContext *ctx, unsigned slot)
+{ (void)ctx; (void)slot; return TRUE; }
 
 static LONG OpenDevice(CONST_STRPTR name, ULONG unit, struct IORequest *io, ULONG flags)
 {

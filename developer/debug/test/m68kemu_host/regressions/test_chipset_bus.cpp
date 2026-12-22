@@ -15,6 +15,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -22,6 +23,7 @@
 #include <aros/debug.h>
 #include <devices/audio.h>
 #include <devices/timer.h>
+#include <exec/devices.h>
 #include <exec/errors.h>
 #include <exec/tasks.h>
 #include <hardware/intbits.h>
@@ -36,11 +38,38 @@
 #undef bug
 #define bug(...) ((void)0)
 
+/* The records of Paula grants, which their size tells apart. */
+static size_t record_size();
+static std::vector<void *> records;
+static bool no_records;
+
+static void *alloc_vec(size_t size)
+{
+    if (size != record_size())
+        return std::calloc(1, size);
+    if (no_records)
+        return nullptr;
+    records.push_back(std::calloc(1, size));
+    return records.back();
+}
+
+static void free_vec(void *ptr)
+{
+    const auto at = std::find(records.begin(), records.end(), ptr);
+    if (at != records.end())
+        records.erase(at);
+    std::free(ptr);
+}
+
+#undef AllocVec
+#undef FreeVec
+#define AllocVec(size, flags) (aros_alloc_t{alloc_vec(size)})
+#define FreeVec(ptr) free_vec(ptr)
+
 using u8 = UBYTE;
 using u16 = UWORD;
 using u32 = ULONG;
 
-struct Device { int unused; };
 static Device timer_device, audio_device;
 static struct Task test_task;
 struct Task *m68kemu_host_task = &test_task;
@@ -81,7 +110,12 @@ static unsigned allocated_ports;
 static UBYTE audio_open_mask;
 static BYTE audio_open_priority;
 static UWORD audio_key = 0x42;
+static WORD next_open_key;
 static bool audio_stolen;
+static bool audio_allocation_waits; /* the device keeps an ADCMD_ALLOCATE */
+static void (*audio_flush_hook)();
+static void (*audio_freed_hook)(IORequest *);
+static const Task *removed_audio_task;
 
 enum class DelayedAudioOp { abort_write, flush, close, pervol };
 
@@ -99,13 +133,10 @@ static DelayedAudioReply *delayed_audio;
 static struct IORequest *delayed_request;
 static constexpr auto audio_timeout = std::chrono::seconds(1);
 
-#ifdef CHIPSET_BLITTER_BUS
 static ULONG Wait(ULONG);
 static void Signal(struct Task *, ULONG);
-#else
-static ULONG Wait(ULONG) { std::abort(); }
-static void Signal(struct Task *, ULONG) { std::abort(); }
 
+#ifndef CHIPSET_BLITTER_BUS
 void m68k_gil_obtain(struct M68KEmuContext *ctx)
 {
     if (ctx->gil.owner && ctx->gil.owner != FindTask(NULL))
@@ -128,9 +159,9 @@ void m68k_gil_release_wait(struct M68KEmuContext *ctx)
 }
 #endif
 
-static void record_audio(struct IORequest *io)
+static void record_audio(const struct IORequest *io)
 {
-    auto *audio = reinterpret_cast<struct IOAudio *>(io);
+    const auto *audio = reinterpret_cast<const struct IOAudio *>(io);
     ULONG offset = io->io_Command == CMD_WRITE ?
         static_cast<ULONG>(reinterpret_cast<IPTR>(audio->ioa_Data) -
             reinterpret_cast<IPTR>(audio_memory)) : 0;
@@ -187,7 +218,7 @@ LONG OpenDevice(CONST_STRPTR name, ULONG, struct IORequest *io, ULONG)
             audio_stolen = false;
         }
         io->io_Unit = reinterpret_cast<struct Unit *>(static_cast<IPTR>(audio_open_mask));
-        audio->ioa_AllocKey = audio_key;
+        audio->ioa_AllocKey = next_open_key ? next_open_key++ : audio_key;
     }
     io->io_Device = &audio_device;
     return 0;
@@ -204,10 +235,18 @@ void CloseDevice(struct IORequest *io)
 {
     if (io->io_Device == &audio_device)
     {
+        /* Every write under this key must have ended. */
+        const auto *open = reinterpret_cast<const IOAudio *>(io);
         for (const auto *pending : audio_pending)
-            if (pending)
+            if (pending && reinterpret_cast<const IOAudio *>(pending)->ioa_AllocKey == open->ioa_AllocKey)
                 std::abort();
         ++audio_closes;
+        if (audio_freed_hook)
+        {
+            /* Native close frees every unit with the key of the request. */
+            io->io_Unit = reinterpret_cast<struct Unit *>(static_cast<IPTR>((1U << ADHARD_CHANNELS) - 1));
+            audio_freed_hook(io);
+        }
         if (delayed_audio && delayed_audio->op == DelayedAudioOp::close)
         {
             delay_native_reply(io);
@@ -218,6 +257,9 @@ void CloseDevice(struct IORequest *io)
 
 struct IORequest *CheckIO(struct IORequest *io)
 {
+    if ((io->io_Command == ADCMD_LOCK || io->io_Command == ADCMD_ALLOCATE) &&
+        !(io->io_Flags & IOF_QUICK) && io->io_Message.mn_Node.ln_Type == NT_MESSAGE)
+        return nullptr;
     for (const auto *pending : audio_pending)
         if (pending == io)
             return nullptr;
@@ -239,8 +281,29 @@ static void next_audio(unsigned ch)
     }
 }
 
+static void reply_audio(struct IORequest *io)
+{
+    if (track_audio_replies)
+    {
+        auto &list = io->io_Message.mn_ReplyPort->mp_MsgList;
+        auto &node = io->io_Message.mn_Node;
+        node.ln_Succ = reinterpret_cast<struct Node *>(&list.lh_Tail);
+        node.ln_Pred = list.lh_TailPred;
+        node.ln_Pred->ln_Succ = &node;
+        list.lh_TailPred = &node;
+        node.ln_Type = NT_REPLYMSG;
+        ++queued_audio_replies;
+    }
+}
+
 void AbortIO(struct IORequest *io)
 {
+    if ((io->io_Command == ADCMD_LOCK || io->io_Command == ADCMD_ALLOCATE) && !CheckIO(io))
+    {
+        io->io_Error = IOERR_ABORTED;
+        reply_audio(io);
+        return;
+    }
     for (auto &waiting : audio_waiting)
     {
         auto at = std::find(waiting.begin(), waiting.end(), io);
@@ -248,6 +311,7 @@ void AbortIO(struct IORequest *io)
         {
             waiting.erase(at);
             io->io_Error = IOERR_ABORTED;
+            reply_audio(io);
             ++audio_aborts;
             return;
         }
@@ -261,17 +325,8 @@ void AbortIO(struct IORequest *io)
             else
             {
                 next_audio(ch);
-                if (track_audio_replies)
-                {
-                    auto &list = io->io_Message.mn_ReplyPort->mp_MsgList;
-                    auto &node = io->io_Message.mn_Node;
-                    node.ln_Succ = reinterpret_cast<struct Node *>(&list.lh_Tail);
-                    node.ln_Pred = list.lh_TailPred;
-                    node.ln_Pred->ln_Succ = &node;
-                    list.lh_TailPred = &node;
-                    node.ln_Type = NT_REPLYMSG;
-                    ++queued_audio_replies;
-                }
+                io->io_Error = IOERR_ABORTED;
+                reply_audio(io);
             }
             ++audio_aborts;
             return;
@@ -333,6 +388,15 @@ void BeginIO(struct IORequest *io)
     record_audio(io);
     io->io_Error = 0;
     io->io_Message.mn_Node.ln_Type = NT_MESSAGE;
+    if (io->io_Command == ADCMD_LOCK || (io->io_Command == ADCMD_ALLOCATE && audio_allocation_waits))
+    {
+        io->io_Flags &= ~IOF_QUICK;
+        return;
+    }
+    if (io->io_Command == CMD_FLUSH && audio_flush_hook)
+        audio_flush_hook();
+    if (io->io_Command == ADCMD_FREE && audio_freed_hook)
+        audio_freed_hook(io);
     if (audio_stolen && (io->io_Command == CMD_READ || io->io_Command == CMD_WRITE))
     {
         io->io_Unit = nullptr;
@@ -352,7 +416,12 @@ void BeginIO(struct IORequest *io)
     if (!audio_async || io->io_Command != CMD_WRITE || io->io_Error)
     {
         if (!(io->io_Flags & IOF_QUICK))
-            io->io_Message.mn_Node.ln_Type = NT_REPLYMSG;
+        {
+            if (track_audio_replies)
+                reply_audio(io);
+            else
+                io->io_Message.mn_Node.ln_Type = NT_REPLYMSG;
+        }
         return;
     }
     if (io->io_Device != &audio_device)
@@ -387,7 +456,16 @@ void DoIO(struct IORequest *io)
     if (!(io->io_Flags & IOF_QUICK))
         WaitIO(io);
 }
-struct Message *GetMsg(struct MsgPort *) { return nullptr; }
+struct Message *GetMsg(struct MsgPort *port)
+{
+    auto *node = RemHead(&port->mp_MsgList);
+    if (node)
+    {
+        node->ln_Succ = node->ln_Pred = nullptr;
+        --queued_audio_replies;
+    }
+    return reinterpret_cast<Message *>(node);
+}
 ULONG m68kemu_host_read_eclock(struct Device *device, struct EClockVal *value)
 {
     if (device != &timer_device) std::abort();
@@ -399,9 +477,12 @@ ULONG m68kemu_host_read_eclock(struct Device *device, struct EClockVal *value)
 void m68k_low_write_trap(struct M68KEmuContext *, ULONG, const char *) { std::abort(); }
 void m68k_planar_touch(struct M68KEmuContext *, ULONG, ULONG) { std::abort(); }
 
-BOOL m68k_task_removed(M68KEmuContext *) { return FALSE; }
+BOOL m68k_task_removed(M68KEmuContext *) { return removed_audio_task && removed_audio_task == FindTask(NULL); }
 
 #include "chipset.inc"
+
+static size_t record_size() { return sizeof(M68KPaulaGrant); }
+
 #include "constants.inc"
 
 struct MemoryCallbacks
@@ -1786,6 +1867,8 @@ static void test_register_pcm()
     m68k_chipset_close(ctx.get());
 }
 
+#include "test_audio_allocations.inc"
+
 static void test_paula_dma_stop()
 {
     constexpr ULONG dmacon = 0xDFF096, intena = 0xDFF09A, intreq = 0xDFF09C, intreqr = 0xDFF01E;
@@ -2439,6 +2522,48 @@ int main(int argc, char **argv)
     test_paula_restart(IOERR_ABORTED, true, true);
     test_delayed_paula_reply();
     test_paula_dma_stop();
+    test_program_allocations(test_separate_keys);
+    test_program_allocations([](AROSMoira &bus) { test_end_loops(bus, false); });
+    test_program_allocations([](AROSMoira &bus) { test_end_loops(bus, true); });
+    test_program_allocations([](AROSMoira &bus) { test_stopped_channel(bus, false); });
+    test_program_allocations([](AROSMoira &bus) { test_stopped_channel(bus, true); });
+    test_program_allocations(test_channel_takeover);
+    test_program_allocations(test_crossed_attach);
+    test_program_allocations(test_deleted_copy);
+    test_program_allocations([](AROSMoira &bus) { test_uncollected_allocation(bus, false); });
+    test_program_allocations([](AROSMoira &bus) { test_uncollected_allocation(bus, true); });
+    test_program_allocations([](AROSMoira &bus) { test_late_reply(bus, false); });
+    test_program_allocations([](AROSMoira &bus) { test_late_reply(bus, true); });
+    test_program_allocations(test_waiting_allocations);
+    test_program_allocations([](AROSMoira &bus) { test_misleading_grants(bus, false, false); });
+    test_program_allocations([](AROSMoira &bus) { test_misleading_grants(bus, false, true); });
+    test_program_allocations([](AROSMoira &bus) { test_misleading_grants(bus, true, false); });
+    test_program_allocations([](AROSMoira &bus) { test_misleading_grants(bus, true, true); });
+    test_program_allocations([](AROSMoira &bus) { test_same_key_grant(bus, false); });
+    test_program_allocations([](AROSMoira &bus) { test_same_key_grant(bus, true); });
+    test_program_allocations(test_shared_key);
+    test_program_allocations([](AROSMoira &bus) { test_unreserved_allocation(bus, false, false); });
+    test_program_allocations([](AROSMoira &bus) { test_unreserved_allocation(bus, true, false); });
+    test_program_allocations([](AROSMoira &bus) { test_unreserved_allocation(bus, false, true); });
+    test_program_allocations([](AROSMoira &bus) { test_unreserved_allocation(bus, true, true); });
+    test_program_allocations(test_stopped_wait);
+    test_program_allocations([](AROSMoira &bus) { test_unreserved_open(bus, 0); });
+    test_program_allocations([](AROSMoira &bus) { test_unreserved_open(bus, 29); });
+    test_program_allocations(test_open_without_length);
+    test_program_allocations(test_merged_grant);
+    test_program_allocations([](AROSMoira &bus) { test_unused_record(bus, false, Unused::failed); });
+    test_program_allocations([](AROSMoira &bus) { test_unused_record(bus, true, Unused::failed); });
+    test_program_allocations([](AROSMoira &bus) { test_unused_record(bus, false, Unused::aborted); });
+    test_program_allocations([](AROSMoira &bus) { test_unused_record(bus, true, Unused::aborted); });
+    test_program_allocations([](AROSMoira &bus) { test_unused_record(bus, false, Unused::closed); });
+    test_program_allocations([](AROSMoira &bus) { test_unused_record(bus, true, Unused::closed); });
+    test_program_allocations([](AROSMoira &bus) { test_unused_record(bus, true, Unused::exited); });
+    test_program_allocations([](AROSMoira &bus) { test_unused_record(bus, true, Unused::empty); });
+    test_program_allocations([](AROSMoira &bus) { test_open_after_grant(bus, false); });
+    test_program_allocations([](AROSMoira &bus) { test_open_after_grant(bus, true); });
+
+    test_program_allocations(test_busy_free);
+    test_program_allocations(test_reused_key_close);
     m68k_vbl_close(ctx.get());
     m68k_vbl_close(other.get());
     std::printf("%u/%u chipset observations matched\n", checks - failures, checks);

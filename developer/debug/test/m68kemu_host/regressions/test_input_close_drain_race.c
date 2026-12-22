@@ -55,6 +55,7 @@ typedef IPTR BPTR;
 
 #define IOF_QUICK          1
 #define IOERR_OPENFAIL    (-1)
+#define ADIOERR_ALLOCFAILED (-11)
 #define IOERR_ABORTED (-2)
 #define IOERR_BADLENGTH (-4)
 #define IOERR_UNITBUSY (-6)
@@ -434,9 +435,19 @@ static void Delay(ULONG ticks)
         g_delay_hook();
 }
 
+static BOOL m68k_paula_reserve(struct M68KEmuContext *ctx, unsigned slot)
+{ (void)ctx; (void)slot; return TRUE; }
+static unsigned m68k_paula_key_slot(const struct M68KEmuContext *ctx, UWORD key)
+{ (void)ctx; (void)key; return M68KEMU_MAX_IOREQS; }
+static void m68k_paula_granted(struct M68KEmuContext *ctx, const struct IORequest *io)
+{ (void)ctx; (void)io; }
 static BOOL m68k_paula_holder(struct M68KEmuContext *ctx, struct IORequest *io)
 { (void)ctx; (void)io; return FALSE; }
-static void m68k_paula_free(struct M68KEmuContext *ctx) { (void)ctx; }
+static void m68k_paula_detach(struct M68KEmuContext *ctx, const struct IORequest *io,
+                              const struct IORequest *heir)
+{ (void)ctx; (void)io; (void)heir; }
+static void m68k_paula_release(struct M68KEmuContext *ctx, const struct IORequest *io)
+{ (void)ctx; (void)io; }
 static void m68k_paula_attach(struct M68KEmuContext *ctx, struct IORequest *io)
 { (void)ctx; (void)io; }
 static void audio_begin(struct M68KEmuContext *ctx, struct M68KIoMap *m, UBYTE flags)
