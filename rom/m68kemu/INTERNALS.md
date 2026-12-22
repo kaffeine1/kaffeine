@@ -149,6 +149,13 @@ MemHeaders' chunk lists, so a program that walks `MemList` sees the real state;
   area, blocks with a bad header, and blocks already on the free list (the
   program's `FreeMem()` takes any pointer); then address-ordered insertion with
   forward and backward coalescing
+- **Pins**: `m68k_heap_pin()` keeps the one live block that holds a span
+  allocated while native code writes there and an interrupt handler of the
+  program can run. A free of that block is remembered and carried out by the
+  last `m68k_heap_unpin()`. A free that only touches it is ignored. The pin
+  covers the allocation as a whole. It does not follow parts that a program
+  hands out of the block itself with its own `MemHeader`, `Allocate()` and
+  `Deallocate()`: a part reused during the write is overwritten
 - **AvailMem**: `M68KEmu_HeapAvail()` handles `MEMF_CHIP`, `MEMF_FAST`,
   `MEMF_TOTAL` and `MEMF_LARGEST`
 - **AllocAbs**: `M68KEmu_HeapAllocAbs()` carves an aligned block spanning a fixed

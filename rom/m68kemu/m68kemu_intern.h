@@ -63,6 +63,16 @@ struct M68KHeapAlloc
     ULONG size;                 /* exact size requested */
 };
 
+/* A block that native code fills while interrupt handlers of the program can
+   run. Linked under the lock on the native stack of the task that waits. */
+struct M68KHeapPin
+{
+    struct M68KHeapPin *next;
+    ULONG start, end;           /* chunk header and exclusive end of the block */
+    ULONG allocation;           /* address returned to the caller */
+    BOOL  free_pending;         /* the program freed the block meanwhile */
+};
+
 /* a free heap block is an Amiga MemChunk */
 #define FB_NEXT 0
 #define FB_SIZE 4
@@ -507,6 +517,8 @@ struct M68KEmuContext
     ULONG   heap_alloc_cap;
     ULONG   heap_alloc_live;
     ULONG   heap_alloc_used;    /* live + tombstones */
+    struct M68KHeapPin *heap_pins;
+    ULONG   heap_pin_hint;      /* record of the last pin, always checked again */
 
     struct M68KFakeLibBase libs[M68KEMU_MAX_LIBS];
     UWORD   num_libs;
@@ -942,6 +954,10 @@ ULONG  M68KEmu_HeapAlloc(struct M68KEmuContext *ctx, ULONG size, ULONG requireme
 void   m68k_heap_track_add(struct M68KEmuContext *ctx, ULONG blk, ULONG addr, ULONG size);
 void   m68k_heap_track_del(struct M68KEmuContext *ctx, ULONG blk);
 BOOL   M68KEmu_HeapIsExact(const struct M68KEmuContext *ctx, ULONG addr, ULONG size);
+/* Keep the block that holds [addr, addr + size) allocated until the unpin.
+   FALSE without a pin when no single live block holds the whole span. */
+BOOL   m68k_heap_pin(struct M68KEmuContext *ctx, struct M68KHeapPin *pin, ULONG addr, ULONG size);
+void   m68k_heap_unpin(struct M68KEmuContext *ctx, struct M68KHeapPin *pin);
 BOOL   M68KEmu_HeapFreeExact(struct M68KEmuContext *ctx, ULONG addr, ULONG size);
 ULONG  m68k_socket_open(struct M68KEmuContext *ctx, const char *name);   /* m68kemu_socket.c */
 BOOL   m68k_socket_task_open(struct M68KEmuContext *ctx);

@@ -248,6 +248,8 @@ static void M68KEmu_GuestObjectsFreed(struct M68KEmuContext *, ULONG, ULONG) {}
 static void m68k_port_twins_freed(struct M68KEmuContext *, ULONG, ULONG) {}
 static void m68k_heap_track_add(struct M68KEmuContext *, ULONG, ULONG, ULONG) {}
 static void m68k_heap_track_del(struct M68KEmuContext *, ULONG) {}
+/* Nothing pins a block here */
+static BOOL heap_free_pinned(struct M68KEmuContext *, ULONG, ULONG) { return FALSE; }
 static void m68k_screen_extras(struct M68KEmuContext *, ULONG, struct Screen *) {}
 static void m68k_drawinfo_extras(struct M68KEmuContext *, ULONG, struct DrawInfo *) {}
 static void m68k_own_rps_freed(struct M68KEmuContext *, ULONG, ULONG) {}
