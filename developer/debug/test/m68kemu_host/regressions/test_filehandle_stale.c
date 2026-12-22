@@ -217,7 +217,8 @@ static void Permit(void) {}
 static void m68k_gil_release(struct M68KEmuContext *ctx) { (void)ctx; }
 static void m68k_gil_obtain(struct M68KEmuContext *ctx) { (void)ctx; }
 static void m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG mask) { (void)ctx; (void)mask; abort(); }
-static void m68k_wait_native_port(struct M68KEmuContext *ctx, const struct MsgPort *port) { (void)ctx; (void)port; abort(); }
+static void m68k_wait_native_port(struct M68KEmuContext *ctx, ULONG mp, const struct MsgPort *port)
+{ (void)ctx; (void)mp; (void)port; abort(); }
 static void m68k_window_flags_in(struct M68KEmuContext *ctx) { (void)ctx; }
 static ULONG m68k_ioreq_of(struct M68KEmuContext *ctx, struct Message *msg) { (void)ctx; (void)msg; return 0; }
 static ULONG m68k_ioreq_getmsg(struct M68KEmuContext *ctx, struct Message *msg) { (void)ctx; (void)msg; return 0; }
@@ -228,7 +229,6 @@ static BOOL deliver_wbstartup(struct M68KEmuContext *ctx, struct MsgPort *port, 
 static BOOL IsListEmpty(struct List *list) { return !list->lh_Head; }
 static void Signal(struct Task *task, ULONG mask) { (void)task; (void)mask; }
 static void PutMsg(struct MsgPort *port, struct Message *msg) { port->mp_MsgList.lh_Head = msg; }
-static struct Message *WaitPort(struct MsgPort *port) { return port->mp_MsgList.lh_Head; }
 static struct Message *GetMsg(struct MsgPort *port) { struct Message *m = port->mp_MsgList.lh_Head; port->mp_MsgList.lh_Head = NULL; return m; }
 static ULONG m68k_process_of(struct M68KEmuContext *ctx, struct Task *task) { (void)ctx; (void)task; return 0x200; }
 static void m68k_process_stream_selected(struct M68KEmuContext *ctx, ULONG mp, struct Task *t, int which, BPTR stream)

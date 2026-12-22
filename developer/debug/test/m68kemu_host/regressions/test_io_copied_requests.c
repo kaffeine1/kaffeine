@@ -2577,7 +2577,6 @@ static void CloseWindow(const struct Window *w)
 static void m68k_screen_bitmap_flush(const struct M68KEmuContext *ctx) {}
 static void (*wait_hook)(void);
 static ULONG m68k_port_wait(const struct M68KEmuContext *ctx, ULONG addr) { abort(); }
-static struct Message *WaitPort(const struct MsgPort *port) { abort(); }
 static ULONG m68k_wait_sigs(const struct M68KEmuContext *ctx, ULONG mask)
 {
     if (wait_hook)
@@ -2588,7 +2587,7 @@ static ULONG m68k_wait_sigs(const struct M68KEmuContext *ctx, ULONG mask)
         abort();
     return mask;
 }
-static void m68k_wait_native_port(const struct M68KEmuContext *ctx, const struct MsgPort *port)
+static void m68k_wait_native_port(const struct M68KEmuContext *ctx, ULONG mp, const struct MsgPort *port)
 {
     m68k_wait_sigs(ctx, 1UL << port->mp_SigBit);
 }

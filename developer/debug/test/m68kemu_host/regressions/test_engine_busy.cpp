@@ -4605,6 +4605,91 @@ static void remote_remtask_peers(bool remove_remover)
     destroy_ctx_clean(ctx);
 }
 
+enum class LostPort { deleted, replaced, foreign };
+
+/* A peer takes the port away while a task waits on it. The old native port
+   stays allocated and holds a message, so a read of its queue would return
+   one for an address that is no longer that port. */
+static void waitport_loses_binding(LostPort mode)
+{
+    M68KEmuLibBase base = {};
+    TestDomain domain;
+    g_audio_gate.reset();
+    reset_host_task(main_host_task);
+    auto *ctx = make_ctx(&base, &domain);
+    HostTask waiter;
+    reset_host_task(waiter);
+    struct MsgPort port = {}, other = {};
+    struct Message stale = {};
+    const bool soft = mode == LostPort::replaced;
+    const bool foreign = mode == LostPort::foreign;
+    const ULONG sig = soft ? SIGF_M68KEMU : 1UL << 20;
+
+    port.mp_Flags = PA_SIGNAL;
+    port.mp_SigBit = soft ? SIGB_M68KEMU : 20;
+    port.mp_SigTask = foreign ? &main_host_task.task : &waiter.task;
+    NEWLIST(&port.mp_MsgList);
+    NEWLIST(&other.mp_MsgList);
+
+    m68k_gil_obtain(ctx);
+    m68k_chipset_write16(ctx, 0x09A, 0x7FFF);
+    const ULONG port_addr = M68KEmu_HeapAlloc(ctx, M68K_SIZEOF_MSGPORT, MEMF_CLEAR);
+    const UWORD slot = ctx->num_shadows++;
+    std::memset(&ctx->shadow_map[slot], 0, sizeof(ctx->shadow_map[slot]));
+    ctx->shadow_map[slot].m68k_addr = port_addr;
+    ctx->shadow_map[slot].native_ptr = &port;
+    m68k_gil_release(ctx);
+
+    auto lose_port = [&] {
+        struct List &list = port.mp_MsgList;
+        stale.mn_Node.ln_Succ = reinterpret_cast<struct Node *>(&list.lh_Tail);
+        stale.mn_Node.ln_Pred = reinterpret_cast<struct Node *>(&list.lh_Head);
+        list.lh_Head = list.lh_TailPred = &stale.mn_Node;
+        if (soft)
+            ctx->shadow_map[slot].native_ptr = &other;
+        else
+            shadow_remove(ctx, port_addr);
+    };
+
+    std::atomic<bool> done{false};
+    IPTR result = 1;
+    WorkerThread thread([&] {
+        tls_task = &waiter;
+        m68k_gil_obtain(ctx);
+        {
+            AROSMoira cpu(ctx);
+            cpu.setA(0, port_addr);
+            result = engine_busy_thunk_WaitPort(ctx, &cpu);
+        }
+        m68k_ts_drop(ctx);
+        m68k_gil_release(ctx);
+        publish_checkpoint(done);
+    });
+    wait_blocked_or_done(waiter, done, 1, sig);
+    m68k_gil_obtain(ctx);
+    check(is_task_waiting(waiter, sig) && !done.load() && ctx->chipset_waiters,
+          "WaitPort sleeps on the empty port before the peer runs");
+    lose_port();
+    m68k_gil_release(ctx);
+    engine_busy_signal(&waiter.task, sig);
+    {
+        std::unique_lock<std::mutex> lk(g_event_mu);
+        if (!g_event_cv.wait_for(lk, std::chrono::seconds(2), [&] { return done.load(); }))
+        {
+            std::fprintf(stderr, "FAIL: WaitPort did not return after its port was lost\n");
+            std::_Exit(EXIT_FAILURE);
+        }
+    }
+    thread.join();
+    check(result == 0 && !ctx->faulted && !ctx->chipset_waiters,
+          foreign ? "a deleted port that signals another task ends WaitPort with zero"
+          : soft ? "a replaced soft port ends WaitPort with zero"
+                 : "a deleted port ends WaitPort with zero");
+    if (soft)
+        shadow_remove(ctx, port_addr);
+    destroy_ctx_clean(ctx);
+}
+
 static void group12_mementry_cleanup()
 {
     auto link_memlist = [](M68KEmuContext *ctx, ULONG task_addr, const std::vector<ULONG> &mls) {
@@ -5421,6 +5506,9 @@ int main()
     remote_remtask_wait(RemovalWait::fallback);
     remote_remtask_waitport(false);
     remote_remtask_waitport(true);
+    waitport_loses_binding(LostPort::deleted);
+    waitport_loses_binding(LostPort::replaced);
+    waitport_loses_binding(LostPort::foreign);
     remote_remtask_loop();
     remote_remtask_peers(false);
     remote_remtask_peers(true);

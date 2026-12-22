@@ -89,10 +89,11 @@ static auto *const child_task = child_irq_task();
 enum class ArmInWait { none, vblank, intena, cia, earlier_cia };
 
 enum class TimerCase {
-    none, single, shared, abort, ignored, foreign, predicate, packet_waitchar, packet_read,
-    packet_console
+    none, single, shared, unbound, abort, ignored, foreign, predicate, packet_waitchar,
+    packet_read, packet_console
 };
 static constexpr ULONG TIMER_IO = 0x3800;
+static constexpr ULONG TIMER_PORT = 0x3840;
 static constexpr ULONG REPLY_SIG = 1u << 17;
 static constexpr ULONG TIMER_US = 3 * VBL_US + 5000;
 
@@ -275,7 +276,8 @@ static void timer_reply(struct IORequest *io)
         return;
 
     auto &list = io->io_Message.mn_ReplyPort->mp_MsgList;
-    if (host.timer_case == TimerCase::shared && host.submissions)
+    if ((host.timer_case == TimerCase::shared || host.timer_case == TimerCase::unbound) &&
+        host.submissions)
         enqueue_reply(list, host.other.mn_Node);
     enqueue_reply(list, io->io_Message.mn_Node);
     reinterpret_cast<struct timerequest *>(io)->tr_time = {};
@@ -557,6 +559,10 @@ ULONG Wait(ULONG sigs)
         assert(!(mask & ~sigs));
         if (mask)
         {
+            /* The program address goes after the reply. The native queue
+               stays allocated, so collection can still unlink the request. */
+            if (host.timer_case == TimerCase::unbound && (mask & REPLY_SIG))
+                host.ctx->num_shadows = 0;
             host.timer_wakes++;
             return mask;
         }
@@ -809,6 +815,9 @@ static void setup_timer(M68KEmuContext *ctx, TimerCase mode, MsgPort &port, time
     slot.native = host.program;
     slot.m68k = TIMER_IO;
     slot.kind = DEV_TIMER;
+    ctx->shadow_map[0].m68k_addr = TIMER_PORT;
+    ctx->shadow_map[0].native_ptr = &port;
+    ctx->num_shadows = 1;
 }
 
 static LONG run_timer_call(M68KEmuContext *ctx)
@@ -973,13 +982,15 @@ static bool run_timer(M68KEmuContext *ctx, TimerCase mode)
     bool shared = mode == TimerCase::shared;
     /* AbortIO replies inside the server, after Wait has consumed its mask. */
     assert(child_task->tc_SigRecvd == (APP_SIG | ((shared || aborted) ? REPLY_SIG : 0)));
-    if (shared)
+    if (shared || mode == TimerCase::unbound)
     {
+        /* Only a queue that is still bound gets its signal back. */
         auto *other = RemHead(&port.mp_MsgList);
         assert(other == &host.other.mn_Node);
     }
     assert(IsListEmpty(&port.mp_MsgList));
     slot = {};
+    ctx->num_shadows = 0;
     CloseDevice(host.program);
     host.program = nullptr;
     m68k_ts_timers_free(host.child);
@@ -1390,7 +1401,7 @@ int main(int argc, char **argv)
                     TimerCase::packet_console);
     ok &= test_case("predicate wait with late CIA-A", 0, true, true,
                     ArmInWait::earlier_cia, TimerCase::predicate);
-    for (auto mode : {TimerCase::single, TimerCase::shared, TimerCase::abort,
+    for (auto mode : {TimerCase::single, TimerCase::shared, TimerCase::unbound, TimerCase::abort,
                       TimerCase::ignored, TimerCase::foreign})
     {
         ok &= test_case("timer WaitIO", 3, true, true, ArmInWait::none, mode);

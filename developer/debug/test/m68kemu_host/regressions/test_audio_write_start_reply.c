@@ -525,12 +525,7 @@ static void fixture_window_flags_in(struct M68KEmuContext *ctx) {}
 static ULONG m68k_port_is_68k(struct M68KEmuContext *ctx, ULONG addr) { return 0; }
 static ULONG m68k_port_wait(struct M68KEmuContext *ctx, ULONG addr) { return 0; }
 static ULONG m68k_port_getmsg(struct M68KEmuContext *ctx, ULONG addr) { return 0; }
-static void m68k_wait_native_port(struct M68KEmuContext *ctx, const struct MsgPort *port) { abort(); }
-static struct Message *WaitPort(struct MsgPort *port)
-{
-    struct List *list = &port->mp_MsgList;
-    return IsListEmpty(list) ? NULL : (struct Message *)list->lh_Head;
-}
+static void m68k_wait_native_port(struct M68KEmuContext *ctx, ULONG mp, const struct MsgPort *port) { abort(); }
 static ULONG m68k_msg_from_native(struct M68KEmuContext *ctx, struct Message *msg)
 {
     return 0;

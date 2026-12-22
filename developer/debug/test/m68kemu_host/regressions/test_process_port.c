@@ -170,7 +170,6 @@ static struct Message *GetMsg(struct MsgPort *port)
     return msg;
 }
 static void ReplyMsg(struct Message *msg) { PutMsg(msg->mn_ReplyPort, msg); }
-static struct Message *WaitPort(struct MsgPort *port) { (void)port; abort(); }
 static void m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG mask)
 {
     (void)ctx; (void)mask;
@@ -178,8 +177,9 @@ static void m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG mask)
     exit(EXIT_FAILURE);
 }
 
-static void m68k_wait_native_port(struct M68KEmuContext *ctx, const struct MsgPort *port)
+static void m68k_wait_native_port(struct M68KEmuContext *ctx, ULONG mp, const struct MsgPort *port)
 {
+    (void)mp;
     m68k_wait_sigs(ctx, 1UL << port->mp_SigBit);
 }
 

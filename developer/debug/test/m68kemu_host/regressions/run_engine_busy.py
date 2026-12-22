@@ -83,7 +83,7 @@ def prepare(bridge, output):
 
     wait_code = tasks_text[tasks_text.index("struct M68KChipsetWaiter\n{"):
                            tasks_text.index("static BOOL cia_wait_req(")]
-    wait_code += extract_struct(tasks, "M68KWait")
+    wait_code += extract_struct(tasks, "M68KWait") + extract_struct(tasks, "PortWait")
     wait_code += "".join(extract_function(tasks, name) for name in (
         "cia_wait_req", "timer_reap", "m68k_ts_timers_free", "packet_reply_port",
         "m68k_task_removed",

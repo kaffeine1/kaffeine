@@ -399,7 +399,7 @@ static ULONG m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG mask)
     if (!(signals & mask)) ctx->faulted = TRUE;
     return SetSignal(0, mask) & mask;
 }
-static void m68k_wait_native_port(struct M68KEmuContext *ctx, const struct MsgPort *port)
+static void m68k_wait_native_port(struct M68KEmuContext *ctx, ULONG mp, const struct MsgPort *port)
 {
     m68k_wait_sigs(ctx, 1UL << port->mp_SigBit);
 }

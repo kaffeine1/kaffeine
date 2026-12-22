@@ -41,12 +41,6 @@ ULONG m68k_ioreq_of(struct M68KEmuContext *ctx, APTR native)
     return 0;
 }
 
-static struct Message *WaitPort(struct MsgPort *port)
-{
-    (void)port;
-    abort();
-}
-
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #include "thunks.inc"

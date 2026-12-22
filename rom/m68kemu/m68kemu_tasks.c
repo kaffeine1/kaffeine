@@ -434,8 +434,10 @@ struct TimerWait
     const struct M68KIoMap *map;
     struct IORequest *io;
     ULONG addr;
-    struct MsgPort *port;
+    struct MsgPort *port;   /* NULL once the program's port is gone */
     struct M68KTaskState *ts;
+    struct M68KEmuContext *ctx;
+    ULONG port_addr;        /* zero for the request's private queue */
 };
 
 static BOOL timer_lost(const struct TimerWait *timer)
@@ -445,16 +447,37 @@ static BOOL timer_lost(const struct TimerWait *timer)
     return m->native != timer->io || m->m68k != timer->addr || m->lost_process_port;
 }
 
+/* The program address that a reply port is bound to, zero if none. */
+static ULONG port_address(struct M68KEmuContext *ctx, const struct MsgPort *port)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].native_ptr == port &&
+            shadow_lookup(ctx, ctx->shadow_map[i].m68k_addr) == port)
+            return ctx->shadow_map[i].m68k_addr;
+    return 0;
+}
+
+/* A borrowed reply port can lose its shadow independently of the request.
+   Keep polling the request then, but never look at the queue again. */
+static struct MsgPort *timer_port(struct TimerWait *timer)
+{
+    if (timer->port && (timer->io->io_Message.mn_ReplyPort != timer->port ||
+                        (timer->port_addr &&
+                         shadow_lookup(timer->ctx, timer->port_addr) != timer->port)))
+        timer->port = NULL;
+    return timer->port;
+}
+
 static BOOL timer_ready(struct M68KWait *wait, void *data)
 {
-    const struct TimerWait *timer = data;
+    struct TimerWait *timer = (struct TimerWait *)data;
 
     /* DOS can reclaim an embedded Process port during the sleep. */
     if ((wait->slept && timer_lost(timer)) || CheckIO(timer->io))
         return TRUE;
-    struct MsgPort *port = timer->port;
+    const struct MsgPort *port = timer_port(timer);
     wait->sigs = 0;
-    if ((port->mp_Flags & PF_ACTION) == PA_SIGNAL && port->mp_SigTask == timer->ts->task &&
+    if (port && (port->mp_Flags & PF_ACTION) == PA_SIGNAL && port->mp_SigTask == timer->ts->task &&
         port->mp_SigBit < 32)
         wait->sigs = 1UL << port->mp_SigBit;
     return FALSE;
@@ -467,21 +490,24 @@ BOOL m68k_wait_timer(struct M68KEmuContext *ctx, const struct M68KIoMap *m)
     struct M68KTaskState *ts = m68k_ts(ctx);
     struct IORequest *io = m->native;
     struct MsgPort *port = io->io_Message.mn_ReplyPort;
-    struct TimerWait timer = {m, io, m->m68k, port, ts};
+    struct TimerWait timer = {m, io, m->m68k, port, ts, ctx, 0};
 
     if (!port || !ts->cur_cpu || ctx->gil.depth > 1 || ctx->faulted ||
         m68k_task_removed(ctx) || CheckIO(io) || !cia_wait_req(ts))
         return FALSE;
 
+    if (port != m->ownport && !(timer.port_addr = port_address(ctx, port)))
+        timer.port = NULL;
     /* Even a signalling twin can be disarmed during the lock drop. */
     struct M68KWait wait = {0, 20000, 0, FALSE, FALSE};
     wait_until(ctx, ts, &wait, timer_ready, &timer);
     if (wait.slept && timer_lost(&timer))
         return FALSE;
     BOOL done = CheckIO(io) != NULL && !m68k_task_removed(ctx);
+    port = timer_port(&timer);
     if (done)
         WaitIO(io);
-    if (wait.received && !IsListEmpty(&port->mp_MsgList) &&
+    if (wait.received && port && !IsListEmpty(&port->mp_MsgList) &&
         (port->mp_Flags & PF_ACTION) == PA_SIGNAL && port->mp_SigTask == ts->task)
         SetSignal(wait.received, wait.received);
     return done;
@@ -514,17 +540,26 @@ ULONG m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG sigs)
     return wait_core(ctx, sigs, NULL);
 }
 
+struct PortWait
+{
+    struct M68KEmuContext *ctx;
+    ULONG addr;
+    const struct MsgPort *port;
+};
+
+/* A deleted port ends the wait before its queue is read. */
 static BOOL port_filled(struct M68KWait *wait, void *data)
 {
-    const struct MsgPort *port = (const struct MsgPort *)data;
+    const struct PortWait *reply = (const struct PortWait *)data;
 
     (void)wait;
-    return !IsListEmpty(&port->mp_MsgList);
+    return shadow_lookup(reply->ctx, reply->addr) != reply->port ||
+           !IsListEmpty(&reply->port->mp_MsgList);
 }
 
 /* A soft twin signals only the private bit, which Wait() hides. Test its
    queue instead. The interrupt can also leave the reply there. */
-void m68k_wait_native_port(struct M68KEmuContext *ctx, struct MsgPort *port)
+void m68k_wait_native_port(struct M68KEmuContext *ctx, ULONG mp, const struct MsgPort *port)
 {
     if (port->mp_SigBit != SIGB_M68KEMU)
     {
@@ -532,7 +567,8 @@ void m68k_wait_native_port(struct M68KEmuContext *ctx, struct MsgPort *port)
         return;
     }
     struct M68KWait wait = {0, 0, 0, FALSE, TRUE};
-    if (wait_until(ctx, m68k_ts(ctx), &wait, port_filled, port))
+    struct PortWait reply = {ctx, mp, port};
+    if (wait_until(ctx, m68k_ts(ctx), &wait, port_filled, &reply))
         SetSignal(0, SIGF_M68KEMU);
 }
 
