@@ -113,6 +113,7 @@ struct M68KChipset
     struct M68KIntVector vectors[INTB_INTEN + 1];
     struct M68KIrqDispatch irq[M68KEMU_IRQ_LEVELS + 1];
     UBYTE irq_active;           /* one bit per IPL in service */
+    UWORD irq_retry;            /* INTREQ bits a sole vector left set */
     ULONG   vbl_count;
     APTR    vbl_timerport;
     APTR    vbl_timerio;
@@ -196,7 +197,10 @@ BOOL  m68k_chipset_wait_armed(struct M68KEmuContext *ctx, void *cpu);
 BOOL  m68k_chipset_peer_out(const struct M68KEmuContext *ctx);
 BOOL  m68k_chipset_wait_source(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl);
 ULONG m68k_chipset_wait_us(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl);
+/* A service pass offers a request its vector left set once. The first call
+   of a pass allows the retry, the next calls take only other requests. */
 unsigned m68k_chipset_wait_irq(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl);
+unsigned m68k_chipset_wait_irq_next(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl);
 
 void  m68k_paula_attach(struct M68KEmuContext *ctx, struct IORequest *io);
 BOOL  m68k_paula_holder(struct M68KEmuContext *ctx, struct IORequest *io);

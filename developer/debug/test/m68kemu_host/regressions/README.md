@@ -2869,6 +2869,12 @@ checks that a program's request is due immediately and dispatched once
 without a private audio allocation. The query for a wait source must accept
 pending or playing audio with a handler and refuse a masked level, audio that
 only needs polling and a CIA line that no handler takes.
+The `SetIntVector()` cases read `INTREQR` on entry, acknowledge through
+`INTREQ` and check that clearing two bits skips the second vector. Leaving
+AUD0 set exercises retry on a clock poll and across calls to
+`M68KEmu_ServiceWaitIRQs()`. Pending VERTB, PORTS, EXTER and BLIT vectors
+must allow a positive wait while a fresh AUD0 remains immediately
+deliverable. Server chains retain end-of-chain acknowledgement.
 Startup reads match the running PAL A1200 for INTENAR, DMACONR, ADKCONR
 and POTGOR. The program checks VERTB before adding a server, masks and
 resumes frame delivery, removes the server, reads INTENAR and adds it

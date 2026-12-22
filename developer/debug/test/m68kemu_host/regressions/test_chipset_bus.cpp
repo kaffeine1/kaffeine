@@ -420,6 +420,9 @@ struct AROSMoira : MemoryCallbacks
     ULONG d0 = 0, d1 = 0, a0 = 0, a1 = 0, a5 = 0, a6 = 0, isp = 0;
     unsigned ipl = 0;
     unsigned cause_calls = 0;
+    unsigned wait_calls = 0;
+    UWORD wait_entry = 0;
+    bool wait_ack = false;
     struct { unsigned ipl; } reg = {};
     bool nested = false, nested_done = false, nested_returned = false;
     /* The program's own CPU: the input handler guards let every access through. */
@@ -431,6 +434,7 @@ struct AROSMoira : MemoryCallbacks
     void failInput(const char *reason) const { if (!input_failure) input_failure = reason; }
     u32 getPC0() const { return pc0; }
     void setPC0(u32 pc) { pc0 = pc; }
+    u32 getVBR() const { return 0; }
     u16 getSR() const { return sr; }
     u16 sr = 0;
     ULONG getD(int) const { return d0; }
@@ -1111,6 +1115,8 @@ static void test_forced_servers(AROSMoira &cpu, ULONG low, ULONG high, ULONG own
         cpu.write16(intreq, INTF_SETCLR | bit);
         expect("the vector takes the request", start_irq(cpu, level), 1);
         expect("the owner precedes both servers", cpu.a5, 0x844);
+        expect("the owner finds its request set", cpu.read16(intreqr) & bit, bit);
+        cpu.write16(intreq, bit);
         expect("the owner bypasses the chain", return_irq(cpu, level, 0), 0);
         exec_irq(cpu, 162, source, 0);
         exec_irq(cpu, 174, source, high);
@@ -1152,6 +1158,116 @@ static void test_wait_audio(AROSMoira &cpu, ULONG source, ULONG server)
     expect("no audio deadline remains", m68k_chipset_wait_us(ctx, 0, 0), 0xFFFFFFFFu);
     exec_irq(cpu, 174, source, server);
     cpu.write16(0xDFF09C, bit);
+}
+
+static void test_audio_retry(AROSMoira &cpu)
+{
+    constexpr ULONG intena = 0xDFF09A, intreq = 0xDFF09C, intreqr = 0xDFF01E;
+
+    cpu.sr = 0;
+    expect("a missed acknowledgement requests a yield", cpu.ctx->eng_yield_needed, TRUE);
+    poll(cpu, 0x900, 1);
+    expect("AUD0 stays latched without immediate reentry",
+           !cpu.ipl && (cpu.read16(intreqr) & INTF_AUD0), 1);
+    poll(cpu, 0x900, 1024);
+    expect("the next clock poll retries enabled AUD0", cpu.ipl, 4);
+    cpu.write16(intena, INTF_AUD0);
+    poll(cpu, 0x900, 1025);
+    expect("masking suppresses the retry and preserves AUD0",
+           !cpu.ipl && (cpu.read16(intreqr) & INTF_AUD0), 1);
+    cpu.write16(intena, INTF_SETCLR | INTF_AUD0);
+    poll(cpu, 0x900, 1026);
+    expect("unmasking delivers the outstanding request", cpu.ipl, 4);
+    expect("the retried handler is entered", start_irq(cpu, 4), 1);
+    expect("the retried handler finds AUD0 set", cpu.read16(intreqr) & INTF_AUD0, INTF_AUD0);
+    cpu.write16(intreq, INTF_AUD0);
+    expect("the handler that cleared AUD0 ends the dispatch", return_irq(cpu, 4, 0), 0);
+    cpu.sr = 0;
+    poll(cpu, 0x900, 2048);
+    expect("the acknowledged request gets no further call",
+           !cpu.ipl && !(cpu.read16(intreqr) & INTF_AUD0), 1);
+}
+
+static ULONG call68k(M68KEmuContext *, AROSMoira *cpu, ULONG, const ULONG[15], unsigned,
+                     UWORD * = nullptr)
+{
+    ++cpu->wait_calls;
+    cpu->wait_entry = cpu->read16(0xDFF01E) & INTF_AUD0;
+    if (cpu->wait_ack)
+        cpu->write16(0xDFF09C, INTF_AUD0);
+    return 0;
+}
+
+#include "wait_irqs.inc"
+
+static void test_wait_audio_retry(AROSMoira &cpu)
+{
+    constexpr ULONG intreq = 0xDFF09C, intreqr = 0xDFF01E;
+    auto *ctx = cpu.ctx;
+
+    cpu.write16(intreq, INTF_SETCLR | INTF_AUD0);
+    expect("software AUD0 is due without private playback", m68k_chipset_wait_us(ctx, 0, 0), 0);
+    M68KEmu_ServiceWaitIRQs(ctx, &cpu);
+    expect("Wait calls the handler once with AUD0 pending",
+           cpu.wait_calls == 1 && cpu.wait_entry, 1);
+    ULONG us = m68k_chipset_wait_us(ctx, 0, 0);
+    expect("Wait schedules a finite delay for the latched request",
+           us && us != 0xFFFFFFFFu && (cpu.read16(intreqr) & INTF_AUD0), 1);
+    cpu.wait_ack = true;
+    M68KEmu_ServiceWaitIRQs(ctx, &cpu);
+    expect("Wait retries AUD0 once and the handler clears it",
+           cpu.wait_calls == 2 && cpu.wait_entry && !(cpu.read16(intreqr) & INTF_AUD0), 1);
+    M68KEmu_ServiceWaitIRQs(ctx, &cpu);
+    expect("Wait does not repeat the acknowledged request", cpu.wait_calls, 2);
+}
+
+static void test_wait_vector_retries(AROSMoira &cpu, ULONG interrupt)
+{
+    auto *ctx = cpu.ctx;
+    constexpr ULONG intena = 0xDFF09A, intreq = 0xDFF09C;
+    cpu.wait_ack = false;
+    for (unsigned source : {INTB_VERTB, INTB_PORTS, INTB_EXTER, INTB_BLIT})
+    {
+        UWORD bit = 1U << source;
+        exec_irq(cpu, 162, source, interrupt);
+        cpu.write16(intena, INTF_SETCLR | bit);
+        cpu.write16(intreq, INTF_SETCLR | bit);
+        unsigned before = cpu.wait_calls;
+        M68KEmu_ServiceWaitIRQs(ctx, &cpu);
+        ULONG us = m68k_chipset_wait_us(ctx, 0, 0);
+        expect("a sole vector left pending has one call and a finite positive deadline",
+               cpu.wait_calls == before + 1 && (cpu.read16(0xDFF01E) & bit) &&
+               us && us != 0xFFFFFFFFu, 1);
+        cpu.write16(intreq, INTF_SETCLR | INTF_AUD0);
+        expect("another enabled source is due immediately", m68k_chipset_wait_us(ctx, 0, 0), 0);
+        M68KIrqCall call{};
+        bool delivered = m68k_chipset_wait_irq_next(ctx, 0, 0) == 4 &&
+            m68k_chipset_irq_next(ctx, 4, 0, &call) && call.mask == INTF_AUD0;
+        cpu.write16(intreq, INTF_AUD0);
+        expect("the unrelated source runs without retrying the first",
+               delivered && !m68k_chipset_irq_next(ctx, 4, 0, &call), 1);
+        M68KEmu_ServiceWaitIRQs(ctx, &cpu);
+        expect("a fresh wait service retries the pending vector", cpu.wait_calls, before + 2);
+        cpu.write16(intreq, bit);
+        exec_irq(cpu, 162, source, 0);
+        if (source == INTB_VERTB || source == INTB_BLIT)
+            cpu.write16(intena, bit);
+    }
+}
+
+static void test_audio_pair(AROSMoira &cpu, ULONG interrupt)
+{
+    constexpr ULONG intena = 0xDFF09A, intreq = 0xDFF09C;
+
+    exec_irq(cpu, 162, INTB_AUD1, interrupt);
+    cpu.write16(intena, INTF_SETCLR | INTF_AUD1);
+    cpu.write16(intreq, INTF_SETCLR | INTF_AUD0 | INTF_AUD1);
+    expect("the first of two audio handlers is entered", start_irq(cpu, 4), 1);
+    cpu.write16(intreq, INTF_AUD0 | INTF_AUD1);
+    expect("clearing both channels skips the second handler", return_irq(cpu, 4, 0), 0);
+    cpu.sr = 0;
+    cpu.write16(intena, INTF_AUD1);
+    exec_irq(cpu, 162, INTB_AUD1, 0);
 }
 
 static void test_exec_irq()
@@ -1199,8 +1315,14 @@ static void test_exec_irq()
     expect("A5 is the replacement Interrupt code", cpu.a5, 0x824);
     expect("A6 is the guest SysBase", cpu.a6, ctx->m68k_sysbase);
     expect("D1 is the pending and enabled level mask", cpu.d1, INTF_AUD0);
-    expect("a sole handler receives an acknowledged request", cpu.read16(intreqr), 0);
+    expect("a sole handler sees AUD0 on entry", cpu.read16(intreqr), INTF_AUD0);
     expect("sole handler returns through the stub", return_irq(cpu, 4, 0), 0);
+    test_audio_retry(cpu);
+    m68k_gil_obtain(ctx.get());
+    test_wait_audio_retry(cpu);
+    test_wait_vector_retries(cpu, high);
+    m68k_gil_release(ctx.get());
+    test_audio_pair(cpu, low);
     expect("removing a vector returns its guest Interrupt", exec_irq(cpu, 162, INTB_AUD0, 0), high);
     expect("removing it again returns zero", exec_irq(cpu, 162, INTB_AUD0, 0), 0);
     cpu.write16(intreq, INTF_AUD0);
@@ -1613,7 +1735,8 @@ static void test_register_pcm()
     expect("the registered audio handler is selected", cpu.a5, handler);
     expect("the audio handler receives its data", cpu.a1, 0x1234);
     expect("the vector gets the AUD0 request mask", cpu.d1, INTF_AUD0);
-    expect("Exec acknowledges the sole audio vector", cpu.read16(intreqr) & audio_bits, 0);
+    expect("private AUD0 is pending on entry", cpu.read16(intreqr) & audio_bits, INTF_AUD0);
+    cpu.write16(0xDFF09C, INTF_AUD0);
     cpu.write16(aud0, loop >> 16);
     audio_poll();
     expect("reload waits while the handler is still running", audio_events.size(), 2);
@@ -1637,6 +1760,9 @@ static void test_register_pcm()
     struct M68KIrqCall call = {};
     expect("the wait path calls the same Exec vector", m68k_chipset_irq_next(ctx.get(), 4, 0, &call), 1);
     expect("the wait path selects the same handler", call.code, handler);
+    expect("Wait delivers private AUD0 alongside masked AUD3",
+           cpu.read16(intreqr) & audio_bits, INTF_AUD0 | INTF_AUD3);
+    cpu.write16(0xDFF09C, INTF_AUD0);
     expect("the wait dispatcher finishes the audio handler", m68k_chipset_irq_next(ctx.get(), 4, 0, &call), 0);
     expect_pcm_write(3, {CMD_WRITE, 8, audio_key, ADIOF_PERVOL, M68KEMU_CHIP_END - 0x20000,
                          0x20000, 500, 6, 1});
@@ -1782,10 +1908,14 @@ static void test_paula_dma_stop()
     expect("Exec offers the first vector", m68k_chipset_irq_next(ctx.get(), 4, 0, &call), 1);
     expect("AUD0 runs first", call.code, handler);
     expect("both requests were pending at entry", call.mask, INTF_AUD0 | INTF_AUD1);
+    expect("a sole vector sees both requests before clearing its own", ctx->chipset.intreq & audio,
+           INTF_AUD0 | INTF_AUD1);
+    cpu.write16(intreq, INTF_AUD0);
     expect("only AUD1 is still pending", ctx->chipset.intreq & audio, INTF_AUD1);
     clock_lo += 81;
     expect("Exec offers the second vector", m68k_chipset_irq_next(ctx.get(), 4, 0, &call), 1);
     expect("AUD1 runs second", call.code, handler1);
+    cpu.write16(intreq, INTF_AUD1);
     expect("only AUD0 requested again during the handler", ctx->chipset.intreq & audio, INTF_AUD0);
     expect("the new AUD0 request waits for the next dispatch",
            m68k_chipset_irq_next(ctx.get(), 4, 0, &call), 0);
@@ -1944,7 +2074,9 @@ static void test_paula_dma_stop()
     {
         expect("the wait selects the audio handler", call.code, handler);
         expect("the wait supplies the AUD1 mask", call.mask, INTF_AUD1);
-        m68k_chipset_irq_next(ctx.get(), level, 0, &call);
+        expect("the wait handler sees its request on entry", requests(), INTF_AUD1);
+        cpu.write16(intreq, INTF_AUD1);
+        expect("the wait handler finishes", m68k_chipset_irq_next(ctx.get(), level, 0, &call), 0);
     }
     clock_lo += 80;
     expect("the wait deadline itself latches the next request", m68k_chipset_wait_us(ctx.get(), 0, 0), 0);
@@ -1957,6 +2089,7 @@ static void test_paula_dma_stop()
     if (entered)
     {
         expect("level 4 selects the installed audio handler", cpu.a5, handler);
+        cpu.write16(intreq, INTF_AUD1);
         expect("level 4 returns from the audio handler", return_irq(cpu, 4, 0), 0);
     }
 
