@@ -49,8 +49,8 @@ def prepare(root, output):
     shadow_ht = shadow_h.read_text(encoding='latin1')
     shadow_t = shadow.read_text(encoding='latin1')
 
-    destroy_fn = extract_function(memory, 'M68KEmu_DestroyContext') or ''
-    has_destroy_call = 'm68k_gfxbase_cleanup(ctx);' in destroy_fn
+    destroy_fn = extract_function(memory, 'M68KEmu_DestroyContext')
+    destroy_fn.index('m68k_gfxbase_cleanup(ctx);')
 
     constants = re.findall(
         r'^[ \t]*#define (?:M68KEMU_(?:MAX_LIBS|MAX_SHADOWS|MAX_HANDLES|HANDLE_BASE|'
@@ -61,10 +61,6 @@ def prepare(root, output):
     constants.append(re.search(r'(?m)^[ \t]*#define M68KEMU_FAULT_STUB\b.*$', intern_t)[0].strip())
     for macro in ('M68K_TC_TRAPCODE', 'M68K_TC_TRAPALLOC', 'M68K_DEFAULT_TRAPALLOC'):
         constants.append(re.search(rf'(?m)^#define {macro}\b.*$', offsets_t)[0])
-    if not any('M68K_GB_DEFAULTFONT' in c for c in constants):
-        constants.append('#define M68K_GB_DEFAULTFONT 154')
-    constants.append('#define HAS_DESTROY_CLEANUP_CALL %d' % (1 if has_destroy_call else 0))
-
     declarations = shadow_ht.split('/* Field types */', 1)[1].split('struct M68KEmuContext;', 1)[0]
     declarations += re.search(r'(?ms)^struct M68KFakeLibBase\n\{.*?^\};', intern_t)[0] + '\n'
     (output / 'declarations.inc').write_text('\n'.join(constants) + '\n' + declarations)
@@ -112,19 +108,8 @@ def prepare(root, output):
             raise ValueError('%s: %s not found' % (path, name))
         defs.append(fn)
 
-    pub_fn = extract_function(thunks, 'm68k_publish_gfxbase')
-    cln_fn = extract_function(thunks, 'm68k_gfxbase_cleanup')
-    if pub_fn:
-        defs.append(pub_fn)
-        defs.append('#define HAS_PUBLISH_GFXBASE 1')
-    else:
-        defs.append('#define HAS_PUBLISH_GFXBASE 0')
-    if cln_fn:
-        defs.append(cln_fn)
-        defs.append('#define HAS_GFXBASE_CLEANUP 1')
-    else:
-        defs.append('#define HAS_GFXBASE_CLEANUP 0')
-
+    defs.append(extract_function(thunks, 'm68k_publish_gfxbase'))
+    defs.append(extract_function(thunks, 'm68k_gfxbase_cleanup'))
     defs.append(extract_function(memory, 'setup_base'))
     setup_fn = extract_function(memory, 'M68KEmu_SetupLibBase')
     if setup_fn is None:

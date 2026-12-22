@@ -18,9 +18,9 @@ def extract_function(source, name):
 
 def prepare(read):
     bridge = 'rom/m68kemu/'
-    memory, shadow, manual, generated, layouts, intern, offsets, thunks, shadow_h = (
+    memory, shadow, manual, layouts, intern, offsets, thunks, shadow_h = (
         read(bridge + f'm68kemu_{name}')
-        for name in ('memory.c', 'shadow.c', 'thunks.c', 'thunks_gen.c', 'shadow_layouts.h',
+        for name in ('memory.c', 'shadow.c', 'thunks.c', 'shadow_layouts.h',
                      'intern.h', 'offsets.h', 'thunks.h', 'shadow.h'))
     constants = re.findall(
         r'^#define (?:M68KEMU_(?:MAX_LIBS|LIBBASE_REGION|LIBBASE_SIZE)|M68K_SIZEOF_(?:LIBRARY|EXECBASE)|'
@@ -42,14 +42,9 @@ def prepare(read):
         (shadow, 'sync_fields'), (shadow, 'shadow_sync'),
         (memory, 'setup_base'),
         (memory, 'M68KEmu_SetupLibBase'), (memory, 'M68KEmu_FindLibBase'))]
-    for source, suffix in ((manual, 'manual'), (generated, 'gen')):
-        table = source.split(f'm68kemu_thunks_graphics_{suffix}[] = {{', 1)[1].split('};', 1)[0]
-        entry = re.search(r'\{\s*888,\s*(\w+)\s*\}', table)
-        if entry:
-            definitions += [extract_function(source, entry[1]), f'#define CALL_SETCHIPREV {entry[1]}']
-            break
-    else:
-        raise ValueError('graphics LVO -888 missing')
+    table = manual.split('m68kemu_thunks_graphics_manual[] = {', 1)[1].split('};', 1)[0]
+    entry = re.search(r'\{\s*888,\s*(\w+)\s*\}', table)[1]
+    definitions += [extract_function(manual, entry), f'#define CALL_SETCHIPREV {entry}']
     return '\n'.join([*constants, declarations]), '\n'.join(definitions)
 
 
