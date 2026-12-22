@@ -55,9 +55,12 @@ def prepare(root, output):
     constants = re.findall(
         r'^[ \t]*#define (?:M68KEMU_(?:MAX_LIBS|MAX_SHADOWS|MAX_HANDLES|HANDLE_BASE|'
         r'LIBBASE_REGION|LIBBASE_SIZE)|M68K_SIZEOF_(?:LIBRARY|EXECBASE)|'
-        r'M68K_(?:GB_DEFAULTFONT|GB_CHIPREVBITS0|JT_SLOT_SIZE|OP_ALINE|OP_NOP|'
+        r'M68K_(?:GB_DEFAULTFONT|GB_DISPLAYFLAGS|GB_CHIPREVBITS0|JT_SLOT_SIZE|OP_ALINE|OP_NOP|'
         r'LIB_VERSION|LIB_REVISION)|SHADOW_(?:GLYPHS|FONTNAME))(?=[ (\t])[^\n]*',
         '\n'.join((intern_t, offsets_t, shadow_t)), re.M)
+    gfx = (root / 'compiler/include/graphics/gfxbase.h').read_text(encoding='latin-1')
+    for macro in ('PAL', 'REALLY_PAL', 'NTSC'):
+        constants.append(re.search(rf'(?m)^#define {macro}\b.*$', gfx)[0])
     constants.append(re.search(r'(?m)^[ \t]*#define M68KEMU_FAULT_STUB\b.*$', intern_t)[0].strip())
     for macro in ('M68K_TC_TRAPCODE', 'M68K_TC_TRAPALLOC', 'M68K_DEFAULT_TRAPALLOC'):
         constants.append(re.search(rf'(?m)^#define {macro}\b.*$', offsets_t)[0])
@@ -66,7 +69,7 @@ def prepare(root, output):
     (output / 'declarations.inc').write_text('\n'.join(constants) + '\n' + declarations)
 
     gb_fields = layouts_t.split('shadow_fields_GfxBase[] = {', 1)[1].split('};', 1)[0]
-    gb_rows = re.findall(r'^ +SHADOW_FIELD\([^\n]*, (?:DefaultFont|ChipRevBits0|MemType)\),$', gb_fields, re.M)
+    gb_rows = re.findall(r'^ +SHADOW_FIELD\([^\n]*, (?:DefaultFont|DisplayFlags|ChipRevBits0|MemType)\),$', gb_fields, re.M)
     tf_fields = layouts_t.split('shadow_fields_TextFont[] = {', 1)[1].split('};', 1)[0]
     tf_rows = re.findall(r'^ +SHADOW_FIELD\([^\n]*\),$', tf_fields, re.M)
     gb_desc = re.search(r'(?m)^ +\{ "GfxBase",.*\},$', layouts_t)[0].strip().rstrip(',')

@@ -806,9 +806,14 @@ void shadow_sync(struct M68KEmuContext *ctx,
                  ULONG m68k_addr, void *native)
 {
     sync_fields(ctx, layout->fields, m68k_addr, native);
-    /* Bridged blits do not have the original chipset's size limit. */
     if (layout->fields == shadow_fields_GfxBase)
+    {
+        /* The program selects PAL timing from the low byte of DisplayFlags. */
+        UBYTE *flags = ctx->mem + m68k_addr + M68K_GB_DISPLAYFLAGS + 1;
+        *flags = (*flags & ~NTSC) | PAL | REALLY_PAL;
+        /* Bridged blits do not have the original chipset's size limit. */
         ctx->mem[m68k_addr + M68K_GB_CHIPREVBITS0] |= GFXF_BIG_BLITS;
+    }
 }
 
 void shadow_destroy(struct M68KEmuContext *ctx,

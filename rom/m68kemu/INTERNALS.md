@@ -1283,6 +1283,8 @@ m68k base layout synced from the native base (`GfxBase`, `IntuitionBase`,
 `GfxBase->DefaultFont` via `OpenFont()` under `Forbid()`/`Permit()`, creates a
 68k `TextFont` shadow for it, and holds that reference until
 `M68KEmu_DestroyContext()` releases it via `m68k_gfxbase_cleanup()`.
+On each `shadow_sync()` of `GfxBase`, the program's `DisplayFlags` has
+`PAL` and `REALLY_PAL` set and `NTSC` clear. The other flags are the native ones.
 `m68k_publish_base()` names the base and links it into the ExecBase
 `LibList`, `DeviceList` or `ResourceList`. Devices get a base with 16 vectors at
 `OpenDevice()`, class libraries one with 24, the BOOPSI pseudo-library one with 8.
@@ -4237,6 +4239,8 @@ Further limitations visible in the code:
   clock, which cannot count them. `audio.device` reads the `PAL` flag when
   it starts and the bridge at each request, so a change of the flag in
   between scales periods for the wrong clock.
+- The program's `GfxBase` reports PAL whatever the native display is. Display
+  modes and monitor geometry are still the native ones.
 - The program's E clock has the resolution of the native one and jumps with
   it. The PC timer counts its E clock from the system time, so setting that
   time moves the program's clock and its `UNIT_WAITECLOCK` deadlines too.
