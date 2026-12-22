@@ -143,6 +143,7 @@ static BOOL m68k_paula_reserve(struct M68KEmuContext *ctx, unsigned slot)
 { (void)ctx; (void)slot; return TRUE; }
 static void m68k_paula_attach(struct M68KEmuContext *ctx, struct IORequest *io) { (void)ctx; (void)io; }
 static void io_port_task(struct MsgPort *p, struct Task *t) { (void)p; (void)t; }
+static BOOL io_port_usable(struct M68KEmuContext *ctx, ULONG mp) { (void)ctx; (void)mp; return TRUE; }
 static void io_in(struct M68KEmuContext *ctx, struct M68KIoMap *slot) { (void)ctx; (void)slot; }
 static ULONG M68KEmu_FindLibBase(struct M68KEmuContext *ctx, const char *n) { (void)ctx; (void)n; return 0; }
 static ULONG M68KEmu_SetupDeviceOrResource(struct M68KEmuContext *ctx, const char *name,

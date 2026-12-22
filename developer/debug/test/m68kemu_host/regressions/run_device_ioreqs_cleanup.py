@@ -69,7 +69,7 @@ def device_functions():
         'io_find', 'io_slot_done', 'm68k_ioreq_of', 'input_handler_command', 'io_takes_time',
         'clip_id_fits', 'io_in',
         'audio_mirror_unported_start', 'm68k_ioreq_out', 'm68k_ioreq_getmsg',
-        'm68k_port_twin', 'm68k_port_twin_pin', 'io_port_task',
+        'port_shadow_type', 'io_port_usable', 'm68k_port_twin', 'm68k_port_twin_pin', 'io_port_task',
         'm68k_port_twins_freed', 'port_twin_in_ioreqs', 'm68k_port_twins_cleanup',
         'io_reply_port', 'io_wait_drained', 'audio_copy_idle', 'io_release',
         'io_unlink_reply', 'm68k_devices_detach_port', 'io_copy_idle',

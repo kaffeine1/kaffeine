@@ -38,6 +38,8 @@ static BYTE wait_audio_result(IORequest *io)
     return io->io_Error;
 }
 static void *shadow_lookup(M68KEmuContext *, ULONG) { std::abort(); }
+struct M68KStructLayout { UWORD shadow_type; };
+const M68KStructLayout *shadow_find_layout(const char *) { return nullptr; }
 void m68k_log(M68KEmuContext *, const char *, ...) { std::abort(); }
 ULONG m68k_bptr_out(M68KEmuContext *, BPTR) { std::abort(); }
 ULONG M68KEmu_GetA(void *cpu, int n)

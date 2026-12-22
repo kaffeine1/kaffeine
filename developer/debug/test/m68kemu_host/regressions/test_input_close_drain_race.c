@@ -491,6 +491,14 @@ static void m68k_exec_detach(struct M68KEmuContext *ctx, struct Task *task)
 { (void)ctx; (void)task; abort(); }
 
 #include "no_console_window.h"
+
+struct M68KStructLayout { UWORD shadow_type; };
+static const struct M68KStructLayout *shadow_find_layout(const char *name)
+{
+    static const struct M68KStructLayout port = { 193 };
+    return !strcmp(name, "MsgPort") ? &port : NULL;
+}
+
 #include "production.inc"
 
 static int g_checks = 0;

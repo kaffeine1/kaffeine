@@ -3688,6 +3688,11 @@ the native result without a second removal. If the child already polled
 the result, its exit leaves fields the peer prepared alone.
 On an original audio request, a peer receives the native error after a
 stopped wait while the program fields stay unchanged.
+An original audio request opens without channels when the reply field
+names a shadow that is not a port. The private queue must survive a failed
+refresh and give way to a valid port on the first command. A copied audio
+request with such a field is not submitted, and a console request keeps
+the port it was opened with.
 
 `test-input-handlers` covers quick completion, collection with `WaitIO()`
 and `GetMsg()`, and `CloseDevice()` with an uncollected error reply

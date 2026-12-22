@@ -245,6 +245,8 @@ IPTR child_irq_waitblit_thunk(struct M68KEmuContext *ctx, void *cpu)
 /* The console fixture opens a request with no guest reply port or input handler. */
 static void *shadow_lookup(struct M68KEmuContext *ctx, ULONG addr) { return NULL; }
 static ULONG shadow_register(struct M68KEmuContext *ctx, ULONG addr, void *ptr, UWORD type) { return 0; }
+struct M68KStructLayout { UWORD shadow_type; };
+static const struct M68KStructLayout *shadow_find_layout(const char *name) { return NULL; }
 static BOOL input_request(struct M68KEmuContext *ctx, struct M68KIoMap *io, UBYTE flags) { return FALSE; }
 static void input_remove_handlers(struct M68KEmuContext *ctx, struct M68KIoMap *m, struct Task *task) { assert(0); }
 static void Disable(void) { assert(0); }

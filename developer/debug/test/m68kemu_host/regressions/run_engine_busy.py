@@ -42,7 +42,7 @@ def write_port_thunks(bridge, thunks, output):
         for pat in (r"^#define SHADOW_PORT_TWIN [^\n]+", r"^enum \{ DEV_STD[^\n]+")
     )
     port_code = port_defs + extract_function(thunks, "shadow_register")
-    dev_port_funcs = ("m68k_port_twin", "io_port_task", "m68k_port_twins_freed",
+    dev_port_funcs = ("port_shadow_type", "m68k_port_twin", "io_port_task", "m68k_port_twins_freed",
                       "port_twin_in_ioreqs", "m68k_port_twins_cleanup")
     port_code += "".join(extract_function(devices, name) for name in dev_port_funcs)
     (output / "ports.inc").write_text(port_code)

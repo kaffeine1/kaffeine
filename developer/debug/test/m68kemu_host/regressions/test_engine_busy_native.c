@@ -57,6 +57,8 @@ static ULONG idcmp_head(struct M68KEmuContext *ctx, struct MsgPort *port, BOOL t
 
 #include "waitport.inc"
 static struct MsgPort *CreateMsgPort(void) { return NULL; }
+struct M68KStructLayout { UWORD shadow_type; };
+static const struct M68KStructLayout *shadow_find_layout(const char *name) { return NULL; }
 #include "ports.inc"
 #pragma GCC diagnostic pop
 

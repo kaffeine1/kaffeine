@@ -4000,8 +4000,68 @@ static void test_callback_commands(void)
     free_remaining_allocs();
 }
 
+/* A freed port's address can carry the shadow of another object. */
+static void test_non_port_shadow(void)
+{
+    const ULONG original = 0x2400, stale = 0x3600, copied = 0x2800, console = 0x2c00;
+    struct M68KEmuContext ctx;
+    struct Process owner_task, peer;
+
+    setup_ctx(&ctx, &owner_task, &peer);
+    g_cur_task = ctx.emu_task = &owner_task.pr_Task;
+    g_gil_held = TRUE;
+    int opens = g_total_opens;
+    shadow_register(&ctx, stale, g_cur_task, 1);
+    g_next_open_null_unit = TRUE;
+    ULONG result = open_dev(&ctx, original, stale, "audio.device");
+    struct M68KIoMap *owner = io_find(&ctx, original);
+    CHECK(!result && owner && owner->ownport && owner->retry_reply_port &&
+          owner->native->io_Message.mn_ReplyPort == owner->ownport &&
+          g_total_opens == opens + 1 && shadow_lookup(&ctx, stale) == g_cur_task &&
+          m68k_read32(&ctx, original + IO_REPLYPORT) == stale,
+          "audio opens without channels on a private queue despite a stale non-port shadow");
+    if (!owner)
+        return;
+    struct MsgPort *private_port = owner->ownport;
+    CHECK(io_submit_map(&ctx, original) == owner && private_port && !is_freed(private_port) &&
+          owner->native->io_Message.mn_ReplyPort == private_port,
+          "a non-port shadow cannot replace the original audio request's queue");
+    ULONG final_port = make_68k_port(&ctx, 0x3700, 17);
+    m68k_write32(&ctx, original + IO_REPLYPORT, final_port);
+    m68k_write16(&ctx, original + IO_COMMAND, ADCMD_ALLOCATE);
+    send_io(&ctx, original);
+    DevReqState *allocation = req_state(owner->native);
+    struct MsgPort *twin = shadow_lookup(&ctx, final_port);
+    CHECK(allocation && allocation->in_flight && twin && !owner->retry_reply_port &&
+          !owner->ownport && is_freed(private_port) && owner->native->io_Message.mn_ReplyPort == twin,
+          "the first audio command replaces the private queue with the installed port");
+    if (allocation && allocation->in_flight)
+        complete_req(allocation, 0);
+    CHECK(twin && twin->mp_MsgList.lh_Head == &owner->native->io_Message.mn_Node &&
+          !wait_io(&ctx, original) && list_is_empty(&twin->mp_MsgList),
+          "the original audio reply arrives and is collected on the new port");
+
+    memcpy(ctx.mem + copied, ctx.mem + original, IOA_SIZE);
+    m68k_write32(&ctx, copied + IO_REPLYPORT, stale);
+    CHECK(!io_submit_map(&ctx, copied) && !io_find(&ctx, copied) &&
+          shadow_lookup(&ctx, stale) == g_cur_task,
+          "a copied audio request with a non-port shadow is not submitted");
+    if (open_dev(&ctx, console, final_port, "console.device"))
+        abort();
+    m68k_write32(&ctx, console + IO_REPLYPORT, stale);
+    const struct M68KIoMap *m = io_submit_map(&ctx, console);
+    CHECK(m && m->native->io_Message.mn_ReplyPort == twin,
+          "a non-port shadow leaves the live port of an open request in place");
+    close_dev(&ctx, console);
+    close_dev(&ctx, original);
+    m68k_port_twins_cleanup(&ctx);
+    g_cur_task = NULL;
+    free_remaining_allocs();
+}
+
 int main(void)
 {
+    test_non_port_shadow();
     test_rejected_commands();
     test_callback_commands();
     test_timer_collector();
