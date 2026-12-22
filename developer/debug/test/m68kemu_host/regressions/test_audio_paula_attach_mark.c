@@ -845,7 +845,7 @@ static struct M68KIoMap *fill_table(struct M68KEmuContext *ctx, ULONG port, ULON
     return copy;
 }
 
-static BOOL any_slot_marked(struct M68KEmuContext *ctx)
+static BOOL any_slot_marked(const struct M68KEmuContext *ctx)
 {
     for (ULONG i = 0; i < M68KEMU_MAX_IOREQS; i++)
         if (ctx->ioreqs[i].waiting || ctx->ioreqs[i].draining)

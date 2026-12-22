@@ -32,9 +32,6 @@ struct MsgPort { struct Node mp_Node; };
 struct M68KTaskState { LONG forbid, disable; };
 struct Task { ULONG signals; struct M68KTaskState state; };
 struct M68KEngWaiter;
-#if !HAVE_GIL_WAIT_QUEUE
-struct SignalSemaphore { struct Task *ss_Owner; };
-#endif
 struct M68KStructLayout { UWORD shadow_type; };
 struct M68KEmuContext
 {
@@ -44,11 +41,7 @@ struct M68KEmuContext
     BOOL eng_active, eng_yield_needed, faulted;
     struct Task *eng_caller;
     struct M68KEngWaiter *eng_waiters;
-#if HAVE_GIL_WAIT_QUEUE
     struct M68KGil gil;
-#else
-    struct SignalSemaphore gil;
-#endif
     ULONG pubports[16];     /* the program's AddPort()ed ports: none here */
     struct { ULONG base; } *m68klibs; /* no guest libraries in this fixture */
     UWORD num_m68klibs;
@@ -81,8 +74,6 @@ static const UWORD private_lists[5] = { M68K_EXECBASE_INTRLIST, M68K_EXECBASE_PO
 static const UBYTE private_types[5] = { NT_INTERRUPT, NT_MSGPORT, NT_TASK, NT_TASK, NT_SEMAPHORE };
 
 /* What the bridge and exec would do, recorded. */
-static struct List native_lists[5];        /* stand for the native ExecBase lists */
-static BOOL lists_mapped;                  /* registered as shadows, as a tree that maps them does */
 static unsigned lookups_of_private, native_findname, findport_calls, findsem_calls, shadows_made, native_pointers;
 static const char *findport_name, *shadow_struct;
 static void *shadow_native;
@@ -107,7 +98,7 @@ static void *shadow_lookup(struct M68KEmuContext *ctx, ULONG addr)
         if (addr == BASE + private_lists[i])
         {
             ++lookups_of_private;
-            return lists_mapped ? &native_lists[i] : NULL;
+            return NULL;
         }
     return NULL;
 }
@@ -152,34 +143,12 @@ static void *m68k_to_host_or_shadow(struct M68KEmuContext *ctx, ULONG addr)
 { (void)ctx; assert(addr == 1); return &waiting_task; }
 static ULONG Wait(ULONG mask);
 
-#if !HAVE_GIL_WAIT_QUEUE
-static void InitSemaphore(struct SignalSemaphore *sem) { sem->ss_Owner = NULL; }
-static void ObtainSemaphore(struct SignalSemaphore *sem)
-{
-    if (sem->ss_Owner && sem->ss_Owner != current)
-        Wait(SIGF_SINGLE);       /* UP Exec can return before the handover */
-    else
-        sem->ss_Owner = current;
-}
-static void ReleaseSemaphore(struct SignalSemaphore *sem) { sem->ss_Owner = NULL; }
-#endif
 
 /* This fixture exercises nesting. The handoff has its own fixture. */
 static void gil_switch_task(struct M68KEmuContext *ctx) { (void)ctx; }
 
-#if HAVE_EXECBASE_PRIVATE
 #include "private.inc"
-#else
-/* A tree that maps the lists: setting up the ExecBase registers the five
-   lists as shadows of the native ones and writes nothing of the kind into
-   the program's memory, and no call keeps the nesting counts. */
-static void m68k_execbase_private(struct M68KEmuContext *ctx, ULONG base)
-{ (void)ctx; (void)base; lists_mapped = TRUE; }
-static void m68k_nest_counts(struct M68KEmuContext *ctx) { (void)ctx; }
-#endif
-#if HAVE_ENG_WAIT_IDLE
 BOOL m68k_eng_wait_idle(struct M68KEmuContext *ctx);
-#endif
 /* the thunks take the CPU state whether they read it or not */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
@@ -204,11 +173,7 @@ static void (*owner_release)(struct M68KEmuContext *) = m68k_gil_release;
 
 static struct Task *gil_owner(void)
 {
-#if HAVE_GIL_WAIT_QUEUE
     return context.gil.owner;
-#else
-    return context.gil.ss_Owner;
-#endif
 }
 
 /* Run the owner while its peer waits. The first handshaking signal comes
@@ -270,7 +235,7 @@ static void reset(void)
     schedule_owner = handover = FALSE;
     owner_release = m68k_gil_release;
     m68k_gil_init(&context);
-    lists_mapped = FALSE; dropped = 0;
+    dropped = 0;
     lookups_of_private = native_findname = findport_calls = findsem_calls = shadows_made = native_pointers = 0;
     openlibrary_calls = 0;
     findport_name = shadow_struct = NULL; shadow_native = NULL; findport_result = NULL; findsem_result = 0;
@@ -527,7 +492,6 @@ static void gil_signals(void)
     printf("GIL signals: %u checks, %u failed\n", checks - before, failures - failed);
 }
 
-#ifdef HAVE_GIL_HOLD
 static void gil_hold_handoff(void)
 {
     reset();
@@ -546,7 +510,6 @@ static void gil_hold_handoff(void)
     m68k_gil_release(&context);
     check(!gil_owner() && !context.gil.depth && !forbid_depth, "the waiter returns the GIL to its free state");
 }
-#endif
 
 int main(int argc, char **argv)
 {
@@ -560,9 +523,7 @@ int main(int argc, char **argv)
     register_preservation();
     lookup();
     gil_signals();
-#ifdef HAVE_GIL_HOLD
     gil_hold_handoff();
-#endif
     printf("execbase private: %u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }

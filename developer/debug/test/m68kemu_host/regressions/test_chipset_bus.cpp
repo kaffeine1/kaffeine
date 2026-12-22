@@ -203,7 +203,7 @@ void CloseDevice(struct IORequest *io)
 {
     if (io->io_Device == &audio_device)
     {
-        for (auto *pending : audio_pending)
+        for (const auto *pending : audio_pending)
             if (pending)
                 std::abort();
         ++audio_closes;
@@ -217,7 +217,7 @@ void CloseDevice(struct IORequest *io)
 
 struct IORequest *CheckIO(struct IORequest *io)
 {
-    for (auto *pending : audio_pending)
+    for (const auto *pending : audio_pending)
         if (pending == io)
             return nullptr;
     for (const auto &waiting : audio_waiting)
@@ -474,32 +474,17 @@ ULONG M68KEmu_Call68k(M68KEmuContext *, void *outer, ULONG entry, const ULONG re
 #define THUNK_A(n) (static_cast<AROSMoira *>(cpu)->a1)
 #include "thunks.inc"
 
-static void poll(AROSMoira &cpu, ULONG pc, unsigned long icount, bool eng_poll = false)
+static void poll(AROSMoira &cpu, ULONG, unsigned long icount, bool eng_poll = false)
 {
-    auto *ctx = cpu.ctx;
-    (void)pc;
-#include "irq.inc"
-    (void)ctx;  // Used by the generated IRQ poll above.
+    cpu.pollChipsetIRQ((icount & 0x3FF) == 0 || eng_poll, cpu.ctx->irq_stack_top);
 }
 
 static ULONG enter_vector(AROSMoira &cpu, int vector, ULONG address)
 {
     cpu.setPC0(address);
-#ifdef CHIPSET_CONTROL_REGS
     cpu.didJumpToVector(vector, address);
-#endif
     return cpu.getPC0();
 }
-
-/* Adapt the old fixed callbacks to the same observations. The tests below
-   run on both revisions and always require the requested behavior. */
-#ifdef CHIPSET_EXEC_IRQ
-static constexpr ULONG vbl_entry = M68KEMU_IRQ_STUB;
-[[maybe_unused]] static constexpr ULONG cia_entry[] = {M68KEMU_IRQ_STUB, M68KEMU_IRQ_STUB};
-#else
-static constexpr ULONG vbl_entry = M68KEMU_VBL_STUB;
-static constexpr ULONG cia_entry[] = {M68KEMU_CIAA_STUB, M68KEMU_CIA_STUB};
-#endif
 
 static IPTR exec_irq(AROSMoira &cpu, unsigned lvo, ULONG source, ULONG interrupt)
 {
@@ -511,65 +496,28 @@ static IPTR exec_irq(AROSMoira &cpu, unsigned lvo, ULONG source, ULONG interrupt
     return 0;  /* the unbridged guest slot has no effect */
 }
 
-static void install_default_irq_vectors(M68KEmuContext *ctx)
-{
-#ifdef CHIPSET_EXEC_IRQ
-    install_chipset_irq(ctx);
-#else
-    m68k_write32(ctx, 26 * 4, cia_entry[0]);
-    m68k_write32(ctx, 27 * 4, vbl_entry);
-    m68k_write32(ctx, 30 * 4, cia_entry[1]);
-#endif
-}
-
 static bool start_irq(AROSMoira &cpu, unsigned level)
 {
     auto *ctx = cpu.ctx;
     ULONG entry = m68k_read32(ctx, (24 + level) * 4);
     if (!entry || enter_vector(cpu, 24 + level, entry) != entry)
         return false;
-#ifdef CHIPSET_EXEC_IRQ
     cpu.sr = 0x2000 | (level << 8);
     cpu.setPC0(M68KEMU_IRQ_FIRST);
     cpu.stepChipsetIRQ();
     return cpu.getPC0() == M68KEMU_IRQ_CALL;
-#else
-    cpu.a0 = M68KEMU_CUSTOM_BASE;
-    cpu.a6 = ctx->m68k_sysbase;
-    if (level == 3)
-    {
-        cpu.a1 = m68k_read32(ctx, M68KEMU_VBL_DATA);
-        cpu.a5 = m68k_read32(ctx, M68KEMU_VBL_CODE);
-    }
-    else
-    {
-        cpu.a1 = m68k_read32(ctx, level == 2 ? M68KEMU_CIAA_DATA : M68KEMU_CIA_DATA);
-        cpu.a5 = m68k_read32(ctx, level == 2 ? M68KEMU_CIAA_CODE : M68KEMU_CIA_CODE);
-    }
-    return cpu.a5 != 0;
-#endif
 }
 
 /* A server returns D0 and the condition codes of its last instruction:
    moveq leaves Z set exactly when D0 is zero, unless zero says otherwise. */
 static bool return_irq(AROSMoira &cpu, unsigned level, ULONG result, int zero = -1)
 {
-#ifdef CHIPSET_EXEC_IRQ
     constexpr UWORD zero_flag = 1U << 2;
     cpu.sr = 0x2000 | (level << 8) | ((zero < 0 ? result == 0 : zero != 0) ? zero_flag : 0);
     cpu.d0 = result;
     cpu.setPC0(M68KEMU_IRQ_RETURN);
     cpu.stepChipsetIRQ();
     return cpu.getPC0() == M68KEMU_IRQ_CALL;
-#else
-    (void)result;
-    (void)zero;
-    if (level == 3)
-        cpu.write16(0xDFF09C, INTF_VERTB);
-    else
-        poll(cpu, cia_entry[level == 6] + M68KEMU_CIA_RTE, 1);
-    return false;
-#endif
 }
 
 static ULONG cia_reg(unsigned chip, unsigned reg)
@@ -577,7 +525,7 @@ static ULONG cia_reg(unsigned chip, unsigned reg)
     return (chip ? 0xBFD000 : 0xBFE001) + (reg << 8);
 }
 
-static void test_beam(AROSMoira &cpu, AROSMoira &other)
+static void test_beam(AROSMoira &cpu, const AROSMoira &other)
 {
     expect("first beam read advances twice", cpu.read16(0xDFF006), 0x0002);
     ULONG value = 0;
@@ -596,7 +544,6 @@ static void test_beam(AROSMoira &cpu, AROSMoira &other)
     expect("beam state belongs to this context", other.read16(0xDFF006), 0x0002);
 }
 
-#ifdef CHIPSET_CONTROL_REGS
 static void test_startup_softint(AROSMoira &cpu, ULONG node)
 {
     constexpr ULONG intena = 0xDFF09A, intreq = 0xDFF09C, intreqr = 0xDFF01E;
@@ -685,7 +632,7 @@ static void test_startup()
     expect("initial INTENAR", cpu.read16(0xDFF01C), 0x602C);
     expect("initial DMACONR", cpu.read16(0xDFF002), 0x03F0);
     expect("initial POTGOR", cpu.read16(0xDFF016), 0x5500);
-    install_default_irq_vectors(ctx.get());
+    install_chipset_irq(ctx.get());
     constexpr ULONG node = 0x400;
     m68k_write32(ctx.get(), node + 14, 0x900);
     m68k_write32(ctx.get(), node + 18, 0x800);
@@ -734,16 +681,11 @@ static void test_adkcon()
            saved == 0x0181 && cleared == 0 && restored == saved, 1);
     m68k_chipset_close(ctx.get());
 }
-#endif
 
-static void test_cia_registers(AROSMoira &cpu, AROSMoira &other)
+static void test_cia_registers(AROSMoira &cpu, const AROSMoira &other)
 {
     clock_lo = 0x345;
     expect("CIA-A PRA idle", cpu.read8(cia_reg(0, 0)), 0xFF);
-#ifndef TEST_CIA_ICR
-    expect("default CIA-A timer A low", cpu.read8(cia_reg(0, 4)), 0xBA);
-    expect("default CIA-A timer A high", cpu.read8(cia_reg(0, 5)), 0xFC);
-#endif
     expect("CIA-A write status through engine",
            M68KEmu_EngineWrite(nullptr, &cpu, cia_reg(0, 0) + 0x40, 1, 0xA4, 0x804), 0);
     cpu.write8(cia_reg(0, 1), 0x41);
@@ -762,142 +704,8 @@ static void test_cia_registers(AROSMoira &cpu, AROSMoira &other)
     expect("CIA state belongs to this context", other.read8(cia_reg(0, 0)), 0xFF);
     cpu.write8(cia_reg(0, 0), 0);
     expect("CIA-A zero PRA fallback", cpu.read8(cia_reg(0, 0)), 0xFF);
-#ifndef TEST_CIA_ICR
-    cpu.write8(cia_reg(0, 4), 0x34);
-    cpu.write8(cia_reg(0, 5), 0x12);
-    cpu.write8(cia_reg(1, 6), 0x13);
-    clock_lo = 0x101;
-    expect("CIA-A latched timer A low", cpu.read8(cia_reg(0, 4)), 0x33);
-    expect("CIA-A latched timer A high", cpu.read8(cia_reg(0, 5)), 0x11);
-    expect("CIA-B latched timer B low", cpu.read8(cia_reg(1, 6)), 2);
-    cpu.write8(cia_reg(0, 8), 0xAA);
-    cpu.write8(cia_reg(0, 12), 0xAB);
-    cpu.write8(cia_reg(0, 13), 0x81);
-    clock_lo = clock_frequency * 2;
-    expect("CIA-A TOD 50 Hz and write ignored", cpu.read8(cia_reg(0, 8)), 0x64);
-    expect("CIA-B TOD horizontal rate low", cpu.read8(cia_reg(1, 8)), 0x12);
-    expect("CIA-B TOD horizontal rate middle", cpu.read8(cia_reg(1, 9)), 0x7A);
-    expect("CIA-A SDR write ignored", cpu.read8(cia_reg(0, 12)), 0);
-    expect("CIA-A ICR write and readback", cpu.read8(cia_reg(0, 13)), 0);
-#endif
 }
 
-#ifndef TEST_CIA_ICR
-static void test_irq(AROSMoira &cpu)
-{
-    auto *ctx = cpu.ctx;
-    m68k_vbl_close(ctx);
-    clock_lo = 1000;
-    expect("initial VBlank clock poll opens device", m68k_vbl_due(ctx), 0);
-    m68k_write32(ctx, 0x400 + 14, 0xABC123);
-    m68k_write32(ctx, 0x400 + 18, 0x123ABC);
-    m68k_write32(ctx, 0x420 + 14, 0xdef456);
-    m68k_write32(ctx, 0x420 + 18, 0x456def);
-    cpu.write16(0xDFF09A, INTF_SETCLR | INTF_INTEN);
-    cpu.a1 = 0x400;
-    cpu.d0 = 5;
-    expect("AddIntServer", thunk_exec_AddIntServer(ctx, &cpu), 0);
-    expect("VBlank stub address cell", m68k_read32(ctx, M68KEMU_VBL_CODE), 0x123ABC);
-    expect("VBlank stub data cell", m68k_read32(ctx, M68KEMU_VBL_DATA), 0xABC123);
-    expect("AddIntServer enables VBlank", cpu.read16(0xDFF01C), INTF_INTEN | INTF_VERTB);
-    cpu.d0 = 0;
-    expect("AddICRVector CIA-A timer A", ciaa_AddICRVector(ctx, &cpu), 0);
-    cpu.a1 = 0x420;
-    expect("AddICRVector returns existing owner", ciaa_AddICRVector(ctx, &cpu), 0x400);
-    cpu.d0 = 1;
-    expect("AddICRVector CIA-B timer B", ciab_AddICRVector(ctx, &cpu), 0);
-    expect("AbleICR clears A and returns old mask", ciaa_AbleICR(ctx, &cpu), 1);
-    cpu.d0 = 0x81;
-    expect("SetICR return value", cia_SetICR(ctx, &cpu), 0);
-    expect("AbleICR sets A and returns old mask", ciaa_AbleICR(ctx, &cpu), 0);
-    cpu.write8(cia_reg(0, 4), 7);
-    cpu.write8(cia_reg(0, 5), 0);
-    cpu.write8(cia_reg(1, 6), 7);
-    cpu.write8(cia_reg(1, 7), 0);
-    cpu.write8(cia_reg(0, 14), 1);
-    cpu.write8(cia_reg(1, 15), 9);
-    clock_lo = 1007;
-    expect("CIA armed for host Wait", m68k_cia_armed(ctx), 1);
-    expect("CIA next microseconds rounded up", m68k_cia_next_us(ctx), 2);
-    poll(cpu, 0x800, 1024);
-    expect("CIA not due one E tick early", cpu.ipl, 0);
-    clock_lo = 1008;
-    poll(cpu, 0x800, 1);
-    expect("poll cadence respected", cpu.ipl, 0);
-    cpu.d0 = 1;
-    expect("mask armed CIA-A timer", ciaa_AbleICR(ctx, &cpu), 1);
-    cpu.d0 = 2;
-    expect("mask armed CIA-B timer", ciab_AbleICR(ctx, &cpu), 2);
-    cpu.write8(cia_reg(0, 13), 0x81);
-    expect("CIA ICR write does not unmask armed timer", m68k_cia_armed(ctx), 0);
-    poll(cpu, 0x800, 1024);
-    expect("masked due timers do not raise IPL", cpu.ipl, 0);
-    cpu.d0 = 0x81;
-    expect("unmask armed CIA-A timer", ciaa_AbleICR(ctx, &cpu), 0);
-    cpu.d0 = 0x82;
-    expect("unmask armed CIA-B timer", ciab_AbleICR(ctx, &cpu), 0);
-    ctx->irq_stack_top = 0x5000;
-    poll(cpu, 0x800, 1, true);
-    expect("CIA level after engine poll", cpu.ipl, 6);
-    expect("user IRQ stack", cpu.isp, 0x5000);
-    expect("CIA simultaneous timers: A code first", m68k_read32(ctx, M68KEMU_CIA_CODE), 0x123ABC);
-    expect("CIA-A vector data", m68k_read32(ctx, M68KEMU_CIA_DATA), 0xABC123);
-    expect("CIA-A uses the default stub", enter_vector(cpu, 30, M68KEMU_CIA_STUB), M68KEMU_CIA_STUB);
-    poll(cpu, M68KEMU_CIA_STUB, 1024);
-    expect("CIA stub entry drops IPL", cpu.ipl, 0);
-    expect("CIA clock poll preserves cells on stub entry", m68k_read32(ctx, M68KEMU_CIA_CODE), 0x123ABC);
-    poll(cpu, 0x800, 1024);
-    expect("CIA simultaneous timers: B code second", m68k_read32(ctx, M68KEMU_CIA_CODE), 0x456DEF);
-    expect("CIA-B vector data", m68k_read32(ctx, M68KEMU_CIA_DATA), 0xDEF456);
-    expect("CIA-B one-shot clears start", cpu.read8(cia_reg(1, 15)), 8);
-    expect("CIA-B ICR while IRQ pending", cpu.read8(cia_reg(1, 13)), 0);
-    expect("CIA-B uses the default stub", enter_vector(cpu, 30, M68KEMU_CIA_STUB), M68KEMU_CIA_STUB);
-    poll(cpu, M68KEMU_CIA_STUB, 1);
-    expect("CIA-B stub entry drops IPL", cpu.ipl, 0);
-
-    clock_lo = 15186;
-    expect("VBlank not due one E tick before 50 Hz deadline", m68k_vbl_due(ctx), 0);
-    clock_lo = 15187;
-    ctx->disable = 1;
-    poll(cpu, 0x800, 1024);
-    expect("Disable prevents CPU interrupt delivery", cpu.ipl, 0);
-    expect("VBlank is latched during Disable", cpu.read16(0xDFF01E), INTF_VERTB);
-    ctx->disable = 0;
-    poll(cpu, 0x800, 1024);
-    expect("due VBlank delivered before overdue CIA", cpu.ipl, 3);
-    expect("VBlank uses the default stub", enter_vector(cpu, 27, M68KEMU_VBL_STUB), M68KEMU_VBL_STUB);
-    poll(cpu, M68KEMU_VBL_STUB, 1);
-    expect("VBlank stub entry leaves the request asserted", cpu.ipl, 3);
-    expect("VBlank server can read the pending bit", cpu.read16(0xDFF01E), INTF_VERTB);
-    cpu.write16(0xDFF09C, INTF_VERTB);
-    poll(cpu, 0x800, 1);
-    expect("INTREQ acknowledgement drops VBlank IPL", cpu.ipl, 0);
-    poll(cpu, 0x800, 1024);
-    expect("overdue CIA after VBlank stub", cpu.ipl, 6);
-    expect("overdue repeating CIA restarts from current time", m68k_cia_next_us(ctx), 12);
-    cpu.d0 = 0;
-    cpu.a1 = 0x400;
-    expect("RemICRVector CIA-A timer A", ciaa_RemICRVector(ctx, &cpu), 0);
-    expect("no CIA timer armed", m68k_cia_armed(ctx), 0);
-    expect("no CIA timer deadline", m68k_cia_next_us(ctx), 0xFFFFFFFFu);
-    cpu.d0 = 5;
-    expect("RemIntServer", thunk_exec_RemIntServer(ctx, &cpu), 0);
-    expect("RemIntServer masks VBlank", cpu.read16(0xDFF01C), INTF_INTEN);
-    clock_lo += clock_frequency / 50;
-    poll(cpu, 0x800, 1024);
-    expect("VBlank can latch without a server", cpu.read16(0xDFF01E), INTF_VERTB);
-}
-#endif
-
-#ifdef TEST_CIA_ICR
-static ULONG cia_wait_deadline(M68KEmuContext *ctx)
-{
-#ifdef CHIPSET_EXEC_IRQ
-    return m68k_cia_next_us(ctx, 0);
-#else
-    return m68k_cia_next_us(ctx);
-#endif
-}
 
 static void test_cia_icr()
 {
@@ -909,7 +717,7 @@ static void test_cia_icr()
     AROSMoira cpu(ctx.get());
     clock_lo = 1000;
     m68k_chipset_start(ctx.get());
-    install_default_irq_vectors(ctx.get());
+    install_chipset_irq(ctx.get());
     auto write = [&](int chip, int reg, UBYTE val) { cpu.write8(cia_reg(chip, reg), val); };
     auto read_cia = [&](int chip, int reg) { return cpu.read8(cia_reg(chip, reg)); };
     auto run = [&] { poll(cpu, 0x800, 1024); return cpu.ipl; };
@@ -987,7 +795,7 @@ static void test_cia_icr()
     write(1, 7, 0);
     write(1, 15, 0x19);
     clock_lo += 7;
-    expect("host Wait deadline is one PAL tick away", cia_wait_deadline(ctx.get()), 2);
+    expect("host Wait deadline is one PAL tick away", m68k_chipset_wait_us(ctx.get(), 0, 0), 2);
     ++clock_lo;
     ctx->disable = 1;
     expect("Disable gates delivery while CIA timers expire", run(), 0);
@@ -1021,24 +829,15 @@ static void test_cia_icr()
     write(1, 15, 0x49);
     clock_lo += 5;
     expect("Timer B counts two Timer A underflows", read_cia(1, 6), 0);
-    expect("cascade Wait deadline follows Timer A", cia_wait_deadline(ctx.get()), 2);
+    expect("cascade Wait deadline follows Timer A", m68k_chipset_wait_us(ctx.get(), 0, 0), 2);
     ++clock_lo;
-#ifdef CHIPSET_EXEC_IRQ
     M68KIrqCall call{};
-    expect("Wait dispatch selects the due CIA-B vector", m68k_cia_irq_start(ctx.get(), 0), 6);
+    expect("Wait dispatch selects the due CIA-B vector", m68k_chipset_wait_irq(ctx.get(), 0, 0), 6);
     expect("Wait dispatch reaches the registered callback", m68k_chipset_irq_next(ctx.get(), 6, 0, &call), 1);
     expect("Wait dispatch uses the registered code", call.code, 0x8B4);
     expect("Wait dispatch uses the registered data", call.data, 0xB1);
     expect("Wait dispatch preserves masked Timer A status", read_cia(1, 13), 1);
     expect("Wait dispatch finishes", m68k_chipset_irq_next(ctx.get(), 6, 0, &call), 0);
-#else
-    ULONG code = 0, data = 0;
-    expect("Wait dispatch selects the due CIA-B vector", m68k_cia_due(ctx.get(), &code, &data), 1);
-    expect("Wait dispatch uses the registered code", code, 0x8B4);
-    expect("Wait dispatch uses the registered data", data, 0xB1);
-    expect("Wait dispatch preserves masked Timer A status", read_cia(1, 13), 1);
-    poll(cpu, M68KEMU_CIA_STUB + M68KEMU_CIA_RTE, 1);
-#endif
     write(1, 14, 0);
 
     write(0, 10, 0x12);
@@ -1083,15 +882,10 @@ static void test_cia_icr()
     expect("timer A clears START after its one shot", read_cia(1, 14), 0x08);
     write(1, 14, 0);
     write(1, 15, 0);
-#ifdef CHIPSET_EXEC_IRQ
     m68k_chipset_close(ctx.get());
-#else
-    m68k_vbl_close(ctx.get());
-#endif
 }
-#endif
 
-static void test_custom_irq(AROSMoira &cpu, AROSMoira &other)
+static void test_custom_irq(AROSMoira &cpu, const AROSMoira &other)
 {
     constexpr ULONG intena = 0xDFF09A, intreq = 0xDFF09C;
     constexpr ULONG intenar = 0xDFF01C, intreqr = 0xDFF01E;
@@ -1157,35 +951,30 @@ static void test_custom_irq(AROSMoira &cpu, AROSMoira &other)
     cpu.write16(intreq, INTF_AUD0);
     poll(cpu, 0x800, 1);
     expect("cleared byte request lowers IPL", cpu.ipl, 0);
-#ifdef CHIPSET_EXEC_IRQ
-    expect("idle default IRQ is spurious", enter_vector(cpu, 27, vbl_entry), M68KEMU_RTE_ADDR);
+    expect("idle default IRQ is spurious", enter_vector(cpu, 27, M68KEMU_IRQ_STUB), M68KEMU_RTE_ADDR);
     cpu.write16(intena, INTF_SETCLR | INTF_COPER);
     cpu.write16(intreq, INTF_SETCLR | INTF_COPER);
-    expect("an empty COPER chain returns at once", enter_vector(cpu, 27, vbl_entry), M68KEMU_RTE_ADDR);
+    expect("an empty COPER chain returns at once", enter_vector(cpu, 27, M68KEMU_IRQ_STUB), M68KEMU_RTE_ADDR);
     expect("an empty COPER chain acknowledges the request", cpu.read16(intreqr) & INTF_COPER, 0);
     /* move.w #$C020,$DFF09A with the level 3 vector still at the stub. */
     cpu.write16(intreq, INTF_SETCLR | INTF_VERTB);
     cpu.write16(intena, INTF_SETCLR | INTF_INTEN | INTF_VERTB);
     poll(cpu, 0x800, 1);
     expect("a pending VERTB with no server raises level 3", cpu.ipl, 3);
-    expect("an empty VERTB chain keeps the program running", enter_vector(cpu, 27, vbl_entry), M68KEMU_RTE_ADDR);
+    expect("an empty VERTB chain keeps the program running", enter_vector(cpu, 27, M68KEMU_IRQ_STUB), M68KEMU_RTE_ADDR);
     expect("an empty VERTB chain acknowledges the request", cpu.read16(intreqr) & INTF_VERTB, 0);
     poll(cpu, 0x800, 1);
     expect("the acknowledged VERTB lowers IPL", cpu.ipl, 0);
     cpu.write16(intena, INTF_SETCLR | INTF_PORTS | INTF_EXTER);
     cpu.write16(intreq, INTF_SETCLR | INTF_PORTS | INTF_EXTER);
-    expect("an empty EXTER chain returns at once", enter_vector(cpu, 30, vbl_entry), M68KEMU_RTE_ADDR);
-    expect("an empty PORTS chain returns at once", enter_vector(cpu, 26, vbl_entry), M68KEMU_RTE_ADDR);
+    expect("an empty EXTER chain returns at once", enter_vector(cpu, 30, M68KEMU_IRQ_STUB), M68KEMU_RTE_ADDR);
+    expect("an empty PORTS chain returns at once", enter_vector(cpu, 26, M68KEMU_IRQ_STUB), M68KEMU_RTE_ADDR);
     expect("empty CIA chains acknowledge their requests", cpu.read16(intreqr) & (INTF_PORTS | INTF_EXTER), 0);
     cpu.write16(intena, INTF_SETCLR | INTF_BLIT);
     cpu.write16(intreq, INTF_SETCLR | INTF_BLIT);
-    expect("a vector source with no handler uses the fault path", enter_vector(cpu, 27, vbl_entry), M68KEMU_FAULT_STUB);
+    expect("a vector source with no handler uses the fault path", enter_vector(cpu, 27, M68KEMU_IRQ_STUB), M68KEMU_FAULT_STUB);
     expect("the fault path leaves the request pending", cpu.read16(intreqr) & INTF_BLIT, INTF_BLIT);
     cpu.write16(intreq, INTF_BLIT);
-#else
-    expect("unused VBlank stub uses existing fault path", enter_vector(cpu, 27, M68KEMU_VBL_STUB), M68KEMU_FAULT_STUB);
-    expect("unused CIA stub uses existing fault path", enter_vector(cpu, 30, M68KEMU_CIA_STUB), M68KEMU_FAULT_STUB);
-#endif
     cpu.write16(intena, 0x7FFF);
 }
 
@@ -1244,7 +1033,7 @@ static void test_vblank_clock()
     ctx->mem = memory.data();
     ctx->mem_size = memory.size();
     m68k_chipset_start(ctx.get());
-    install_default_irq_vectors(ctx.get());
+    install_chipset_irq(ctx.get());
     m68k_write32(ctx.get(), 0x400 + IRQ_IS_CODE, 0x800);
     m68k_chipset_add_int_server(ctx.get(), INTB_VERTB, 0x400);
 
@@ -1372,7 +1161,7 @@ static void test_exec_irq()
     ctx->m68k_sysbase = 0x2000;
     clock_lo = 2000;
     m68k_chipset_start(ctx.get());
-    install_default_irq_vectors(ctx.get());
+    install_chipset_irq(ctx.get());
     AROSMoira cpu(ctx.get());
 
     constexpr ULONG low = 0x400, high = 0x420, peer = 0x440, extra = 0x460;
@@ -1516,14 +1305,10 @@ static void test_exec_irq()
         cpu.write16(intreq, bit);
     }
 
-#ifdef CHIPSET_EXEC_IRQ
     m68k_chipset_close(ctx.get());
-#else
-    m68k_vbl_close(ctx.get());
-#endif
 }
 
-static void test_paula(AROSMoira &cpu, AROSMoira &other)
+static void test_paula(const AROSMoira &cpu, const AROSMoira &other)
 {
     auto *ctx = cpu.ctx;
     audio_memory = ctx->mem;
@@ -1741,7 +1526,7 @@ static void test_register_pcm()
     ctx->mem_size = memory.size();
     ctx->m68k_sysbase = 0x2000;
     m68k_chipset_start(ctx.get());
-    install_default_irq_vectors(ctx.get());
+    install_chipset_irq(ctx.get());
     AROSMoira cpu(ctx.get());
 
     audio_events.clear();
@@ -1805,7 +1590,7 @@ static void test_register_pcm()
                          0x20000, 500, 6, 1});
     audio_poll();
     expect("active native requests do not raise an early IRQ", cpu.read16(intreqr) & audio_bits, 0);
-    expect("the guest wait path polls in-flight PCM", m68k_cia_next_us(ctx.get(), 0), 1000);
+    expect("the guest wait path polls in-flight PCM", m68k_chipset_wait_us(ctx.get(), 0, 0), 1000);
 
     expect("playing audio with a handler is a wait source",
            m68k_chipset_wait_source(ctx.get(), 0, 0), TRUE);
@@ -1841,11 +1626,11 @@ static void test_register_pcm()
     expect_pcm_write(2, {CMD_WRITE, 1, audio_key, ADIOF_PERVOL, loop, 6, 400, 12, 1});
 
     complete_audio(3);
-    expect("the wait path leaves a masked PCM IRQ pending", m68k_cia_irq_start(ctx.get(), 0), 0);
+    expect("the wait path leaves a masked PCM IRQ pending", m68k_chipset_wait_irq(ctx.get(), 0, 0), 0);
     expect("masked AUD3 completion still latches INTREQ", cpu.read16(intreqr) & audio_bits, INTF_AUD3);
     expect("masked AUD3 completion does not assert IPL", cpu.ipl, 0);
     complete_audio(0);
-    expect("the wait path dispatches an audio completion", m68k_cia_irq_start(ctx.get(), 0), 4);
+    expect("the wait path dispatches an audio completion", m68k_chipset_wait_irq(ctx.get(), 0, 0), 4);
     struct M68KIrqCall call = {};
     expect("the wait path calls the same Exec vector", m68k_chipset_irq_next(ctx.get(), 4, 0, &call), 1);
     expect("the wait path selects the same handler", call.code, handler);
@@ -1920,7 +1705,6 @@ static void test_paula_restart(BYTE error, bool clear_first, bool stolen)
     audio_stolen = audio_async = false;
 }
 
-#ifdef TEST_PAULA_WAITIO
 static void run_delayed_audio_case(struct M68KEmuContext *ctx, DelayedAudioOp op,
                                    const char *label, void (*operation)(struct M68KEmuContext *),
                                    bool guest_may_run = true)
@@ -2068,9 +1852,7 @@ static void test_delayed_paula_reply()
     m68kemu_host_task = &test_task;
     audio_async = false;
 }
-#endif
 
-#ifdef CHIPSET_CONTROL_REGS
 /* Keep the pre-module audio DMA checks on the real register bus. Use
    backing memory past chip RAM so the chip boundary is tested independently. */
 static void test_audio_dma_enable()
@@ -2143,18 +1925,15 @@ static void test_audio_dma_enable()
     m68k_chipset_close(ctx.get());
 }
 
-#endif
 
 int main(int argc, char **argv)
 {
-#ifdef CHIPSET_CONTROL_REGS
     if (argc == 2 && std::strcmp(argv[1], "dma-enable") == 0)
     {
         test_audio_dma_enable();
         std::printf("%u/%u audio DMA observations matched\n", checks - failures, checks);
         return failures ? EXIT_FAILURE : EXIT_SUCCESS;
     }
-#endif
     const bool paula_only = argc == 2 && std::strcmp(argv[1], "paula") == 0;
     auto ctx = std::make_unique<M68KEmuContext>();
     auto other = std::make_unique<M68KEmuContext>();
@@ -2167,17 +1946,11 @@ int main(int argc, char **argv)
     if (!paula_only)
     {
         test_beam(cpu, other_cpu);
-#ifdef CHIPSET_CONTROL_REGS
         test_startup();
         test_adkcon();
-#endif
         test_cia_registers(cpu, other_cpu);
         test_custom_irq(cpu, other_cpu);
-#ifdef TEST_CIA_ICR
         test_cia_icr();
-#else
-        test_irq(cpu);
-#endif
         test_vblank_clock();
         test_exec_irq();
     }
@@ -2188,9 +1961,7 @@ int main(int argc, char **argv)
     test_paula_restart(ADIOERR_NOALLOCATION, true, true);
     test_paula_restart(IOERR_ABORTED, false, false);
     test_paula_restart(IOERR_ABORTED, true, true);
-#ifdef TEST_PAULA_WAITIO
     test_delayed_paula_reply();
-#endif
     m68k_vbl_close(ctx.get());
     m68k_vbl_close(other.get());
     std::printf("%u/%u chipset observations matched\n", checks - failures, checks);

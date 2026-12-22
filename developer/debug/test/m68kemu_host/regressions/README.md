@@ -1784,11 +1784,9 @@ the native masks and the guest-visible result of `Signal()` and `SetSignal()`.
 The fixture prints a `FAIL:` line for a failed check, the `layout`, `nesting`,
 `lookup` and `GIL signals` group lines and a final `execbase private` summary
 line. Its exit status is 1 when any check failed, which make reports as an
-error. On a tree that maps the five lists to the native ExecBase, the runner
-prepares the functions that exist, the fixture stands in for the missing ones
-the way that tree behaves (the lists registered as shadows, nothing written,
-no count kept). Sanitized runs disable leak
-detection by default; `ASAN_OPTIONS` can override it.
+error. The runner requires every function it extracts to exist in the
+selected tree. Sanitized runs disable leak detection by default;
+`ASAN_OPTIONS` can override it.
 
 `--prepare-only --build-dir /tmp/execbase-private` emits the actual
 production includes without compiling or executing a test. These focused
@@ -2463,12 +2461,10 @@ Run `make test-audio-paula-dma-enable` or `make test-audio-paula-dma-enable-sani
 `developer/debug/test/m68kemu_host`. The runner accepts `--source-root`
 for running the same fixture against a separate baseline tree.
 
-On the chipset series, the fixture drives the same scenarios through
-the chipset bus callbacks with recording native I/O. It checks playback
-when only the channel bit is set, explicit master clear and re-enable,
-and initial and repeat sample spans at the chip RAM boundary, including
-the zero-length register encoding. The older bridge runs through its
-original standalone C fixture.
+The fixture drives the chipset bus callbacks with recording native I/O.
+It checks playback when only the channel bit is set, explicit master
+clear and re-enable, and initial and repeat sample spans at the chip RAM
+boundary, including the zero-length register encoding.
 
 ## audio-native-waitcycle
 
@@ -2879,11 +2875,11 @@ resumes frame delivery, removes the server, reads INTENAR and adds it
 again, and checks SOFTINT before calling the real `Cause`
 thunk. A recording callback distinguishes that call from the separate
 acknowledgement of an explicit SOFTINT request.
-The runner uses the chipset module when present. For master it extracts the
-equivalent clock, CIA and Paula code from their original files. Both paths
-use the selected tree's CPU callbacks and interrupt polling code with a
-fake CPU state, deterministic E clock and recording audio I/O. The
-fixture needs neither a native SDK nor a Moira checkout.
+The runner requires the chipset module, the interrupt callbacks and the
+CIA resource thunks of the selected tree. It uses that tree's CPU callbacks
+and interrupt polling code with a fake CPU state, deterministic E clock
+and recording audio I/O. The fixture needs neither a native SDK nor a Moira
+checkout.
 
 The runner also accepts `--source-root` directly. Use
 `--prepare-only --build-dir /tmp/chipset-bus` to retain the selected
