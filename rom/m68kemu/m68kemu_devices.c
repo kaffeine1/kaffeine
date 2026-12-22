@@ -1264,9 +1264,16 @@ static BOOL io_prepare(struct M68KEmuContext *ctx, struct M68KIoMap *m, UBYTE fl
     /* Port refresh used the old pending mark. Only dispatch can set it again. */
     m->pending = FALSE;
     io->io_Command = cmd;
+    /* clipboard.device does DOS I/O on the task that sends a command, and
+       waits for the unit, which another task of the program can hold until
+       its next command. Neither may happen during a private DOS wait. */
+    const BOOL clip_busy = m->kind == DEV_CLIPBOARD && ctx->packet_held;
+    if (clip_busy)
+        error = IOERR_UNITBUSY;
     /* A native KeyMap holds native pointers. Queries would hand them to
        the program, and a default set from program memory outlives it. */
-    m->refused = (m->kind == DEV_CONSOLE &&
+    m->refused = clip_busy ||
+                 (m->kind == DEV_CONSOLE &&
                   (cmd == CD_ASKKEYMAP || cmd == CD_ASKDEFAULTKEYMAP ||
                    cmd == CD_SETKEYMAP || cmd == CD_SETDEFAULTKEYMAP)) ||
                  (m->kind == DEV_CLIPBOARD &&

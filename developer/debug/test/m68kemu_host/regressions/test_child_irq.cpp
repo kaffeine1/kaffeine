@@ -24,7 +24,13 @@
 #define M68KEMU_HOST_CUSTOM_TASK_STATE
 #define M68KEMU_HOST_CUSTOM_TASK_REMOVED
 #define M68KEMU_HOST_NESTED_GIL
+#define m68k_sync_windowptr fixture_unused_windowptr
+#define m68k_refuse_packet_call fixture_unused_refusal
+#define m68k_log fixture_unused_log
 #include "m68kemu_host_stubs.inc"
+#undef m68k_refuse_packet_call
+#undef m68k_sync_windowptr
+#undef m68k_log
 /* The lock with its nesting: a release by a task that holds it twice keeps it. */
 extern "C" {
 void m68k_gil_obtain(M68KEmuContext *ctx)
@@ -49,6 +55,17 @@ void m68k_gil_release_wait(M68KEmuContext *ctx) { m68k_gil_release(ctx); }
 #include "m68kemu_memory.c"
 #include "m68kemu_moira.cpp"
 #include "timer_layout.inc"
+#include "packet-policy.inc"
+
+static unsigned refusal_lines;
+extern "C" void m68k_log(M68KEmuContext *ctx, const char *fmt, ...)
+{
+    if (strstr(fmt, "Refused dos.library"))
+    {
+        assert(ctx->packet_refused_said);
+        ++refusal_lines;
+    }
+}
 
 extern "C" {
 ULONG M68KEmu_OpenLibrary(struct M68KEmuContext *, const char *) { return 0; }
@@ -110,11 +127,22 @@ struct TestHost
     bool fail_next_ioreq = false;
     ArmInWait arm_in_wait = ArmInWait::none;
     unsigned arm_signals = 0;
+    unsigned window_syncs = 0;
+
     bool context_ok = true;
     std::vector<ULONG> irq_times;
     std::vector<UWORD> irq_levels;
 };
 static TestHost host;
+
+extern "C" void m68k_sync_windowptr(M68KEmuContext *ctx)
+{
+    if (host.timer_case == TimerCase::packet_waitchar)
+    {
+        assert(ctx == host.ctx && !m68k_ts(ctx)->file_packet_out);
+        ++host.window_syncs;
+    }
+}
 
 /* The native task has precisely the 16 Exec user signal bits. */
 BYTE AllocSignal(LONG requested)
@@ -455,6 +483,23 @@ static void arm_while_waiting()
     m68kemu_host_task = child_task;
 }
 
+/* Run the same generated FGetC that the waiting child's server cannot call. */
+static bool read_after_wait(M68KEmuContext *ctx)
+{
+    m68kemu_host_task = parent_task;
+    m68k_gil_obtain(ctx);
+    BOOL running = ctx->running;
+    ctx->running = TRUE;
+    ULONG regs[15] = {};
+    regs[1] = 17;
+    regs[14] = ctx->libs[ctx->num_libs - 1].m68k_addr;
+    bool read = M68KEmu_RunTask(ctx, CHILD + 0x100, CHILD_STACK - 0x2000, regs) == 'A';
+    ctx->running = running;
+    m68k_gil_release(ctx);
+    m68kemu_host_task = child_task;
+    return read;
+}
+
 ULONG Wait(ULONG sigs)
 {
     ++host.waits;
@@ -517,7 +562,7 @@ ULONG Wait(ULONG sigs)
 
 void Delay(ULONG ticks)
 {
-    assert(!host.ctx->gil.owner);
+    assert(host.ctx->gil.owner == (host.ctx->packet_held ? child_task : nullptr));
     if (host.console_pending)
     {
         assert(ticks == 1);
@@ -550,6 +595,40 @@ static IPTR fault_program(M68KEmuContext *ctx, void *)
     return 0;
 }
 
+static bool packet_policy(AROSMoira &cpu, const M68KFakeLibBase &dos)
+{
+    ULONG saved = cpu.getD(1);
+    auto allows = [&](ULONG lvo) { return cpu.packetWaitAllows(dos, lvo); };
+    auto failure = [&](ULONG lvo) { return cpu.packetFailure(lvo, ERROR_OBJECT_IN_USE); };
+    cpu.setD(1, 0);
+    bool ok = !allows(246);
+    cpu.setD(1, COUNTER);
+    ok &= allows(246);
+    cpu.setD(1, 0xffffffffu);
+    ok &= !allows(246);
+    cpu.setD(1, DOS_CLI);
+    ok &= !allows(234);
+    cpu.setD(1, DOS_STDPKT);
+    ok &= allows(234);
+    cpu.setD(1, saved);
+    for (ULONG lvo : {54, 60, 126, 132, 192, 198, 216, 228, 258, 264, 294, 300, 318,
+                      366, 414, 462, 468, 492, 510, 516, 522, 528, 534, 540, 552, 558,
+                      570, 576, 582, 588, 594, 600, 660, 666, 684, 690, 696, 702, 738,
+                      744, 750, 774, 780, 792, 804, 816, 840, 846, 858, 870, 876, 882,
+                      918, 966, 972, 978, 984})
+        ok &= allows(lvo);
+    for (ULONG lvo : {36, 90, 144, 204, 546, 564, 648, 654, 834, 894, 900, 912, 930,
+                      936, 990, 1356, 4092})
+        ok &= !allows(lvo) && !failure(lvo);
+    for (ULONG lvo : {42, 48, 66, 306, 312, 324, 330, 342, 348, 354, 420, 438,
+                      456, 480, 504, 606, 810, 906, 942, 948, 954})
+        ok &= !allows(lvo) && failure(lvo) == 0xffffffffu;
+    for (ULONG lvo : {822, 828, 924, 1014})
+        ok &= !allows(lvo) && failure(lvo) == ERROR_OBJECT_IN_USE;
+    ok &= !allows(486) && failure(486) == 1;
+    return ok;
+}
+
 static IPTR probe_irq(M68KEmuContext *ctx, void *cpu)
 {
     UWORD sr = M68KEmu_GetSR(cpu);
@@ -558,8 +637,12 @@ static IPTR probe_irq(M68KEmuContext *ctx, void *cpu)
     if (host.timer_case == TimerCase::predicate)
         assert(!host.complete && !host.returned && FindTask(NULL) == child_task);
     if (host.timer_case == TimerCase::packet_waitchar)
+    {
         assert(child_packet_message && host.child->file_packet_out &&
                child_wait_sends == 1 && !host.collections && !host.complete);
+        child_wait_error = 0;
+        host.context_ok &= packet_policy(*static_cast<AROSMoira *>(cpu), ctx->libs[ctx->num_libs - 1]);
+    }
     if (host.program)
     {
         assert(!host.returned && !host.collections && host.child->cur_cpu == cpu);
@@ -664,7 +747,7 @@ static IPTR timer_call(M68KEmuContext *ctx, void *cpu)
 
 const struct M68KThunkEntry m68kemu_thunks_exec[] = {
     {6, probe_irq}, {12, clear_blitter_busy}, {18, arm_oom_ioreq}, {24, fault_program},
-    {30, timer_call}, {318, child_irq_wait_thunk}, {444, m68k_OpenDevice},
+    {30, timer_call}, child_Cause, {318, child_irq_wait_thunk}, {444, m68k_OpenDevice},
     {450, m68k_CloseDevice}, {456, m68k_DoIO}, {462, m68k_SendIO}, {474, m68k_WaitIO}
 };
 const ULONG m68kemu_thunks_exec_count = sizeof(m68kemu_thunks_exec) / sizeof(*m68kemu_thunks_exec);
@@ -756,16 +839,62 @@ static bool run_predicate(M68KEmuContext *ctx)
 
 static bool run_wait_char(M68KEmuContext *ctx)
 {
+    unsigned logs = refusal_lines;
+    child_unlocks = 0;
+    ctx->trace_end = TRUE;
     host.timer_case = TimerCase::packet_waitchar;
     child_irq_wait_setup(ctx);
     host.child->process = TRUE;
     auto &dos = ctx->libs[ctx->num_libs++];
     strcpy(dos.name, "dos.library");
     dos.m68k_addr = 0x5400;
-    dos.jt_start = dos.m68k_addr - child_WaitForChar_m.lvo;
-    dos.thunks = &child_WaitForChar_m;
-    dos.num_thunks = 1;
-    m68k_write16(ctx, dos.jt_start, M68K_OP_ALINE);
+    const M68KThunkEntry manual[] = {
+        child_WaitForChar_m, child_IoErr, child_DateStamp_m, child_CompareDates_m,
+        {198, child_irq_delay_thunk},
+        {234, fault_program}  /* FreeDosObject(DOS_CLI) must never reach lookup. */
+    };
+    const M68KThunkEntry generated[] = {child_FGetC, child_FilePart, child_UnLockDosList};
+    dos.jt_start = dos.m68k_addr - child_FilePart.lvo;
+    dos.thunks = manual;
+    dos.num_thunks = sizeof(manual) / sizeof(*manual);
+    dos.gen_thunks = generated;
+    dos.num_gen_thunks = sizeof(generated) / sizeof(*generated);
+    for (const auto &entry : manual)
+        m68k_write16(ctx, dos.m68k_addr - entry.lvo, M68K_OP_ALINE);
+    for (const auto &entry : generated)
+        m68k_write16(ctx, dos.m68k_addr - entry.lvo, M68K_OP_ALINE);
+    /* A saved original entry must take the same guard as the jump table. */
+    dos.original_thunks = 0x5600;
+    dos.num_vectors = child_WaitForChar_m.lvo / M68K_JT_SLOT_SIZE;
+    UWORD original = dos.original_thunks + (dos.num_vectors - 1) * 2;
+    m68k_write16(ctx, original, M68K_OP_ALINE);
+    /* Absolute calls keep the server's Exec base in A6. */
+    memcpy(ctx->mem + 0x3100, "dir/file", 9);
+    m68k_write32(ctx, 0x3028, 0xdeadbeef);
+    m68k_write32(ctx, 0x3040, 17);
+    m68k_write32(ctx, 0x3140 + 14, 0x3020);
+    m68k_write32(ctx, 0x3140 + 18, 0x3180);
+    /* A synchronous Cause from the server inherits the packet guard. */
+    guest_code(ctx, 0x3180, {0x5291, 0x4eb8, 0x5400 - 132, 0x21c0, 0x3024, 0x4e75});
+    guest_code(ctx, HANDLER, {
+        0x5291, 0x4eae, 0xfffa,                       /* count and probe */
+        0x223c, 0, 0x3030, 0x4eb8, 0x5400 - 192,     /* DateStamp */
+        0x243c, 0, 0x3040, 0x4eb8, 0x5400 - 738,     /* CompareDates */
+        0x21c0, 0x3010,
+        0x223c, 0, 0x3100, 0x4eb8, 0x5400 - 870,     /* generated FilePart */
+        0x21c0, 0x3014,
+        0x4eb8, original, 0x21c0, 0x3028,            /* saved WaitForChar */
+        0x4eb8, 0x5400 - 132, 0x21c0, 0x302c,        /* IoErr before FGetC */
+        0x4eb8, 0x5400 - 306, 0x21c0, 0x3018,        /* refused FGetC */
+        0x4eb8, 0x5400 - 132, 0x21c0, 0x301c,        /* IoErr */
+        0x7211, 0x4eb8, 0x5400 - 660,               /* UnLockDosList clears fixture error */
+        0x7200 | DOS_CLI, 0x4eb8, 0x5400 - 234,     /* refused FreeDosObject */
+        0x227c, 0, 0x3140, 0x4eae, 0xff4c,           /* Cause(A1) */
+        0x0cb8, 0, 1, COUNTER, 0x6606,               /* first VBlank only */
+        0x7201, 0x4eb8, 0x5400 - 198,               /* Delay(1) */
+        0x7000, 0x4e75
+    });
+    guest_code(ctx, CHILD + 0x100, {0x4eae, 0x10000 - 306, 0x4e75});  /* parent's FGetC */
     guest_code(ctx, CHILD, {0x4eae, 0xff34, 0x4e75});
     ULONG regs[15] = {};
     regs[1] = 17;
@@ -776,9 +905,23 @@ static bool run_wait_char(M68KEmuContext *ctx)
     ctx->gil.depth = 1;
     ULONG result = M68KEmu_RunTask(ctx, CHILD, CHILD_STACK, regs);
     m68k_gil_release(ctx);
-    bool ok =
+    ctx->trace_end = FALSE;
+    unsigned refused_frees = 0;
+    for (const auto &call : ctx->callring)
+        if (call.lvo == 234 && call.d1 == DOS_CLI && !call.ret && !strcmp(call.lib, "dos.library"))
+            ++refused_frees;
+    const unsigned syncs = host.window_syncs;
+    /* Only the outer WaitForChar and the later FGetC sync the window. */
+    bool ok = read_after_wait(ctx) && syncs == 1 && host.window_syncs == 2 && host.native_delays == 1 &&
+        child_unlocks == 2 && refused_frees == 2 &&
+        refusal_lines == logs + 1 && ctx->packet_refused_said &&
         host.child->file_reply && child_WaitForChar_m.lvo == 204 &&
         result == 0xffffffffu && child_wait_error == 73 &&
+        m68k_read32(ctx, 0x3010) == 12 && m68k_read32(ctx, 0x3014) == 0x3104 &&
+        m68k_read32(ctx, 0x3018) == 0xffffffffu && m68k_read32(ctx, 0x301c) == ERROR_OBJECT_IN_USE &&
+        m68k_read32(ctx, 0x3020) == 2 && m68k_read32(ctx, 0x3024) == ERROR_OBJECT_IN_USE &&
+        m68k_read32(ctx, 0x302c) == ERROR_OBJECT_IN_USE &&
+        !host.child->cause_depth && !m68k_read32(ctx, 0x3028) &&
         m68k_read32(ctx, COUNTER) == 2 &&
         host.irq_times == std::vector<ULONG>{CLOCK_START + VBL_US, CLOCK_START + 2 * VBL_US} &&
         host.irq_levels == std::vector<UWORD>{3, 3} && host.now == host.app_signal_at &&

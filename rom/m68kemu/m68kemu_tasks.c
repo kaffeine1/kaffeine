@@ -409,6 +409,17 @@ enum M68KPacketStatus m68k_file_packet(struct M68KEmuContext *ctx, struct MsgPor
     return M68K_PKT_REPLIED;
 }
 
+ULONG m68k_refuse_packet_call(struct M68KEmuContext *ctx, ULONG lvo)
+{
+    if (!ctx->packet_refused_said)
+    {
+        ctx->packet_refused_said = TRUE;
+        m68k_log(ctx, "Refused dos.library -%lu during a private file wait", (unsigned long)lvo);
+    }
+    SetIoErr(ERROR_OBJECT_IN_USE);
+    return ERROR_OBJECT_IN_USE;
+}
+
 struct TimerWait
 {
     const struct M68KIoMap *map;
@@ -1586,10 +1597,13 @@ static BOOL fh_reply_port_valid(struct M68KEmuContext *ctx, ULONG port, ULONG ms
 
 /* The caller owns the packet, buffer and reply port until it receives the
    message again. Native I/O completes on this task, with the other 68k
-   tasks free to run meanwhile. */
+   tasks free to run meanwhile. A handler that runs during a private DOS
+   wait gets the packet back refused, as from a file call: native DOS would
+   wait on the Process port and could take another reply queued there. */
 BOOL m68k_fh_putmsg(struct M68KEmuContext *ctx, ULONG port, ULONG msg)
 {
     struct M68KFileHandle *file = m68k_fh_port(ctx, port);
+    const struct M68KTaskState *ts;
     ULONG packet, reply, token, arg2;
     LONG action, arg3, res1 = -1, res2;
     BOOL transfer;
@@ -1614,6 +1628,7 @@ BOOL m68k_fh_putmsg(struct M68KEmuContext *ctx, ULONG port, ULONG msg)
     arg2 = m68k_read32(ctx, packet + M68K_DP_ARG2);
     arg3 = (LONG)m68k_read32(ctx, packet + M68K_DP_ARG3);
     transfer = action == ACTION_READ || action == ACTION_WRITE;
+    ts = m68k_ts_find(ctx, FindTask(NULL));
 
     if (!transfer && action != ACTION_SEEK && action != ACTION_SET_FILE_SIZE)
     {
@@ -1622,7 +1637,7 @@ BOOL m68k_fh_putmsg(struct M68KEmuContext *ctx, ULONG port, ULONG msg)
     }
     else if (!file->native || file->token != token)
         res2 = ERROR_INVALID_LOCK;
-    else if (file->busy)
+    else if (file->busy || (ts && ts->file_packet_out))
         res2 = ERROR_OBJECT_IN_USE;
     else if (transfer && (arg3 < 0 ||
              (arg3 && (!m68k_in_mem(ctx, arg2, arg3) ||

@@ -179,6 +179,7 @@ struct M68KEmuContext {
     BOOL shadow_full_logged;
     struct M68KIoMap ioreqs[M68KEMU_MAX_IOREQS];
     struct M68KChild *held_children;
+    BOOL packet_held;
 };
 
 struct FakeCpu {

@@ -464,6 +464,8 @@ containing `auto` alongside `m68kjit.library`. Setting `M68KEMU_CPU` to
    registers and the last instructions when tracing, stop the program
 3. Scan `ctx->libs[]` for the jump table containing PC; LVO = `lib->m68k_addr - pc`
 4. `m68k_sync_windowptr()` copies the program's `pr_WindowPtr` to the native process
+   unless this task has a file packet out. In that case `packetWaitAllows()`
+   checks the call before either table, including calls to saved original entries.
 5. Search the manual table (`lib->thunks[]`), then the generated one
    (`lib->gen_thunks[]`); the first entry with that LVO and a non-NULL function wins
 6. Pop the JSR return address, record `ts->cur_cpu`, call the thunk, record the
@@ -489,7 +491,7 @@ Both the interpreter and the JIT use this dispatch. The input callback CPU
 uses `inputThunk()` for `Signal()` and the same result rule without a task state.
 A disk library or a 68k replacement installed by `SetFunction()` returns its
 own flags. A call to a displaced native entry still gets the native result flags.
-An LVO without a thunk returns 0 by the same rule.
+An LVO that reaches lookup without a matching thunk returns 0 by the same rule.
 
 Outside the fault stub, jump tables and saved thunk entries, Moira stacks
 the opcode PC in a format 0 frame and follows the program's vector 10 at
@@ -761,6 +763,78 @@ An arming change or the release of an abandoned interrupt level detaches and
 signals those waiters once. After taking the GIL again they serve any due IRQ
 and recompute the deadline. The native wait mask includes the private bit even
 when there is no timer deadline.
+
+The wait services chipset interrupt servers. A server can call `Cause()`
+to run a software interrupt synchronously. No queued `PA_SOFTINT`
+dispatch runs here.
+
+The server runs on the waiting task with the program lock held. A
+blocking DOS thunk would keep the server from ending, and the wait from
+serving other interrupts. A second private wait would share the first
+wait's port and could discard its reply as foreign, leaving the first
+wait stuck forever. A native DOS packet uses the separate Process port.
+The guard checks only `dos.library` vectors on the sending task until
+collection, including nested callbacks and saved entries. Other tasks
+cannot call DOS before the wait gives the lock back. The guard does not
+refuse `OpenLibrary()`, `OpenDiskFont()` or other library calls that
+perform DOS I/O in native code. They can still block with the program lock
+held.
+
+`packetWaitAllows()` admits local operations such as process field
+access, buffer changes, conversions, list traversal, nonblocking list
+locks and memory management. The private wait owns the packet and port,
+and no longer needs the stream buffer or the Process's selected handles.
+`FreeArgs` releases parse storage. `FreeDosObject` is local except for
+`DOS_CLI`, whose command path can require `UnLock` packets. `ReplyPkt`
+can queue a native reply without waiting. Its thunk still rejects a
+packet in program memory. `AbortPkt` is a no-op on AROS.
+
+`Delay` has its own timer path. Its release only changes the depth here, so
+the lock stays with the waiting task. The same holds for every wait in a
+server. A wait that a device or a timer ends returns. A wait that only another
+task of the program or one of its input handlers can end never returns, and
+the DOS call does not return either:
+
+- `Wait()`, `WaitPort()`, `WaitIO()`, `DoIO()` and socket calls for a
+  signal, message, reply or data that such a task must send;
+- `ObtainSemaphore()`, its shared and list forms, and `OwnBlitter()` while
+  such a task is the owner;
+- `WaitBlit()`, and `OwnBlitter()` with nodes in the blit queue, when a blit
+  has no DMA and only such a task turns it on.
+
+AmigaOS does not allow interrupt code to wait. It runs above all tasks, on
+whichever task was interrupted, so the other task could not run there either.
+A native call runs no server until DOS returns, and a wait in the server then
+gives the lock to the other task.
+
+`Signal()`, `Cause()`, `PutMsg()`, `ReplyMsg()`, `GetMsg()`, `CheckIO()`,
+`AbortIO()`, `SendIO()`, `BeginIO()`, `Disable()`, `Forbid()`,
+`AttemptSemaphore()`, `QBlit()`, `QBSBlit()`, `DisownBlitter()` and accesses to
+the custom chips and CIAs do not wait for another task of the program.
+The blit calls leave their nodes for the end of the DOS call. If a blit has no
+DMA then, the call returns only when another task has enabled it, and never if
+only the waiting task would do so afterwards. See **Blit queue** under
+"Blitter and Paula Audio".
+`RemTask()` of another task is refused in a server. A command for
+clipboard.device is refused with `IOERR_UNITBUSY` until the reply is
+collected: the device does DOS I/O on the sending task and waits for a unit
+that another task can hold. `CBD_CURRENTREADID` and `CBD_CURRENTWRITEID` with
+a request that has no room for the ID still report `IOERR_BADLENGTH`.
+
+`SendPkt` still requires a nonzero, unshadowed packet address in program
+memory and passes through the usual packet checks. The guard also lets
+`PutMsg()` through. If either call sends a file packet to a projected file
+port on the waiting task, `m68k_fh_putmsg()` answers it with -1 and
+`ERROR_OBJECT_IN_USE` before any native DOS call. That call would wait on
+the Process port and could take a device reply queued there. Messages to
+other ports are not affected.
+
+For other DOS calls, `m68k_refuse_packet_call` sets `IoErr()` to
+`ERROR_OBJECT_IN_USE` and logs the first refusal per context. Call
+tracing records each refusal. The dispatcher returns the failure value
+through the normal call frame. A program cannot detect a refused void
+call from its result. Only an explicit error check before another call
+overwrites it can expose the refusal. The outer reply sets its error last.
 
 - `m68k_gil_obtain()` takes the lock and moves the task's saved Forbid()/Disable()
   nesting into `ctx->forbid/disable`; `m68k_gil_release()` saves it back. Exec
@@ -1306,7 +1380,8 @@ The manual DOS entry at -204 takes precedence over the generated
   case for `ACTION_WAIT_CHAR`. Both paths give the program zero in D0 and
   `ERROR_ACTION_NOT_KNOWN` in `IoErr()`.
 - For a stopped or faulted caller or a task with a private packet out,
-  the thunk returns zero without sending or changing `IoErr()`.
+  the thunk returns zero without sending or changing `IoErr()`. The
+  dispatcher refuses a second `WaitForChar()` before it reaches the thunk.
   Otherwise the thunk uses native DOS for null handles, streams without
   a handler and callers ineligible for a private wait.
 - `m68k_file_packet()` sends `ACTION_WAIT_CHAR` to the native `fh_Type`
@@ -1913,7 +1988,7 @@ private ones) are left out.
 | `m68k_to_native_struct(ctx, name, m68k_addr)` | Reverse sync m68k→native into an `AllocMem` block of `3 × m68k_size` bytes. |
 | `m68k_task_stack(ctx, mtask, task)` | Writes `tc_SPReg/tc_SPLower/tc_SPUpper` and Process `pr_StackSize/pr_StackBase` from the task's emulated or swapped stack (keeping native `pr_StackSize` when no emulated stack exists). |
 | `m68k_screen_extras(ctx, ms, scr)` | Screen fields the generated layout leaves out, `sc_Font` as a 68k `TextAttr`, ViewPort/RastPort/ColorMap registration, an AGA-like palette for the free pens of a deep screen. |
-| `m68k_sync_windowptr` / `m68k_restore_windowptr` | `pr_WindowPtr` of the program → native process before each call, restored at the end. |
+| `m68k_sync_windowptr` / `m68k_restore_windowptr` | `pr_WindowPtr` of the program → native process before each call except during a private packet wait, restored at the end. |
 
 After generic tag conversion, BOOPSI handles a `GA_Previous` list head
 with `previous_in` before construction and `previous_out` after mapping.
@@ -3239,7 +3314,8 @@ wait and task-exit definitions from the selected source tree.
 - The child IRQ fixture uses a simulated clock for CIA and VBlank.
   Real interrupt and beam timing still need target coverage.
 - No tests for `Supervisor()` or the 68040 instruction emulation
-- No tests for the generated thunk fallback or for unimplemented LVOs
+- The packet guard fixture calls manual, generated and saved entries.
+  Coverage of unimplemented vectors remains limited.
 - The hunk loaders, the seglist copy and the 68k library loader are tested on the
   host only, through the extracted functions above, not on AROS
 - No tests for the heap regions, `AllocAbs`, pools or heap exhaustion
@@ -3251,7 +3327,8 @@ wait and task-exit definitions from the selected source tree.
 
 Messages the code prints mark the first group.
 
-- An LVO without a thunk returns 0: "`<lib>` function -N is not supported yet"
+- An LVO that reaches lookup without a matching thunk returns 0 and logs
+  "`<lib>` function -N is not supported yet"
   (`m68kemu_moira.cpp`).
 - A 68k library whose Resident is not `RTF_AUTOINIT` is not loaded
   (`m68kemu_m68klib.c`).

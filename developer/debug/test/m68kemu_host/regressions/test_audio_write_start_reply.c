@@ -140,6 +140,7 @@ struct M68KEmuContext {
     struct IORequest *paula_holder;
     struct Message *wb_startup;
     struct { ULONG m68k_addr; UWORD type; APTR native_ptr; } shadow_map[32];
+    BOOL packet_held;
 };
 struct M68KStructLayout { UWORD shadow_type; };
 struct M68KThunkEntry {

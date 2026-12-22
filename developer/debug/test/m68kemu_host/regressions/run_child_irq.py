@@ -22,7 +22,33 @@ HERE = Path(__file__).resolve().parent
 BRIDGE = Path("rom/m68kemu")
 
 
+def check_packet_vectors(bridge):
+    """Match both policy switches by name and slot, including reserved holes."""
+    conf = (bridge.parent / "dos/dos.conf").read_text(encoding="latin1")
+    functions = conf.split("##begin functionlist", 1)[1].split("##end functionlist", 1)[0]
+    slot = 0
+    vectors = {}
+    for line in functions.splitlines():
+        line = line.partition("#")[0].strip()
+        if line.startswith(".skip "):
+            slot += int(line.split()[1])
+        elif line and not line.startswith("."):
+            slot += 1
+            name = re.search(r"(\w+)\s*\(", line)[1]
+            vectors[name] = slot * 6
+    source = (bridge / "m68kemu_moira.cpp").read_text()
+    table = source.split("enum PacketDosVector : ULONG {", 1)[1].split("};", 1)[0]
+    for entry in table.strip().split(","):
+        name, offset = re.fullmatch(r"\s*Dos_(\w+)\s*=\s*(\d+)\s*", entry).groups()
+        if vectors[name] != int(offset):
+            raise ValueError(f"{name} is -{vectors[name]} in dos.conf, not -{offset}")
+    policy = source.split("bool packetWaitAllows(", 1)[1].split("void refusePacketCall(", 1)[0]
+    if re.search(r"\bcase\s+(?!Dos_)", policy):
+        raise ValueError("use named DOS vectors in the packet policy")
+
+
 def packet_code(bridge, output):
+    check_packet_vectors(bridge)
     dos = bridge.parents[1] / "compiler/include/dos"
     types = (dos / "dosextens.h").read_text(encoding="latin1")
     constants = (dos / "dos.h").read_text(encoding="latin1")
@@ -31,19 +57,32 @@ def packet_code(bridge, output):
         extract_record(types, "DosPacket", "dosextens.h")
         + extract_define(types, "ACTION_WAIT_CHAR", "dosextens.h")
         + extract_define(signals, "SIGB_DOS", "tasks.h")
-        + "".join(extract_define(constants, name, "dos.h") for name in
-                  ("DOS_STDPKT", "DOSFALSE")))
+        + extract_define(constants, "DOSFALSE", "dos.h"))
+    (output / "packet-policy.inc").write_text("".join(
+        extract_define(constants, name, "dos.h")
+        for name in ("DOS_STDPKT", "DOS_CLI", "ERROR_OBJECT_IN_USE")))
     tasks = bridge / "m68kemu_tasks.c"
     code = extract_struct(tasks, "PacketWait")
-    for name in ("packet_reply_port", "packet_arrived", "collect_packet", "m68k_file_packet"):
+    for name in ("packet_reply_port", "packet_arrived", "collect_packet", "m68k_file_packet",
+                 "m68k_refuse_packet_call"):
         code += extract_function(tasks, name)
     code += extract_function(bridge / "m68kemu_runtime.c", "m68k_fh_handler")
     exec_source = bridge / "m68kemu_thunks.c"
-    code += extract_function(exec_source, "dos_packet_caller")
-    code += extract_function(exec_source, "thunk_dos_WaitForChar_m")
-    table = exec_source.read_text().split("m68kemu_thunks_dos[] = {", 1)[1]
-    entry, = re.findall(r"\{\s*204\s*,\s*thunk_dos_WaitForChar_m\s*\}", table.split("};", 1)[0])
-    code += f"const struct M68KThunkEntry child_WaitForChar_m = {entry};\n"
+    code += extract_function(exec_source, "thunk_exec_Cause")
+    table = exec_source.read_text().split("m68kemu_thunks_exec[] = {", 1)[1]
+    entry, = re.findall(r"\{\s*180\s*,\s*thunk_exec_Cause\s*\}", table.split("};", 1)[0])
+    code += f"const struct M68KThunkEntry child_Cause = {entry};\n"
+    for name in ("dos_packet_caller", "datestamp_in"):
+        code += extract_function(exec_source, name)
+    for suffix, name in (("", "WaitForChar_m"), ("", "IoErr"), ("_gen", "FGetC"),
+                         ("", "DateStamp_m"), ("", "CompareDates_m"), ("_gen", "FilePart"),
+                         ("_gen", "UnLockDosList")):
+        source = bridge / f"m68kemu_thunks{suffix}.c"
+        function = "thunk_dos_" + name
+        code += extract_function(source, function)
+        table = source.read_text().split(f"m68kemu_thunks_dos{suffix}[] = {{", 1)[1]
+        entry, = re.findall(r"\{\s*\d+\s*,\s*" + function + r"\s*\}", table.split("};", 1)[0])
+        code += f"const struct M68KThunkEntry child_{name} = {entry};\n"
     (output / "packet.inc").write_text(code)
 
 

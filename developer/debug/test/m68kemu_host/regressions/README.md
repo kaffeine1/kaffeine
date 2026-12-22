@@ -2764,8 +2764,11 @@ CTRL-C arrives during sleep and stays pending after collection. A foreign
 message wakes a timed wait before the real reply arrives in the drain.
 `CheckSignal()` with every bit set must neither return nor clear the private
 wait signal.
-The `SendPkt()` fixture seeks on a projected file during interrupt service
-and collects its own reply while the private wait is still pending.
+In the `SendPkt()` fixture a handler sends read, write, seek and resize
+packets to a projected file during the private wait, with `PutMsg()` and with
+`SendPkt()`. Each must come back with `ERROR_OBJECT_IN_USE` and without a
+native DOS call. A message to the program's own port is still queued. After
+the wait a seek with `SendPkt()` works again.
 
 The manual `WaitForChar()` cases check interactive streams, signed D2,
 both reply results, native fallback before submission, retry on a later
@@ -2968,6 +2971,16 @@ The child calls the installed manual `WaitForChar()` entry. A simulated
 interactive handler replies after two VBlank interrupts. The fixture
 checks both deliveries on the waiting child, the return value, the
 handler error and release of the private port at teardown.
+
+The runner checks the named DOS offsets against `dos.conf`. On each
+interrupt the server calls local DOS functions, a saved original
+`WaitForChar()` entry and generated `FGetC()`. The server also releases a
+DOS list lock and attempts to free a CLI. The fixture checks the release,
+the refused free in the call ring, the error seen through `Cause()`,
+the diagnostic limit and the outer reply's error. It also checks a nested
+`Delay()`, which keeps the lock, and the skipped requester window update on
+the waiting child. After the wait the parent calls the same `FGetC()` and
+gets a byte.
 
 The timer `WaitIO()` and `DoIO()` cases run with all user signals allocated.
 They check `DoIO()` submission through `BeginIO()` and quick return,
