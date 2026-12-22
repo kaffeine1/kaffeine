@@ -246,7 +246,7 @@ calls working through the same dispatcher.
 Thunks bridge the gap between the m68k calling convention (registers D0-D7/A0-A6)
 and native AROS C functions. There are two kinds:
 
-- **Auto-generated thunks** (810 across 17 libraries): Created by
+- **Auto-generated thunks** (808 across 17 libraries): Created by
   `m68kemu_thunkgen.py` from Amiga FD files and NDK clib prototype headers.
   The generator parses C prototypes for full type information, automatically
   emitting correct pointer translation code: `m68k_to_host_or_shadow` for
@@ -255,7 +255,7 @@ and native AROS C functions. There are two kinds:
   RastPort resolution (63 uses), and `shadow_create_by_name` for return values
   that need shadow wrapping (34 uses).
 
-- **Manual thunks** (~102) for functions needing special handling:
+- **Manual thunks** (~104) for functions needing special handling:
   - **exec**: `OpenLibrary` (fake base creation + m68k library fallback),
     `AllocMem`/`FreeMem`/`AllocVec`/`FreeVec` (containment heap),
     `CreatePool`/`AllocPooled`/`FreePooled` (fake pool handle),
@@ -467,7 +467,7 @@ The following 17 libraries are natively thunked (m68k calls → native AROS):
 
 | Library | Auto | Manual | Total | Key Coverage |
 |---------|------|--------|-------|-------------|
-| exec.library | 77 | 37 | 114 | Memory, tasks, signals, semaphores, messages, devices, libraries |
+| exec.library | 75 | 39 | 114 | Memory, tasks, signals, semaphores, messages, devices, libraries |
 | dos.library | 111 | 50 | 159 | File I/O, locks, CLI, pattern matching, ReadArgs, packets |
 | intuition.library | 130 | 8 | 138 | Windows, screens, gadgets, menus, IDCMP, requesters |
 | graphics.library | 172 | 12 | 184 | Rendering, text, blitting, layers, fonts, colors |
@@ -484,7 +484,7 @@ The following 17 libraries are natively thunked (m68k calls → native AROS):
 | iffparse.library | 40 | — | 40 | IFF file parsing |
 | keymap.library | 4 | — | 4 | Keyboard mapping |
 | locale.library | 34 | — | 34 | Localization |
-| **Total** | **810** | **~102** | **~910** | |
+| **Total** | **808** | **~104** | **~910** | |
 
 Libraries not in this list are loaded as m68k code and executed
 within the emulator.
@@ -652,8 +652,8 @@ within the emulator.
 | File | Description |
 |------|-------------|
 | `m68kemu_thunks.h` | THUNK_D/A/PTR/DPTR/SET_D/SET_A macros, thunk entry/table structs |
-| `m68kemu_thunks.c` | ~102 manual thunks, shadow registration, OpenLibrary with auto-registration |
-| `m68kemu_thunks_gen.c` | 810 auto-generated type-aware thunks across 17 libraries |
+| `m68kemu_thunks.c` | ~104 manual thunks, shadow registration, OpenLibrary with auto-registration |
+| `m68kemu_thunks_gen.c` | 808 auto-generated type-aware thunks across 17 libraries |
 | `m68kemu_thunkgen.py` | Generator: reads FD files + NDK clib protos → emits C thunks with correct pointer translation |
 
 ### Shadow Struct System
@@ -662,7 +662,7 @@ within the emulator.
 |------|-------------|
 | `m68kemu_shadow.h` | Field type enums (SF_BYTE/WORD/LONG/PTR), M68KFieldMap, M68KStructLayout |
 | `m68kemu_shadow.c` | Generic shadow engine: create/sync/destroy with recursive sub-layouts |
-| `m68kemu_shadow_layouts.h` | **Generated**: 297 struct layouts, 3,163 field mappings; native offsets by `offsetof()` |
+| `m68kemu_shadow_layouts.h` | **Generated**: 297 struct layouts, 3,161 field mappings; native offsets by `offsetof()` |
 
 ### Shadow Layout Toolchain
 

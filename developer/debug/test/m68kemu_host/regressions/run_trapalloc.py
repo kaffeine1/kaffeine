@@ -63,6 +63,7 @@ def trap_thunks(thunks, generated, tasks, offsets):
         trap_constants = task_trap_constants(offsets.read_text(), (
             'M68K_TC_TRAPALLOC', 'M68K_TC_TRAPABLE', 'M68K_TC_TRAPDATA',
             'M68K_TC_TRAPCODE', 'M68K_TC_USERDATA', 'M68K_DEFAULT_TRAPALLOC',
+            'M68K_TC_SIGEXCEPT',
             'M68K_EXECBASE_TASKTRAPCODE', 'M68K_EXECBASE_TASKTRAPALLOC',
         ))
         api_body = (extract_function(tasks, 'm68k_task_shadow') +

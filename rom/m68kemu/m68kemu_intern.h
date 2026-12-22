@@ -157,6 +157,7 @@ struct M68KTaskState
     UBYTE   ccr_val;
     ULONG   sv_redirect;                  /* Supervisor() user function, 0 = none */
     LONG    forbid, disable;              /* its nesting while it does not hold the program's lock */
+    ULONG   sig_except;                   /* SetExcept mask of this task of the program */
     BOOL    running;                      /* a process of the program ends when this is cleared (the program itself: ctx->running) */
     BOOL    exec_task;                    /* state of an AddTask runner */
     APTR    stash[16];                    /* tag data translated for an object not made yet */
@@ -812,6 +813,7 @@ ULONG m68k_msg_from_native(struct M68KEmuContext *ctx, struct Message *m);
 void  m68k_reply(struct M68KEmuContext *ctx, ULONG mmsg);
 ULONG m68k_process_of(struct M68KEmuContext *ctx, struct Task *task);
 ULONG m68k_task_shadow(struct M68KEmuContext *ctx, struct Task *task);
+void  m68k_signal_allocated(struct M68KEmuContext *ctx, BYTE signal);
 void  m68k_task_stack(struct M68KEmuContext *ctx, ULONG mtask, struct Task *task);
 ULONG M68KEmu_RunTask(struct M68KEmuContext *ctx, ULONG entry, ULONG stacktop, const ULONG regs[15]);
 void M68KEmu_RunExecTask(struct M68KEmuContext *ctx, ULONG entry, ULONG final, ULONG sp,

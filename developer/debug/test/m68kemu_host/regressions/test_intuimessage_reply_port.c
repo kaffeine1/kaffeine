@@ -403,6 +403,7 @@ static void m68k_wait_native_port(struct M68KEmuContext *ctx, ULONG mp, const st
 {
     m68k_wait_sigs(ctx, 1UL << port->mp_SigBit);
 }
+static void m68k_signal_allocated(const struct M68KEmuContext *ctx, BYTE signal) {}
 static BOOL m68k_soft_delay_ready(const struct M68KEmuContext *ctx) { return FALSE; }
 static void m68k_gil_release(const struct M68KEmuContext *ctx) {}
 static void m68k_gil_obtain(const struct M68KEmuContext *ctx) {}

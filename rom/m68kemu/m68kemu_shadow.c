@@ -824,6 +824,7 @@ ULONG m68k_msgport_own(struct M68KEmuContext *ctx, struct MsgPort *native)
 
     if (!native)
         return 0;
+    m68k_signal_allocated(ctx, native->mp_SigBit);
     if (!layout || ctx->num_owned_ports >= M68KEMU_MAX_OWNED_PORTS)
     {
         DeleteMsgPort(native);
@@ -1406,6 +1407,8 @@ ULONG shadow_init_execbase(struct M68KEmuContext *ctx, ULONG m68k_base, void *na
             m68k_write32(ctx, m68k_proc + M68K_TC_TRAPDATA, 0);
             m68k_write32(ctx, m68k_proc + M68K_TC_TRAPCODE, M68KEMU_FAULT_STUB);
             m68k_write32(ctx, m68k_proc + M68K_TC_USERDATA, 0);
+            /* the exception mask belongs to the bridge and starts empty */
+            m68k_write32(ctx, m68k_proc + M68K_TC_SIGEXCEPT, 0);
             m68k_task_stack(ctx, m68k_proc, task);
             /* Set pr_CLI if running from CLI — build a real m68k CLI struct */
             if (task->tc_Node.ln_Type == NT_PROCESS)

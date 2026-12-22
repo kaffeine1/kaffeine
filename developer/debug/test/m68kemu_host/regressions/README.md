@@ -579,6 +579,28 @@ unfinished `ObtainSemaphoreList()`.
 The core `test_moira_exec` binary also runs real 68k entry and final routines
 over a supplied stack in the interpreter.
 
+## Exec SetExcept
+
+From the source root, run
+
+```sh
+make -C developer/debug/test/m68kemu_host test-setexcept
+make -C developer/debug/test/m68kemu_host test-setexcept-sanitize
+```
+
+`make test` includes the ordinary target. Select Python and the C compiler
+with `PYTHON` and `CC`. Pass `--source-root PATH` or `--build-dir PATH`
+through `SETEXCEPT_ARGS`.
+
+`run_setexcept.py` selects exec vectors -312, -330 and -666 in dispatch order and
+builds `test_setexcept.c` with those thunks, the task shadow lookup and the
+memory accessors. The fixture checks the old mask, partial updates, queries and
+clears across independent program tasks. It checks that Task and Process
+refreshes preserve `tc_SigExcept` and that the native `SetExcept()` double
+is never called. A signal that is freed and allocated again must lose its
+bit in that task's mask only, also when `CreateMsgPort()` allocates it. On a tree with only the generated thunk, the call reaches
+that double and fails the regression.
+
 ## Semaphore routing
 
 Run from the repository root:

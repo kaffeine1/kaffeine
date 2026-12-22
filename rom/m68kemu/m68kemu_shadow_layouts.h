@@ -3364,7 +3364,7 @@ static const struct M68KFieldMap shadow_fields_PrinterSegment[] = {
     {    0,    0, SF_END  , 0, 0, NULL }
 };
 
-/* Process: m68k=228B, 51 fields */
+/* Process: m68k=228B, 50 fields */
 static const struct M68KFieldMap shadow_fields_Process[] = {
     SHADOW_FIELD(   0, 4, Process, pr_Task.tc_Node.ln_Succ),
     SHADOW_FIELD(   4, 4, Process, pr_Task.tc_Node.ln_Pred),
@@ -3378,7 +3378,6 @@ static const struct M68KFieldMap shadow_fields_Process[] = {
     SHADOW_FIELD(  18, 4, Process, pr_Task.tc_SigAlloc),
     SHADOW_FIELD(  22, 4, Process, pr_Task.tc_SigWait),
     SHADOW_FIELD(  26, 4, Process, pr_Task.tc_SigRecvd),
-    SHADOW_FIELD(  30, 4, Process, pr_Task.tc_SigExcept),
     SHADOW_FIELD(  38, 4, Process, pr_Task.tc_ExceptData),
     SHADOW_FIELD(  42, 4, Process, pr_Task.tc_ExceptCode),
     SHADOW_FIELD(  54, 4, Process, pr_Task.tc_SPReg),
@@ -4061,7 +4060,7 @@ static const struct M68KFieldMap shadow_fields_TagItem[] = {
     {    0,    0, SF_END  , 0, 0, NULL }
 };
 
-/* Task: m68k=92B, 23 fields */
+/* Task: m68k=92B, 22 fields */
 static const struct M68KFieldMap shadow_fields_Task[] = {
     SHADOW_FIELD(   0, 4, Task, tc_Node.ln_Succ),
     SHADOW_FIELD(   4, 4, Task, tc_Node.ln_Pred),
@@ -4075,7 +4074,6 @@ static const struct M68KFieldMap shadow_fields_Task[] = {
     SHADOW_FIELD(  18, 4, Task, tc_SigAlloc),
     SHADOW_FIELD(  22, 4, Task, tc_SigWait),
     SHADOW_FIELD(  26, 4, Task, tc_SigRecvd),
-    SHADOW_FIELD(  30, 4, Task, tc_SigExcept),
     SHADOW_FIELD(  38, 4, Task, tc_ExceptData),
     SHADOW_FIELD(  42, 4, Task, tc_ExceptCode),
     SHADOW_FIELD(  54, 4, Task, tc_SPReg),

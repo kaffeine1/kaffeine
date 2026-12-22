@@ -53,6 +53,7 @@
 #define M68K_TASK_TYPE              8
 #define M68K_TASK_PRI               9
 #define M68K_TASK_NAME              10
+#define M68K_TC_SIGEXCEPT           30
 #define M68K_TC_SPREG               54
 #define M68K_TC_SPLOWER             58
 #define M68K_TC_SPUPPER             62
