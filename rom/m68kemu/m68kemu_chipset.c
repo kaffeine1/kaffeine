@@ -984,6 +984,7 @@ struct M68KPaulaChan
     BOOL have_length;
     BOOL dma, reload;
     struct IOAudio *one, *rep, *ctl;
+    struct IOAudio *old;         /* repeat that ends before rep starts */
 };
 
 struct M68KPaulaWaiter
@@ -1296,6 +1297,7 @@ void m68k_paula_attach(struct M68KEmuContext *ctx, struct IORequest *io)
             continue;
         c->one = paula_bind_request(p, c->one, ch);
         c->rep = paula_bind_request(p, c->rep, ch);
+        c->old = paula_bind_request(p, c->old, ch);
         c->ctl = paula_bind_request(p, c->ctl, ch);
     }
     paula_update_dma(ctx);
@@ -1303,7 +1305,7 @@ void m68k_paula_attach(struct M68KEmuContext *ctx, struct IORequest *io)
 
 static BOOL paula_pending(struct IOAudio *io)
 {
-    return io->ioa_Request.io_Message.mn_Node.ln_Type && !CheckIO(&io->ioa_Request);
+    return io && io->ioa_Request.io_Message.mn_Node.ln_Type && !CheckIO(&io->ioa_Request);
 }
 
 static BOOL paula_send(struct M68KEmuContext *ctx, struct M68KPaula *p,
@@ -1318,7 +1320,8 @@ static BOOL paula_send(struct M68KEmuContext *ctx, struct M68KPaula *p,
     req->io_Command = CMD_WRITE;
     /* A repeat that waits behind another write keeps the period and volume
        that the channel has by then, not those of now. */
-    req->io_Flags = !cycles && paula_pending(c->one) ? 0 : ADIOF_PERVOL;
+    req->io_Flags = !cycles && (paula_pending(c->one) || paula_pending(c->old)) ?
+        0 : ADIOF_PERVOL;
     io->ioa_Data = ctx->mem + c->lc;
     io->ioa_Length = length;
     io->ioa_Period = c->per ? c->per : 0xFFFF;
@@ -1334,17 +1337,6 @@ static BOOL paula_send(struct M68KEmuContext *ctx, struct M68KPaula *p,
     return TRUE;
 }
 
-/* A program can write the same loop again on every tick. That only loads the
-   registers for the next pass, so leave a matching repeat alone. */
-static void paula_repeat(struct M68KEmuContext *ctx, struct M68KPaula *p,
-                         struct M68KPaulaChan *c)
-{
-    if (paula_pending(c->rep) && c->rep->ioa_Data == ctx->mem + c->lc &&
-        c->rep->ioa_Length == paula_length(ctx, p, c))
-        return;
-    paula_send(ctx, p, c, c->rep, 0);
-}
-
 static void paula_control(struct M68KEmuContext *ctx, struct M68KPaula *p,
                           struct M68KPaulaChan *c, UWORD cmd)
 {
@@ -1354,7 +1346,7 @@ static void paula_control(struct M68KEmuContext *ctx, struct M68KPaula *p,
 
     paula_reclaim(ctx, p, io);
     req->io_Command = cmd;
-    req->io_Flags = ADIOF_PERVOL | IOF_QUICK;
+    req->io_Flags = IOF_QUICK | (cmd == ADCMD_FINISH ? ADIOF_SYNCCYCLE : ADIOF_PERVOL);
     io->ioa_Period = c->per ? c->per : 0xFFFF;
     io->ioa_Volume = c->vol;
     req->io_Message.mn_Node.ln_Type = 0;
@@ -1372,10 +1364,40 @@ static void paula_control(struct M68KEmuContext *ctx, struct M68KPaula *p,
     req->io_Message.mn_Node.ln_Type = 0;
 }
 
+/* The registers hold the loop of the next pass. A program can write the same
+   one again on every tick, so leave a matching repeat alone. Queue another one
+   behind the repeat that plays, and let that end with its current pass. Without
+   a control request nothing could end it, so replace it at once. */
+static void paula_repeat(struct M68KEmuContext *ctx, struct M68KPaula *p,
+                         struct M68KPaulaChan *c)
+{
+    ULONG length = paula_length(ctx, p, c);
+
+    if (!length)
+        return;
+    if (paula_pending(c->rep))
+    {
+        if (c->rep->ioa_Data == ctx->mem + c->lc && c->rep->ioa_Length == length)
+            return;
+        if (c->ctl && !paula_pending(c->one) && !paula_pending(c->old))
+        {
+            struct IOAudio *playing = c->rep;
+
+            c->rep = c->old;
+            c->old = playing;
+            paula_send(ctx, p, c, c->rep, 0);
+            paula_control(ctx, p, c, ADCMD_FINISH);
+            return;
+        }
+    }
+    paula_send(ctx, p, c, c->rep, 0);
+}
+
 static void paula_stop(struct M68KEmuContext *ctx, struct M68KPaula *p, struct M68KPaulaChan *c)
 {
     if (c->one) paula_reclaim(ctx, p, c->one);
     if (c->rep) paula_reclaim(ctx, p, c->rep);
+    if (c->old) paula_reclaim(ctx, p, c->old);
     paula_control(ctx, p, c, CMD_FLUSH);
     c->dma = c->reload = FALSE;
 }
@@ -1457,7 +1479,7 @@ static void paula_update_dma(struct M68KEmuContext *ctx)
             c->one = paula_bind_request(p, c->one, ch);
             c->ctl = paula_bind_request(p, c->ctl, ch);
         }
-        if (!c->one || (!p->owned && !c->rep))
+        if (!c->one || (!p->owned && (!c->rep || !c->old)))
             continue;
         c->dma = TRUE;
         if (paula_send(ctx, p, c, c->one, 1))
@@ -1732,6 +1754,7 @@ void m68k_paula_free(struct M68KEmuContext *ctx)
         if (c->dma) paula_stop(ctx, p, c);
         if (c->one) FreeMem(c->one, sizeof(struct IOAudio));
         if (c->rep) FreeMem(c->rep, sizeof(struct IOAudio));
+        if (c->old) FreeMem(c->old, sizeof(struct IOAudio));
         if (c->ctl) FreeMem(c->ctl, sizeof(struct IOAudio));
     }
     if (p->owned)

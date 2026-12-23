@@ -2902,7 +2902,8 @@ These targets select the Paula cases from the chipset bus fixture. The
 audio.device stub records flags, period and volume at BeginIO entry.
 The SendIO and DoIO stubs overwrite flags as Exec does. DMA writes must
 arrive with ADIOF_PERVOL, except a loop that waits behind another write, and
-controls must carry ADIOF_PERVOL | IOF_QUICK.
+controls must carry ADIOF_PERVOL | IOF_QUICK, or ADIOF_SYNCCYCLE | IOF_QUICK
+for ADCMD_FINISH.
 The checks cover the initial write, later writes and changes to period
 and volume while DMA is active. A quick period or volume update must
 skip WaitIO. The delayed flush exercises the shared control path after
@@ -2913,8 +2914,10 @@ without a prior clear, must submit one write and latch the request on success.
 The stub distinguishes a plain abort from losing the channel to another program.
 On an allocated channel the loop is written on every tick, during the first
 pass and while it plays. The same pointer and length must send it once and
-never abort it. A change of the loop, a loop outside memory and a loop that
-failed are checked as well.
+never abort it. A new loop must wait for the end of the pass that plays,
+without cutting it, and can be replaced until then. A loop outside memory, a
+loop that failed and a stop with a new loop waiting are checked as well. If
+the control request could not be allocated, a new loop must start at once.
 At `cbfa7f45`, the device sees zero flags on writes and only IOF_QUICK on
 controls. No Moira checkout or native audio device is required.
 

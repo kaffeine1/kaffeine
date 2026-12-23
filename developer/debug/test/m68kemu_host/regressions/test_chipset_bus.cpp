@@ -70,6 +70,7 @@ static UBYTE *audio_memory;
 static std::array<struct IORequest *, ADHARD_CHANNELS> audio_pending;
 /* Writes behind the one that plays. */
 static std::array<std::vector<struct IORequest *>, ADHARD_CHANNELS> audio_waiting;
+static struct IORequest *audio_finishing;
 static bool audio_async, audio_busy;
 static bool track_audio_replies;
 static unsigned queued_audio_replies, bad_audio_unlinks;
@@ -336,6 +337,9 @@ void BeginIO(struct IORequest *io)
         io->io_Unit = nullptr;
         io->io_Error = ADIOERR_NOALLOCATION;
     }
+    if (io->io_Command == ADCMD_FINISH && reinterpret_cast<IPTR>(io->io_Unit) == 1 &&
+        (io->io_Flags & ADIOF_SYNCCYCLE))
+        audio_finishing = audio_pending[0];
     if (delayed_audio && ((delayed_audio->op == DelayedAudioOp::flush && io->io_Command == CMD_FLUSH) ||
                           (delayed_audio->op == DelayedAudioOp::pervol && io->io_Command == ADCMD_PERVOL)))
     {
@@ -1675,9 +1679,26 @@ static void test_held_loop()
     write_loop(0xFFFE, 4);
     expect("a loop outside memory leaves the playing one alone",
            audio_events.empty() && !audio_aborts && audio_pending[0] == playing, 1);
+    tick(other_loop, 0x20);
+    expect("another loop waits for the end of the pass that plays",
+           audio_events.size() == 2 && !audio_aborts && audio_pending[0] == playing &&
+           audio_waiting[0].size() == 1 && audio_finishing == playing, 1);
+    expect_pcm_write(0, {CMD_WRITE, 1, key, 0, other_loop, 0x40, 160, 40, 0});
+    expect_pcm_write(1, {ADCMD_FINISH, 1, key, ADIOF_SYNCCYCLE | IOF_QUICK, 0, 0, 160, 40, 0});
+    tick(loop, 0x40);
+    expect("a third loop replaces the one that waits",
+           audio_events.size() == 3 && audio_aborts == 1 && audio_pending[0] == playing &&
+           audio_waiting[0].size() == 1, 1);
+    expect_pcm_write(2, {CMD_WRITE, 1, key, 0, loop, 0x80, 160, 40, 0});
+    complete_audio(0, IOERR_ABORTED);
+    playing = audio_pending[0];
+    tick(loop, 0x40);
+    expect("the new loop plays on", playing && audio_events.size() == 3 && audio_aborts == 1 &&
+           audio_pending[0] == playing, 1);
     write_loop(other_loop, 0x20);
-    expect("another loop replaces the playing one", audio_events.size() == 1 && audio_aborts == 1, 1);
-    expect_pcm_write(0, {CMD_WRITE, 1, key, ADIOF_PERVOL, other_loop, 0x40, 160, 40, 0});
+    expect("the next loop waits in turn",
+           audio_events.size() == 5 && audio_aborts == 1 && audio_pending[0] == playing &&
+           audio_waiting[0].size() == 1 && audio_finishing == playing, 1);
     cpu.write16(dmacon, 1);
     expect("DMA off ends every write", !audio_pending[0] && audio_waiting[0].empty(), 1);
 
@@ -1690,6 +1711,16 @@ static void test_held_loop()
     complete_audio(0, IOERR_ABORTED);
     write_loop(loop, 0xF8);
     expect("a loop that failed is sent again", audio_events.size(), 2);
+
+    /* The control request could not be allocated. */
+    auto &held = ctx->chipset.paula->ch[0];
+    FreeMem(held.ctl, sizeof(*held.ctl));
+    held.ctl = nullptr;
+    audio_events.clear();
+    write_loop(other_loop, 0x20);
+    expect("without a control request another loop starts at once",
+           audio_events.size() == 1 && audio_waiting[0].empty() && audio_pending[0] &&
+           reinterpret_cast<IOAudio *>(audio_pending[0])->ioa_Data == memory.data() + other_loop, 1);
     m68k_paula_free(ctx.get());
     expect("no write is left after the free", !audio_pending[0] && audio_waiting[0].empty(), 1);
     audio_async = false;
