@@ -80,6 +80,7 @@ struct M68KIoMap {
     ULONG kind;
     BOOL refused, pending, queued, result_pending, waiting, draining, close_deferred, lost_process_port;
     BOOL retry_reply_port;
+    ULONG soft_port;
     struct Task *submitter;
     struct Task *departed;
     struct M68KIoMap *audio_owner;
@@ -181,6 +182,13 @@ static void m68k_paula_attach(struct M68KEmuContext *ctx, struct IORequest *io)
 { (void)ctx; (void)io; }
 static void io_port_task(struct MsgPort *p, struct Task *t) { (void)p; (void)t; }
 static BOOL io_port_usable(struct M68KEmuContext *ctx, ULONG mp) { (void)ctx; (void)mp; return TRUE; }
+static void io_bind_reply_port(struct M68KEmuContext *ctx, struct M68KIoMap *slot,
+                               ULONG mp, struct MsgPort *port, BOOL own)
+{
+    (void)ctx; (void)mp;
+    slot->ownport = own ? port : NULL;
+    slot->native->io_Message.mn_ReplyPort = port;
+}
 static void io_in(struct M68KEmuContext *ctx, struct M68KIoMap *slot)
 { (void)ctx; (void)slot; }
 static struct MsgPort *io_reply_port(struct M68KEmuContext *ctx, ULONG mp, BOOL *own)

@@ -69,6 +69,7 @@ def packet_code(bridge, output):
         code += extract_function(tasks, name)
     code += extract_function(bridge / "m68kemu_runtime.c", "m68k_fh_handler")
     exec_source = bridge / "m68kemu_thunks.c"
+    code += extract_function(exec_source, "exec_cause")
     code += extract_function(exec_source, "thunk_exec_Cause")
     table = exec_source.read_text().split("m68kemu_thunks_exec[] = {", 1)[1]
     entry, = re.findall(r"\{\s*180\s*,\s*thunk_exec_Cause\s*\}", table.split("};", 1)[0])

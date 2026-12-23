@@ -11,6 +11,7 @@ struct __attribute__((__may_alias__)) List { struct Node *lh_Head, *lh_Tail, *lh
 #define NT_REPLYMSG 7
 #define PF_ACTION 7
 #define PA_SIGNAL 0
+#define PA_SOFTINT 1
 #define PA_IGNORE 2
 struct MsgPort
 {

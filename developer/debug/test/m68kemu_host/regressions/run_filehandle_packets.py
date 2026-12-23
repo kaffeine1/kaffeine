@@ -43,7 +43,8 @@ def file_wait_api(bridge, output):
     if 'return;' not in dispatch[manual:generated]:
         raise ValueError('manual dispatch must return before generated lookup')
     (output / 'irq-levels.inc').write_text(
-        extract_define(chipset.read_text(), 'M68KEMU_IRQ_LEVELS', chipset.name))
+        extract_define(chipset.read_text(), 'M68KEMU_IRQ_LEVELS', chipset.name) +
+        extract_struct(chipset.read_text(), 'M68KSoftOwner', chipset.name))
     header = bridge / 'm68kemu_intern.h'
     (output / 'heap-pin.inc').write_text(
         extract_struct(header.read_text(), 'M68KHeapPin', header.name))

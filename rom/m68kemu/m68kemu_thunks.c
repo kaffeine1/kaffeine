@@ -328,11 +328,11 @@ static const struct M68KThunkEntry cia_b_tab[] = {
     { 6, ciab_AddICRVector }, { 12, ciab_RemICRVector }, { 18, ciab_AbleICR }, { 24, ciab_SetICR },
 };
 
-/* -180: Cause(A1=interrupt): the software interrupt's code runs now, with
-   A1 its is_Data and A5 its is_Code as exec calls it */
-static IPTR thunk_exec_Cause(struct M68KEmuContext *ctx, void *cpu)
+/* The code of a software interrupt runs now, with A1 its is_Data and A5
+   its is_Code as exec calls it. */
+static IPTR exec_cause(struct M68KEmuContext *ctx, void *cpu, ULONG is)
 {
-    ULONG is = THUNK_A(1), code, data, regs[15];
+    ULONG code, data, regs[15];
     struct M68KTaskState *ts = m68k_ts(ctx);
     UWORD i;
 
@@ -374,6 +374,103 @@ static IPTR thunk_exec_Cause(struct M68KEmuContext *ctx, void *cpu)
              (!ctx->eng_active || ctx->eng_caller == FindTask(NULL) || m68k_eng_wait_idle(ctx)));
     ts->cause_depth--;
     return 0;
+}
+
+/* -180: Cause(A1=interrupt) */
+static IPTR thunk_exec_Cause(struct M68KEmuContext *ctx, void *cpu)
+{
+    return exec_cause(ctx, cpu, THUNK_A(1));
+}
+
+/* PutMsg publishes NT_REPLYMSG after linking the node. The turn that soft_next
+   gives chooses the port, so a busy one cannot hold up another. Prefer the
+   head of that port when several of its requests have finished in one wakeup.
+   A handler may also leave a notified message on the queue. */
+static struct M68KIoMap *soft_reply(struct M68KEmuContext *ctx, const struct M68KTaskState *ts)
+{
+    struct M68KIoMap *ready = NULL;
+
+    for (ULONG i = 0; i < M68KEMU_MAX_IOREQS; i++)
+    {
+        ULONG slot = (ts->soft_next + i) % M68KEMU_MAX_IOREQS;
+        struct M68KIoMap *m = &ctx->ioreqs[slot];
+
+        if (!m->soft_port || m->soft_called || !m->queued || !m->native ||
+            m->submitter != ts->task || m->waiting || m->draining ||
+            m->close_deferred || m->lost_process_port ||
+            (ready && m->soft_port != ready->soft_port))
+            continue;
+        struct Message *msg = &m->native->io_Message;
+        if (__atomic_load_n(&msg->mn_Node.ln_Type, __ATOMIC_ACQUIRE) != NT_REPLYMSG ||
+            !msg->mn_ReplyPort || shadow_lookup(ctx, m->soft_port) != msg->mn_ReplyPort ||
+            (ctx->mem[m->soft_port + 14] & PF_ACTION) != PA_SOFTINT)
+            continue;
+        if (__atomic_load_n(&msg->mn_ReplyPort->mp_MsgList.lh_Head, __ATOMIC_RELAXED) ==
+            &msg->mn_Node)
+            return m;
+        /* Without one at the head, keep the turn that soft_next gives. */
+        if (!ready)
+            ready = m;
+    }
+    return ready;
+}
+
+/* The task has a request out whose reply is to run an interrupt. A native
+   wait would hold that back until it returns. */
+BOOL m68k_soft_reply_expected(const struct M68KEmuContext *ctx)
+{
+    const struct Task *me = FindTask(NULL);
+
+    if (!ctx->num_port_twins)
+        return FALSE;
+    for (ULONG i = 0; i < M68KEMU_MAX_IOREQS; i++)
+    {
+        const struct M68KIoMap *m = &ctx->ioreqs[i];
+
+        if (m->soft_port && m->queued && !m->soft_called && m->submitter == me)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* One reply per outer CPU or Wait round. Claim before Cause, which may
+   collect, close or immediately resubmit this very request. */
+BOOL m68k_service_softints(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Task *me = FindTask(NULL);
+    struct M68KIoMap *m;
+
+    if (!ctx->num_port_twins || ctx->disable || ctx->faulted || m68k_task_removed(ctx) ||
+        (M68KEmu_GetSR(cpu) & 0x0700) || m68k_chipset_irq_active_for(&ctx->chipset, me))
+        return FALSE;
+    struct M68KTaskState *ts = m68k_ts(ctx);
+    if (ts->task != me || ts->cause_depth || ts->nest_depth >= M68KEMU_MAX_NEST)
+        return FALSE;
+    m = soft_reply(ctx, ts);
+    if (!m)
+        return FALSE;
+    if (ctx->eng_active && ctx->eng_caller != me)
+    {
+        if (!m68k_eng_wait_idle(ctx))
+            return FALSE;
+        m = soft_reply(ctx, ts);
+        if (!m)
+            return FALSE;
+    }
+    if (!((me == ctx->emu_task) ? ctx->running : ts->running))
+        return FALSE;
+    ts->soft_next = (UWORD)(m - ctx->ioreqs + 1);
+    m->soft_called = TRUE;
+    /* Native waits can let another task enter and leave its own handler.
+       The program lock protects the list, but returns need not be LIFO. */
+    struct M68KSoftOwner owner = { ctx->chipset.soft_owners, me };
+    ctx->chipset.soft_owners = &owner;
+    exec_cause(ctx, cpu, m68k_read32(ctx, m->soft_port + 16));
+    struct M68KSoftOwner **link = &ctx->chipset.soft_owners;
+    while (*link != &owner)
+        link = &(*link)->next;
+    *link = owner.next;
+    return TRUE;
 }
 
 /* -498: OpenResource(A1=name) -> D0=resource. A native resource base is a
@@ -2516,7 +2613,7 @@ static IPTR thunk_exec_WaitPort(struct M68KEmuContext *ctx, void *cpu)
         if (port->mp_SigTask == FindTask(NULL) && port->mp_Flags == PA_SIGNAL)
         {
             while (!ctx->faulted && !m68k_task_removed(ctx) && IsListEmpty(&port->mp_MsgList))
-                m68k_wait_sigs(ctx, 1UL << port->mp_SigBit);
+                m68k_wait_native_port(ctx, port);
             if (m68k_task_removed(ctx) || IsListEmpty(&port->mp_MsgList))
                 return 0;
             m = (struct Message *)port->mp_MsgList.lh_Head;
@@ -3877,10 +3974,12 @@ static IPTR thunk_dos_Read(struct M68KEmuContext *ctx, void *cpu)
 
     /* A negative length has no span to protect. DOS decides what it means.
        A file, a console or a pipe takes the packet only while an interrupt
-       handler of the program is waiting to run. The choice is made once: a
-       handler installed during a native Read() waits for its end. */
+       handler of the program is waiting to run, for a chipset interrupt or
+       a device reply. The choice is made once: a handler installed during a
+       native Read() waits for its end. */
     BOOL eligible = native && length >= 0 && dos_packet_caller(ctx, cpu, native, me, ts) &&
-        m68k_chipset_wait_source(ctx, M68KEmu_GetVBR(cpu), (M68KEmu_GetSR(cpu) >> 8) & 7);
+        (m68k_chipset_wait_source(ctx, M68KEmu_GetVBR(cpu), (M68KEmu_GetSR(cpu) >> 8) & 7) ||
+         (!ctx->disable && !(M68KEmu_GetSR(cpu) & 0x0700) && m68k_soft_reply_expected(ctx)));
     struct MsgPort *dest = eligible ? m68k_fh_handler(native) : NULL;
     struct M68KHeapPin pin = {0};
     if (dest && length && !dos_buffer_pin(ctx, &pin, addr, length))
@@ -13201,7 +13300,7 @@ static IPTR thunk_gfx_UpdateBitMap_m(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_gfx_WaitTOF_m(struct M68KEmuContext *ctx, void *cpu)
 {
     m68k_window_flags_in(ctx);
-    if (m68k_chipset_wait_armed(ctx, cpu))
+    if (m68k_chipset_wait_armed(ctx, cpu) || m68k_soft_delay_ready(ctx))
         m68k_delay_ticks(ctx, 1);
     else
         WaitTOF();

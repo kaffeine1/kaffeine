@@ -53,7 +53,7 @@ def prepare(root, output):
     (output / 'wait_irqs.inc').write_text(sections(moira, 'M68KEmu_ServiceWaitIRQs'))
     (output / 'engine.inc').write_text(sections(moira, 'M68KEmu_EngineRead M68KEmu_EngineWrite'))
     thunk_code = sections(thunks, 'cia_vector thunk_exec_SetIntVector thunk_exec_AddIntServer '
-                                  'thunk_exec_RemIntServer thunk_exec_Cause ciaa_AddICRVector '
+                                  'thunk_exec_RemIntServer exec_cause thunk_exec_Cause ciaa_AddICRVector '
                                   'ciaa_RemICRVector ciaa_AbleICR ciab_AddICRVector ciab_AbleICR '
                                   'ciaa_SetICR ciab_SetICR')
     # Keep the actual Exec table offsets and function names.
@@ -77,14 +77,15 @@ def prepare(root, output):
                                 'io_takes_time clip_id_fits '
                                 'audio_mirror_unported_start m68k_ioreq_out '
                                 'audio_write_prepare audio_begin io_find m68k_ioreq_getmsg io_in '
-                                'port_shadow_type io_port_usable '
-                                'io_port_task io_reply_port io_wait_drained '
+                                'port_shadow_type io_port_usable m68k_port_has_twin io_port_signal '
+                                'io_port_task io_bind_reply_port io_soft_reply_port '
+                                'io_reply_port io_wait_drained '
                                 'io_wait_polls io_wait_done io_in_flight io_collect io_wait_cancel '
                                 'io_wait io_release io_unlink_reply '
                                 'audio_drain audio_copy_idle m68k_release_copy '
                                 'io_copy_idle io_holds_clip io_free_slot io_open_slot m68k_OpenDevice '
                                 'audio_copy_done m68k_WaitIO m68k_AbortIO '
-                                'audio_copy_reply_port audio_open_owner io_refresh_reply_port '
+                                'io_resolve_reply_port audio_open_owner io_refresh_reply_port '
                                 'io_copies io_copy_owner io_new_copy io_submit_map '
                                 'io_port_wakes_me audio_close_finish audio_copy_is_bound audio_close '
                                 'port_targets_other input_reply_may_be_linked io_disarm_reply_ports '

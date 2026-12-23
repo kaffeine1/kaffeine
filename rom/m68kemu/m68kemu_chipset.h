@@ -46,6 +46,12 @@ struct M68KIrqDispatch
     UBYTE cia_pending;
 };
 
+struct M68KSoftOwner
+{
+    struct M68KSoftOwner *next;
+    struct Task *task;
+};
+
 struct M68KIrqCall
 {
     ULONG code, data;
@@ -112,6 +118,7 @@ struct M68KChipset
     struct M68KPaula *paula;    /* the audio registers, forwarded to audio.device */
     struct M68KIntVector vectors[INTB_INTEN + 1];
     struct M68KIrqDispatch irq[M68KEMU_IRQ_LEVELS + 1];
+    struct M68KSoftOwner *soft_owners; /* tasks running a device reply interrupt */
     UBYTE irq_active;           /* one bit per IPL in service */
     UWORD irq_retry;            /* INTREQ bits a sole vector left set */
     UWORD paula_hold;           /* selected voices and new passes published during level 4 */
@@ -136,14 +143,17 @@ struct M68KChipset
     struct M68KChipsetTrace *regtrace; /* allocated only when tracing */
 };
 
-/* TRUE when task is currently servicing a chipset IRQ level (or an unowned
+/* TRUE when task is servicing a reply interrupt or a chipset IRQ level (or an unowned
    synthetic level bit is set). Distinct from global chip->irq_active, which
    also keeps other tasks from entering an in-service or lower level while
    its owner waits on the GIL. */
-static inline BOOL m68k_chipset_irq_active_for(const struct M68KChipset *chip, struct Task *task)
+static inline BOOL m68k_chipset_irq_active_for(const struct M68KChipset *chip, const struct Task *task)
 {
     UBYTE active = chip->irq_active;
 
+    for (const struct M68KSoftOwner *s = chip->soft_owners; s; s = s->next)
+        if (s->task == task)
+            return TRUE;
     if (!active)
         return FALSE;
     for (unsigned level = 1; level <= M68KEMU_IRQ_LEVELS; level++)

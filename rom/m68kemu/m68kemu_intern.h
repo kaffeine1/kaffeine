@@ -172,6 +172,7 @@ struct M68KTaskState
     ULONG   sock_netdb;                   /* guest netdb result block */
     struct timerequest *cia_req, *delay_req;
     ULONG   stk_lower, stk_upper;         /* the stack StackSwap() put it on, as tc_SPLower/tc_SPUpper; 0: its own */
+    UWORD   soft_next;                    /* next device slot to check after a reply */
     ULONG   cause_is[8];                  /* the software interrupts Cause() is running ... */
     UBYTE   cause_depth, cause_again;     /* ... and which were Caused again meanwhile */
     BPTR    home_borrowed;                /* this process's program directory, when SetProgramDir() installed a lock it did not own */
@@ -351,6 +352,8 @@ struct M68KEmuContext
         struct MsgPort *ownport;
         struct M68KIoMap *audio_owner;
         struct M68KIoMap *copy_owner; /* open that a non-audio copy shares */
+        ULONG soft_port;        /* program port at submission, zero for ordinary replies */
+        BOOL soft_called;       /* notification consumed, reply may still be queued */
         ULONG open_device, open_unit; /* program values published at open */
         APTR console_window; /* native Window retained by a console open */
         ULONG console_window_addr; /* program Window address for cu_Window */
@@ -676,6 +679,10 @@ void  m68k_screen_bitmap_flush(struct M68KEmuContext *ctx);
 void  m68k_window_flags_in(struct M68KEmuContext *ctx);
 ULONG m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG sigs);        /* m68kemu_tasks.c */
 BOOL  m68k_wait_timer(struct M68KEmuContext *ctx, const struct M68KIoMap *m);
+void  m68k_wait_native_port(struct M68KEmuContext *ctx, struct MsgPort *port);
+BOOL  m68k_service_softints(struct M68KEmuContext *ctx, void *cpu);  /* m68kemu_thunks.c */
+BOOL  m68k_soft_reply_expected(const struct M68KEmuContext *ctx);    /* m68kemu_thunks.c */
+BOOL  m68k_soft_delay_ready(struct M68KEmuContext *ctx);              /* m68kemu_tasks.c */
 enum M68KPacketStatus
 {
     M68K_PKT_REPLIED,

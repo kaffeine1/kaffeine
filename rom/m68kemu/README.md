@@ -207,7 +207,8 @@ still until the call returns, as with the native call.
 Streams that do not report interactive keep the native call.
 A `Read()` from a file, a console or a pipe uses the same private port while
 the program has a chipset interrupt handler that can be delivered at the
-caller's current interrupt level.
+caller's current interrupt level, or while the interrupt for a device reply
+to the caller is still to run.
 AROS `PIPE:` reports interactive, so eligible pipe waits use the private
 port. The pipe handler does not implement `ACTION_WAIT_CHAR`. On either
 path the program gets zero and `IoErr()` returns `ERROR_ACTION_NOT_KNOWN`.
@@ -301,6 +302,12 @@ Device I/O is supported through the exec thunks. The full chain works:
    still matches. A runner stopped during native `DoIO()` or `WaitIO()`
    skips result copy-out on return.
 5. `CloseDevice`/`DeleteIORequest`/`DeleteMsgPort` → cleanup
+
+An asynchronous reply on a `PA_SOFTINT` port the program built itself runs
+the port's interrupt on the submitting task, also during `Wait()` and a
+private `WaitForChar()` or `Read()`. The handler can collect the request with
+`GetMsg()` and submit it again. If it leaves the reply queued, `WaitPort()`
+returns that request without removing it.
 
 Shadow layouts exist for IORequest, IOStdReq, IOClipReq, IOExtSer, IOExtTD, IOAudio,
 IODRPReq, IODRPTagsReq, and several printer IO structs.
@@ -564,6 +571,8 @@ within the emulator.
 ### Device I/O
 
 - Endianness issues for structured (non-byte) io_Data buffers
+- Use one submitting task per `PA_SOFTINT` reply port. Ordinary messages and
+  separate audio start messages do not run the port's interrupt.
 - A stalled native `audio.device` worker can block its caller indefinitely,
   including during the last `CloseDevice()` and at the exit of a task that
   locked playing channels.

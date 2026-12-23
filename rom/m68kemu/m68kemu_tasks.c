@@ -274,6 +274,7 @@ struct M68KWait
     ULONG limit_us;         /* Zero leaves the chipset deadline alone. */
     ULONG received;
     BOOL slept;
+    BOOL soft_replies;      /* Run the interrupts of soft reply ports as well. */
 };
 
 /* Test under the program lock before sleeping and after every wake.
@@ -284,6 +285,7 @@ static BOOL wait_until(struct M68KEmuContext *ctx, struct M68KTaskState *ts,
 {
     ULONG vbr = M68KEmu_GetVBR(ts->cur_cpu);
     unsigned ipl = (M68KEmu_GetSR(ts->cur_cpu) >> 8) & 7;
+    BOOL served = wait->soft_replies && m68k_service_softints(ctx, ts->cur_cpu);
 
     while (!ctx->faulted && !m68k_task_removed(ctx))
     {
@@ -293,8 +295,14 @@ static BOOL wait_until(struct M68KEmuContext *ctx, struct M68KTaskState *ts,
         if (wait->limit_us && us > wait->limit_us)
             us = wait->limit_us;
         ULONG sigs = wait->sigs & ~SIGF_M68KEMU;
+        /* Another reply can be queued already. Come back for it after the
+           requested signals had a turn, even without a timer deadline. */
+        if (served)
+            Signal(ts->task, SIGF_M68KEMU);
         wait->received |= wait_cycle(ctx, ts, sigs, us) & sigs;
         wait->slept = TRUE;
+        /* The private bit is shared. Look at the queues after every wake. */
+        served = wait->soft_replies && m68k_service_softints(ctx, ts->cur_cpu);
     }
     return FALSE;
 }
@@ -339,7 +347,7 @@ static void collect_packet(struct M68KEmuContext *ctx, struct M68KTaskState *ts,
                            struct PacketWait *reply, struct DosPacket *dp,
                            const struct Message *carrier, struct M68KPacketResult *result)
 {
-    struct M68KWait wait = {0};
+    struct M68KWait wait = {0, 0, 0, FALSE, TRUE};
 
     if (!result->no_timer)
         wait_until(ctx, ts, &wait, packet_arrived, reply);
@@ -466,7 +474,7 @@ BOOL m68k_wait_timer(struct M68KEmuContext *ctx, const struct M68KIoMap *m)
         return FALSE;
 
     /* Even a signalling twin can be disarmed during the lock drop. */
-    struct M68KWait wait = {0, 20000, 0, FALSE};
+    struct M68KWait wait = {0, 20000, 0, FALSE, FALSE};
     wait_until(ctx, ts, &wait, timer_ready, &timer);
     if (wait.slept && timer_lost(&timer))
         return FALSE;
@@ -488,7 +496,7 @@ static BOOL wait_requested(struct M68KWait *wait, void *data)
 
 static ULONG wait_core(struct M68KEmuContext *ctx, ULONG sigs, struct IORequest *until)
 {
-    struct M68KWait wait = {sigs, 0, 0, FALSE};
+    struct M68KWait wait = {sigs, 0, 0, FALSE, TRUE};
     BOOL done = wait_until(ctx, m68k_ts(ctx), &wait, wait_requested, until);
 
     if (done && wait.received)
@@ -506,6 +514,28 @@ ULONG m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG sigs)
     return wait_core(ctx, sigs, NULL);
 }
 
+static BOOL port_filled(struct M68KWait *wait, void *data)
+{
+    const struct MsgPort *port = (const struct MsgPort *)data;
+
+    (void)wait;
+    return !IsListEmpty(&port->mp_MsgList);
+}
+
+/* A soft twin signals only the private bit, which Wait() hides. Test its
+   queue instead. The interrupt can also leave the reply there. */
+void m68k_wait_native_port(struct M68KEmuContext *ctx, struct MsgPort *port)
+{
+    if (port->mp_SigBit != SIGB_M68KEMU)
+    {
+        m68k_wait_sigs(ctx, 1UL << port->mp_SigBit);
+        return;
+    }
+    struct M68KWait wait = {0, 0, 0, FALSE, TRUE};
+    if (wait_until(ctx, m68k_ts(ctx), &wait, port_filled, port))
+        SetSignal(0, SIGF_M68KEMU);
+}
+
 static void delay_native(struct M68KEmuContext *ctx, ULONG ticks, BOOL removable)
 {
     do
@@ -519,6 +549,12 @@ static void delay_native(struct M68KEmuContext *ctx, ULONG ticks, BOOL removable
     } while (removable && ticks && --ticks && !ctx->faulted && !m68k_task_removed(ctx));
 }
 
+/* Whether a reply interrupt is still to run and a delay can wait for it. */
+BOOL m68k_soft_delay_ready(struct M68KEmuContext *ctx)
+{
+    return m68k_soft_reply_expected(ctx) && cia_wait_req(m68k_ts(ctx));
+}
+
 void m68k_delay_ticks(struct M68KEmuContext *ctx, ULONG ticks)
 {
     struct M68KTaskState *ts = m68k_ts(ctx);
@@ -527,7 +563,8 @@ void m68k_delay_ticks(struct M68KEmuContext *ctx, ULONG ticks)
 
     if (m68k_task_removed(ctx))
         return;
-    if ((!ts->exec_task && !m68k_chipset_wait_armed(ctx, ts->cur_cpu)) || !cia_wait_req(ts))
+    if ((!ts->exec_task && !m68k_chipset_wait_armed(ctx, ts->cur_cpu) &&
+         !m68k_soft_reply_expected(ctx)) || !cia_wait_req(ts))
     {
         delay_native(ctx, ticks, ts->exec_task);
         return;

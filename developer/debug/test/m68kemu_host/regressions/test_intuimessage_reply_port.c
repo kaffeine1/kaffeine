@@ -399,6 +399,11 @@ static ULONG m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG mask)
     if (!(signals & mask)) ctx->faulted = TRUE;
     return SetSignal(0, mask) & mask;
 }
+static void m68k_wait_native_port(struct M68KEmuContext *ctx, const struct MsgPort *port)
+{
+    m68k_wait_sigs(ctx, 1UL << port->mp_SigBit);
+}
+static BOOL m68k_soft_delay_ready(const struct M68KEmuContext *ctx) { return FALSE; }
 static void m68k_gil_release(const struct M68KEmuContext *ctx) {}
 static void m68k_gil_obtain(const struct M68KEmuContext *ctx) {}
 static void m68k_window_flags_in(const struct M68KEmuContext *ctx) {}

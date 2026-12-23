@@ -552,12 +552,6 @@ static BOOL audio_copy_idle(struct M68KEmuContext *c, struct M68KIoMap *m)
     (void)m;
     abort();
 }
-static BOOL audio_copy_reply_port(struct M68KEmuContext *c, struct M68KIoMap *m)
-{
-    (void)c;
-    (void)m;
-    abort();
-}
 static struct M68KIoMap *io_free_slot(struct M68KEmuContext *c)
 {
     (void)c;

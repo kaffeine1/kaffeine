@@ -27,7 +27,7 @@ CONSTANTS = (('m68kemu_shadow.h', ('M68K_SHADOW_WINDOW',)),
 BRIDGE = (('m68kemu_intern.h', ('m68k_write_allowed',)),
           ('../intuition/sysrequest_intern.c', ('sysreqhandler_getmsg',)),
           ('m68kemu_devices.c', ('port_shadow_type', 'm68k_port_twin', 'm68k_port_has_twin', 'm68k_port_is_twin', 'm68k_port_twin_pin',
-                                 'io_port_task', 'm68k_port_twins_freed')),
+                                 'io_port_signal', 'io_port_task', 'm68k_port_twins_freed')),
           ('m68kemu_thunks.c', (
               'ml_addhead', 'ml_addtail', 'ml_remove', 'ml_slot_ok', 'ml_guest_linked', 'thunk_exec_Remove_m',
               'window_userport_in', 'window_userport_sync', 'm68k_window_shadow', 'program_window_shadow',

@@ -75,6 +75,7 @@ struct FileHandle { struct MsgPort *fh_Type; SIPTR fh_Arg1; };
 
 #include "irq-levels.inc"
 struct M68KChipset {
+    struct M68KSoftOwner *soft_owners;
     UBYTE irq_active;
     struct { struct Task *owner; } irq[M68KEMU_IRQ_LEVELS + 1];
 };
@@ -90,6 +91,7 @@ struct M68KEmuContext {
     ULONG mem_size, stack_bottom, stack_top;
     ULONG pc_ring[512];
     ULONG pc_ring_pos;
+    LONG disable;
     BOOL trace_calls, low_guard, packet_held, fh_refused_said, lock_read_refused_said, faulted;
     BPTR *handles;
     ULONG num_handles;
@@ -396,6 +398,10 @@ static void m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG mask)
     fprintf(stderr, "reply queue empty (signal mask %u)\n", mask);
     exit(2);
 }
+static void m68k_wait_native_port(struct M68KEmuContext *ctx, const struct MsgPort *port)
+{
+    m68k_wait_sigs(ctx, 1U << port->mp_SigBit);
+}
 static unsigned window_updates;
 static void m68k_window_flags_in(struct M68KEmuContext *ctx) { window_updates++; }
 static ULONG m68k_ioreq_of(struct M68KEmuContext *ctx, struct Message *msg) { return 0; }
@@ -420,13 +426,15 @@ static BOOL IsListEmpty(struct List *list) { return !list->lh_Head; }
 static void Signal(struct Task *task, ULONG mask)
 {
     assert(task == &caller && mask);
+    if (mask == SIGF_M68KEMU)
+        task->pending |= mask;
     signals++;
 }
 
 enum PacketCase {
     IMMEDIATE, PERIODS, DELAYED, FOREIGN, FOREIGN_WAKE, OLD_REPLY, STALE_WAKE,
     REMOVED, FAULT, NO_TIMER, NO_PACKET, NO_PORT, BAD_MEMORY, BAD_TYPE, NULL_DEST, STOPPED,
-    TYPED_IN_SERVER
+    TYPED_IN_SERVER, SOFT_REPLIES
 };
 /* What a second task of the program does in DOS once it has the lock */
 enum PeerCall {
@@ -439,7 +447,8 @@ struct PacketScript {
     struct Message carrier, foreign;
     struct MsgPort *reply;
     unsigned allocations, ports, sends, collected, frees;
-    unsigned waits, sleeps, periods, irqs, timers;
+    unsigned waits, sleeps, periods, irqs, timers, soft_calls;
+    BOOL soft_due;
     BOOL removed, armed, marked_at_reply;
     BPTR native;
     ULONG handle;
@@ -691,11 +700,15 @@ static ULONG M68KEmu_GetVBR(const void *cpu);
 static UWORD M68KEmu_GetSR(const void *cpu);
 /* An interrupt handler of the program is armed */
 static BOOL source_armed;
+static UWORD caller_sr;
 static BOOL m68k_chipset_wait_source(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
 {
-    CHECK(!vbr && !ipl);
+    CHECK(!vbr && ipl == caller_sr >> 8);
     return source_armed;
 }
+/* A device reply that runs an interrupt of the caller is still to come */
+static BOOL soft_expected;
+static BOOL m68k_soft_reply_expected(const struct M68KEmuContext *ctx) { return soft_expected; }
 #include "thunks.inc"
 
 /* Offsets of the 68k wire layout used by the caller. */
@@ -1910,7 +1923,7 @@ static ULONG M68KEmu_GetVBR(const void *cpu)
 static UWORD M68KEmu_GetSR(const void *cpu)
 {
     assert(cpu == current_state->cur_cpu && (!script || script->native || cpu == running));
-    return 0;
+    return caller_sr;
 }
 static ULONG m68k_chipset_wait_us(const struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
 {
@@ -2000,7 +2013,8 @@ static ULONG Wait(ULONG mask)
 {
     struct PacketScript *s = script;
 
-    assert(mask == SIGF_M68KEMU && !s->frees && s->waits < 4);
+    assert(mask == SIGF_M68KEMU && !s->frees &&
+           s->waits < (s->scenario == SOFT_REPLIES ? 8 : 4));
     /* No other task may enter the program, as during a native call. */
     CHECK(gil && s->ctx->packet_held && current_state->file_packet_out);
     peer_turn(s);
@@ -2031,6 +2045,12 @@ static ULONG Wait(ULONG mask)
         s->periods++;
         running->pending |= SIGF_M68KEMU;
     }
+    else if (s->scenario == SOFT_REPLIES && !(running->pending & mask) && s->soft_calls < 3)
+    {
+        CHECK(!s->soft_due);
+        s->soft_due = TRUE;
+        running->pending |= SIGF_M68KEMU;
+    }
     else if (!(running->pending & mask))
     {
         packet_reply();
@@ -2045,6 +2065,18 @@ static ULONG Wait(ULONG mask)
 
 static void CloseDevice(const struct IORequest *io) { abort(); }
 static void DeleteIORequest(const struct IORequest *io) { abort(); }
+/* The interrupt of a finished device request, which it submits again */
+static BOOL m68k_service_softints(const struct M68KEmuContext *ctx, const void *cpu)
+{
+    CHECK(gil && ctx->packet_held && current_state->file_packet_out);
+    CHECK(cpu == current_state->cur_cpu && !script->armed);
+    if (!script->soft_due)
+        return FALSE;
+    CHECK((pinned != NULL) == script->pin && !script->reply->mp_MsgList.lh_Head);
+    script->soft_due = FALSE;
+    script->soft_calls++;
+    return TRUE;
+}
 #include "packet-wait.inc"
 
 /* The packet tests use a borrowed timer double, released by each script. */
@@ -2444,6 +2476,13 @@ static void test_wait_char(struct M68KEmuContext *ctx)
     run_char(ctx, file, opened, IMMEDIATE, PEER_IDLE, 10, DOSTRUE, 71);
     ctx->chipset.irq_active = 0;
     ctx->chipset.irq[3].owner = NULL;
+    /* The handler of a device reply cannot hold the private packet wait. */
+    struct M68KSoftOwner soft = { NULL, &caller };
+    ctx->chipset.soft_owners = &soft;
+    native_char(ctx, &cpu, opened, 3);
+    soft.task = &peer;
+    run_char(ctx, file, opened, IMMEDIATE, PEER_IDLE, 10, DOSTRUE, 71);
+    ctx->chipset.soft_owners = NULL;
     main_state.cur_cpu = &cpu;
     main_state.nest_depth = 1;
     native_char(ctx, &cpu, opened, 3);
@@ -2546,6 +2585,8 @@ static void run_read(struct M68KEmuContext *ctx, ULONG handle, BPTR native, ULON
         CHECK(s.irqs == 2 && s.sleeps == 3 && s.waits == 3);
     if (scenario == DELAYED)
         CHECK(s.waits == 1 && s.sleeps == 1);
+    if (scenario == SOFT_REPLIES)
+        CHECK(s.soft_calls == 3 && !s.soft_due && !s.irqs);
     if (scenario == TYPED_IN_SERVER)
         CHECK(s.waits == 1 && s.sleeps == 1 && s.irqs == 1);
     if (scenario == NO_TIMER)
@@ -2614,6 +2655,27 @@ static void console_reads(struct M68KEmuContext *ctx, ULONG file)
     interactive = FALSE;
 }
 
+/* Music fed by the interrupt of its own device replies, with no chipset
+   interrupt armed */
+static void soft_reads(struct M68KEmuContext *ctx, ULONG file)
+{
+    soft_expected = TRUE;
+    for (unsigned console = 0; console < 2; console++)
+    {
+        interactive = console;
+        run_read(ctx, file, opened, BLOCK + 1, 4, SOFT_REPLIES, PEER_IDLE, "go\n", 3, 0);
+        run_read(ctx, file, opened, STACK + 1, 4, SOFT_REPLIES, PEER_IDLE, "go\n", 3, 0);
+        /* None can run before the caller lowers its level or calls Enable(). */
+        caller_sr = 0x0100;
+        native_read(ctx, file, opened, BLOCK, 4);
+        caller_sr = 0;
+        ctx->disable = 1;
+        native_read(ctx, file, opened, BLOCK, 4);
+        ctx->disable = 0;
+    }
+    interactive = soft_expected = FALSE;
+}
+
 static void test_read(struct M68KEmuContext *ctx)
 {
     struct FileHandle nil = {0};
@@ -2656,6 +2718,9 @@ static void test_read(struct M68KEmuContext *ctx)
     native_read(ctx, file, opened, BLOCK, 4);
     interactive = TRUE;
     native_read(ctx, file, opened, BLOCK, 4);
+    soft_reads(ctx, file);
+    drop_reply(&main_state);
+    interactive = TRUE;
     source_armed = TRUE;
     native_read(ctx, file, opened, STACK - 1, 4);
     interactive = FALSE;
