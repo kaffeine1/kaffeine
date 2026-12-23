@@ -42,7 +42,7 @@ def write_port_thunks(bridge, thunks, output):
         for pat in (r"^#define SHADOW_PORT_TWIN [^\n]+", r"^enum \{ DEV_STD[^\n]+")
     )
     port_code = port_defs + extract_function(thunks, "shadow_register")
-    dev_port_funcs = ("port_shadow_type", "m68k_port_twin", "io_port_task", "m68k_port_twins_freed",
+    dev_port_funcs = ("port_shadow_type", "m68k_port_twin", "io_port_signal", "io_port_task", "m68k_port_twins_freed",
                       "port_twin_in_ioreqs", "m68k_port_twins_cleanup")
     port_code += "".join(extract_function(devices, name) for name in dev_port_funcs)
     (output / "ports.inc").write_text(port_code)
@@ -88,7 +88,8 @@ def prepare(bridge, output):
         "cia_wait_req", "timer_reap", "m68k_ts_timers_free", "packet_reply_port",
         "m68k_task_removed",
         "wait_cycle", "wait_until", "wait_requested",
-        "wait_core", "m68k_wait_sigs", "m68k_ts_drop",
+        "wait_core", "m68k_wait_sigs", "port_filled", "m68k_wait_native_port",
+        "m68k_ts_drop",
         "m68k_chipset_wait_armed", "delay_native", "m68k_delay_ticks",
     ))
     wait_code += extract_function(tasks, "m68k_program_stop")
@@ -125,7 +126,7 @@ def prepare(bridge, output):
             "thunk_exec_Disable_m",
             "thunk_exec_Enable_m",
             "thunk_exec_Permit",
-            "thunk_exec_Cause",
+            "exec_cause", "thunk_exec_Cause",
             "thunk_exec_RemTask_m",
             "thunk_exec_AllocEntry_m",
         )

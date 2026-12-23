@@ -309,8 +309,11 @@ ULONG m68k_ioreq_getmsg(struct M68KEmuContext *ctx, struct Message *msg)
         m->submitter = NULL;
         if (m->kind != DEV_AUDIO || m->pending)
             m68k_ioreq_out(ctx, msg);
-        if (m->kind != DEV_AUDIO && !m->refused && !input_handler_command(m))
+        if (m->kind != DEV_AUDIO && !m->refused && !input_handler_command(m) &&
+            (!m->soft_port || m->waiting))
         {
+            if (m->soft_port)
+                ctx->mem[addr + IO_MSGTYPE] = msg->mn_Node.ln_Type;
             /* GetMsg unlinked this reply. Tell a waiter, which must not
                unlink it again, and leave the slot hold to it. */
             if (m->waiting)
@@ -427,9 +430,7 @@ void m68k_port_twin_pin(struct M68KEmuContext *ctx, struct MsgPort *port)
         }
 }
 
-/* A NULL guest reply port still needs a native queue. Bind its wakeup
-   only while a synchronous native call may wait for a reply. */
-static void io_port_task(struct MsgPort *port, struct Task *task)
+static void io_port_signal(struct MsgPort *port, struct Task *task, UBYTE bit)
 {
 #if defined(__AROSEXEC_SMP__)
     APTR KernelBase = OpenResource((CONST_STRPTR)"kernel.resource");
@@ -439,12 +440,19 @@ static void io_port_task(struct MsgPort *port, struct Task *task)
     Disable();
     KrnSpinLock(&port->mp_SpinLock, NULL, SPINLOCK_MODE_WRITE);
 #endif
+    port->mp_SigBit = bit;
     port->mp_SigTask = task;
     port->mp_Flags = task ? PA_SIGNAL : PA_IGNORE;
 #if defined(__AROSEXEC_SMP__)
     KrnSpinUnLock(&port->mp_SpinLock);
     Enable();
 #endif
+}
+
+/* A private queue needs a wakeup only during synchronous native calls. */
+static void io_port_task(struct MsgPort *port, struct Task *task)
+{
+    io_port_signal(port, task, port->mp_SigBit);
 }
 
 /* Guest memory [start, end) is returning to the heap. Forget any native port
@@ -691,6 +699,8 @@ BOOL m68k_devices_detach_port(struct M68KEmuContext *ctx, struct MsgPort *port)
         }
         if (m->native->io_Message.mn_ReplyPort != port)
             continue;
+        m->soft_port = 0;
+        m->soft_called = FALSE;
         if (m->queued)
         {
             if (!io_unlink_reply(m))
@@ -806,7 +816,30 @@ static struct M68KIoMap *io_open_slot(struct M68KEmuContext *ctx, ULONG addr)
     return m;
 }
 
-static BOOL audio_copy_reply_port(struct M68KEmuContext *ctx, struct M68KIoMap *m)
+/* Only change the signal of a twin we made. A native port borrowed
+   through another shadow can belong to a window or another process. */
+static void io_bind_reply_port(struct M68KEmuContext *ctx, struct M68KIoMap *m,
+                               ULONG addr, struct MsgPort *port, BOOL own)
+{
+    if (m->ownport && m->ownport != port)
+        FreeVec(m->ownport);
+    m->ownport = own ? port : NULL;
+    m->native->io_Message.mn_ReplyPort = port;
+    m->retry_reply_port = FALSE;
+    m->soft_port = 0;
+    m->soft_called = FALSE;
+    if (!addr || !m68k_port_has_twin(ctx, addr))
+        return;
+    if ((ctx->mem[addr + 14] & PF_ACTION) == PA_SOFTINT)
+    {
+        m->soft_port = addr;
+        io_port_signal(port, FindTask(NULL), SIGB_M68KEMU);
+    }
+    else if (port->mp_SigBit == SIGB_M68KEMU && ctx->mem[addr + 15] != SIGB_M68KEMU)
+        io_port_signal(port, FindTask(NULL), ctx->mem[addr + 15]);
+}
+
+static BOOL io_resolve_reply_port(struct M68KEmuContext *ctx, struct M68KIoMap *m)
 {
     ULONG addr = m68k_read32(ctx, m->m68k + IO_REPLYPORT);
     struct MsgPort *twin;
@@ -819,11 +852,13 @@ static BOOL audio_copy_reply_port(struct M68KEmuContext *ctx, struct M68KIoMap *
     twin = io_reply_port(ctx, addr, &own);
     if (!twin)
         return FALSE;
-    if (m->ownport)
-        FreeVec(m->ownport);
-    m->ownport = own ? twin : NULL;
-    m->native->io_Message.mn_ReplyPort = twin;
+    io_bind_reply_port(ctx, m, addr, twin, own);
     return TRUE;
+}
+
+static BOOL io_soft_reply_port(struct M68KEmuContext *ctx, ULONG addr)
+{
+    return addr && io_port_usable(ctx, addr) && (ctx->mem[addr + 14] & PF_ACTION) == PA_SOFTINT;
 }
 
 static struct M68KIoMap *audio_open_owner(struct M68KEmuContext *ctx, UWORD key,
@@ -859,38 +894,34 @@ static struct M68KIoMap *audio_open_owner(struct M68KEmuContext *ctx, UWORD key,
    the guest port up again each time the request is handed to the device,
    but only while the device does not hold it: not pending (set at submit,
    cleared on copy-out or stopped collection) and complete by CheckIO(). A
-   request opened with no reply port keeps the bridge's own port, and a
-   guest port that is now zero or outside memory leaves the native one as
-   it is. If no native port can be had (no memory, shadow table full) the
-   old one stays: the request still has a live port to be replied to. A
-   request opened with a port outside the program's memory got the bridge's
-   own port only for want of a real one: it takes the program's port once
-   there is one. */
+   request opened with no reply port keeps the bridge's own port unless the
+   program now names a PA_SOFTINT port: no other queue can run its interrupt.
+   A program port that is now zero or outside memory leaves the native one as
+   it is, except that zero ends a soft binding. If no native port can be had
+   (no memory, shadow table full) the old one stays: the request still has a
+   live port to be replied to. A request opened with a port outside the
+   program's memory got the bridge's own port only for want of a real one: it
+   takes the program's port once there is one. */
 static void io_refresh_reply_port(struct M68KEmuContext *ctx, struct M68KIoMap *m)
 {
     struct MsgPort *port;
-    ULONG addr;
+    ULONG addr = m68k_read32(ctx, m->m68k + IO_REPLYPORT);
     BOOL own;
 
-    if ((m->ownport && !m->retry_reply_port) || m->pending || !CheckIO(m->native))
+    /* Even a queue that stays gives this submission its own notification. */
+    m->soft_called = FALSE;
+    if (m->pending || !CheckIO(m->native))
+        return;
+    if (m->ownport && !m->retry_reply_port && !io_soft_reply_port(ctx, addr))
         return;
     /* CheckIO can report completion before WaitIO removes a private reply. */
     if (m->ownport && m->ownport->mp_MsgList.lh_Head == &m->native->io_Message.mn_Node)
         return;
-    addr = m68k_read32(ctx, m->m68k + IO_REPLYPORT);
-    if (!addr || !io_port_usable(ctx, addr))
+    if (addr ? !io_port_usable(ctx, addr) : !m->soft_port)
         return;
-    port = m68k_port_twin(ctx, addr, &own);
-    if (port && port != m->native->io_Message.mn_ReplyPort)
-    {
-        m->native->io_Message.mn_ReplyPort = port;
-        if (m->ownport)
-        {
-            FreeVec(m->ownport);
-            m->ownport = NULL;
-        }
-        m->retry_reply_port = FALSE;
-    }
+    port = io_reply_port(ctx, addr, &own);
+    if (port)
+        io_bind_reply_port(ctx, m, addr, port, own);
 }
 
 /* A copy carries the io_Device and io_Unit that OpenDevice() wrote into
@@ -953,7 +984,6 @@ static struct M68KIoMap *io_new_copy(struct M68KEmuContext *ctx, ULONG addr, str
         FreeVec(io);
         return NULL;
     }
-    io->io_Message.mn_ReplyPort = port;
     io->io_Message.mn_Length = size;
     io->io_Device = owner->native->io_Device;
     io->io_Unit = owner->native->io_Unit;
@@ -973,7 +1003,7 @@ static struct M68KIoMap *io_new_copy(struct M68KEmuContext *ctx, ULONG addr, str
     m->m68k = addr;
     m->native = io;
     m->kind = owner->kind;
-    m->ownport = own ? port : NULL;
+    io_bind_reply_port(ctx, m, retry ? 0 : mport, port, own);
     m->retry_reply_port = retry;
     m->copy_owner = owner;
     return m;
@@ -1016,10 +1046,7 @@ static struct M68KIoMap *io_submit_map(struct M68KEmuContext *ctx, ULONG addr)
                         FreeVec(port);
                     return NULL;
                 }
-                if (m->ownport && port != m->ownport)
-                    FreeVec(m->ownport);
-                m->ownport = own ? port : NULL;
-                m->native->io_Message.mn_ReplyPort = port;
+                io_bind_reply_port(ctx, m, rp, port, own);
             }
             else
             {
@@ -1038,15 +1065,20 @@ static struct M68KIoMap *io_submit_map(struct M68KEmuContext *ctx, ULONG addr)
                         return NULL;
                     m->pending = FALSE;
                 }
-                if (m->kind != DEV_AUDIO || m->retry_reply_port)
+                /* An exit, or another request on the port, can leave the twin
+                   on the private bit after the program changed its action. */
+                const struct MsgPort *bound = m->native->io_Message.mn_ReplyPort;
+                if (m->kind != DEV_AUDIO || m->retry_reply_port || m->soft_port ||
+                    (bound && !m->ownport && bound->mp_SigBit == SIGB_M68KEMU) ||
+                    io_soft_reply_port(ctx, m68k_read32(ctx, addr + IO_REPLYPORT)))
                     io_refresh_reply_port(ctx, m);
                 if (!m->native->io_Message.mn_ReplyPort &&
                     (m->kind != DEV_AUDIO || m->retry_reply_port))
                 {
                     BOOL own;
+                    struct MsgPort *port = io_reply_port(ctx, 0, &own);
+                    io_bind_reply_port(ctx, m, 0, port, own);
                     m->retry_reply_port = TRUE;
-                    m->ownport = io_reply_port(ctx, 0, &own);
-                    m->native->io_Message.mn_ReplyPort = m->ownport;
                 }
             }
             if (!m->native->io_Message.mn_ReplyPort)
@@ -1095,7 +1127,7 @@ static struct M68KIoMap *io_submit_map(struct M68KEmuContext *ctx, ULONG addr)
             if (!owner)
                 return NULL;
         }
-        if (!audio_copy_reply_port(ctx, m))
+        if (!io_resolve_reply_port(ctx, m))
             return NULL;
         m->audio_owner = owner;
         m->native->io_Device = owner->native->io_Device;
@@ -1120,7 +1152,7 @@ static struct M68KIoMap *io_submit_map(struct M68KEmuContext *ctx, ULONG addr)
     if (!fresh.native)
         return NULL;
     fresh.m68k = addr;
-    if (!audio_copy_reply_port(ctx, &fresh))
+    if (!io_resolve_reply_port(ctx, &fresh))
     {
         FreeVec(fresh.native);
         return NULL;
@@ -1613,7 +1645,7 @@ IPTR m68k_OpenDevice(struct M68KEmuContext *ctx, void *cpu)
     const ULONG unit = M68KEmu_GetD(cpu, 0);
     ULONG mw = 0;
     APTR window = NULL;
-    BOOL own, allocates;
+    BOOL own, allocates, retry;
     BYTE err;
 
     if (!name || !mio || !m68k_in_mem(ctx, mio, 32))
@@ -1671,18 +1703,16 @@ IPTR m68k_OpenDevice(struct M68KEmuContext *ctx, void *cpu)
        is not a port in the program's memory is not followed, nor is one
        that names another kind of object the bridge knows. */
     mport = m68k_read32(ctx, mio + IO_REPLYPORT);
-    slot->retry_reply_port = mport && !io_port_usable(ctx, mport);
-    port = io_reply_port(ctx, slot->retry_reply_port ? 0 : mport, &own);
+    retry = mport && !io_port_usable(ctx, mport);
+    port = io_reply_port(ctx, retry ? 0 : mport, &own);
     if (!port)
     {
         FreeVec(io);
         err = IOERR_OPENFAIL;
         goto fail;
     }
-    slot->ownport = own ? port : NULL;
     if (!own)
         io->io_Message.mn_Node.ln_Type = NT_REPLYMSG;
-    io->io_Message.mn_ReplyPort = port;
     io->io_Message.mn_Length = size;
     slot->m68k = mio;
     slot->native = io;
@@ -1702,6 +1732,9 @@ IPTR m68k_OpenDevice(struct M68KEmuContext *ctx, void *cpu)
     slot->console_window = window;
     slot->console_window_addr = mw;
     slot->open_unit = kind == DEV_CONSOLE && !window ? (ULONG)-1 : 0;
+    slot->ownport = NULL;
+    io_bind_reply_port(ctx, slot, retry ? 0 : mport, port, own);
+    slot->retry_reply_port = retry;
     /* These opens need no command payload. A program can already have
        filled in a hook, interrupt or post port for its first submission. */
     if (kind == DEV_CONSOLE || kind == DEV_CLIPBOARD || kind == DEV_TRACKDISK || kind == DEV_KEYBOARD)
@@ -1809,8 +1842,10 @@ static BOOL io_wait_polls(struct M68KIoMap *m)
 {
     struct MsgPort *rp = m->native->io_Message.mn_ReplyPort;
 
-    return m->ownport || (rp && ((rp->mp_Flags & PF_ACTION) == PA_IGNORE ||
-                                rp->mp_SigTask != FindTask(NULL)));
+    /* A soft twin can be disarmed while the program lock is released. */
+    return m->ownport || m->soft_port ||
+           (rp && ((rp->mp_Flags & PF_ACTION) == PA_IGNORE ||
+                   rp->mp_SigTask != FindTask(NULL)));
 }
 
 /* Wait for completion, as Exec does, but leave the reply on its port. The
@@ -2395,6 +2430,29 @@ void m68k_devices_task_end(struct M68KEmuContext *ctx, struct Task *task,
         if (!io_drain_bounded(ctx, m, task, proc_port, TRUE, NULL) &&
             hold && m->native == io && m->m68k == addr)
             m->departed = task;
+    }
+    /* Even an idle twin can outlive its last open request. */
+    for (ULONG i = 0; i < (ULONG)ctx->num_shadows; i++)
+    {
+        if (ctx->shadow_map[i].type != SHADOW_PORT_TWIN)
+            continue;
+        struct MsgPort *port = (struct MsgPort *)ctx->shadow_map[i].native_ptr;
+        if (port && port->mp_SigTask == task && port->mp_SigBit == SIGB_M68KEMU)
+            io_port_task(port, NULL);
+    }
+    /* No task will answer for a disarmed soft port until a new submission. */
+    for (ULONG i = 0; i < M68KEMU_MAX_IOREQS; i++)
+    {
+        struct M68KIoMap *m = &ctx->ioreqs[i];
+
+        if (!m->native || !m->soft_port)
+            continue;
+        const struct MsgPort *port = m->native->io_Message.mn_ReplyPort;
+        if (!port || !port->mp_SigTask)
+        {
+            m->soft_port = 0;
+            m->soft_called = FALSE;
+        }
     }
 }
 
@@ -3350,6 +3408,9 @@ static void input_handler_complete(struct M68KEmuContext *ctx, struct M68KIoMap 
         if (!(flags & IOF_QUICK))
         {
             m->queued = TRUE;
+            /* Only the submitter runs the interrupt of a soft port. */
+            if (m->soft_port)
+                m->submitter = FindTask(NULL);
             ReplyMsg(&io->io_Message);
         }
         m68k_ioreq_out(ctx, io);
@@ -3679,7 +3740,7 @@ IPTR m68k_WaitIO(struct M68KEmuContext *ctx, void *cpu)
             m68k_ioreq_out(ctx, io);
         if (m->native == io && m->m68k == addr)
         {
-            if (m->kind == DEV_AUDIO)
+            if (m->kind == DEV_AUDIO || m->soft_port)
                 io->io_Message.mn_Node.ln_Type = NT_FREEMSG;
             m->waiting = FALSE;
             io_slot_done(ctx, m);

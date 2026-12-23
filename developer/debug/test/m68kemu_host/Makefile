@@ -1650,6 +1650,14 @@ test-device-ioreqs-cleanup-sanitize:
 
 .PHONY: test-device-ioreqs-cleanup test-device-ioreqs-cleanup-sanitize
 
+test-device-softint:
+	CC="$(CC)" $(PYTHON) "$(TEST_DIR)/regressions/run_device_softint.py"
+
+test-device-softint-sanitize:
+	CC="$(CC)" $(PYTHON) "$(TEST_DIR)/regressions/run_device_softint.py" --sanitize
+
+.PHONY: test-device-softint test-device-softint-sanitize
+
 # input.device CloseDevice() checks its request again after removing its handlers.
 INPUT_CLOSE_DRAIN_RACE_ARGS ?=
 test: test-input-close-drain-race

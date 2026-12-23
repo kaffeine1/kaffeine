@@ -178,6 +178,11 @@ static void m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG mask)
     exit(EXIT_FAILURE);
 }
 
+static void m68k_wait_native_port(struct M68KEmuContext *ctx, const struct MsgPort *port)
+{
+    m68k_wait_sigs(ctx, 1UL << port->mp_SigBit);
+}
+
 static ULONG shadow_create(struct M68KEmuContext *ctx, const struct M68KStructLayout *layout, void *native)
 {
     ULONG addr = M68KEmu_HeapAlloc(ctx, 40, 0);

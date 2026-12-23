@@ -77,6 +77,7 @@ struct M68KStructLayout { UWORD shadow_type; ULONG m68k_size; };
 
 #include "irq-levels.inc"
 struct M68KChipset {
+    struct M68KSoftOwner *soft_owners;
     UBYTE irq_active;
     struct { struct Task *owner; } irq[M68KEMU_IRQ_LEVELS + 1];
 };
@@ -86,7 +87,7 @@ struct M68KEmuContext {
     ULONG mem_size, stack_bottom, stack_top;
     ULONG pc_ring[512];
     ULONG pc_ring_pos;
-    BOOL trace_calls, trace_end, low_guard, fh_refused_said, faulted;
+    BOOL trace_calls, trace_end, low_guard, fh_refused_said, faulted, disable;
     BPTR *handles;
     ULONG num_handles;
     UBYTE handle_lock[M68KEMU_MAX_HANDLES];
@@ -216,6 +217,7 @@ static void Permit(void) {}
 static void m68k_gil_release(struct M68KEmuContext *ctx) { (void)ctx; }
 static void m68k_gil_obtain(struct M68KEmuContext *ctx) { (void)ctx; }
 static void m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG mask) { (void)ctx; (void)mask; abort(); }
+static void m68k_wait_native_port(struct M68KEmuContext *ctx, const struct MsgPort *port) { (void)ctx; (void)port; abort(); }
 static void m68k_window_flags_in(struct M68KEmuContext *ctx) { (void)ctx; }
 static ULONG m68k_ioreq_of(struct M68KEmuContext *ctx, struct Message *msg) { (void)ctx; (void)msg; return 0; }
 static ULONG m68k_ioreq_getmsg(struct M68KEmuContext *ctx, struct Message *msg) { (void)ctx; (void)msg; return 0; }
@@ -389,6 +391,7 @@ static void idcmp_collected(struct M68KEmuContext *ctx, ULONG mi) { (void)ctx; (
 static ULONG M68KEmu_GetVBR(const void *cpu) { abort(); }
 static UWORD M68KEmu_GetSR(const void *cpu) { abort(); }
 static BOOL m68k_chipset_wait_source(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl) { abort(); }
+static BOOL m68k_soft_reply_expected(const struct M68KEmuContext *ctx) { abort(); }
 #include "packet-api.inc"
 enum M68KPacketStatus m68k_file_packet(struct M68KEmuContext *ctx, struct MsgPort *dest,
                                        LONG action, SIPTR arg1, SIPTR arg2, SIPTR arg3,

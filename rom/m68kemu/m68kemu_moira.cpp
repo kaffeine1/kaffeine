@@ -2429,6 +2429,9 @@ static ULONG run_task(struct M68KEmuContext *ctx, ULONG entry, ULONG sp,
             task_start(c, final, sp);
             final = 0;
         }
+        if (poll_clock && ctx->num_port_twins && m68k_service_softints(ctx, &c) &&
+            (!c.ts->running || ctx->faulted || c.taskRemoved()))
+            break;
         bool irq_pending = c.pollChipsetIRQ(poll_clock);
         ULONG pc = c.getPC0();
         if (pc >= ctx->mem_size)
@@ -2650,6 +2653,9 @@ LONG M68KEmu_Execute(struct M68KEmuContext *ctx)
         bool poll_clock = true;
         while (ctx->running)
         {
+            if (poll_clock && ctx->num_port_twins && m68k_service_softints(ctx, &cpu) &&
+                !ctx->running)
+                break;
             bool irq_pending = cpu.pollChipsetIRQ(poll_clock, ctx->irq_stack_top);
             ULONG pc = cpu.getPC0();
             ctx->pc_ring[ctx->pc_ring_pos++ & 511] = pc;

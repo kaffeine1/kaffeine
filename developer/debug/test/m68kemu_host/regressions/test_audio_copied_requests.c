@@ -53,6 +53,7 @@ typedef bool BOOL;
 #define NT_FREEMSG 6
 #define NT_REPLYMSG 7
 #define PF_ACTION 3
+#define PA_SOFTINT 1
 #define PA_SIGNAL 0
 #define PA_IGNORE 2
 #define IND_ADDHANDLER 9
@@ -721,6 +722,7 @@ static void test_copied_requests(void)
 
     open_audio(&ctx, &cpu);
     m68k_write16(&ctx, REQ + IOA_ALLOCKEY, 0x7152);
+    mem[START_PORT + 14] = PA_SOFTINT;
     send_copy(&ctx, &cpu);
     CHECK(starts == 1);
     CHECK(last_flags == 0);
@@ -733,6 +735,9 @@ static void test_copied_requests(void)
         CHECK(copy->io_Device == ctx.ioreqs[0].native->io_Device);
         CHECK(copy->io_Message.mn_ReplyPort == shadow_lookup(&ctx, START_PORT));
         CHECK(((struct IOAudio *)copy)->ioa_AllocKey == 0x7152);
+        CHECK(copy->io_Message.mn_ReplyPort->mp_SigBit == SIGB_M68KEMU);
+        CHECK(io_find(&ctx, COPY)->soft_port == START_PORT && io_find(&ctx, COPY)->queued);
+        CHECK(io_find(&ctx, COPY)->pending && io_find(&ctx, COPY)->submitter == &task);
         cpu.a[0] = COPY;
         thunk_exec_DeleteIORequest_m(&ctx, &cpu);
         CHECK(heap_frees == 0);

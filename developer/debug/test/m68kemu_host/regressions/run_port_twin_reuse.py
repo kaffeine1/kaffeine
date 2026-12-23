@@ -76,6 +76,8 @@ def prepare(root, output):
                              ('IND_SETTHRESH', 'IND_SETPERIOD'))
     start = devices_text.index('#define IO_MSGTYPE')
     constants += devices_text[start:devices_text.index('static struct M68KIoMap *io_find')]
+    ports = root / 'compiler/include/exec/ports.h'
+    constants += definitions(ports.read_text(encoding='latin-1'), ('PA_SOFTINT',))
     (output / 'constants.inc').write_text(constants)
 
     iomap = re.search(r'struct M68KIoMap\s*\{[^}]*\}', header_text, re.S).group()
@@ -91,9 +93,11 @@ def prepare(root, output):
     shadow_code = ''.join(function(thunks, n) for n in (
         'shadow_register', 'shadow_lookup', 'shadow_remove'))
 
-    dev_names = ('io_find', 'port_shadow_type', 'io_port_usable', 'm68k_port_twin', 'm68k_port_twin_pin', 'io_port_task',
+    dev_names = ('io_find', 'port_shadow_type', 'io_port_usable', 'm68k_port_twin',
+                 'm68k_port_has_twin', 'm68k_port_twin_pin', 'io_port_signal', 'io_port_task',
                  'm68k_port_twins_freed', 'port_twin_in_ioreqs', 'm68k_port_twins_cleanup',
-                 'io_reply_port', 'io_wait_drained', 'io_release', 'io_unlink_reply', 'io_copy_idle', 'io_refresh_reply_port',
+                 'io_reply_port', 'io_wait_drained', 'io_release', 'io_unlink_reply', 'io_copy_idle',
+                 'io_bind_reply_port', 'io_resolve_reply_port', 'io_soft_reply_port', 'io_refresh_reply_port',
                  'io_copies', 'io_copy_owner', 'io_submit_map', 'audio_copy_done', 'io_wait_polls',
                  'io_wait_done', 'io_in_flight', 'io_collect', 'io_wait_cancel', 'io_wait', 'm68k_WaitIO')
     dev_code = ''.join(function(devices, n) for n in dev_names)

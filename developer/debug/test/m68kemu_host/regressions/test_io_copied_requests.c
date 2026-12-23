@@ -62,6 +62,7 @@ typedef bool BOOL;
 #define NT_FREEMSG 6
 #define NT_REPLYMSG 7
 #define PF_ACTION 3
+#define PA_SOFTINT 1
 #define PA_SIGNAL 0
 #define PA_IGNORE 2
 #define D(log)
@@ -2586,6 +2587,10 @@ static ULONG m68k_wait_sigs(const struct M68KEmuContext *ctx, ULONG mask)
     else
         abort();
     return mask;
+}
+static void m68k_wait_native_port(const struct M68KEmuContext *ctx, const struct MsgPort *port)
+{
+    m68k_wait_sigs(ctx, 1UL << port->mp_SigBit);
 }
 struct IntuiMessage { struct Message ExecMessage; };
 struct NotifyMessage { struct Message message; ULONG nm_Class, nm_Code; };

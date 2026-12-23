@@ -1058,6 +1058,10 @@ Limits of this host side:
 
 - The interpreter stays linked and needed.
 - The instruction ring of `M68KEMU_TRACE` has one entry per engine slice.
+- Device reply interrupts run through the nested `Cause()` path at outer
+  CPU clock polls and in the bridge wait loop, private DOS waits included.
+  After waiting for a peer's engine call, the submitter looks for its reply
+  again.
 - An asynchronous interrupt can be late by one slice, or until a peer's
   engine call returns if it released the program lock; when an instruction
   whose store overlaps the CIA or custom chip ranges completes without

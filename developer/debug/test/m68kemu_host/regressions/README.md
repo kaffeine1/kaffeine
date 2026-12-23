@@ -3639,6 +3639,50 @@ rejects each without touching the count or the short buffer. The cases
 check zero and nonzero program counts, buffer guards and an asynchronous
 completion that supplies its own count on error.
 
+## Device reply interrupts
+
+```sh
+make -C developer/debug/test/m68kemu_host test-device-softint
+make -C developer/debug/test/m68kemu_host test-device-softint-sanitize
+```
+
+These targets select the `PA_SOFTINT` cases from the device cleanup
+fixture. `PYTHON` and `CC` select the tools. The ordinary cases also run
+in `test` through `test-device-ioreqs-cleanup`.
+
+The fixture opens a timer with a zero reply port, names a `PA_SOFTINT`
+port before `SendIO()` and supplies a native completion inside `Wait()`.
+Its doubles supply no chipset deadline, so the private reply must reach a
+task that sleeps without a timer. A stand-in for the nested CPU checks the
+`Cause()` registers, takes the 68k request with `GetMsg()` and submits it
+again through `BeginIO()`. An immediately due reply must wait for another
+round. The cases also cover abort and collection, quick completion, a
+switch to `PA_SIGNAL`, port reuse, close, a console reply across
+`Disable()`, a handler that leaves the reply queued and task exit. A failed
+port replacement must keep the old twin ready. `WaitPort()` must see a
+reply left there after a private wake. A peer serves its own port during
+the first handler's `DoIO()` and changes its port flags before exit.
+A refused command and a copied request run the interrupt of the port they
+name, and a deleted port runs none. After the submitter of an audio original
+ends and the program makes the port ordinary, the next submission must
+signal the program's own bit. `Delay()` and `WaitTOF()` must run the
+interrupts of replies that arrive meanwhile. If the timer of the bridge cannot
+be opened, `WaitTOF()` must stay native.
+A private `ACTION_READ` packet stays out while an audio request comes back and
+is written again by its interrupt. The wait and the handler must keep the
+program lock all the time. `test-filehandle-packets` runs the installed
+`Read()` for a file and a console with such a reply expected and no chipset
+interrupt armed.
+
+With several replies on one port, the interrupt must run for the queue head
+first. If the handler leaves that one there, the others follow in the order of
+their request slots, which can differ from that of completion. A second port
+whose request is submitted again after each interrupt must not hold them up. A copied audio request goes
+through `audio_begin()`, delivers its own address to the
+handler, is submitted again there and notifies again on the second
+completion. The native devices, the signal scheduler and 68k execution are
+simulated.
+
 ## Device requests at task exit
 
 Both targets below are part of `test` and have `-sanitize` variants.

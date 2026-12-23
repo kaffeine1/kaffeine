@@ -785,8 +785,20 @@ and recompute the deadline. The native wait mask includes the private bit even
 when there is no timer deadline.
 
 The wait services chipset interrupt servers. A server can call `Cause()`
-to run a software interrupt synchronously. No queued `PA_SOFTINT`
-dispatch runs here.
+to run a software interrupt synchronously.
+
+Device replies on the twin of a program's `PA_SOFTINT` port share the
+private bit. Signal waits, private DOS waits and `WaitPort()` on such a
+port set `soft_replies`, so `wait_until()` looks for a reply interrupt under
+the lock before the first sleep and after each wake, including a wake for a
+program signal. After it has run one it signals the private bit again,
+because more replies can already be queued. A `Delay()` that waits on the
+bridge timer does the same. `Delay()` and `WaitTOF()` take that timer while
+a request of the task on a soft port still has its interrupt to run, also
+without a chipset interrupt. `WaitTOF()` then lasts one tick. If the timer
+cannot be opened, both stay native. Such a native wait, `WaitIO()` and
+`DoIO()` on the timer device and native calls that block leave these
+interrupts to the outer loops.
 
 The server runs on the waiting task with the program lock held. A
 blocking DOS thunk would keep the server from ending, and the wait from
@@ -813,12 +825,15 @@ packet in program memory. `AbortPkt` is a no-op on AROS.
 
 `Delay` has its own timer path. Its release only changes the depth here, so
 the lock stays with the waiting task. The same holds for every wait in a
-server. A wait that a device or a timer ends returns. A wait that only another
-task of the program or one of its input handlers can end never returns, and
-the DOS call does not return either:
+server and in a device reply interrupt. A wait that a device or a timer
+ends returns. A wait that only another task of the program or one of its
+input handlers can end never returns, and the DOS call does not return
+either:
 
 - `Wait()`, `WaitPort()`, `WaitIO()`, `DoIO()` and socket calls for a
   signal, message, reply or data that such a task must send;
+- an `ADCMD_ALLOCATE` or an open of audio.device that waits for channels such
+  a task holds, without `ADIOF_NOWAIT`;
 - `ObtainSemaphore()`, its shared and list forms, and `OwnBlitter()` while
   such a task is the owner;
 - `WaitBlit()`, and `OwnBlitter()` with nodes in the blit queue, when a blit
@@ -1155,7 +1170,9 @@ A message the program makes lives in its memory in 68k layout. `m68k_deliver()`
 A port the program built itself and passes to a native call (a reply port for
 `OpenDevice`, a commodities `CX_SEND` object) gets a native twin on the same task
 and signal bit (`m68k_port_twin()`), registered as its shadow under tag 19
-(`SHADOW_PORT_TWIN`). When `M68KEmu_HeapFree()` frees the guest block holding
+(`SHADOW_PORT_TWIN`). While a device request names it with a `PA_SOFTINT`
+action, the twin signals the submitting task on the private wake bit instead.
+When `M68KEmu_HeapFree()` frees the block holding
 such a port, `m68k_port_twins_freed()` drops its shadow entry and atomically
 disarms the old native port (`PA_IGNORE`, `mp_SigTask = NULL`) so a later port
 at that address gets a fresh twin for the new task while any in-flight reply
@@ -1403,9 +1420,12 @@ The manual DOS entry at -204 takes precedence over the generated
   consoles, pipes and other streams are treated alike.
 - `Read()` takes the private port while `m68k_chipset_wait_source()` finds
   an armed chipset interrupt with a program handler that a wait could
-  start. Music goes on while a file loads or a console waits for a line.
+  start, or while a request of the reading task on a `PA_SOFTINT` port still
+  has its interrupt to run. Music goes on while a file loads or a console
+  waits for a line.
   The choice is made once per call, with the interrupt mask of the reading
-  task. If that task has raised its level above the handler's, the call stays
+  task. If that task has raised its level to the handler's or above, or any
+  level for a device reply interrupt, the call stays
   native and no handler runs, even when another task could take the
   interrupt. A handler armed after a native read has begun waits for its end.
 - AROS `PIPE:` sets the flag on open and on open from a lock, so eligible
@@ -2794,15 +2814,56 @@ has `retry_reply_port` set, the bridge resolves `mn_ReplyPort` again with
 Asynchronous dispatch sets `pending`. Copy-out or collection by a stopped
 waiter clears it. A port the program set since, or a
 new port built where a freed one was (whose old twin is disarmed), then gets
-the reply. A request opened with a zero port keeps its private queue.
-A zero, out-of-range or non-port address or a failed lookup leaves a live
-destination unchanged. After deletion or window detach, an open with
+the reply. A request opened with a zero port keeps its private queue,
+unless the program now names a `PA_SOFTINT` port: only the twin of that
+port can run its interrupt. A zero program port ends a binding to a
+`PA_SOFTINT` port in favour of a private queue.
+Otherwise a zero, out-of-range or non-port address or a failed lookup
+leaves a live destination unchanged. After deletion or window detach, an open with
 no usable destination gets a private queue on its next submission and
 retries the program port on later submissions. Allocation failure leaves
-the request unsubmitted. Audio copies use `audio_copy_reply_port()`, which
+the request unsubmitted. Audio copies use `io_resolve_reply_port()`, which
 refuses the submission if the address is out of range or not a port.
 An audio original normally keeps its open port. After losing a Process
 port on task exit it can require close and reopen.
+It follows a `PA_SOFTINT` port on any submission. It also takes the port
+again while the twin it is bound to still has the private bit, for example
+after the last soft submitter ended and the program made the port ordinary.
+
+`io_bind_reply_port()` installs every one of these choices. For a program
+port with a twin and a `PA_SOFTINT` action it sets `soft_port` and points
+the twin at the submitter with `SIGB_M68KEMU`. If the program changes the
+action back, the next submission restores the program's own signal bit.
+A native port borrowed through another kind of shadow keeps its task and
+bit.
+
+A queued reply on a `soft_port` signals the submitting task. At a clock
+poll of the outer CPU loops, or in `wait_until()`, `m68k_service_softints()`
+picks one `NT_REPLYMSG` still bound to that twin and sets `soft_called`. The
+ports take turns among finished requests, and a handler that does not
+return holds up the others.
+Within a port the head of the queue goes first. Behind a
+head that was already notified and left there, the order is that of the
+request slots, not of completion. It then runs the interrupt that `mp_SigTask`
+of the program port names through `exec_cause()`, on the task's nested CPU
+with A1 = `is_Data`, A5 = `is_Code` and A6 = the 68k ExecBase.
+`Disable()`, a raised IPL, a chipset handler and another `Cause()` of the
+same task defer it. `Forbid()` does not. The handler runs under the program
+lock. If a native wait releases the lock, each active handler keeps its own
+task on `soft_owners` until it returns, and
+`m68k_chipset_irq_active_for()` counts it as a task in an interrupt.
+
+A handler can take the original 68k request with `GetMsg()` and submit it
+again. Each submission clears `soft_called`. Even an immediate reply waits
+for another poll or wait round. A reply left on the queue causes no repeat
+call, and `CheckIO()` leaves it there. `WaitIO()` and `DoIO()` collect their
+reply without running the interrupt, as do a close and a task exit.
+If another task takes the reply with `GetMsg()` while one waits in `WaitIO()`
+or `DoIO()`, the program's request gets the type of the reply and the slot
+hold stays with the waiter.
+`WaitPort()` tests the queue of a soft twin instead of a signal, since
+`Wait()` hides the private bit. Task exit disarms every twin that targets
+the task on the private bit, including one whose request is already closed.
 
 `io_close_ready()` handles the bounded non-audio wait and collection.
 Only a successful return lets the caller close and release the open.
@@ -2949,6 +3010,7 @@ m68k: SendIO / BeginIO                    retire a completed main reply and refr
                                           io_prepare completes refusals with their error
                                           and replies unless quick. Accepted commands go
                                           through io_in and dispatch, io_out at once if quick
+                                          PA_SOFTINT reply wakes the submitter for its interrupt
 m68k: CheckIO                             zero if unmapped, unfinished, a marked audio copy,
                                           or retained on a departed Process port;
                                           otherwise returns the m68k request (io_out for
@@ -3494,6 +3556,7 @@ wait and task-exit definitions from the selected source tree.
 | memory bounds | regressions/run_memory_bounds.py, test_memory_bounds.cpp | compiles `m68k_read16/32`, `m68k_write16/32` and `AROSMoira::read16/write16/read16OnReset/read16Dasm` extracted verbatim from the sources against a fixture; arenas of 0, 1, 2, 3, 4 and 17 bytes, the last complete word/longword, partial accesses, wrapping addresses near `UINT32_MAX`; rejected writes leave memory unchanged; custom-register dispatch, both sentinels and the low-vector guard; `--sanitize` adds ASan/UBSan |
 | device IORequests cleanup | regressions/run_device_ioreqs_cleanup.py, test_device_ioreqs_cleanup.c | task exit and teardown, peer submissions, audio reply routing and writeback, retained requests and late completion |
 | Paula allocations | regressions/run_chipset_bus.py, test_audio_allocations.inc | lock replies, reload after the handler, exit of a locking task, independent keys, partial frees and takeover |
+| device reply interrupts | regressions/run_device_softint.py, test_device_softint.inc | private wake, callback registers, resubmission, delays, a private DOS wait, collection and retirement |
 | unlocked audio vectors | regressions/run_audio_vector.py, test_audio_vector.inc | grouped DMA starts and reloads, level 4 dispatch, stop and key loss |
 | copied non-audio IORequests | regressions/run_io_copied_requests.py, test_io_copied_requests.c | timer, keyboard, console and input copies through the request paths, clipboard writes, update and reads across requests, clipboard, trackdisk and keyboard refusals with separate replies, unmatched copies, owner close with completing and stalled copies, slot pressure, saved results, address reuse and teardown |
 | input close and drain | regressions/run_input_close_drain_race.py, test_input_close_drain_race.c | a drain during handler removal, deferred close and replacement during a close delay |
@@ -3991,10 +4054,29 @@ Further limitations visible in the code:
   writer that sends more than the pipe holds therefore stops the program for
   good. Interrupt handlers run only during a private wait. A `Read()` has
   none while no chipset interrupt can be delivered at the caller's interrupt
-  level.
+  level and no device reply interrupt of the caller is still to run.
 - `Cause()` runs the software interrupt before it returns, also under
   `Disable()`: it is not queued behind a pending interrupt of a higher
   level, as exec does.
+- Device reply interrupts cover the final reply of a request on a
+  `PA_SOFTINT` port that the program built itself. Use one submitting task
+  per such port. Borrowed native ports, the separate audio start message and
+  ordinary `PutMsg()` or `ReplyMsg()` traffic do not get them. A native call
+  that blocks outside `wait_until()` delays them until it returns, and so do
+  `WaitIO()` and `DoIO()` on the timer device.
+- A device reply interrupt runs in the task that waits. A long handler makes
+  its `Delay()`, `WaitTOF()`, `Wait()`, `WaitForChar()` or `Read()` return
+  late, and one that never returns holds it for good.
+- `Wait()` does not lift a `Disable()` as Exec does. A program that waits
+  under `Disable()` for a signal only its device reply interrupt sends
+  never wakes.
+- The action of a reply port counts when the request is submitted. If the
+  program changes it while the request is in flight, that reply runs no
+  interrupt. After a change from `PA_SOFTINT` to `PA_SIGNAL` it also signals
+  the private bit instead of the program's own.
+- Task exit disarms the twin of a `PA_SOFTINT` port for later messages. A
+  native sender can already have read the task pointer and signal the task
+  after it has exited.
 - `workbench.library` App* registrations succeed with a token, but no
   AppMessage is ever delivered.
 - `FindSemaphore` on a system semaphore returns a handle whose fields the

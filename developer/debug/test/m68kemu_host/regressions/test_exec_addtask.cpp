@@ -52,6 +52,7 @@ struct M68KEmuContext
         BPTR stream_native[3];
         ULONG stream_handle[3], child_stack_lower, child_stack_upper;
     } shadow_map[M68KEMU_MAX_SHADOWS];
+    UWORD num_port_twins = 0;
     ULONG m68k_proc, m68k_argptr, m68k_sysbase, seg_start, stack_bottom, stack_top;
     Task *emu_task, *this_task, *eng_caller;
     BOOL main_task_reused;
@@ -334,6 +335,7 @@ static void Signal(Task *task, ULONG mask)
     signal_mask = mask;
 }
 
+static BOOL m68k_service_softints(M68KEmuContext *, void *) { return FALSE; }
 static BOOL m68k_chipset_irq_active_for(const TestChipset *chip, Task *)
 {
     return chip->irq_active;

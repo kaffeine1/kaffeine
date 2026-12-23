@@ -56,6 +56,7 @@ typedef bool BOOL;
 #define NT_FREEMSG 6
 #define NT_REPLYMSG 7
 #define PF_ACTION 3
+#define PA_SOFTINT 1
 #define PA_SIGNAL 0
 #define PA_IGNORE 2
 #define IND_ADDHANDLER 9
@@ -524,7 +525,7 @@ static void fixture_window_flags_in(struct M68KEmuContext *ctx) {}
 static ULONG m68k_port_is_68k(struct M68KEmuContext *ctx, ULONG addr) { return 0; }
 static ULONG m68k_port_wait(struct M68KEmuContext *ctx, ULONG addr) { return 0; }
 static ULONG m68k_port_getmsg(struct M68KEmuContext *ctx, ULONG addr) { return 0; }
-static ULONG m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG mask) { return 0; }
+static void m68k_wait_native_port(struct M68KEmuContext *ctx, const struct MsgPort *port) { abort(); }
 static struct Message *WaitPort(struct MsgPort *port)
 {
     struct List *list = &port->mp_MsgList;

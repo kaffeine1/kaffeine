@@ -47,9 +47,7 @@ typedef const char *CONST_STRPTR;
 #define NT_REPLYMSG 7
 #define NT_PROCESS  13
 
-#define PF_ACTION   3
 #define PA_SIGNAL   0
-#define PA_SOFTINT  1
 #define PA_IGNORE   2
 
 #define IOF_QUICK          (1 << 0)
@@ -174,6 +172,14 @@ struct M68KThunkEntry {
 
 struct M68KTaskState {
     struct Task *task;
+    void *cur_cpu;
+    struct timerequest *cia_req, *delay_req;
+    struct MsgPort *cia_port;
+    BOOL running, exec_task;
+#include "cause.inc"
+    UWORD nest_depth;
+    struct MsgPort *file_reply;
+    BOOL file_packet_out;
     int nstash;
     void *stash[4];
     ULONG handler_port[2];   /* cleared by m68k_ts_drop() */
@@ -182,11 +188,23 @@ struct M68KTaskState {
 #include "constants.inc"
 #include "iomap.inc"
 #include "console_window.h"
+#include "packet-types.inc"
 
 struct M68KEmuContext {
     UBYTE *mem;
     ULONG mem_size;
     BOOL low_guard;
+    BOOL running, faulted, eng_active, trace_calls;
+    LONG disable;
+    ULONG m68k_sysbase;
+    struct Task *eng_caller;
+    struct M68KChipsetWaiter *chipset_waiters;
+    struct Message *wb_startup;
+    struct M68KChipset {
+        struct M68KSoftOwner *soft_owners;
+        UBYTE irq_active;
+        struct { struct Task *owner; } irq[M68KEMU_IRQ_LEVELS + 1];
+    } chipset;
     struct { ULONG depth; } gil;
     BOOL input_control;
     APTR emu_task;
@@ -332,6 +350,8 @@ static unsigned m68k_paula_key_slot(const struct M68KEmuContext *ctx, UWORD key)
 { (void)ctx; (void)key; return M68KEMU_MAX_IOREQS; }
 static void m68k_paula_granted(struct M68KEmuContext *ctx, const struct IORequest *io)
 { (void)ctx; (void)io; }
+static BOOL m68k_paula_wait_free(struct M68KEmuContext *ctx, const struct IORequest *io)
+{ (void)ctx; (void)io; return TRUE; }
 static BOOL m68k_paula_retire(struct M68KEmuContext *ctx, unsigned slot, const struct Task *task)
 {
     (void)ctx;
@@ -588,15 +608,28 @@ static void CloseDevice(struct IORequest *io)
     s->closes++;
 }
 
+static ULONG wake_bits;
+static BOOL record_signals;
+
+static void Signal(const struct Task *task, ULONG mask)
+{
+    assert(task == g_cur_task);
+    wake_bits |= mask;
+}
+
+/* As in PutMsg, the type changes once the node is linked. */
 static void complete_req(DevReqState *s, BYTE err)
 {
+    struct MsgPort *port = s->io->io_Message.mn_ReplyPort;
+
     s->in_flight = FALSE;
     s->on_reply_queue = TRUE;
     s->io->io_Error = err;
+    if (port)
+        list_addtail(&port->mp_MsgList, &s->io->io_Message.mn_Node);
     s->io->io_Message.mn_Node.ln_Type = NT_REPLYMSG;
-    if (s->io->io_Message.mn_ReplyPort)
-        list_addtail(&s->io->io_Message.mn_ReplyPort->mp_MsgList,
-                     &s->io->io_Message.mn_Node);
+    if (record_signals && port && (port->mp_Flags & PF_ACTION) == PA_SIGNAL && port->mp_SigTask)
+        Signal(port->mp_SigTask, 1UL << port->mp_SigBit);
 }
 
 static void SendIO(struct IORequest *io)
@@ -642,6 +675,7 @@ static ULONG g_child_hold_cleared_mask[2] = { 0, 0 };
 static BOOL g_next_begin_quick = FALSE;
 static BYTE DoIO(struct IORequest *io);
 static BOOL doio_waits; /* the device does not complete it quickly */
+static BOOL due_begin;
 static void BeginIO(struct IORequest *io)
 {
     if (record_std && (io->io_Flags & IOF_QUICK))
@@ -670,7 +704,7 @@ static void BeginIO(struct IORequest *io)
     }
     BOOL synchronous = io->io_Device == &g_dev_timer && (io->io_Flags & IOF_QUICK);
     SendIO(io);
-    if (synchronous)
+    if (synchronous || due_begin)
         complete_req(req_state(io), 0);
 }
 
@@ -709,10 +743,13 @@ static struct IORequest *CheckIO(struct IORequest *io)
 }
 /* The caller sleeps on its reply port: a peer runs, or the device replies. */
 static void (*native_wait_hook)(void);
+static ULONG program_wait(ULONG mask);
 static ULONG Wait(ULONG mask)
 {
     void (*hook)(void) = native_wait_hook;
 
+    if (!hook && (mask & SIGF_M68KEMU))
+        return program_wait(mask);
     if (g_gil_held)
         abort();
     native_wait_hook = NULL;
@@ -860,15 +897,6 @@ static BOOL input_request(struct M68KEmuContext *ctx, struct M68KIoMap *m, UBYTE
 }
 static void input_remove_handlers(struct M68KEmuContext *ctx, struct M68KIoMap *m, struct Task *task)
 { (void)ctx; (void)m; (void)task; }
-static void audio_begin(struct M68KEmuContext *ctx, struct M68KIoMap *m, UBYTE flags)
-{
-    (void)ctx;
-    (void)flags;
-    m->pending = TRUE;
-    m->queued = TRUE;
-    m->submitter = FindTask(NULL);
-    SendIO(m->native);
-}
 static void audio_discard_write_msg(struct Message *msg)
 {
     if (msg->mn_ReplyPort && msg->mn_Node.ln_Type == NT_REPLYMSG)
@@ -952,6 +980,85 @@ static void msgport_invalidate_aliases(struct M68KEmuContext *ctx,
 
 static BOOL m68k_idcmp_delete(struct M68KEmuContext *ctx, struct MsgPort *port)
 { (void)ctx; (void)port; return FALSE; }
+
+/* Only device replies are expected in the synthetic Wait and GetMsg. */
+static ULONG idcmp_head(struct M68KEmuContext *ctx, struct MsgPort *port, BOOL take)
+{ (void)ctx; (void)port; (void)take; return 0; }
+static void idcmp_collected(struct M68KEmuContext *ctx, ULONG mi) { (void)ctx; (void)mi; }
+static void idcmp_publish(struct M68KEmuContext *ctx) { (void)ctx; }
+struct IntuiMessage { struct Message ExecMessage; };
+struct NotifyMessage { struct Message msg; ULONG nm_Class, nm_Code; };
+
+static struct Message *GetMsg(struct MsgPort *port)
+{
+    struct Message *msg = native_getmsg(port);
+    DevReqState *s = msg ? req_state((struct IORequest *)msg) : NULL;
+    if (s)
+        s->on_reply_queue = FALSE;
+    return msg;
+}
+
+static struct M68KTaskState *m68k_ts(struct M68KEmuContext *ctx)
+{
+    struct M68KTaskState *ts = m68k_ts_find(ctx, FindTask(NULL));
+    return ts ? ts : &ctx->tasks[0];
+}
+
+static ULONG SetSignal(ULONG bits, ULONG mask)
+{
+    ULONG old = wake_bits;
+    wake_bits = (old & ~mask) | (bits & mask);
+    return old;
+}
+
+static APTR AllocDosObject(ULONG type, const void *tags);
+static void FreeDosObject(ULONG type, APTR object);
+static void SendPkt(const struct DosPacket *dp, const struct MsgPort *port, struct MsgPort *reply);
+static ULONG TypeOfMem(APTR address) { (void)address; return MEMF_PUBLIC; }
+static APTR AllocMem(size_t size, ULONG flags) { (void)flags; return calloc(1, size); }
+static void m68k_blitter_resume(struct M68KEmuContext *ctx, const void *cpu) { (void)ctx; (void)cpu; }
+#define bug(...) ((void)0)
+#define IsListEmpty list_is_empty
+static ULONG m68k_port_wait(const struct M68KEmuContext *ctx, ULONG addr)
+{ (void)ctx; (void)addr; abort(); }
+static struct Message *WaitPort(const struct MsgPort *port)
+{ (void)port; abort(); }
+static ULONG M68KEmu_Call68k(struct M68KEmuContext *ctx, const void *cpu, ULONG entry,
+                             const ULONG regs[15]);
+static UWORD M68KEmu_GetSR(const void *cpu) { (void)cpu; return 0; }
+static ULONG M68KEmu_GetVBR(const void *cpu) { (void)cpu; return 0; }
+static BOOL m68k_eng_wait_idle(const struct M68KEmuContext *ctx) { (void)ctx; abort(); }
+static BOOL no_bridge_timer;
+static BOOL cia_wait_req(const struct M68KTaskState *ts)
+{
+    if (no_bridge_timer)
+        return FALSE;
+    if (!ts->delay_req)
+        abort();
+    return TRUE;
+}
+static struct IORequest *CreateIORequest(const struct MsgPort *port, ULONG size)
+{ (void)port; (void)size; abort(); }
+static void DeleteIORequest(const struct IORequest *io) { (void)io; abort(); }
+static unsigned native_tofs;
+static void WaitTOF(void) { native_tofs++; }
+static ULONG m68k_chipset_wait_us(const struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
+{ (void)ctx; (void)vbr; (void)ipl; return UINT32_MAX; } /* No chipset in this fixture. */
+static void M68KEmu_ServiceWaitIRQs(const struct M68KEmuContext *ctx, const void *cpu)
+{ (void)ctx; (void)cpu; abort(); }
+static void m68k_window_flags_in(const struct M68KEmuContext *ctx) { (void)ctx; }
+static ULONG m68k_msg_from_native(const struct M68KEmuContext *ctx, const struct Message *msg)
+{ (void)ctx; (void)msg; return 0; }
+static BOOL m68k_port_is_68k(const struct M68KEmuContext *ctx, ULONG port)
+{ (void)ctx; (void)port; return FALSE; }
+static ULONG m68k_port_getmsg(const struct M68KEmuContext *ctx, ULONG port)
+{ (void)ctx; (void)port; abort(); }
+static ULONG m68k_wbstartup_in(const struct M68KEmuContext *ctx, const struct Message *msg)
+{ (void)ctx; (void)msg; abort(); }
+static ULONG notifymsg_to_m68k(const struct M68KEmuContext *ctx, const struct NotifyMessage *msg)
+{ (void)ctx; (void)msg; abort(); }
+static ULONG imsg_to_m68k(const struct M68KEmuContext *ctx, const struct IntuiMessage *msg)
+{ (void)ctx; (void)msg; abort(); }
 
 #include "production.inc"
 
@@ -1981,9 +2088,15 @@ static unsigned take_how, peer_takes;
 static void peer_ends_getmsg(void)
 {
     struct Task *waiter = g_cur_task;
+    struct M68KIoMap *m = io_find(g_race_ctx, 0x2000);
 
     g_cur_task = &taking_peer->pr_Task;
+    g_race_ctx->mem[0x2000 + IO_MSGTYPE] = 0;
+    m->departed = waiter;
     CHECK(m68k_ioreq_getmsg(g_race_ctx, taken_reply) == 0x2000, "the peer gets the request");
+    CHECK(m->kind == DEV_AUDIO || m->departed == waiter, "the slot stays held for the waiter");
+    CHECK(!m->soft_port || g_race_ctx->mem[0x2000 + IO_MSGTYPE] == NT_REPLYMSG,
+          "the program sees the type of the reply it took");
     m68k_gil_release(g_race_ctx);
     g_cur_task = waiter;
     peer_takes++;
@@ -2015,7 +2128,7 @@ static void peer_takes_reply(void)
 }
 
 /* A peer takes the reply that another task waits for from the shared port. */
-static void test_peer_takes_awaited_reply(const char *device, BOOL synchronous)
+static void test_peer_takes_awaited_reply(const char *device, BOOL synchronous, BOOL soft)
 {
     struct M68KEmuContext ctx;
     struct Process owner, peer;
@@ -2023,7 +2136,10 @@ static void test_peer_takes_awaited_reply(const char *device, BOOL synchronous)
 
     setup_ctx(&ctx, &owner, &peer);
     g_cur_task = &owner.pr_Task;
-    CHECK(!open_dev(&ctx, addr, make_68k_port(&ctx, 0x1000, 17), device), "open on a shared port");
+    ULONG port = make_68k_port(&ctx, 0x1000, 17);
+    if (soft)
+        ctx.mem[port + 14] = PA_SOFTINT;
+    CHECK(!open_dev(&ctx, addr, port, device), "open on a shared port");
     struct M68KIoMap *m = io_find(&ctx, addr);
     DevReqState *s = req_state(m->native);
     g_race_ctx = &ctx;
@@ -2035,7 +2151,14 @@ static void test_peer_takes_awaited_reply(const char *device, BOOL synchronous)
 
         s->aborts = 0;
         peer_takes = 0;
-        native_wait_hook = peer_takes_reply;
+        /* WaitIO() on a soft port polls: that twin can be disarmed. */
+        if (soft && !synchronous)
+        {
+            g_delay_hook = peer_takes_reply;
+            g_delay_hook_at = g_delay_calls + 1;
+        }
+        else
+            native_wait_hook = peer_takes_reply;
         if (synchronous)
         {
             doio_waits = TRUE;
@@ -2050,8 +2173,8 @@ static void test_peer_takes_awaited_reply(const char *device, BOOL synchronous)
         CHECK(peer_takes == 1 && !s->double_removes && err == (s->aborts ? IOERR_ABORTED : IOERR_UNITBUSY) &&
               (BYTE)ctx.mem[addr + IO_ERROR] == err,
               "the waiter returns the result without another removal");
-        CHECK(!m->waiting && !m->queued && !m->pending && !m->submitter &&
-              list_is_empty(&m->native->io_Message.mn_ReplyPort->mp_MsgList),
+        CHECK(!m->waiting && !m->queued && !m->pending && !m->submitter && !m->departed &&
+              soft == !!m->soft_port && list_is_empty(&m->native->io_Message.mn_ReplyPort->mp_MsgList),
               "the request is idle on an empty port");
     }
     g_race_ctx = NULL;
@@ -4000,6 +4123,8 @@ static void test_callback_commands(void)
     free_remaining_allocs();
 }
 
+#include "test_device_softint.inc"
+
 /* A freed port's address can carry the shadow of another object. */
 static void test_non_port_shadow(void)
 {
@@ -4059,8 +4184,14 @@ static void test_non_port_shadow(void)
     free_remaining_allocs();
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    test_device_softint();
+    if (argc == 2 && !strcmp(argv[1], "softint"))
+    {
+        printf("device_softint: %d checks, %d failures\n", g_checks, g_fails);
+        return g_fails ? 1 : 0;
+    }
     test_non_port_shadow();
     test_rejected_commands();
     test_callback_commands();
@@ -4079,10 +4210,13 @@ int main(void)
     test_input_reply_cleanup(INPUT_REPLY_DEQUEUED, TRUE);
     test_audio_start_only();
     test_idle_request();
-    test_peer_takes_awaited_reply("console.device", FALSE);
-    test_peer_takes_awaited_reply("console.device", TRUE);
-    test_peer_takes_awaited_reply("audio.device", FALSE);
-    test_peer_takes_awaited_reply("audio.device", TRUE);
+    for (int soft = FALSE; soft <= TRUE; soft++)
+    {
+        test_peer_takes_awaited_reply("console.device", FALSE, soft);
+        test_peer_takes_awaited_reply("console.device", TRUE, soft);
+        test_peer_takes_awaited_reply("audio.device", FALSE, soft);
+        test_peer_takes_awaited_reply("audio.device", TRUE, soft);
+    }
     test_polled_exit();
     test_doio_release();
     test_port_deletion();
