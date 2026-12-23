@@ -7,6 +7,7 @@
 */
 
 #include <dos/dos.h>
+#include <exec/rawfmt.h>
 #include <graphics/rastport.h>
 #include <graphics/text.h>
 #include <intuition/cghooks.h>
@@ -14,6 +15,7 @@
 #include <intuition/screens.h>
 #include <libraries/gadtools.h>
 #include <proto/alib.h>
+#include <proto/exec.h>
 #include <proto/gadtools.h>
 #include <proto/graphics.h>
 #include <proto/intuition.h>
@@ -25,6 +27,11 @@
 
 /* How much of WIDTH is compared */
 static int columns = 384;
+
+static IPTR display(struct Gadget *slider, WORD level)
+{
+    return (IPTR)(slider && level == -7 ? "cold" : "other");
+}
 
 static BOOL check(struct GadgetInfo *gi, APTR vi, ULONG kind,
                   const char *format, IPTR value, const char *expected)
@@ -117,13 +124,39 @@ static BOOL oversized(struct GadgetInfo *gi, APTR vi)
     return ok;
 }
 
+/* A 64-bit number, read in full or, by a RawDoFmt without that size, not
+   at all: compare with what RawDoFmt makes of a 64-bit argument. */
+static BOOL quad(struct GadgetInfo *gi, APTR vi, const char *format, IPTR value, UQUAD full)
+{
+    char expected[40];
+
+    RawDoFmt((CONST_STRPTR)format, (RAWARG)&full, (VOID_FUNC)RAWFMTFUNC_STRING, expected);
+    return check(gi, vi, NUMBER_KIND, format, value, expected);
+}
+
 static BOOL formats(struct GadgetInfo *gi, APTR vi)
 {
+    /* Exercise full-width loads without dereferencing a pointer first.
+       Keep the low half fixed and change only the high half. */
+    if (sizeof(IPTR) > sizeof(ULONG) &&
+        (!check(gi, vi, NUMBER_KIND, "%ix", (IPTR)0x1234567887654321ULL, "1234567887654321") ||
+         !check(gi, vi, NUMBER_KIND, "%ix", (IPTR)0x2345678987654321ULL, "2345678987654321")))
+        return FALSE;
+
     return check(gi, vi, NUMBER_KIND, "%ld", (IPTR)-123456, "-123456") &&
            check(gi, vi, NUMBER_KIND, "%lu", (IPTR)0xffffffffUL, "4294967295") &&
            check(gi, vi, NUMBER_KIND, "%%s %04lx!", 0xab, "%s 00AB!") &&
            check(gi, vi, NUMBER_KIND, "%lc", 0x12340041, "A") &&
            check(gi, vi, SLIDER_KIND, "Level %ld%%", 0, "Level -7%") &&
+           check(gi, vi, NUMBER_KIND, "%d.%d", 0x00070007, "7.7") &&
+           quad(gi, vi, "[%lld]", (IPTR)-5, (UQUAD)-5) &&
+           quad(gi, vi, "[%llu]", 0x89abcdefUL, 0x89abcdefULL) &&
+           /* The gadget has nothing for a second number or string. */
+           check(gi, vi, NUMBER_KIND, "%ld/%ld", 5, "5/") &&
+           check(gi, vi, NUMBER_KIND, "%ld/%s", 5, "5/") &&
+           check(gi, vi, NUMBER_KIND, "%s", (IPTR)"ready", "ready") &&
+           check(gi, vi, NUMBER_KIND, "%q %s", (IPTR)"ready", "q ready") &&
+           check(gi, vi, SLIDER_KIND, "%% [%-6.4s]", (IPTR)display, "% [cold  ]") &&
            oversized(gi, vi);
 }
 

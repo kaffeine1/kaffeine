@@ -284,6 +284,101 @@ error:
 #define HBORDER 2
 #define VBORDER 2
 
+#define DIGITS "0123456789"
+
+/* The argument of RawDoFmt. It is as wide as the widest conversion. */
+union TextArgument
+{
+    ULONG narrow;
+    UQUAD wide;
+};
+
+/* Store the one value of the gadget at the width the first conversion of
+   the format reads. A later conversion is only good for what the first one
+   left: two WORD conversions can share a ULONG. Return the first one that
+   would read more, or NULL when the whole format can be used.
+
+   RawDoFmt is the one of exec.library or its replacement from
+   locale.library. Only the second knows "ll", "L" and "1$"; the first
+   prints them and reads nothing, so nothing may be read after them, and a
+   format has either positions or none. A conversion that both do not know
+   is printed. If it is a flag or a size, or the format ends there, the two
+   do not agree on what follows. */
+STATIC CONST_STRPTR text_argument(CONST_STRPTR format, IPTR value, union TextArgument *arg)
+{
+    const char *p = (const char *)format;
+    ULONG supplied = 0, left = 0;
+    BOOL any = FALSE, positions = FALSE, last = FALSE;
+
+    arg->wide = 0;
+    while ((p = strchr(p, '%')))
+    {
+        CONST_STRPTR start = (CONST_STRPTR)p++;
+        ULONG need = sizeof(UWORD);
+        BOOL position, special;
+
+        if (*p == '%')
+        {
+            p++;
+            continue;
+        }
+        position = p[0] == '1' && p[1] == '$';
+        if (any && position != positions)
+            return start;
+        any = TRUE;
+        positions = special = position;
+        if (position)
+            p += 2;
+        if (*p == '-')
+            p++;
+        p += strspn(p, DIGITS);
+        if (*p == '.')
+        {
+            p++;
+            p += strspn(p, DIGITS);
+        }
+        if (*p == 'L' || (p[0] == 'l' && p[1] == 'l'))
+        {
+            p += *p == 'L' ? 1 : 2;
+            need = sizeof(UQUAD);
+            special = TRUE;
+        }
+        else if (*p == 'l' || *p == 'i')
+            need = *p++ == 'l' ? sizeof(ULONG) : sizeof(IPTR);
+
+        /* strchr() finds the end of the format too */
+        if (strchr("-.$il" DIGITS, *p))
+            return start;
+        if (!strchr("bcdDpPsuUxX", *p))
+        {
+            if (special)
+                return start;
+            last = TRUE;
+            p++;
+            continue;
+        }
+
+        if (*p == 'b' || *p == 's' ||
+            ((*p == 'p' || *p == 'P') && need < sizeof(IPTR)))
+            need = sizeof(IPTR);
+        if (!supplied)
+        {
+            supplied = left = need < sizeof(ULONG) ? sizeof(ULONG) : need;
+            if (need <= sizeof(ULONG))
+                arg->narrow = (ULONG)value;
+            else if (*p == 'd' || *p == 'D')
+                arg->wide = (UQUAD)(SIPTR)value;
+            else
+                arg->wide = value;
+        }
+        if (need > (position ? supplied : left))
+            return start;
+        left = last || special ? 0 : left - need;
+        p++;
+    }
+    return NULL;
+}
+
 struct TextOutput
 {
     STRPTR next;
@@ -348,9 +443,23 @@ IPTR GTText__GM_RENDER(Class *cl, struct Gadget *g, struct gpRender *msg)
         else /* NUMBER_KIND or level of SLIDER_KIND */
         {
             struct TextOutput out = { textbuf, textbuf + sizeof(textbuf) };
-            ULONG value = data->toprint;
+            CONST_STRPTR format = data->format ? (CONST_STRPTR)data->format : (CONST_STRPTR)"%ld";
+            union TextArgument arg;
+            CONST_STRPTR end = text_argument(format, data->toprint, &arg);
+            UBYTE usable[256];
 
-            RawDoFmt(data->format, (RAWARG)&value, (VOID_FUNC)AROS_ASMSYMNAME(puttostr), &out);
+            if (end)
+            {
+                /* The gadget has no value for the rest of the format */
+                ULONG length = end - format;
+
+                if (length >= sizeof(usable))
+                    length = 0;
+                memcpy(usable, format, length);
+                usable[length] = '\0';
+                format = (CONST_STRPTR)usable;
+            }
+            RawDoFmt(format, (RAWARG)&arg, (VOID_FUNC)AROS_ASMSYMNAME(puttostr), &out);
         }
         textbuf[sizeof(textbuf) - 1] = '\0';
 
