@@ -2,10 +2,11 @@
     Copyright (C) 2026, The AROS Development Team. All rights reserved.
 
     Compare a GadTools number or slider level display with literal
-    TEXT_KIND output. A library without the corrections can fault: run
+    TEXT_KIND output, and drag the knob of a slider. A library without the corrections can fault: run
     it on a test system.
 */
 
+#include <devices/inputevent.h>
 #include <dos/dos.h>
 #include <exec/rawfmt.h>
 #include <graphics/rastport.h>
@@ -160,6 +161,92 @@ static BOOL formats(struct GadgetInfo *gi, APTR vi)
            oversized(gi, vi);
 }
 
+static WORD shown;
+
+static IPTR record(struct Gadget *slider, WORD level)
+{
+    (void)slider;
+    shown = level;
+    return (IPTR)level;
+}
+
+/* Send the input events of a drag to a slider from -10 to 10 in a window:
+   to the right end, into the left half, to the left end, and release.
+   After each move the level, its display and the knob must agree. */
+static BOOL drag(struct Screen *screen, APTR vi)
+{
+    static const WORD moves[] = { 400, 40, -400 };
+    struct TagItem tags[] = {
+        { GTSL_Min, (IPTR)-10 }, { GTSL_Max, 10 }, { GTSL_Level, (IPTR)-10 },
+        { GTSL_LevelFormat, (IPTR)"%ld" }, { GTSL_MaxLevelLen, 4 },
+        { GTSL_DispFunc, (IPTR)record }, { TAG_DONE }
+    };
+    struct TextAttr font = { (STRPTR)"topaz.font", 8, FS_NORMAL, 0 };
+    struct NewGadget ng = { 0 };
+    struct InputEvent event = { 0 };
+    struct gpInput input = { 0 };
+    struct Gadget *list = NULL, *context, *slider = NULL;
+    struct Window *window = NULL;
+    LONG code = 0;
+    WORD levels[4] = { 0 };
+    BOOL ok = FALSE;
+    int i;
+
+    ng.ng_VisualInfo = vi;
+    ng.ng_TextAttr = &font;
+    ng.ng_LeftEdge = 60;
+    ng.ng_TopEdge = 40;
+    ng.ng_Width = 160;
+    ng.ng_Height = 16;
+    context = CreateContext(&list);
+    if (context)
+        slider = CreateGadgetA(SLIDER_KIND, context, &ng, tags);
+    if (slider)
+        window = OpenWindowTags(NULL, WA_PubScreen, (IPTR)screen, WA_Width, 280,
+                                WA_Height, 80, WA_Gadgets, (IPTR)list, TAG_DONE);
+    if (!window)
+        goto done;
+
+    event.ie_Class = IECLASS_RAWMOUSE;
+    event.ie_Code = IECODE_LBUTTON;
+    input.MethodID = GM_GOACTIVE;
+    input.gpi_IEvent = &event;
+    input.gpi_Termination = &code;
+    input.gpi_Mouse.X = 2;
+    input.gpi_Mouse.Y = 6;
+    ok = DoGadgetMethodA(slider, window, NULL, (Msg)&input) == GMR_MEACTIVE;
+
+    input.MethodID = GM_HANDLEINPUT;
+    event.ie_Code = IECODE_NOBUTTON;
+    for (i = 0; ok && i < 3; i++)
+    {
+        IPTR level = 0, top = 0;
+
+        input.gpi_Mouse.X = moves[i];
+        ok = DoGadgetMethodA(slider, window, NULL, (Msg)&input) == GMR_MEACTIVE &&
+             GetAttr(GTSL_Level, (Object *)slider, &level) &&
+             GetAttr(PGA_Top, (Object *)slider, &top);
+        levels[i] = (WORD)level;
+        ok = ok && levels[i] == shown && levels[i] == (WORD)top - 10;
+    }
+    if (ok)
+    {
+        event.ie_Code = IECODE_LBUTTON | IECODE_UP_PREFIX;
+        ok = DoGadgetMethodA(slider, window, NULL, (Msg)&input) != GMR_MEACTIVE;
+        levels[3] = shown;
+    }
+    ok = ok && levels[0] == 10 && levels[1] < 0 && levels[1] > -10 &&
+         levels[2] == -10 && levels[3] == -10;
+
+done:
+    if (window)
+        CloseWindow(window);
+    FreeGadgets(list);
+    printf("%s drag: levels %d %d %d, released at %d\n", ok ? "ok" : "FAIL",
+           levels[0], levels[1], levels[2], levels[3]);
+    return ok;
+}
+
 int main(void)
 {
     struct Screen *screen = LockPubScreen(NULL);
@@ -186,7 +273,7 @@ int main(void)
         gi.gi_Screen = screen;
         gi.gi_RastPort = &rp;
         gi.gi_DrInfo = &draw;
-        result = formats(&gi, vi) ? RETURN_OK : RETURN_ERROR;
+        result = formats(&gi, vi) && drag(screen, vi) ? RETURN_OK : RETURN_ERROR;
     }
     else
         puts("FAIL visual info or bitmap");
