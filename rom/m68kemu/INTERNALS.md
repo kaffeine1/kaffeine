@@ -3092,7 +3092,7 @@ Every read calls `beam_advance(ctx, 2)`: 2 colour clocks per register access.
 | 0x09A | INTENA | set/clear (bit 15) on bits 0-14 (`0x7FFF`); wakes chipset waiters if any bit became newly enabled |
 | 0x09C | INTREQ | syncs CIAs, set/clear (bit 15) on bits 0-14 (`0x7FFF`), masks `cia_requests &= intreq`, re-asserts active CIA `/IRQ` lines, wakes chipset waiters if any bit became newly set |
 | 0x09E | ADKCON | set/clear (bit 15) on bits 0-14 (`0x7FFF`); stored for `ADKCONR` readback only, no hardware effect yet |
-| 0x0A0-0x0DF | AUD0-3 LCH/LCL/LEN/PER/VOL | per channel `ch = 0..3` at `0x0A0 + ch * 0x10`: `+0` `LCH` (bits 4-0 -> 21-bit chip addr), `+2` `LCL` (`val & 0xFFFE`; reevaluates DMA start if no guest holder, DMA off, and `LEN` written), `+4` `LEN` (stores raw word, marks valid; submits repeat write if guest-held with DMA on, else reevaluates DMA start if DMA off; `0 -> 65536` words), `+6` `PER` (stores raw word, `0 -> 0xFFFF` in native requests), `+8` `VOL` (`val & 0x7F` clamped to 64); `+0xA` (`AUDxDAT`), `+0xC`, `+0xE` ignored |
+| 0x0A0-0x0DF | AUD0-3 LCH/LCL/LEN/PER/VOL | per channel `ch = 0..3` at `0x0A0 + ch * 0x10`: `+0` `LCH` (bits 4-0 -> 21-bit chip addr), `+2` `LCL` (`val & 0xFFFE`; reevaluates DMA start if no guest holder, DMA off, and `LEN` written), `+4` `LEN` (stores raw word, marks valid; if guest-held with DMA on, submits a repeat write unless the last one sent has the same pointer and length and still plays or waits, else reevaluates DMA start if DMA off; `0 -> 65536` words), `+6` `PER` (stores raw word, `0 -> 0xFFFF` in native requests), `+8` `VOL` (`val & 0x7F` clamped to 64); `+0xA` (`AUDxDAT`), `+0xC`, `+0xE` ignored |
 | other | - | ignored (includes copper `COP*`, disk `DSK*`, serial `SER*`, `POTGO`, display/bitplane `BPL*`/`DIW*`/`DDF*`/`FMODE`, sprites `SPR*`, `COLOR00-31`, and `0x200-0xFFE`) |
 
 `PER` and `VOL` send `ADCMD_PERVOL` only when the effective stored value changes,
@@ -3132,6 +3132,11 @@ DMA is active, and no reload is pending. Custom register tracing
   register-only players. Both paths submit a `cycles = 1` write on DMA start,
   but `paula_poll()` only polls the private allocation, latching `INTF_AUD0..3`
   in `intreq` after a successful completion.
+  On a program allocation the `LEN` write submits the loop as a `cycles = 0`
+  write behind the first pass (`paula_repeat()`). Writing the same `LC` and
+  `LEN` again does not touch that request, as players refresh them on every
+  tick. Behind an active write it is sent without `ADIOF_PERVOL`, so it keeps
+  the period and volume that the channel has when it starts.
   A failed write clears that channel's `DMACONR` bit and leaves `INTREQR`
   unchanged. Polling does not retry it. The program can set the channel bit
   again in `DMACON` with or without clearing it first. On the next valid start,
@@ -3679,6 +3684,9 @@ Further limitations visible in the code:
   have thunks.
 - Missed vertical blanks share one VERTB request. A program counting
   deliveries can lose time if several periods pass between polls.
+- On a channel that the program allocated, a loop with another pointer or
+  length replaces the one that plays at once. Hardware plays the old one to its
+  end first. A pointer written without `LEN` is not taken over.
 - Replacing a lost private Paula allocation stops the other voices sharing
   it. Selected voices restart from their registers only if all four channels
   can be allocated together. If that allocation is refused, the channel

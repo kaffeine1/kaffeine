@@ -6,6 +6,7 @@
     runner selects the production code and supplies native I/O, a clock
     and CPU state for the memory callbacks and IRQ poll.
 */
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <condition_variable>
@@ -67,6 +68,8 @@ using AudioEvent = std::array<ULONG, 9>;
 static std::vector<AudioEvent> audio_events;
 static UBYTE *audio_memory;
 static std::array<struct IORequest *, ADHARD_CHANNELS> audio_pending;
+/* Writes behind the one that plays. */
+static std::array<std::vector<struct IORequest *>, ADHARD_CHANNELS> audio_waiting;
 static bool audio_async, audio_busy;
 static bool track_audio_replies;
 static unsigned queued_audio_replies, bad_audio_unlinks;
@@ -216,20 +219,46 @@ struct IORequest *CheckIO(struct IORequest *io)
     for (auto *pending : audio_pending)
         if (pending == io)
             return nullptr;
+    for (const auto &waiting : audio_waiting)
+        if (std::find(waiting.begin(), waiting.end(), io) != waiting.end())
+            return nullptr;
     return io;
+}
+
+/* The channel goes on with the next write that waits. */
+static void next_audio(unsigned ch)
+{
+    auto &waiting = audio_waiting[ch];
+    audio_pending[ch] = nullptr;
+    if (!waiting.empty())
+    {
+        audio_pending[ch] = waiting.front();
+        waiting.erase(waiting.begin());
+    }
 }
 
 void AbortIO(struct IORequest *io)
 {
-    for (auto &pending : audio_pending)
+    for (auto &waiting : audio_waiting)
     {
-        if (pending == io)
+        auto at = std::find(waiting.begin(), waiting.end(), io);
+        if (at != waiting.end())
+        {
+            waiting.erase(at);
+            io->io_Error = IOERR_ABORTED;
+            ++audio_aborts;
+            return;
+        }
+    }
+    for (unsigned ch = 0; ch < audio_pending.size(); ++ch)
+    {
+        if (audio_pending[ch] == io)
         {
             if (delayed_audio && delayed_audio->op == DelayedAudioOp::abort_write)
                 delay_native_reply(io);
             else
             {
-                pending = nullptr;
+                next_audio(ch);
                 if (track_audio_replies)
                 {
                     auto &list = io->io_Message.mn_ReplyPort->mp_MsgList;
@@ -323,9 +352,12 @@ void BeginIO(struct IORequest *io)
         std::abort();
     for (unsigned ch = 0; ch < audio_pending.size(); ++ch)
     {
-        if (reinterpret_cast<IPTR>(io->io_Unit) == (1U << ch) && !audio_pending[ch])
+        if (reinterpret_cast<IPTR>(io->io_Unit) == (1U << ch))
         {
-            audio_pending[ch] = io;
+            if (audio_pending[ch])
+                audio_waiting[ch].push_back(io);
+            else
+                audio_pending[ch] = io;
             return;
         }
     }
@@ -1567,7 +1599,7 @@ static void complete_audio(unsigned ch, BYTE error = 0)
         io->io_Error = error;
         if (error == ADIOERR_NOALLOCATION)
             io->io_Unit = nullptr;
-        audio_pending[ch] = nullptr;
+        next_audio(ch);
     }
 }
 
@@ -1582,6 +1614,85 @@ static void expect_pcm_write(unsigned index, const AudioEvent &golden)
         std::snprintf(label, sizeof(label), "PCM write %u field %u", index, field);
         expect(label, actual[field], golden[field]);
     }
+}
+
+/* The program holds AUD0 and writes its loop on every tick, as players do. */
+static void test_held_loop()
+{
+    constexpr ULONG dmacon = 0xDFF096, aud0 = 0xDFF0A0;
+    constexpr ULONG sample = 0x2000, loop = 0x2010, other_loop = 0x2400;
+    constexpr ULONG key = 0x51;
+    const IPTR channel = 1;
+    auto ctx = std::make_unique<M68KEmuContext>();
+    std::vector<UBYTE> memory(0x10000);
+    ctx->mem = audio_memory = memory.data();
+    ctx->mem_size = memory.size();
+    AROSMoira cpu(ctx.get());
+    IOAudio holder = {};
+    holder.ioa_Request.io_Device = &audio_device;
+    holder.ioa_Request.io_Unit = reinterpret_cast<struct Unit *>(channel);
+    holder.ioa_AllocKey = key;
+    audio_async = true;
+    m68k_paula_attach(ctx.get(), &holder.ioa_Request);
+    auto write_loop = [&](ULONG address, UWORD words) {
+        cpu.write16(aud0, address >> 16);
+        cpu.write16(aud0 + 2, address & 0xFFFF);
+        cpu.write16(aud0 + 4, words);
+    };
+    auto tick = [&](ULONG address, UWORD words) {
+        for (unsigned i = 0; i < 100; ++i)
+            write_loop(address, words);
+    };
+    auto start = [&] {
+        write_loop(sample, 0x100);
+        cpu.write16(aud0 + 6, 320);
+        cpu.write16(aud0 + 8, 40);
+        audio_events.clear();
+        cpu.write16(dmacon, 0x8201);
+        audio_aborts = 0;
+    };
+    start();
+    expect_pcm_write(0, {CMD_WRITE, 1, key, ADIOF_PERVOL, sample, 0x200, 320, 40, 1});
+    tick(loop, 0xF8);
+    expect("a loop written during the first pass is sent once", audio_events.size(), 2);
+    expect_pcm_write(1, {CMD_WRITE, 1, key, 0, loop, 0x1F0, 320, 40, 0});
+    cpu.write16(aud0 + 6, 160);
+    expect("a period change leaves the waiting loop alone",
+           audio_events.size() == 3 && audio_events[2][0] == ADCMD_PERVOL && !audio_aborts, 1);
+    write_loop(other_loop, 0x20);
+    expect("another loop replaces the one that waits",
+           audio_events.size() == 4 && audio_aborts == 1 && audio_waiting[0].size() == 1, 1);
+    expect_pcm_write(3, {CMD_WRITE, 1, key, 0, other_loop, 0x40, 160, 40, 0});
+    write_loop(loop, 0xF8);
+    audio_events.clear();
+    audio_aborts = 0;
+    complete_audio(0);
+    auto *playing = audio_pending[0];
+    expect("the loop follows the first pass", playing != nullptr, 1);
+    tick(loop, 0xF8);
+    expect("a playing loop is neither aborted nor sent again",
+           audio_events.empty() && !audio_aborts && audio_pending[0] == playing, 1);
+    write_loop(0xFFFE, 4);
+    expect("a loop outside memory leaves the playing one alone",
+           audio_events.empty() && !audio_aborts && audio_pending[0] == playing, 1);
+    write_loop(other_loop, 0x20);
+    expect("another loop replaces the playing one", audio_events.size() == 1 && audio_aborts == 1, 1);
+    expect_pcm_write(0, {CMD_WRITE, 1, key, ADIOF_PERVOL, other_loop, 0x40, 160, 40, 0});
+    cpu.write16(dmacon, 1);
+    expect("DMA off ends every write", !audio_pending[0] && audio_waiting[0].empty(), 1);
+
+    start();
+    complete_audio(0);
+    audio_events.clear();
+    tick(loop, 0xF8);
+    expect("a loop written after the first pass is sent once", audio_events.size(), 1);
+    expect_pcm_write(0, {CMD_WRITE, 1, key, ADIOF_PERVOL, loop, 0x1F0, 320, 40, 0});
+    complete_audio(0, IOERR_ABORTED);
+    write_loop(loop, 0xF8);
+    expect("a loop that failed is sent again", audio_events.size(), 2);
+    m68k_paula_free(ctx.get());
+    expect("no write is left after the free", !audio_pending[0] && audio_waiting[0].empty(), 1);
+    audio_async = false;
 }
 
 static void test_register_pcm()
@@ -2041,6 +2152,7 @@ int main(int argc, char **argv)
     }
     test_paula(cpu, other_cpu);
     test_register_pcm();
+    test_held_loop();
     test_paula_restart(ADIOERR_NOALLOCATION, false, true);
     test_paula_restart(ADIOERR_NOALLOCATION, true, true);
     test_paula_restart(IOERR_ABORTED, false, false);

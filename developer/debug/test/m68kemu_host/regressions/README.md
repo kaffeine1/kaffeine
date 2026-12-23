@@ -2901,7 +2901,8 @@ make -C developer/debug/test/m68kemu_host test-paula-beginio \
 These targets select the Paula cases from the chipset bus fixture. The
 audio.device stub records flags, period and volume at BeginIO entry.
 The SendIO and DoIO stubs overwrite flags as Exec does. DMA writes must
-arrive with ADIOF_PERVOL and controls must carry ADIOF_PERVOL | IOF_QUICK.
+arrive with ADIOF_PERVOL, except a loop that waits behind another write, and
+controls must carry ADIOF_PERVOL | IOF_QUICK.
 The checks cover the initial write, later writes and changes to period
 and volume while DMA is active. A quick period or volume update must
 skip WaitIO. The delayed flush exercises the shared control path after
@@ -2910,6 +2911,10 @@ After a private write fails, the fixture checks that the channel bit clears
 without an audio request or automatic retry. Setting the bit again, with or
 without a prior clear, must submit one write and latch the request on success.
 The stub distinguishes a plain abort from losing the channel to another program.
+On an allocated channel the loop is written on every tick, during the first
+pass and while it plays. The same pointer and length must send it once and
+never abort it. A change of the loop, a loop outside memory and a loop that
+failed are checked as well.
 At `cbfa7f45`, the device sees zero flags on writes and only IOF_QUICK on
 controls. No Moira checkout or native audio device is required.
 

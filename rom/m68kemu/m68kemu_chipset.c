@@ -1301,6 +1301,11 @@ void m68k_paula_attach(struct M68KEmuContext *ctx, struct IORequest *io)
     paula_update_dma(ctx);
 }
 
+static BOOL paula_pending(struct IOAudio *io)
+{
+    return io->ioa_Request.io_Message.mn_Node.ln_Type && !CheckIO(&io->ioa_Request);
+}
+
 static BOOL paula_send(struct M68KEmuContext *ctx, struct M68KPaula *p,
     struct M68KPaulaChan *c, struct IOAudio *io, UWORD cycles)
 {
@@ -1311,7 +1316,9 @@ static BOOL paula_send(struct M68KEmuContext *ctx, struct M68KPaula *p,
         return FALSE;
     paula_reclaim(ctx, p, io);
     req->io_Command = CMD_WRITE;
-    req->io_Flags = ADIOF_PERVOL;
+    /* A repeat that waits behind another write keeps the period and volume
+       that the channel has by then, not those of now. */
+    req->io_Flags = !cycles && paula_pending(c->one) ? 0 : ADIOF_PERVOL;
     io->ioa_Data = ctx->mem + c->lc;
     io->ioa_Length = length;
     io->ioa_Period = c->per ? c->per : 0xFFFF;
@@ -1325,6 +1332,17 @@ static BOOL paula_send(struct M68KEmuContext *ctx, struct M68KPaula *p,
     /* SendIO resets io_Flags and would discard ADIOF_PERVOL. */
     BeginIO(req);
     return TRUE;
+}
+
+/* A program can write the same loop again on every tick. That only loads the
+   registers for the next pass, so leave a matching repeat alone. */
+static void paula_repeat(struct M68KEmuContext *ctx, struct M68KPaula *p,
+                         struct M68KPaulaChan *c)
+{
+    if (paula_pending(c->rep) && c->rep->ioa_Data == ctx->mem + c->lc &&
+        c->rep->ioa_Length == paula_length(ctx, p, c))
+        return;
+    paula_send(ctx, p, c, c->rep, 0);
 }
 
 static void paula_control(struct M68KEmuContext *ctx, struct M68KPaula *p,
@@ -1681,7 +1699,7 @@ static void paula_write(struct M68KEmuContext *ctx, UWORD reg, UWORD val)
             c->have_length = TRUE;
             /* Guest-allocated channels keep the audio.device repeat path. */
             if (c->dma && p->holder)
-                paula_send(ctx, p, c, c->rep, 0);
+                paula_repeat(ctx, p, c);
             else if (!c->dma)
                 paula_update_dma(ctx);
             break;
