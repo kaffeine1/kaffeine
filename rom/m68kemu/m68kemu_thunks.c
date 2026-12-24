@@ -8453,7 +8453,7 @@ static void gadget_free_one(struct Gadget *g)
         if ((g->GadgetType & GTYP_GTYPEMASK) == GTYP_STRGADGET && g->SpecialInfo)
             FreeMem(g->SpecialInfo, sizeof(struct StringInfo));
         if (g->GadgetRender) { if (img) image_free(g->GadgetRender); else border_free(g->GadgetRender); }
-        if (g->SelectRender) { if (g->Flags & GFLG_GADGHIMAGE) image_free(g->SelectRender); else border_free(g->SelectRender); }
+        if (g->SelectRender) { if (img) image_free(g->SelectRender); else border_free(g->SelectRender); }
     }
     if (g->GadgetText) { free_intuitext_chain(g->GadgetText); FreeMem(g->GadgetText, sizeof(struct IntuiText)); }
     FreeMem(g, sizeof(struct Gadget));

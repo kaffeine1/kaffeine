@@ -7,6 +7,7 @@
 #include <string.h>
 
 typedef uint8_t UBYTE;
+typedef int8_t BYTE;
 typedef uint16_t UWORD;
 typedef int16_t WORD;
 typedef uint32_t ULONG;
@@ -25,10 +26,12 @@ struct M68KEmuContext
     UBYTE *mem;
     ULONG mem_size, num_gadmap;
     BOOL low_guard, trace_calls;
+    struct { ULONG cia_trace; } chipset;
     GADMAP_DECL
 };
 
-enum { WINDOW = 0x400, ROOT = 0x500, SLIDER = 0x540, VIEW = 0x580, A = 0x600, B = 0x640 };
+enum { WINDOW = 0x400, ROOT = 0x500, SLIDER = 0x540, VIEW = 0x580, A = 0x600, B = 0x640,
+       PICTURE = 0x680, POINTS = 0x6c0 };
 static UBYTE memory[2048];
 static struct M68KEmuContext ctx = { .mem = memory, .mem_size = sizeof(memory) };
 static struct Window { struct Gadget *FirstGadget; } window;
@@ -55,14 +58,32 @@ static struct Requester *requester_of_call(const struct M68KEmuContext *c, ULONG
     return NULL;
 }
 
-#define AllocMem(size, flags) calloc(1, (size))
-#define FreeMem(p, size) free(p)
+/* Each block carries its size, which the free has to give again. */
+union block { size_t size; long double align; };
+static unsigned blocks;
+
+static APTR alloc_mem(size_t size)
+{
+    union block *b = calloc(1, sizeof(*b) + size);
+    if (!b) abort();
+    b->size = size;
+    blocks++;
+    return b + 1;
+}
+
+static void free_mem(APTR p, size_t size)
+{
+    union block *b = (union block *)p - 1;
+    check(b->size == size, "a block is freed with the size it was allocated with");
+    blocks--;
+    free(b);
+}
+
+#define AllocMem(size, flags) alloc_mem(size)
+#define FreeMem(p, size) free_mem(p, size)
+#define AROS_WORD2BE(w) (w)
 #define bug(...) abort()
 #define m68k_low_write_trap(...) abort()
-#define image_from_m68k(...) (abort(), NULL)
-#define border_from_m68k(...) (abort(), NULL)
-#define image_free(...) abort()
-#define border_free(...) abort()
 #define translate_intuitext(...) abort()
 #define free_intuitext_chain(...) abort()
 #define M68KEmu_HeapAlloc(...) (abort(), 0UL)
@@ -278,12 +299,55 @@ static void mixed(void)
           "free from a listview mirror includes its prefix");
 }
 
+/* The copy of a classic gadget with a picture and a select picture, both
+   borders or both images, is released by the two removal calls. */
+static void pictures(BOOL single, BOOL image)
+{
+    const unsigned before = blocks;
+    const struct Gadget *g;
+
+    memset(memory + A, 0, M68K_SIZEOF_GADGET);
+    memset(memory + PICTURE, 0, 0x60);
+    m68k_write16(&ctx, A + M68K_GAD_TYPE, GTYP_BOOLGADGET);
+    m68k_write16(&ctx, A + M68K_GAD_FLAGS, GFLG_GADGHIMAGE | (image ? GFLG_GADGIMAGE : 0));
+    m68k_write32(&ctx, A + M68K_GAD_RENDER, PICTURE);
+    m68k_write32(&ctx, A + M68K_GAD_SELRENDER, PICTURE);
+    if (image)
+    {
+        m68k_write16(&ctx, PICTURE + 4, 16);
+        m68k_write16(&ctx, PICTURE + 6, 2);
+        m68k_write16(&ctx, PICTURE + 8, 1);
+        m68k_write32(&ctx, PICTURE + 10, POINTS);
+    }
+    else
+    {
+        memory[PICTURE + 7] = 2;
+        m68k_write32(&ctx, PICTURE + 8, POINTS);
+    }
+    slot = &window.FirstGadget;
+    remaining = NULL;
+    native_position = 0;
+    a[0] = WINDOW;
+    a[1] = A;
+    d[0] = 0;
+    d[1] = 1;
+    thunk_intuition_AddGList_t(&ctx, NULL);
+    g = gadget_native(&ctx, A);
+    check(g && g->GadgetRender && g->SelectRender && blocks == before + 5, "both pictures are copied");
+    d[0] = 1;
+    if (single) thunk_intuition_RemoveGadget_t(&ctx, NULL);
+    else thunk_intuition_RemoveGList_t(&ctx, NULL);
+    check(blocks == before && !gadget_native(&ctx, A), "removal frees both pictures");
+}
+
 int main(void)
 {
     handover();
     one_gadget(FALSE);
     one_gadget(TRUE);
     mixed();
+    for (int i = 0; i < 4; i++)
+        pictures(i & 1, i >> 1);
     puts("GadTools child lists passed");
     return EXIT_SUCCESS;
 }

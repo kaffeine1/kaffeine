@@ -94,6 +94,7 @@ static struct StringInfo *fx_rest_si;
 static WORD fx_rest_disppos;
 static struct Requester *fx_rest_end;
 static void *fx_allocations[32];
+static size_t fx_sizes[32];
 static unsigned fx_live_count, fx_failed;
 static unsigned fx_request_calls, fx_end_calls, fx_set_calls, fx_clear_calls;
 static uintptr_t fx_ended;
@@ -116,17 +117,19 @@ static APTR fx_alloc(size_t bytes, ULONG flags)
 {
     void *p = flags & MEMF_CLEAR ? calloc(1, bytes) : malloc(bytes);
     assert(p && fx_live_count < sizeof(fx_allocations) / sizeof(fx_allocations[0]));
+    fx_sizes[fx_live_count] = bytes;
     fx_allocations[fx_live_count++] = p;
     return p;
 }
 
 static void fx_free(APTR p, size_t bytes)
 {
-    (void)bytes;
     assert(fx_is_live(p));
     for (unsigned i = 0; i < fx_live_count; i++)
         if (fx_allocations[i] == p)
         {
+            FX_CHECK(fx_sizes[i] == bytes);
+            fx_sizes[i] = fx_sizes[fx_live_count - 1];
             fx_allocations[i] = fx_allocations[--fx_live_count];
             free(p);
             return;
@@ -1023,6 +1026,23 @@ int main(void)
     }
     fx_call(120, FX_REQUESTER, FX_WINDOW);
     FX_CHECK(fx_live_count == 0 && fx_context.num_gadmap == 0 && fx_context.num_shadows == 2);
+
+    /* A select picture is freed as what it was made as: two borders, then
+       two images. fx_free() compares the sizes. */
+    for (unsigned image = 0; image < 2; image++)
+    {
+        fx_seed(FX_REQUESTER, TRUE);
+        m68k_write16(&fx_context, FX_GADGET + 12, GFLG_GADGHIMAGE | (image ? GFLG_GADGIMAGE : 0));
+        m68k_write32(&fx_context, FX_GADGET + 18, image ? FX_SECOND_TEXT + 64 : FX_BORDER);
+        m68k_write32(&fx_context, FX_GADGET + 22, image ? FX_SECOND_TEXT + 64 : FX_BORDER);
+        FX_CHECK(fx_call(240, FX_REQUESTER, FX_WINDOW) == TRUE);
+        FX_CHECK(fx_window.FirstRequest && fx_window.FirstRequest->ReqGadget->SelectRender);
+        fx_call(120, FX_REQUESTER, FX_WINDOW);
+        FX_CHECK(fx_live_count == 0 && fx_context.num_gadmap == 0);
+    }
+    m68k_write16(&fx_context, FX_GADGET + 12, 0);
+    m68k_write32(&fx_context, FX_GADGET + 18, 0);
+    m68k_write32(&fx_context, FX_GADGET + 22, 0);
 
     printf("Classic requester fixture: %u failures\n", fx_failed);
     return fx_failed ? EXIT_FAILURE : EXIT_SUCCESS;

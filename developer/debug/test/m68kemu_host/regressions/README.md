@@ -1434,7 +1434,9 @@ The C fixture supplies the native chains built for a slider and a listview.
 It runs the bridge's mirror and list conversion code and records the arguments
 passed to Intuition. It checks a window handover, single and counted calls,
 positions in both directions, a prop refresh, plain and mixed lists, reordering,
-shortening and the native chain passed to `FreeGadgets`. The doubles do not
+shortening and the native chain passed to `FreeGadgets`. A classic gadget with a
+select picture, made of borders or of images, is added and removed, and each
+block must be freed with the size it was allocated with. The doubles do not
 draw gadgets or run the input handler.
 
 On a tree without the recorded children the converter links the context

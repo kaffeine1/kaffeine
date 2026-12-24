@@ -28,12 +28,12 @@ def prepare(root, output):
         (emu / 'm68kemu_offsets.h', r'M68K_SI_\w+|M68K_SIZEOF_STRINGINFO|M68K_WIN_FIRSTGADGET'),
         (include / 'intuition/intuition.h', r'GTYP_\w+|GFLG_\w+|GACT_STRINGEXTEND|AUTOKNOB'),
         (include / 'libraries/gadtools.h', r'\w+_KIND'),
-        (include / 'exec/memory.h', 'MEMB_CLEAR|MEMF_CLEAR'),
+        (include / 'exec/memory.h', 'MEMB_CLEAR|MEMF_CLEAR|MEMF_ANY'),
     ):
         layout.extend(re.findall(r'^[ \t]*#define[ \t]+(?:' + names + r')\b.*',
                                  path.read_text(encoding='latin-1'), re.M))
     layout.extend(struct_definition(intuition, name) for name in
-                  ('IntuiText', 'Gadget', 'Image', 'PropInfo', 'StringInfo'))
+                  ('IntuiText', 'Gadget', 'Border', 'Image', 'PropInfo', 'StringInfo'))
     field = re.search(r'^\s*(struct \{[^\n]*\} gadmap\[M68KEMU_MAX_GADGETS\];)',
                       intern.read_text(), re.M)
     layout.append('#define GADMAP_DECL ' + field[1])
@@ -43,6 +43,8 @@ def prepare(root, output):
     body = [extract_function(intern, name) for name in (
         'm68k_in_mem', 'm68k_read16', 'm68k_read32', 'm68k_write_allowed',
         'm68k_write16', 'm68k_write32')]
+    body.extend(extract_function(thunks, name) for name in (
+        'image_from_m68k', 'image_free', 'border_from_m68k', 'border_free'))
     for start, end in (('static struct Gadget *gadget_native(', '/* Classic m68k Requester:'),
                        ('static void window_gadgets_sync(', '/* -156: ModifyProp')):
         begin = source.index(start)
