@@ -224,15 +224,15 @@ IPTR GTSlider__GM_HANDLEINPUT(Class *cl, Object *o, struct gpInput *msg)
     /* Mousemove ? */
     if ((ie->ie_Class == IECLASS_RAWMOUSE) && (ie->ie_Code == IECODE_NOBUTTON))
     {
-        LONG top;
+        IPTR top = 0;
         
         /* Get the PGA_Top attribute */
         DoSuperMethod(cl, o, OM_GET, PGA_Top, (IPTR) &top);
         
         /* Level changed ? */
-        if (data->level - data->min != top)
+        if (data->level - data->min != (LONG)top)
         {
-            data->level = data->min + top;
+            data->level = data->min + (LONG)top;
             notifylevel(cl, o, data->level, msg->gpi_GInfo, GadToolsBase);
         }
     }
