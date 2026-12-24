@@ -10,6 +10,7 @@ struct IORequest;
 struct Message;
 struct MsgPort;
 struct M68KEmuContext;
+struct M68KThunkEntry;
 struct Task;
 
 #ifdef __cplusplus
@@ -33,9 +34,21 @@ void AbortIO(struct IORequest *io);
 LONG WaitIO(struct IORequest *io);
 void SendIO(struct IORequest *io);
 LONG DoIO(struct IORequest *io);
-struct Message *GetMsg(struct MsgPort *port);
+struct Message *GetMsg(const struct MsgPort *port);
 
 IPTR child_irq_wait_thunk(struct M68KEmuContext *ctx, void *cpu);
+BOOL child_irq_wait_until(struct M68KEmuContext *ctx, BOOL *complete);
+extern const struct M68KThunkEntry child_WaitForChar_m, child_Read;
+extern const struct M68KThunkEntry child_IoErr, child_FGetC, child_Cause;
+extern const struct M68KThunkEntry child_DateStamp_m, child_CompareDates_m, child_FilePart;
+struct Task *child_irq_task(void);
+void child_irq_wait_setup(struct M68KEmuContext *ctx);
+void child_irq_wait_reply(void);
+extern SIPTR child_wait_error;
+extern BOOL child_interactive;
+extern const struct M68KThunkEntry child_UnLockDosList;
+extern unsigned child_wait_sends, child_unlocks;
+extern struct Message *child_packet_message;
 IPTR child_irq_delay_thunk(struct M68KEmuContext *ctx, void *cpu);
 IPTR child_irq_waitblit_thunk(struct M68KEmuContext *ctx, void *cpu);
 IPTR m68k_OpenDevice(struct M68KEmuContext *ctx, void *cpu);

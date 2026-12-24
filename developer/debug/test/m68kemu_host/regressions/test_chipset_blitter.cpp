@@ -8,6 +8,9 @@
 #include <hardware/blit.h>
 #define CHIPSET_BLITTER_BUS
 #include "blitter_bus.inc"
+
+/* These cases model a native PAL display. */
+UWORD m68k_audio_period(UWORD period) { return period; }
 #undef CHIPSET_BLITTER_BUS
 
 static unsigned chipset_wakeups;
@@ -105,6 +108,8 @@ static void copy_and_irq()
     expect("BLIT vector code", call.code, handler);
     expect("BLIT vector data", call.data, data);
     expect("BLIT vector mask", call.mask, INTF_BLIT);
+    expect("BLIT request is pending on entry", f.get(reg::irq) & INTF_BLIT, INTF_BLIT);
+    f.put(reg::req, INTF_BLIT);
     expect("BLIT vector finished", m68k_chipset_irq_next(f.ctx.get(), 3, 0, &call), FALSE);
     expect("BLIT acknowledged", f.get(reg::irq) & INTF_BLIT, 0);
     f.word(dst + 20, 0xBEEF);
@@ -537,7 +542,56 @@ static void odd_vbr_wait_dispatch()
     expect("odd VBR at end-of-RAM boundary wait_irq", m68k_chipset_wait_irq(f.ctx.get(), end_vbr, 0), 3);
     M68KIrqCall call{};
     expect("odd VBR dispatched BLIT callback", m68k_chipset_irq_next(f.ctx.get(), 3, 0, &call), TRUE);
+    f.put(reg::req, INTF_BLIT);
     expect("odd VBR BLIT callback finished", m68k_chipset_irq_next(f.ctx.get(), 3, 0, &call), FALSE);
+}
+
+/* An interrupt server of a task in a private DOS wait queues blits, or gives
+   up the blitter, while a blit waits for DMA. It must return. The nodes run
+   once when the wait is over and another task has enabled DMA. */
+static void queues_during_dos_wait(unsigned lvo)
+{
+    Fixture f;
+    const auto &blt = f.ctx->chipset.blitter;
+    M68KBlitWaiter waiter = {nullptr, &other_task};
+
+    callback_order.clear();
+    f.put(reg::con0, 0x01FF);
+    f.ptr(reg::d, dst);
+    node(f, node1, 0, code1, cleanup);
+    node(f, node3, 0, code3);
+    if (lvo == 462)
+        graphics(f, 456);
+    f.put(reg::dma, blit_dma);
+    f.start(1, 1);
+    const unsigned waits = delays, wakes = signals;
+    f.ctx->packet_held = TRUE;
+    f.cpu.sr = 0x2300;
+    graphics(f, lvo == 294 ? 294 : 276, lvo == 294 ? node3 : node1);
+    if (lvo == 462)
+    {
+        f.ctx->chipset.blitter.wait_head = f.ctx->chipset.blitter.wait_tail = &waiter;
+        graphics(f, 462);
+        expect("DisownBlitter wakes a waiting task during a DOS wait", signals - wakes, 1);
+        f.ctx->chipset.blitter.wait_head = f.ctx->chipset.blitter.wait_tail = nullptr;
+    }
+    else
+        graphics(f, lvo == 294 ? 276 : 294, lvo == 294 ? node1 : node3);
+    f.cpu.sr = 0;
+    expect("a server does not wait for a blit without DMA", delays - waits, 0);
+    expect("its nodes stay queued", callback_order.empty() && blt.busy, TRUE);
+    expect("nobody owns the blitter", blt.owner == nullptr, TRUE);
+    f.ctx->packet_held = FALSE;
+
+    /* The double of m68k_delay_ticks() is the task that enables DMA. */
+    m68k_blitter_resume(f.ctx.get(), &f.cpu);
+    auto expected = std::vector<ULONG>{code1, code1, cleanup};
+    if (lvo != 462)
+        expected.insert(expected.begin(), code3);
+    expect("the queue waits with the lock given up", delays - waits, 1);
+    expect("the queued nodes run in the usual order", callback_order == expected, TRUE);
+    m68k_blitter_resume(f.ctx.get(), &f.cpu);
+    expect("the queued nodes run once", callback_order == expected && !blt.owner, TRUE);
 }
 
 int main()
@@ -553,6 +607,8 @@ int main()
     size_and_bounds();
     dma_gate();
     queues();
+    for (unsigned lvo : {276u, 294u, 462u})
+        queues_during_dos_wait(lvo);
     std::printf("Chipset blitter: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

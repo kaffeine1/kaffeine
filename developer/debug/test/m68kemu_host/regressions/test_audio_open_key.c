@@ -137,9 +137,12 @@ static APTR AllocVec(size_t size, ULONG flags) { return calloc(1, size); }
 static void FreeVec(APTR ptr) { free(ptr); }
 static void NEWLIST(struct List *list) { list->root.next = list->root.prev = &list->root; }
 static struct Task *FindTask(CONST_STRPTR name) { return &task; }
+static void CloseDevice(const struct IORequest *io) { abort(); }
 static struct MsgPort *CreateMsgPort(void) { return AllocVec(sizeof(struct MsgPort), MEMF_CLEAR); }
 static void DeleteMsgPort(struct MsgPort *port) { free(port); }
 void m68k_paula_attach(struct M68KEmuContext *ctx, struct IORequest *io) { attached = io; }
+static BOOL m68k_paula_reserve(struct M68KEmuContext *ctx, unsigned slot)
+{ (void)ctx; (void)slot; return TRUE; }
 
 static LONG OpenDevice(CONST_STRPTR name, ULONG unit, struct IORequest *io, ULONG flags)
 {
@@ -224,6 +227,16 @@ static struct M68KIoMap *io_open_slot(struct M68KEmuContext *ctx, ULONG addr)
     return NULL;
 }
 
+#include "no_console_window.h"
+
+static const struct M68KStructLayout *shadow_find_layout(const char *name)
+{
+    static const struct M68KStructLayout port = { 193 };
+    return !strcmp(name, "MsgPort") ? &port : NULL;
+}
+
+/* These cases model a native PAL display. */
+static UWORD m68k_audio_period(UWORD period) { return period; }
 #include "audio_bridge.inc"
 
 

@@ -36,6 +36,13 @@ def definitions(source, names):
     return ''.join(result)
 
 
+def record(path, name):
+    match = re.search(r'^struct ' + name + r'\n\{.*?^\};\n', path.read_text(), re.M | re.S)
+    if not match:
+        raise ValueError(f'{path}: struct {name} not found')
+    return match[0]
+
+
 def prepare_heap(args, output, thunks):
     bridge = args.source_root / 'rom/m68kemu'
     memory = bridge / 'm68kemu_memory.c'
@@ -49,15 +56,19 @@ def prepare_heap(args, output, thunks):
     constants += definitions(exec_memory.read_text(encoding='latin-1'), (
         'MEM_BLOCKSIZE', 'MEM_BLOCKMASK', 'MEMB_CHIP', 'MEMF_CHIP', 'MEMB_FAST',
         'MEMF_FAST', 'MEMB_CLEAR', 'MEMF_CLEAR', 'MEMB_TOTAL', 'MEMF_TOTAL',
-        'MEMB_LARGEST', 'MEMF_LARGEST',
+        'MEMB_LARGEST', 'MEMF_LARGEST', 'MEMF_ANY',
     ))
     (output / 'heap_constants.inc').write_text(constants)
-    heap = ('heap_publish', 'M68KEmu_HeapRegion', 'heap_largest', 'M68KEmu_HeapAvail',
+    heap = ('heap_alloc_hash', 'heap_alloc_rehash', 'm68k_heap_track_done',
+            'm68k_heap_track_add', 'm68k_heap_track_del', 'heap_pin_slot', 'm68k_heap_pin',
+            'heap_free_pinned', 'm68k_heap_unpin', 'heap_publish', 'M68KEmu_HeapRegion', 'heap_largest', 'M68KEmu_HeapAvail',
             'M68KEmu_HeapAllocAbs', 'heap_alloc_in', 'M68KEmu_HeapAlloc', 'M68KEmu_HeapFree')
     handlers = ('thunk_exec_AllocMem', 'thunk_exec_FreeMem', 'thunk_exec_AllocAbs_m',
                 'is_pool', 'thunk_exec_CreatePool', 'thunk_exec_AllocPooled',
                 'pool_unlink_free', 'thunk_exec_FreePooled', 'thunk_exec_DeletePool',
                 'thunk_exec_AllocVec', 'thunk_exec_FreeVec', 'thunk_exec_AvailMem')
+    (output / 'heap_records.inc').write_text(
+        ''.join(record(header, name) for name in ('M68KHeapAlloc', 'M68KHeapPin')))
     (output / 'heap.inc').write_text(
         function(header, 'm68k_in_mem') + ''.join(function(memory, name) for name in heap) +
         definitions(thunks.read_text(), ('POOL_MAGIC', 'POOL_HDR')) +

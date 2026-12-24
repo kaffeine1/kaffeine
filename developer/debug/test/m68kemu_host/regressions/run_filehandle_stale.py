@@ -12,7 +12,8 @@ import subprocess  # nosec B404 - the developer selects a compiler
 import tempfile
 
 from run_exec_ports import function
-from run_lock_boundary import extract_define, extract_struct, file_record
+from run_lock_boundary import extract_define, extract_struct
+from run_filehandle_packets import file_wait_api, packet_api
 
 
 def run(args, output):
@@ -26,11 +27,11 @@ def run(args, output):
     shadow = bridge / 'm68kemu_shadow.c'
     utility = root / 'compiler/include/utility/tagitem.h'
     dos = root / 'compiler/include/dos'
-    runtime_text = runtime.read_text()
-    has_fh_in = 'BPTR m68k_fh_in(' in runtime_text
-    file_ports = 'struct MsgPort *m68k_port_in(' in runtime_text
 
     constants = (
+        (root / 'compiler/include/exec/tasks.h', ('SIGB_DOS',)),
+        (root / 'compiler/include/exec/nodes.h', ('NT_PROCESS', 'NT_MSGPORT')),
+        (root / 'compiler/include/exec/ports.h', ('PA_SIGNAL',)),
         (header, ('M68KEMU_HANDLE_BASE', 'M68KEMU_MAX_HANDLES', 'M68KEMU_MAX_SHADOWS',
                   'M68KEMU_LOCK_OWNED', 'M68KEMU_LOCK_BORROWED',
                   'M68KEMU_HEAP_BASE')),
@@ -49,9 +50,10 @@ def run(args, output):
                          'DOS_FIB', 'ERROR_ACTION_NOT_KNOWN', 'ERROR_BAD_NUMBER',
                          'ERROR_INVALID_LOCK', 'ERROR_NO_FREE_STORE',
                          'ERROR_OBJECT_IN_USE')),
-        (dos / 'dosextens.h', ('ACTION_READ', 'ACTION_WRITE', 'ACTION_SEEK',
+        (dos / 'dosextens.h', ('ACTION_WAIT_CHAR', 'ACTION_READ', 'ACTION_WRITE', 'ACTION_SEEK',
                                'ACTION_SET_FILE_SIZE', 'ACTION_END')),
         (offsets, ('M68K_SIZEOF_MSGPORT', 'M68K_SIZEOF_MESSAGE', 'M68K_SIZEOF_PROCESS',
+                   'M68K_PR_EXITCODE', 'M68K_PR_EXITDATA',
                    'M68K_SIZEOF_DOSPACKET', 'M68K_SIZEOF_FILEHANDLE',
                    'M68K_FH_PORT', 'M68K_FH_TYPE', 'M68K_FH_ARG1',
                    'M68K_DP_LINK', 'M68K_DP_PORT', 'M68K_DP_TYPE',
@@ -70,7 +72,7 @@ def run(args, output):
             606: 'SystemTagList',
         }),
         'dos_gen': (generated, {
-            204: 'WaitForChar', 216: 'IsInteractive', 270: 'LockRecord',
+            216: 'IsInteractive', 270: 'LockRecord',
             282: 'UnLockRecord', 294: 'SelectInput', 300: 'SelectOutput',
             306: 'FGetC', 312: 'FPutC', 318: 'UnGetC', 324: 'FRead',
             330: 'FWrite', 336: 'FGets', 360: 'Flush', 366: 'SetVBuf',
@@ -79,7 +81,9 @@ def run(args, output):
             456: 'SetFileSize',
         }),
     }
-    api = []
+    output.mkdir(parents=True, exist_ok=True)
+    packet_api(header, output)
+    api = [file_wait_api(bridge, output)]
     for table, (path, vectors) in entries.items():
         source = path.read_text()
         body = source.split(f'm68kemu_thunks_{table}[] = {{', 1)[1].split('};', 1)[0]
@@ -89,10 +93,8 @@ def run(args, output):
                 raise ValueError(f'{table} vector -{offset} does not install {thunk}')
             api.append(function(path, thunk))
 
-    output.mkdir(parents=True, exist_ok=True)
     (output / 'constants.inc').write_text(
-        f'#define HAVE_FH_IN {int(has_fh_in)}\n' +
-        f'#define HAVE_FILE_PORTS {int(file_ports)}\n' +
+        extract_struct(header.read_text(), 'M68KGuestSeg', header.name) +
         ''.join(extract_define(path.read_text(encoding='latin1'), name, path.name)
                 .split('/*', 1)[0].rstrip() + '\n'
                 for path, names in constants for name in names))
@@ -100,26 +102,17 @@ def run(args, output):
                  'm68k_read32', 'm68k_write_allowed',
                  'm68k_guest_write_guarded', 'm68k_write32')
     (output / 'accessors.inc').write_text(''.join(function(header, n) for n in accessors))
-    (output / 'file-record.inc').write_text(file_record(header))
-    runtime_functions = ('m68k_bptr_out', 'm68k_lock_out', 'm68k_bptr_in', 'handle_slot_release',
-                         'm68k_bptr_drop', 'm68k_bptr_drop_native')
-    # the program's last hold on a lock slot ends through these, when the
-    # tree has them (a lent lock or one a process still uses keeps its slot)
-    if re.search(r'(?m)^static\s+void\s+lock_hold_end\s*\(', runtime_text):
-        runtime_functions = runtime_functions[:-2] + ('lock_slot_end', 'lock_hold_end') + runtime_functions[-2:]
-    # create_proc() passes an owned lock handle on as the native lock
-    if re.search(r'(?m)^BPTR\s+m68k_lock_in\s*\(', runtime_text):
-        runtime_functions += ('m68k_lock_in',)
-    if has_fh_in:
-        runtime_functions += ('fh_refused_line', 'm68k_fh_in')
-    runtime_functions += ('m68k_fh_project', 'm68k_fh_stream', 'm68k_fh_close')
-    if file_ports:
-        runtime_functions += ('m68k_fh_port', 'm68k_port_in')
+    (output / 'file-record.inc').write_text(
+        extract_struct(header.read_text(), 'M68KFileHandle', header.name))
+    runtime_functions = ('m68k_bptr_out', 'm68k_lock_out', 'm68k_bptr_in',
+                         'handle_slot_release', 'lock_slot_end', 'lock_hold_end', 'm68k_bptr_drop',
+                         'm68k_bptr_drop_native', 'm68k_lock_in', 'fh_refused_line', 'm68k_fh_in',
+                         'm68k_fh_project', 'm68k_fh_stream', 'm68k_fh_close',
+                         'm68k_fh_port', 'm68k_fh_handler', 'm68k_port_in')
     (output / 'handles.inc').write_text(''.join(function(runtime, n) for n in runtime_functions))
     (output / 'tags.inc').write_text(
         ''.join(function(tags, n) for n in ('item_ok', 'next_item', 'm68k_next_tag')) +
-        (function(shadow, 'm68k_to_native_taglist_typed')
-         if re.search(r'(?m)^struct TagItem \*m68k_to_native_taglist_typed\s*\(', shadow.read_text(encoding='latin1')) else '') +
+        function(shadow, 'm68k_to_native_taglist_typed') +
         function(shadow, 'm68k_to_native_taglist'))
     task_source = tasks.read_text()
     carrier = ''.join(re.search(r'^static const char ' + n + r'\[\] = .+;$',

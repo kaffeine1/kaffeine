@@ -7,6 +7,7 @@
 #include <exec/types.h>
 #include <exec/ports.h>
 #include <exec/execbase.h>
+#include <devices/conunit.h>
 #include <dos/dosextens.h>
 #include <proto/exec.h>
 #include <proto/dos.h>
@@ -725,14 +726,31 @@ ULONG shadow_create(struct M68KEmuContext *ctx,
     return m;
 }
 
+/* A program gives audio periods in PAL colour clocks. audio.device counts
+   NTSC ones unless the native display is PAL, and plays no period below 124. */
+UWORD m68k_audio_period(UWORD period)
+{
+    ULONG scaled = period < 124 ? 124 : period;
+
+    if (GfxBase->DisplayFlags & PAL)
+        return period;
+    scaled = (ULONG)((scaled * 3579545ULL + 3546895 / 2) / 3546895);
+    return scaled > 0xFFFF ? 0xFFFF : (UWORD)scaled;
+}
+
 void shadow_sync(struct M68KEmuContext *ctx,
                  const struct M68KStructLayout *layout,
                  ULONG m68k_addr, void *native)
 {
     sync_fields(ctx, layout->fields, m68k_addr, native);
-    /* Bridged blits do not have the original chipset's size limit. */
     if (layout->fields == shadow_fields_GfxBase)
+    {
+        /* The program selects PAL timing from the low byte of DisplayFlags. */
+        UBYTE *flags = ctx->mem + m68k_addr + M68K_GB_DISPLAYFLAGS + 1;
+        *flags = (*flags & ~NTSC) | PAL | REALLY_PAL;
+        /* Bridged blits do not have the original chipset's size limit. */
         ctx->mem[m68k_addr + M68K_GB_CHIPREVBITS0] |= GFXF_BIG_BLITS;
+    }
 }
 
 void shadow_destroy(struct M68KEmuContext *ctx,
@@ -823,6 +841,7 @@ ULONG m68k_msgport_own(struct M68KEmuContext *ctx, struct MsgPort *native)
 
     if (!native)
         return 0;
+    m68k_signal_allocated(ctx, native->mp_SigBit);
     if (!layout || ctx->num_owned_ports >= M68KEMU_MAX_OWNED_PORTS)
     {
         DeleteMsgPort(native);
@@ -835,6 +854,11 @@ ULONG m68k_msgport_own(struct M68KEmuContext *ctx, struct MsgPort *native)
         DeleteMsgPort(native);
         return 0;
     }
+    /* The layout cannot translate the native list sentinels. A program
+       can attach this port to a window and inspect the list directly. */
+    m68k_write32(ctx, m + 20, m + 24);
+    m68k_write32(ctx, m + 24, 0);
+    m68k_write32(ctx, m + 28, m + 20);
     for (UWORD i = 0; i < ctx->num_owned_ports; i++)
         if (ctx->owned_ports[i] == native)
             return m;
@@ -873,6 +897,13 @@ void m68k_msgport_destroy(struct M68KEmuContext *ctx, ULONG m68k_port)
     if (owned_idx == M68KEMU_MAX_OWNED_PORTS)
         return;
 
+    if (!m68k_devices_detach_port(ctx, native))
+    {
+        m68k_log(ctx, "DeleteMsgPort(%08lx) refused: device reply port still in use",
+                 (unsigned long)m68k_port);
+        return;
+    }
+    m68k_idcmp_delete(ctx, native);
     ctx->owned_ports[owned_idx] = ctx->owned_ports[--ctx->num_owned_ports];
     DeleteMsgPort(native);
     msgport_invalidate_aliases(ctx, layout, native);
@@ -1393,6 +1424,8 @@ ULONG shadow_init_execbase(struct M68KEmuContext *ctx, ULONG m68k_base, void *na
             m68k_write32(ctx, m68k_proc + M68K_TC_TRAPDATA, 0);
             m68k_write32(ctx, m68k_proc + M68K_TC_TRAPCODE, M68KEMU_FAULT_STUB);
             m68k_write32(ctx, m68k_proc + M68K_TC_USERDATA, 0);
+            /* the exception mask belongs to the bridge and starts empty */
+            m68k_write32(ctx, m68k_proc + M68K_TC_SIGEXCEPT, 0);
             m68k_task_stack(ctx, m68k_proc, task);
             /* Set pr_CLI if running from CLI — build a real m68k CLI struct */
             if (task->tc_Node.ln_Type == NT_PROCESS)
@@ -1440,15 +1473,10 @@ ULONG shadow_init_execbase(struct M68KEmuContext *ctx, ULONG m68k_base, void *na
     m68k_write16(ctx, m68k_base + M68K_EXECBASE_LIBVERSION, lib->lib_Version);
     m68k_write16(ctx, m68k_base + M68K_EXECBASE_LIBREVISION, lib->lib_Revision);
 
-    /* ex_EClockFrequency is what ReadEClock() counts at; AROS leaves the
-       field 0 where the E clock is no CIA */
-    {
-        ULONG freq = 0;
-
-        m68k_eclock_now(ctx, &freq);
-        if (freq)
-            m68k_write32(ctx, m68k_base + 568, freq);
-    }
+    /* Start the vertical blank clock here. ex_EClockFrequency is what the
+       program's ReadEClock() counts at. */
+    m68k_eclock_now(ctx, NULL);
+    m68k_write32(ctx, m68k_base + 568, CIA_ECLOCK);
 
     /* exec's ID string lives in the Kickstart ROM: programs find the ROM
        (and its version) from where lib_IdString points */
@@ -1526,6 +1554,85 @@ ULONG shadow_init_execbase(struct M68KEmuContext *ctx, ULONG m68k_base, void *na
     m68k_execbase_private(ctx, m68k_base);
 
     return m68k_base;
+}
+
+/* Public devices/conunit.h, 68k offsets in m68k_offsets.txt. The generic
+   layout omits arrays and treats pointers as LONGs on 32-bit hosts. Keep
+   this one-way copy on the open, outside the generic pointer table. */
+#define M68K_CONUNIT_SIZE 296
+void m68k_console_unit_out(struct M68KEmuContext *ctx, const struct M68KIoMap *m)
+{
+    if (m->copy_owner)
+        m = m->copy_owner;
+    if (!m->console_window || !m->open_unit)
+        return; /* library unit or open still in progress */
+    const ULONG a = m->open_unit;
+    const struct ConUnit *u = (const struct ConUnit *)m->native->io_Unit;
+    UBYTE *p = ctx->mem + a;
+
+    /* No usable port, keymap, obsolete fields or native font pointer. */
+    memset(p, 0, M68K_CONUNIT_SIZE);
+    m68k_write32(ctx, a + 34, m->console_window_addr);
+    m68k_write16(ctx, a + 38, u->cu_XCP);
+    m68k_write16(ctx, a + 40, u->cu_YCP);
+    m68k_write16(ctx, a + 42, u->cu_XMax);
+    m68k_write16(ctx, a + 44, u->cu_YMax);
+    m68k_write16(ctx, a + 46, u->cu_XRSize);
+    m68k_write16(ctx, a + 48, u->cu_YRSize);
+    m68k_write16(ctx, a + 50, u->cu_XROrigin);
+    m68k_write16(ctx, a + 52, u->cu_YROrigin);
+    m68k_write16(ctx, a + 54, u->cu_XRExtant);
+    m68k_write16(ctx, a + 56, u->cu_YRExtant);
+    m68k_write16(ctx, a + 58, u->cu_XMinShrink);
+    m68k_write16(ctx, a + 60, u->cu_YMinShrink);
+    m68k_write16(ctx, a + 62, u->cu_XCCP);
+    m68k_write16(ctx, a + 64, u->cu_YCCP);
+    for (ULONG i = 0; i < MAXTABS && i < 80; i++)
+        m68k_write16(ctx, a + 98 + 2 * i, u->cu_TabStops[i]);
+    p[258] = u->cu_Mask;
+    p[259] = u->cu_FgPen;
+    p[260] = u->cu_BgPen;
+    p[261] = u->cu_AOLPen;
+    p[262] = u->cu_DrawMode;
+    memcpy(p + 268, u->cu_Minterms, sizeof(u->cu_Minterms));
+    p[280] = u->cu_AlgoStyle;
+    p[281] = u->cu_TxFlags;
+    m68k_write16(ctx, a + 282, u->cu_TxHeight);
+    m68k_write16(ctx, a + 284, u->cu_TxWidth);
+    m68k_write16(ctx, a + 286, u->cu_TxBaseline);
+    m68k_write16(ctx, a + 288, u->cu_TxSpacing);
+    for (ULONG i = 0; i < sizeof(u->cu_Modes) && i < 3; i++)
+        p[290 + i] = u->cu_Modes[i];
+    for (ULONG i = 0; i < sizeof(u->cu_RawEvents) && i < M68K_CONUNIT_SIZE - 293; i++)
+        p[293 + i] = u->cu_RawEvents[i];
+}
+
+BOOL m68k_console_unit_create(struct M68KEmuContext *ctx, struct M68KIoMap *m)
+{
+    if (!m->native->io_Unit || m->native->io_Unit == (struct Unit *)(SIPTR)-1)
+        return FALSE;
+    m->open_unit = M68KEmu_HeapAlloc(ctx, M68K_CONUNIT_SIZE, 0);
+    if (!m->open_unit)
+        return FALSE;
+    ctx->num_console_units++;
+    m68k_console_unit_out(ctx, m);
+    return TRUE;
+}
+
+void m68k_console_unit_free(struct M68KEmuContext *ctx, struct M68KIoMap *m)
+{
+    M68KEmu_HeapFree(ctx, m->open_unit, M68K_CONUNIT_SIZE);
+    m->open_unit = 0;
+    ctx->num_console_units--;
+}
+
+void m68k_console_refresh(struct M68KEmuContext *ctx)
+{
+    if (!ctx->num_console_units)
+        return;
+    for (ULONG i = 0; i < M68KEMU_MAX_IOREQS; i++)
+        if (ctx->ioreqs[i].native && ctx->ioreqs[i].console_window)
+            m68k_console_unit_out(ctx, &ctx->ioreqs[i]);
 }
 
 static BOOL is_window_shadow(UWORD type)

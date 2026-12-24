@@ -10,6 +10,7 @@
 #include <proto/exec.h>
 #if defined(__AROSEXEC_SMP__)
 #include <proto/execlock.h>
+#include <proto/kernel.h>
 #endif
 #include <aros/atomic.h>
 #include <proto/locale.h>
@@ -327,11 +328,11 @@ static const struct M68KThunkEntry cia_b_tab[] = {
     { 6, ciab_AddICRVector }, { 12, ciab_RemICRVector }, { 18, ciab_AbleICR }, { 24, ciab_SetICR },
 };
 
-/* -180: Cause(A1=interrupt): the software interrupt's code runs now, with
-   A1 its is_Data and A5 its is_Code as exec calls it */
-static IPTR thunk_exec_Cause(struct M68KEmuContext *ctx, void *cpu)
+/* The code of a software interrupt runs now, with A1 its is_Data and A5
+   its is_Code as exec calls it. */
+static IPTR exec_cause(struct M68KEmuContext *ctx, void *cpu, ULONG is)
 {
-    ULONG is = THUNK_A(1), code, data, regs[15];
+    ULONG code, data, regs[15];
     struct M68KTaskState *ts = m68k_ts(ctx);
     UWORD i;
 
@@ -375,6 +376,103 @@ static IPTR thunk_exec_Cause(struct M68KEmuContext *ctx, void *cpu)
     return 0;
 }
 
+/* -180: Cause(A1=interrupt) */
+static IPTR thunk_exec_Cause(struct M68KEmuContext *ctx, void *cpu)
+{
+    return exec_cause(ctx, cpu, THUNK_A(1));
+}
+
+/* PutMsg publishes NT_REPLYMSG after linking the node. The turn that soft_next
+   gives chooses the port, so a busy one cannot hold up another. Prefer the
+   head of that port when several of its requests have finished in one wakeup.
+   A handler may also leave a notified message on the queue. */
+static struct M68KIoMap *soft_reply(struct M68KEmuContext *ctx, const struct M68KTaskState *ts)
+{
+    struct M68KIoMap *ready = NULL;
+
+    for (ULONG i = 0; i < M68KEMU_MAX_IOREQS; i++)
+    {
+        ULONG slot = (ts->soft_next + i) % M68KEMU_MAX_IOREQS;
+        struct M68KIoMap *m = &ctx->ioreqs[slot];
+
+        if (!m->soft_port || m->soft_called || !m->queued || !m->native ||
+            m->submitter != ts->task || m->waiting || m->draining ||
+            m->close_deferred || m->lost_process_port ||
+            (ready && m->soft_port != ready->soft_port))
+            continue;
+        struct Message *msg = &m->native->io_Message;
+        if (__atomic_load_n(&msg->mn_Node.ln_Type, __ATOMIC_ACQUIRE) != NT_REPLYMSG ||
+            !msg->mn_ReplyPort || shadow_lookup(ctx, m->soft_port) != msg->mn_ReplyPort ||
+            (ctx->mem[m->soft_port + 14] & PF_ACTION) != PA_SOFTINT)
+            continue;
+        if (__atomic_load_n(&msg->mn_ReplyPort->mp_MsgList.lh_Head, __ATOMIC_RELAXED) ==
+            &msg->mn_Node)
+            return m;
+        /* Without one at the head, keep the turn that soft_next gives. */
+        if (!ready)
+            ready = m;
+    }
+    return ready;
+}
+
+/* The task has a request out whose reply is to run an interrupt. A native
+   wait would hold that back until it returns. */
+BOOL m68k_soft_reply_expected(const struct M68KEmuContext *ctx)
+{
+    const struct Task *me = FindTask(NULL);
+
+    if (!ctx->num_port_twins)
+        return FALSE;
+    for (ULONG i = 0; i < M68KEMU_MAX_IOREQS; i++)
+    {
+        const struct M68KIoMap *m = &ctx->ioreqs[i];
+
+        if (m->soft_port && m->queued && !m->soft_called && m->submitter == me)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* One reply per outer CPU or Wait round. Claim before Cause, which may
+   collect, close or immediately resubmit this very request. */
+BOOL m68k_service_softints(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Task *me = FindTask(NULL);
+    struct M68KIoMap *m;
+
+    if (!ctx->num_port_twins || ctx->disable || ctx->faulted || m68k_task_removed(ctx) ||
+        (M68KEmu_GetSR(cpu) & 0x0700) || m68k_chipset_irq_active_for(&ctx->chipset, me))
+        return FALSE;
+    struct M68KTaskState *ts = m68k_ts(ctx);
+    if (ts->task != me || ts->cause_depth || ts->nest_depth >= M68KEMU_MAX_NEST)
+        return FALSE;
+    m = soft_reply(ctx, ts);
+    if (!m)
+        return FALSE;
+    if (ctx->eng_active && ctx->eng_caller != me)
+    {
+        if (!m68k_eng_wait_idle(ctx))
+            return FALSE;
+        m = soft_reply(ctx, ts);
+        if (!m)
+            return FALSE;
+    }
+    if (!((me == ctx->emu_task) ? ctx->running : ts->running))
+        return FALSE;
+    ts->soft_next = (UWORD)(m - ctx->ioreqs + 1);
+    m->soft_called = TRUE;
+    /* Native waits can let another task enter and leave its own handler.
+       The program lock protects the list, but returns need not be LIFO. */
+    struct M68KSoftOwner owner = { ctx->chipset.soft_owners, me };
+    ctx->chipset.soft_owners = &owner;
+    exec_cause(ctx, cpu, m68k_read32(ctx, m->soft_port + 16));
+    struct M68KSoftOwner **link = &ctx->chipset.soft_owners;
+    while (*link != &owner)
+        link = &(*link)->next;
+    *link = owner.next;
+    return TRUE;
+}
+
 /* -498: OpenResource(A1=name) -> D0=resource. A native resource base is a
    64-bit pointer the m68k side would call into; only a thunked one is usable,
    anything else reads as absent. */
@@ -411,6 +509,9 @@ static IPTR thunk_exec_AllocMem(struct M68KEmuContext *ctx, void *cpu)
     return (IPTR)M68KEmu_HeapAlloc(ctx, size, reqs);
 }
 
+static BOOL idcmp_linked(struct M68KEmuContext *ctx, UWORD slot, BOOL take);
+static void idcmp_collected(struct M68KEmuContext *ctx, ULONG mi);
+
 /* A program that frees the copy of an IntuiMessage it took gives the
    message up. The copy has an entry only between the take and the reply,
    so the native message has not been replied: it is replied now and the
@@ -426,8 +527,11 @@ static void imsg_copy_freed(struct M68KEmuContext *ctx, ULONG addr)
 
             if (iml && ctx->shadow_map[i].type == iml->shadow_type)
             {
-                ReplyMsg((struct Message *)ctx->shadow_map[i].native_ptr);
-                ctx->shadow_map[i] = ctx->shadow_map[--ctx->num_shadows];
+                struct Message *msg = ctx->shadow_map[i].native_ptr;
+                idcmp_linked(ctx, i, TRUE);
+                idcmp_collected(ctx, addr);     /* can move the entry */
+                ReplyMsg(msg);
+                shadow_remove(ctx, addr);
                 return;
             }
         }
@@ -1048,25 +1152,27 @@ static IPTR thunk_exec_RawDoFmt(struct M68KEmuContext *ctx, void *cpu)
 }
 
 /* The program's semaphores live in its memory and work between its tasks
-   (m68kemu_tasks.c); a system semaphore it found is used natively */
+   (m68kemu_tasks.c); a system semaphore it found is used natively.
+   A library can keep its base in D0 across these calls. Return the program's
+   D0 for the calls without a result, as the dispatcher writes it back. */
 /* -558: InitSemaphore(A0=semaphore) */
-static IPTR thunk_exec_InitSemaphore(struct M68KEmuContext *ctx, void *cpu) { m68k_sem_init(ctx, THUNK_A(0)); return 0; }
+static IPTR thunk_exec_InitSemaphore(struct M68KEmuContext *ctx, void *cpu) { m68k_sem_init(ctx, THUNK_A(0)); return THUNK_D(0); }
 
 /* -564: ObtainSemaphore(A0=semaphore) */
-static IPTR thunk_exec_ObtainSemaphore(struct M68KEmuContext *ctx, void *cpu) { m68k_sem_obtain(ctx, THUNK_A(0), FALSE, FALSE); return 0; }
+static IPTR thunk_exec_ObtainSemaphore(struct M68KEmuContext *ctx, void *cpu) { m68k_sem_obtain(ctx, THUNK_A(0), FALSE, FALSE); return THUNK_D(0); }
 
 /* -570: ReleaseSemaphore(A0=semaphore) */
-static IPTR thunk_exec_ReleaseSemaphore(struct M68KEmuContext *ctx, void *cpu) { m68k_sem_release(ctx, THUNK_A(0)); return 0; }
+static IPTR thunk_exec_ReleaseSemaphore(struct M68KEmuContext *ctx, void *cpu) { m68k_sem_release(ctx, THUNK_A(0)); return THUNK_D(0); }
 
 /* -576: AttemptSemaphore(A0) */
 static IPTR thunk_exec_AttemptSemaphore(struct M68KEmuContext *ctx, void *cpu) { return m68k_sem_obtain(ctx, THUNK_A(0), FALSE, TRUE); }
 
 /* -582: ObtainSemaphoreList(A0=list) / -588: ReleaseSemaphoreList(A0=list) */
-static IPTR thunk_exec_ObtainSemaphoreList(struct M68KEmuContext *ctx, void *cpu) { m68k_sem_list(ctx, THUNK_A(0), TRUE); return 0; }
-static IPTR thunk_exec_ReleaseSemaphoreList(struct M68KEmuContext *ctx, void *cpu) { m68k_sem_list(ctx, THUNK_A(0), FALSE); return 0; }
+static IPTR thunk_exec_ObtainSemaphoreList(struct M68KEmuContext *ctx, void *cpu) { m68k_sem_list(ctx, THUNK_A(0), TRUE); return THUNK_D(0); }
+static IPTR thunk_exec_ReleaseSemaphoreList(struct M68KEmuContext *ctx, void *cpu) { m68k_sem_list(ctx, THUNK_A(0), FALSE); return THUNK_D(0); }
 
 /* -678: ObtainSemaphoreShared(A0) / -720: AttemptSemaphoreShared(A0) */
-static IPTR thunk_exec_ObtainSemaphoreShared(struct M68KEmuContext *ctx, void *cpu) { m68k_sem_obtain(ctx, THUNK_A(0), TRUE, FALSE); return 0; }
+static IPTR thunk_exec_ObtainSemaphoreShared(struct M68KEmuContext *ctx, void *cpu) { m68k_sem_obtain(ctx, THUNK_A(0), TRUE, FALSE); return THUNK_D(0); }
 static IPTR thunk_exec_AttemptSemaphoreShared(struct M68KEmuContext *ctx, void *cpu) { return m68k_sem_obtain(ctx, THUNK_A(0), TRUE, TRUE); }
 
 /* -600: AddSemaphore(A1) / -606: RemSemaphore(A1): a name table for FindSemaphore */
@@ -1075,7 +1181,7 @@ static IPTR thunk_exec_AddSemaphore(struct M68KEmuContext *ctx, void *cpu)
     int i;
     for (i = 0; i < 16; i++)
         if (!ctx->pubsems[i]) { ctx->pubsems[i] = THUNK_A(1); break; }
-    return 0;
+    return THUNK_D(0);
 }
 
 static IPTR thunk_exec_RemSemaphore(struct M68KEmuContext *ctx, void *cpu)
@@ -1083,7 +1189,7 @@ static IPTR thunk_exec_RemSemaphore(struct M68KEmuContext *ctx, void *cpu)
     int i;
     for (i = 0; i < 16; i++)
         if (ctx->pubsems[i] == THUNK_A(1)) ctx->pubsems[i] = 0;
-    return 0;
+    return THUNK_D(0);
 }
 
 /* -594: FindSemaphore(A1=name): the program's own first, then the system's */
@@ -1210,7 +1316,7 @@ static IPTR thunk_exec_DeleteIORequest_m(struct M68KEmuContext *ctx, void *cpu)
     for (ULONG i = 0; i < M68KEMU_MAX_IOREQS; i++)
         if (ctx->ioreqs[i].m68k == io && ctx->ioreqs[i].native)
         {
-            m68k_release_audio_copy(ctx, &ctx->ioreqs[i]);
+            m68k_release_copy(ctx, &ctx->ioreqs[i]);
             break;
         }
     /* Release can drop the program lock. A peer may have evicted the
@@ -1218,7 +1324,7 @@ static IPTR thunk_exec_DeleteIORequest_m(struct M68KEmuContext *ctx, void *cpu)
     for (ULONG i = 0; i < M68KEMU_MAX_IOREQS; i++)
         if (ctx->ioreqs[i].m68k == io && ctx->ioreqs[i].native)
         {
-            m68k_log(ctx, "%s: DeleteIORequest(%08lx) while device is still open: ignored",
+            m68k_log(ctx, "%s: DeleteIORequest(%08lx) while request is in use: ignored",
                      ctx->program_name[0] ? ctx->program_name : "68k program",
                      (unsigned long)io);
             return 0;
@@ -2161,6 +2267,17 @@ static int newwindow_tags(struct M68KEmuContext *ctx, ULONG nw, struct TagItem *
     return n;
 }
 
+/* Only the program's OpenWindow and OpenWindowTagList vectors come here.
+   BOOPSI also uses m68k_window_shadow. The Window is registered first. */
+static ULONG program_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
+{
+    UWORD slot = ctx->num_shadows;
+    ULONG mw = m68k_window_shadow(ctx, w);
+    if (mw && slot < ctx->num_shadows && ctx->shadow_map[slot].m68k_addr == mw)
+        ctx->shadow_map[slot].program_window = TRUE;
+    return mw;
+}
+
 /* intuition -204: OpenWindow(A0=newWindow) -> D0=window */
 static IPTR thunk_intuition_OpenWindow(struct M68KEmuContext *ctx, void *cpu)
 {
@@ -2183,10 +2300,10 @@ static IPTR thunk_intuition_OpenWindow(struct M68KEmuContext *ctx, void *cpu)
             w->WScreen->WBorLeft, w->WScreen->WBorTop, w->WScreen->WBorRight, w->WScreen->WBorBottom,
             w->WScreen->BarHeight, w->WScreen->Font ? w->WScreen->Font->ta_YSize : -1);
     if (!w) return 0;
-    return (IPTR)m68k_window_shadow(ctx, w);
+    return (IPTR)program_window_shadow(ctx, w);
 }
 
-/* Common Window shadow setup — used by OpenWindow and OpenWindowTagList */
+/* Shared with native window classes. */
 ULONG m68k_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
 {
     ULONG mw = setup_window_shadow(ctx, w);
@@ -2444,20 +2561,26 @@ static IPTR thunk_intuition_OpenWindowTagList(struct M68KEmuContext *ctx, void *
                 w->WScreen->BarHeight, w->WScreen->Font ? w->WScreen->Font->ta_YSize : -1);
     }
     if (!w) return 0;
-    return (IPTR)m68k_window_shadow(ctx, w);
+    return (IPTR)program_window_shadow(ctx, w);
 }
+
+static ULONG idcmp_head(struct M68KEmuContext *ctx, struct MsgPort *port, BOOL take);
+static BOOL idcmp_release_window(struct M68KEmuContext *ctx, ULONG mw, struct Window *w, struct MsgPort *port, BOOL closing);
 
 /* intuition -72: CloseWindow(A0=window) */
 static IPTR thunk_intuition_CloseWindow(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG mw = THUNK_A(0);
     struct Window *w = (struct Window *)shadow_lookup(ctx, mw);
-    if (w)
+    if (w && m68k_console_close_window(ctx, w) && shadow_lookup(ctx, mw) == w)
     {
+        if (!idcmp_release_window(ctx, mw, w, w->UserPort, TRUE))
+        {
+            m68k_log(ctx, "CloseWindow refused: device reply port still in use");
+            return 0;
+        }
         strip_detach_window(ctx, w);
         m68k_write32(ctx, mw + M68K_WIN_MENUSTRIP, 0);
-        /* a shared port the program cleared out of the window stays alive */
-        if (!m68k_read32(ctx, mw + M68K_WIN_USERPORT)) w->UserPort = NULL;
         struct Image *check = w->CheckMark;
         struct DrawInfo *dri = GetScreenDrawInfo(w->WScreen);
         if (dri)
@@ -2487,22 +2610,20 @@ static IPTR thunk_exec_WaitPort(struct M68KEmuContext *ctx, void *cpu)
     if (port)
     {
         struct Message *m;
-        if (port->mp_SigTask == FindTask(NULL) && port->mp_Flags == PA_SIGNAL)
+        ULONG linked = idcmp_head(ctx, port, FALSE);
+        if (linked) return linked;
+        /* As Exec does, wait on the port's bit whichever task it signals. The
+           native call would read the queue of a port that a peer deleted. */
+        while (!ctx->faulted && !m68k_task_removed(ctx) && IsListEmpty(&port->mp_MsgList))
         {
-            while (!ctx->faulted && !m68k_task_removed(ctx) && IsListEmpty(&port->mp_MsgList))
-                m68k_wait_sigs(ctx, 1UL << port->mp_SigBit);
-            if (m68k_task_removed(ctx) || IsListEmpty(&port->mp_MsgList))
-                return 0;
-            m = (struct Message *)port->mp_MsgList.lh_Head;
-        }
-        else
-        {
-            m68k_gil_release(ctx);
-            m = WaitPort(port);
-            m68k_gil_obtain(ctx);
-            if (m68k_task_removed(ctx))
+            m68k_wait_native_port(ctx, mp, port);
+            /* A peer can delete the port while the lock is released. */
+            if (shadow_lookup(ctx, mp) != port)
                 return 0;
         }
+        if (m68k_task_removed(ctx) || IsListEmpty(&port->mp_MsgList))
+            return 0;
+        m = (struct Message *)port->mp_MsgList.lh_Head;
         if (ctx->trace_calls) bug("[m68kemu] WaitPort: woke with %p (sigbit %d task %p)\n", m, port->mp_SigBit, port->mp_SigTask);
         ULONG req = m68k_ioreq_of(ctx, m);
         return req ? (IPTR)req : m ? (IPTR)mp : 0;
@@ -2525,6 +2646,7 @@ static ULONG notifymsg_to_m68k(struct M68KEmuContext *ctx, struct NotifyMessage 
 #define M68K_WIN_PROGRAM_FLAGS (WFLG_RMBTRAP | WFLG_REPORTMOUSE)
 void m68k_window_flags_in(struct M68KEmuContext *ctx)
 {
+    m68k_console_refresh(ctx);
     for (UWORD i = 0; i < ctx->num_shadows; i++)
     {
         struct Window *w = (struct Window *)ctx->shadow_map[i].native_ptr;
@@ -2555,6 +2677,11 @@ static IPTR thunk_exec_GetMsg(struct M68KEmuContext *ctx, void *cpu)
     if (!port)
         return m68k_port_is_68k(ctx, mp) ? m68k_port_getmsg(ctx, mp) : 0;
 
+    if ((mmsg = idcmp_head(ctx, port, TRUE)))
+    {
+        idcmp_collected(ctx, mmsg);
+        return mmsg;
+    }
     struct IntuiMessage *imsg = (struct IntuiMessage *)GetMsg(port);
     if (!imsg) return 0;
     if ((mmsg = m68k_msg_from_native(ctx, &imsg->ExecMessage)))
@@ -2604,10 +2731,12 @@ static ULONG imsg_to_m68k(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
 {
     if (ctx->trace_after_msg) ctx->trace_calls = TRUE;
     requester_end_on_gadgetup(ctx, imsg);
-    gadget_strinfo_sync(ctx);
+    /* Publication leaves the program's gadgets to idcmp_collected(). */
+    if (!ctx->publishing) gadget_strinfo_sync(ctx);
 
     ULONG mi = shadow_create(ctx, shadow_find_layout("IntuiMessage"), imsg);
     if (!mi) return 0;
+    m68k_write16(ctx, mi + 18, 52);     /* mn_Length: the size of this copy, not the native one */
     m68k_write32(ctx, mi + 14, imsg_reply_port(ctx, imsg->ExecMessage.mn_ReplyPort));
 
     /* IDCMPWindow — reverse lookup for the window shadow */
@@ -2633,7 +2762,7 @@ static ULONG imsg_to_m68k(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
     {
         ULONG mg = gadget_m68k(ctx, imsg->IAddress);
         if (mg) m68k_write32(ctx, mi + 28, mg);
-        if (ctx->num_gadmap) gadgets_sync_back(ctx);
+        if (ctx->num_gadmap && !ctx->publishing) gadgets_sync_back(ctx);
         if ((imsg->Class == IDCMP_MENUPICK || imsg->Class == IDCMP_MENUVERIFY) && ctx->num_menumap)
             menus_sync_back(ctx);
         if (ctx->trace_calls)
@@ -2667,8 +2796,13 @@ static IPTR thunk_exec_ReplyMsg(struct M68KEmuContext *ctx, void *cpu)
             if (nml && ctx->shadow_map[i].type == nml->shadow_type)
                 notify = TRUE;
             else if (iml && ctx->shadow_map[i].type == iml->shadow_type)
+            {
+                idcmp_linked(ctx, i, TRUE);
                 delivered = TRUE;
+            }
         }
+    if (delivered)
+        idcmp_collected(ctx, m_msg);
     if (msg) {
         if (ctx->trace_calls) bug("[m68kemu] ReplyMsg %08lx: a native message %p\n", (unsigned long)m_msg, msg);
         if (delivered)
@@ -2713,7 +2847,9 @@ static IPTR thunk_exec_Wait_m(struct M68KEmuContext *ctx, void *cpu)
     ULONG sigs = THUNK_D(0);
 
     m68k_window_flags_in(ctx);
-    return m68k_wait_sigs(ctx, sigs);
+    const ULONG received = m68k_wait_sigs(ctx, sigs);
+    m68k_console_refresh(ctx);
+    return received;
 }
 
 /* ── DOS notification: the request the handler sees is a native copy ──
@@ -2731,6 +2867,7 @@ static ULONG notifymsg_to_m68k(struct M68KEmuContext *ctx, struct NotifyMessage 
     for (UWORD i = 0; i < ctx->num_notify; i++)
         if (ctx->notify[i].nr == nm->nm_NReq)
             mnr = ctx->notify[i].m68k;
+    m68k_write16(ctx, mm + 18, 38);     /* mn_Length: the size of this copy */
     m68k_write32(ctx, mm + 20, nm->nm_Class);
     m68k_write16(ctx, mm + 24, nm->nm_Code);
     m68k_write32(ctx, mm + 26, mnr);
@@ -2874,6 +3011,50 @@ static IPTR thunk_exec_SetSignal(struct M68KEmuContext *ctx, void *cpu)
     ULONG mask = ~(ULONG)SIGF_M68KEMU;
 
     return (IPTR)(SetSignal(THUNK_D(0) & mask, THUNK_D(1) & mask) & mask);
+}
+
+/* Keep a task's exception mask here and in the program's copy of the task. */
+static void set_sig_except(struct M68KEmuContext *ctx, struct M68KTaskState *ts, ULONG mask)
+{
+    ULONG task = m68k_task_shadow(ctx, ts->task);
+
+    ts->sig_except = mask;
+    if (m68k_in_mem(ctx, task, M68K_TC_SIGEXCEPT + sizeof(ts->sig_except)))
+        m68k_write32(ctx, task + M68K_TC_SIGEXCEPT, mask);
+}
+
+/* Exec clears the exception bit of a signal it has just allocated. */
+void m68k_signal_allocated(struct M68KEmuContext *ctx, BYTE signal)
+{
+    struct M68KTaskState *ts = m68k_ts(ctx);
+
+    if (signal >= 0 && (ts->sig_except & (1UL << signal)))
+        set_sig_except(ctx, ts, ts->sig_except & ~(1UL << signal));
+}
+
+/* exec -312: SetExcept(D0=newSignals, D1=signalSet) -> D0=old mask.
+   The native task has no handler for the program's signal exceptions. */
+static IPTR thunk_exec_SetExcept(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct M68KTaskState *ts = m68k_ts(ctx);
+    ULONG signals = THUNK_D(0), mask = THUNK_D(1);
+    ULONG old;
+
+    if (ts == &ctx->orphan)
+        return 0;
+    old = ts->sig_except;
+    set_sig_except(ctx, ts, (old & ~mask) | (signals & mask));
+    return old;
+}
+
+/* exec -330: AllocSignal(D0=signalNum) -> D0=signal number or -1.
+   A newly allocated signal is no longer armed for an exception. */
+static IPTR thunk_exec_AllocSignal(struct M68KEmuContext *ctx, void *cpu)
+{
+    BYTE signal = AllocSignal(THUNK_D(0));
+
+    m68k_signal_allocated(ctx, signal);
+    return (IPTR)signal;
 }
 
 /* exec -324: Signal(A1=task, D0=signalSet) */
@@ -3268,7 +3449,9 @@ const struct M68KThunkEntry m68kemu_thunks_exec[] = {
     { 372, thunk_exec_GetMsg },
     { 378, thunk_exec_ReplyMsg },
     { 306, thunk_exec_SetSignal },
+    { 312, thunk_exec_SetExcept },
     { 324, thunk_exec_Signal },
+    { 330, thunk_exec_AllocSignal },
     { 276, thunk_exec_FindName },
     { 522, thunk_exec_RawDoFmt },
     { 558, thunk_exec_InitSemaphore },
@@ -3299,6 +3482,386 @@ const struct M68KThunkEntry m68kemu_thunks_exec[] = {
 };
 const ULONG m68kemu_thunks_exec_count = sizeof(m68kemu_thunks_exec) / sizeof(m68kemu_thunks_exec[0]);
 
+static BOOL idcmp_verify(struct IntuiMessage *im)
+{
+    return im->Class == IDCMP_MENUVERIFY || im->Class == IDCMP_SIZEVERIFY || im->Class == IDCMP_REQVERIFY;
+}
+
+/* Take only an ordinary head. For teardown, collect
+   this window's messages in order in one pass, leaving other traffic
+   in place. Only the detached nodes use ln_Succ as a private chain. */
+static struct IntuiMessage *idcmp_take(struct MsgPort *port, struct Window *w, BOOL strip)
+{
+    struct List *list = &port->mp_MsgList;
+    struct Node *first = NULL, **tail = &first;
+    struct Node *pred = (struct Node *)&list->lh_Head;
+    if (!w->WindowPort) return NULL;
+#if defined(__AROSEXEC_SMP__)
+    APTR KernelBase = OpenResource((CONST_STRPTR)"kernel.resource");
+    (void)KernelBase;
+#endif
+    Disable();
+#if defined(__AROSEXEC_SMP__)
+    KrnSpinLock(&port->mp_SpinLock, NULL, SPINLOCK_MODE_WRITE);
+#endif
+    for (struct Node *n = list->lh_Head, *next; n && n != (struct Node *)&list->lh_Tail; n = next)
+    {
+        struct Message *msg = (struct Message *)n;
+        next = n->ln_Succ;
+        /* A cycle cannot have reciprocal links all the way from the head. */
+        if (n->ln_Pred != pred || !next || next->ln_Pred != n) break;
+        if (n->ln_Type == NT_MESSAGE && msg->mn_ReplyPort == w->WindowPort &&
+            msg->mn_Length >= sizeof(struct IntuiMessage) && ((struct IntuiMessage *)msg)->IDCMPWindow == w)
+        {
+            if (!strip && idcmp_verify((struct IntuiMessage *)msg)) break;
+            Remove(n);
+            n->ln_Succ = n->ln_Pred = NULL;
+            *tail = n;
+            tail = &n->ln_Succ;
+        }
+        else
+            pred = n;
+        if (!strip) break;
+    }
+#if defined(__AROSEXEC_SMP__)
+    KrnSpinUnLock(&port->mp_SpinLock);
+#endif
+    Enable();
+    return (struct IntuiMessage *)first;
+}
+
+static void idcmp_restore(struct MsgPort *port, struct IntuiMessage *im)
+{
+#if defined(__AROSEXEC_SMP__)
+    APTR KernelBase = OpenResource((CONST_STRPTR)"kernel.resource");
+    (void)KernelBase;
+#endif
+    Disable();
+#if defined(__AROSEXEC_SMP__)
+    KrnSpinLock(&port->mp_SpinLock, NULL, SPINLOCK_MODE_WRITE);
+#endif
+    AddHead(&port->mp_MsgList, &im->ExecMessage.mn_Node);
+#if defined(__AROSEXEC_SMP__)
+    KrnSpinUnLock(&port->mp_SpinLock);
+#endif
+    Enable();
+}
+
+static BOOL idcmp_linked(struct M68KEmuContext *ctx, UWORD slot, BOOL take)
+{
+    ULONG mp = ctx->shadow_map[slot].idcmp_port;
+    ULONG mi = ctx->shadow_map[slot].m68k_addr;
+    if (!mp) return FALSE;
+    /* A program node can precede the copy. Follow reciprocal links back
+       to this port, so a copy moved to a different list stays there. */
+    ULONG n = mi;
+    while (n != mp + 20 && ml_guest_linked(ctx, n))
+    {
+        n = m68k_read32(ctx, n + 4);
+        if (n == mi) break;
+    }
+    BOOL linked = n == mp + 20;
+    if (!linked || take)
+        ctx->shadow_map[slot].idcmp_port = 0;
+    if (linked && take)
+    {
+        ml_remove(ctx, mi);
+        m68k_write32(ctx, mi, 0);
+        m68k_write32(ctx, mi + 4, 0);
+    }
+    return linked;
+}
+
+/* Publication left the end of a requester and the state Intuition wrote
+   to gadgets for this point: the program has the message now, and after
+   its reply may free what the message names. Entries can move. */
+static void idcmp_collected(struct M68KEmuContext *ctx, ULONG mi)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == mi && ctx->shadow_map[i].idcmp_owed)
+        {
+            ctx->shadow_map[i].idcmp_owed = FALSE;
+            requester_end_on_gadgetup(ctx, ctx->shadow_map[i].native_ptr);
+            gadget_strinfo_sync(ctx);
+            if (ctx->num_gadmap) gadgets_sync_back(ctx);
+            return;
+        }
+}
+
+static ULONG idcmp_head(struct M68KEmuContext *ctx, struct MsgPort *port, BOOL take)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].idcmp_port && shadow_lookup(ctx, ctx->shadow_map[i].idcmp_port) == port &&
+            idcmp_linked(ctx, i, take))
+            return ctx->shadow_map[i].m68k_addr;
+    return 0;
+}
+
+/* The program may have written another address to UserPort. Only the
+   native port tells whose it is. */
+static BOOL idcmp_program_port(struct M68KEmuContext *ctx, struct MsgPort *port)
+{
+    if (m68k_port_is_twin(ctx, port))
+        return TRUE;
+    for (UWORD i = 0; i < ctx->num_owned_ports; i++)
+        if (ctx->owned_ports[i] == port)
+            return TRUE;
+    return FALSE;
+}
+
+/* Run only on return to a program task, with its lock held. No signal
+   manipulation: the native PutMsg has already signalled this task. */
+static void idcmp_publish(struct M68KEmuContext *ctx)
+{
+    struct Task *me = FindTask(NULL);
+    struct M68KTaskState *ts;
+    if (ctx->faulted || ctx->forbid || ctx->disable ||
+        __atomic_load_n(&ctx->gil.owner, __ATOMIC_RELAXED) != me ||
+        !(ts = m68k_ts_find(ctx, me)) || ts->cause_depth || m68k_task_removed(ctx) ||
+        m68k_chipset_irq_active_for(&ctx->chipset, me))
+        return;
+
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+    {
+        if (!ctx->shadow_map[i].program_window || ctx->shadow_map[i].saved_addr_only)
+            continue;
+        struct Window *w = ctx->shadow_map[i].native_ptr;
+        struct MsgPort *port = w->UserPort;
+        if (!port || IsListEmpty(&port->mp_MsgList)) continue;
+        ULONG mw = ctx->shadow_map[i].m68k_addr;
+        ULONG mp = m68k_read32(ctx, mw + M68K_WIN_USERPORT);
+        ULONG list = mp + 20;
+        if (!ml_slot_ok(ctx, mp, M68K_SIZEOF_MSGPORT) || (ctx->low_guard && mp < 0x400) ||
+            m68k_read32(ctx, list) != list + 4 || m68k_read32(ctx, list + 4) ||
+            m68k_read32(ctx, list + 8) != list)
+            continue;
+        /* A class may share a program port. Leave the entire queue to
+           its native reader while any such window is attached. */
+        BOOL copied = FALSE, native_reader = FALSE;
+        for (UWORD j = 0; j < ctx->num_shadows; j++)
+        {
+            if (ctx->shadow_map[j].saved_addr_only) continue;
+            if (ctx->shadow_map[j].type == 4 && ctx->shadow_map[j].m68k_addr == mp)
+                copied = TRUE;
+            if (ctx->shadow_map[j].type == M68K_SHADOW_WINDOW && !ctx->shadow_map[j].program_window &&
+                ctx->shadow_map[j].native_ptr && ctx->shadow_map[j].native_ptr != w &&
+                ((struct Window *)ctx->shadow_map[j].native_ptr)->UserPort == port)
+                native_reader = TRUE;
+        }
+        if (native_reader || shadow_lookup(ctx, mp) != port || (!copied && !idcmp_program_port(ctx, port)) ||
+            port->mp_Flags != PA_SIGNAL || port->mp_SigTask != me || idcmp_head(ctx, port, FALSE))
+            continue;
+
+        struct IntuiMessage *im = idcmp_take(port, w, FALSE);
+        if (!im) continue;
+        /* The message has to name its reply port. A full table can still
+           hold the message copy after refusing the port. */
+        const UWORD shadows = ctx->num_shadows;
+        const ULONG reply = imsg_reply_port(ctx, im->ExecMessage.mn_ReplyPort);
+        ULONG mi = 0;
+        if (reply)
+        {
+            ctx->publishing = im;
+            mi = imsg_to_m68k(ctx, im);
+            ctx->publishing = NULL;
+        }
+        if (!mi)
+        {
+            /* Give back the entry a new reply port took. GetMsg needs it
+               to convert the message, which it has taken by then. */
+            if (reply && ctx->num_shadows > shadows)
+                shadow_destroy(ctx, shadow_find_layout("MsgPort"), reply);
+            idcmp_restore(port, im);
+            continue;
+        }
+        for (UWORD j = 0; j < ctx->num_shadows; j++)
+            if (ctx->shadow_map[j].m68k_addr == mi)
+            {
+                ctx->shadow_map[j].idcmp_port = mp;
+                ctx->shadow_map[j].idcmp_owed = TRUE;
+                break;
+            }
+        /* A stale class entry may name the same native address. */
+        m68k_write32(ctx, mi + M68K_IMSG_IDCMPWINDOW, mw);
+        ctx->mem[mi + 8] = NT_MESSAGE;
+        ml_addtail(ctx, list, mi);
+    }
+}
+
+/* Return the head for GadTools or reply before deleting its port. A
+   head that goes back is collected by its next conversion: a requester
+   retired here would leave the message naming a freed gadget. */
+static BOOL idcmp_retire(struct M68KEmuContext *ctx, struct MsgPort *port, BOOL restore)
+{
+    ULONG mi = idcmp_head(ctx, port, TRUE);
+    struct IntuiMessage *im = mi ? shadow_lookup(ctx, mi) : NULL;
+    if (!im) return FALSE;
+    if (!restore) idcmp_collected(ctx, mi);
+    shadow_destroy(ctx, shadow_find_layout("IntuiMessage"), mi);
+    if (restore)
+        idcmp_restore(port, im);
+    else
+        ReplyMsg(&im->ExecMessage);
+    return TRUE;
+}
+
+/* The program may have changed UserPort since publication. Return only
+   the current private port's head to Intuition for its close drain. */
+static void idcmp_retire_window(struct M68KEmuContext *ctx, struct Window *w, struct MsgPort *drain)
+{
+    UWORD i = 0;
+    while (i < ctx->num_shadows)
+    {
+        ULONG mp = ctx->shadow_map[i].idcmp_port;
+        struct IntuiMessage *im = ctx->shadow_map[i].native_ptr;
+        if (!mp || im->IDCMPWindow != w || !idcmp_linked(ctx, i, TRUE))
+        {
+            i++;
+            continue;
+        }
+        ULONG mi = ctx->shadow_map[i].m68k_addr;
+        shadow_destroy(ctx, shadow_find_layout("IntuiMessage"), mi);
+        if (drain && shadow_lookup(ctx, mp) == drain)
+            idcmp_restore(drain, im);
+        else
+            ReplyMsg(&im->ExecMessage);
+        /* The last slot moved to i. */
+    }
+}
+
+/* DeleteMsgPort does not drain. Cancel discarded verify requests as in
+   CloseWindow so the reply cannot start an action on a live window. */
+static void idcmp_strip(struct MsgPort *port, struct Window *w)
+{
+    struct IntuiMessage *im = idcmp_take(port, w, TRUE);
+    while (im)
+    {
+        struct IntuiMessage *next = (struct IntuiMessage *)im->ExecMessage.mn_Node.ln_Succ;
+        im->ExecMessage.mn_Node.ln_Succ = NULL;
+        if (idcmp_verify(im))
+        {
+            im->IDCMPWindow = NULL;
+            im->Code = im->Qualifier = 0;
+        }
+        ReplyMsg(&im->ExecMessage);
+        im = next;
+    }
+}
+
+static BOOL idcmp_release_window(struct M68KEmuContext *ctx, ULONG mw, struct Window *w, struct MsgPort *port, BOOL closing)
+{
+    ULONG mp = m68k_read32(ctx, mw + M68K_WIN_USERPORT);
+    BOOL program = FALSE, shared = !mp || (port && idcmp_program_port(ctx, port));
+    ULONG preferred = mp && shadow_lookup(ctx, mp) == port ? mp : 0;
+    ULONG copy = 0;
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+    {
+        /* Prefer the window's address over stale aliases of a recycled
+           native port. A store to UserPort alone can leave a different
+           address in the window copy, so keep a fallback for close. */
+        if (ctx->shadow_map[i].type == 4 && ctx->shadow_map[i].native_ptr == port &&
+            (!preferred || copy != preferred))
+            copy = ctx->shadow_map[i].m68k_addr;
+        if (ctx->shadow_map[i].type != M68K_SHADOW_WINDOW) continue;
+        struct Window *other = ctx->shadow_map[i].native_ptr;
+        if (other == w && ctx->shadow_map[i].m68k_addr == mw)
+            program = ctx->shadow_map[i].program_window;
+        if (port && other && other != w && other->UserPort == port)
+            shared = TRUE;
+    }
+    if (!port)
+    {
+        if (program) idcmp_retire_window(ctx, w, NULL);
+        return TRUE;
+    }
+    if (!mp || (program && shared))
+    {
+        w->UserPort = NULL;
+        m68k_write32(ctx, mw + M68K_WIN_USERPORT, 0);
+    }
+    else if (!m68k_devices_detach_port(ctx, port))
+        return FALSE;
+    if (program)
+    {
+        /* Stop new sends before draining a private port on disable.
+           ModifyIDCMP sees NULL and window_userport_sync frees the copy. */
+        BOOL deleting = !closing && !shared && preferred && copy == preferred;
+        if (deleting) w->UserPort = NULL;
+        idcmp_retire_window(ctx, w, closing && !shared ? port : NULL);
+        if (!closing || shared) idcmp_strip(port, w);
+        if (deleting) DeleteMsgPort(port);
+    }
+    if (closing && w->UserPort && copy && (program || copy == mp))
+        shadow_destroy(ctx, shadow_find_layout("MsgPort"), copy);
+    return TRUE;
+}
+
+/* A window class is about to free this Window and with it a port of its
+   own, which a device request can name as its reply port. The port is
+   returned when it goes with the window. FALSE while a request needs it.
+   CloseWindow deletes any port it finds. When the native class is next
+   (closing), take the Window off a port that the program made or another
+   window uses, and return it as kept. */
+BOOL m68k_window_detach(struct M68KEmuContext *ctx, struct Window *w, BOOL closing,
+                        struct MsgPort **released, struct MsgPort **kept)
+{
+    struct MsgPort *port = w->UserPort;
+    BOOL mapped = FALSE, shared;
+
+    *released = *kept = NULL;
+    if (!port)
+        return TRUE;
+    shared = idcmp_program_port(ctx, port);
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+    {
+        const struct Window *other = ctx->shadow_map[i].native_ptr;
+        if (ctx->shadow_map[i].saved_addr_only)
+            continue;
+        if (ctx->shadow_map[i].type == M68K_SHADOW_WINDOW && other && other != w && other->UserPort == port)
+            shared = TRUE;
+        if (ctx->shadow_map[i].native_ptr == port)
+        {
+            if (msgport_is_embedded_proc_port(ctx, ctx->shadow_map[i].m68k_addr))
+                shared = TRUE;
+            mapped = TRUE;
+        }
+    }
+    if (shared)
+    {
+        if (closing)
+        {
+            w->UserPort = NULL;
+            idcmp_strip(port, w);
+            *kept = port;
+        }
+        return TRUE;
+    }
+    if (!mapped)
+        return TRUE;
+    if (!m68k_devices_detach_port(ctx, port))
+        return FALSE;
+    *released = port;
+    return TRUE;
+}
+
+/* A twin walk must restart when shadow_destroy moved an entry. */
+BOOL m68k_idcmp_delete(struct M68KEmuContext *ctx, struct MsgPort *port)
+{
+    BOOL moved = idcmp_retire(ctx, port, FALSE);
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].program_window)
+        {
+            struct Window *w = ctx->shadow_map[i].native_ptr;
+            if (w->UserPort == port)
+            {
+                w->UserPort = NULL;
+                m68k_write32(ctx, ctx->shadow_map[i].m68k_addr + M68K_WIN_USERPORT, 0);
+                idcmp_strip(port, w);
+            }
+        }
+    return moved;
+}
+
 /* ── dos.library thunks ──────────────────────────────────────────── */
 
 /* -60: Output() -> D0=filehandle */
@@ -3307,12 +3870,112 @@ static IPTR thunk_dos_Output(struct M68KEmuContext *ctx, void *cpu)
     return (IPTR)m68k_fh_stream(ctx, Output());
 }
 
+/* -792: CheckSignal(D1=mask) -> D0=signals that were set, now cleared.
+   SIGF_M68KEMU belongs to the bridge, as in Signal(), SetSignal() and Wait() */
+static IPTR thunk_dos_CheckSignal_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    return (IPTR)CheckSignal(THUNK_D(1) & ~SIGF_M68KEMU);
+}
+
 /* -948: PutStr(D1=str) -> D0=result */
 static IPTR thunk_dos_PutStr(struct M68KEmuContext *ctx, void *cpu)
 {
     const char *str = (const char *)m68k_to_host(ctx, THUNK_D(1));
     if (!str) return -1;
     return (IPTR)PutStr(str);
+}
+
+static BOOL dos_packet_caller(struct M68KEmuContext *ctx, void *cpu, BPTR native,
+                              struct Task *me, struct M68KTaskState *ts)
+{
+    struct Process *proc = (struct Process *)me;
+
+    if (!me || me->tc_Node.ln_Type != NT_PROCESS || !ts || ts->task != me ||
+        !ts->process || ts->exec_task || !cpu || ts->cur_cpu != cpu ||
+        ts->nest_depth || ts->cause_depth ||
+        __atomic_load_n(&ctx->gil.owner, __ATOMIC_RELAXED) != me || ctx->gil.depth != 1 ||
+        m68k_chipset_irq_active_for(&ctx->chipset, me) || m68k_chipset_peer_out(ctx))
+        return FALSE;
+    if (proc->pr_PktWait || proc->pr_MsgPort.mp_Node.ln_Type != NT_MSGPORT ||
+        proc->pr_MsgPort.mp_Flags != PA_SIGNAL ||
+        proc->pr_MsgPort.mp_SigBit != SIGB_DOS || proc->pr_MsgPort.mp_SigTask != me)
+        return FALSE;
+    /* A resolved low D1 already names an Open projection. Check opaque
+       aliases before asking DOS to inspect the FileHandle. */
+    if (THUNK_D(1) >= M68KEMU_HANDLE_BASE && native != proc->pr_CIS && native != proc->pr_COS)
+    {
+        struct M68KFileHandle *file = ctx->files;
+        while (file && file->native != native)
+            file = file->next;
+        if (!file)
+            return FALSE;
+    }
+    return TRUE;
+}
+
+/* The task has no answer to wait for: the program faulted, the task is
+   being removed, or its previous packet is still out */
+static BOOL dos_caller_stopped(struct M68KEmuContext *ctx, struct Task *me,
+                               const struct M68KTaskState *ts)
+{
+    return ctx->faulted || m68k_task_removed(ctx) ||
+        (ts && (ts->file_packet_out || !ts->running || (me == ctx->emu_task && !ctx->running)));
+}
+
+/* Give the program the outcome of m68k_file_packet(), IoErr() last. Without
+   a reply IoErr() is what it was before the call. */
+static IPTR dos_packet_done(struct M68KEmuContext *ctx, struct Task *me, const char *name,
+                            struct MsgPort *dest, LONG action, enum M68KPacketStatus status,
+                            const struct M68KPacketResult *result, SIPTR saved, IPTR stopped)
+{
+    if (status != M68K_PKT_REPLIED)
+    {
+        if (status == M68K_PKT_BAD_DEST)
+            m68k_log(ctx, "%s: task '%s' BAD handler port %p (action %ld)", name,
+                     me->tc_Node.ln_Name ? me->tc_Node.ln_Name : "?", (void *)dest, (long)action);
+        SetIoErr(saved);
+        return status == M68K_PKT_STOPPED ? stopped : 0;
+    }
+    if (result->no_timer && !ctx->packet_timer_said)
+    {
+        ctx->packet_timer_said = TRUE;
+        m68k_log(ctx, "%s: no timer, collected without interrupt service", name);
+    }
+    if (result->protocol_error)
+        m68k_log(ctx, "%s: unexpected message on the private reply port", name);
+    SetIoErr(result->res2);
+    return (IPTR)(LONG)result->res1;
+}
+
+/* -204: WaitForChar(D1=file, D2=timeout in microseconds) */
+static IPTR thunk_dos_WaitForChar_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    BPTR native = m68k_fh_in(ctx, THUNK_D(1), "WaitForChar");
+    LONG timeout = (LONG)THUNK_D(2);
+    struct Task *me = FindTask(NULL);
+    struct M68KTaskState *ts = me ? m68k_ts_find(ctx, me) : NULL;
+
+    if (dos_caller_stopped(ctx, me, ts))
+        return DOSFALSE;
+
+    BOOL eligible = native && dos_packet_caller(ctx, cpu, native, me, ts) && IsInteractive(native);
+    struct MsgPort *dest = eligible ? m68k_fh_handler(native) : NULL;
+    if (!dest)
+        return (IPTR)WaitForChar(native, timeout);
+
+    SIPTR saved = IoErr();
+    m68k_window_flags_in(ctx);
+    struct M68KPacketResult result;
+    enum M68KPacketStatus status = m68k_file_packet(ctx, dest, ACTION_WAIT_CHAR,
+                                                   (SIPTR)timeout, 0, 0, &result);
+    if (status == M68K_PKT_NO_PORT)
+    {
+        /* Nothing was sent. DOS can still use the Process port. */
+        SetIoErr(saved);
+        return (IPTR)WaitForChar(native, timeout);
+    }
+    return dos_packet_done(ctx, me, "WaitForChar", dest, ACTION_WAIT_CHAR, status,
+                           &result, saved, DOSFALSE);
 }
 
 /* -48: Write(D1=file, D2=buffer, D3=length) -> D0=actual */
@@ -3325,14 +3988,64 @@ static IPTR thunk_dos_Write(struct M68KEmuContext *ctx, void *cpu)
     return (IPTR)Write(fh, buf, length);
 }
 
+/* Prove that a DOS handler may write [addr, addr + size) while interrupt
+   handlers of the program run. The fixed stack lives with the context and
+   needs no pin. Any other buffer must lie in one heap block (a loaded hunk
+   and the stack of a child are heap blocks too), which stays allocated until
+   the unpin. */
+static BOOL dos_buffer_pin(struct M68KEmuContext *ctx, struct M68KHeapPin *pin,
+                           ULONG addr, ULONG size)
+{
+    if (!m68k_in_mem(ctx, addr, size) || m68k_guest_write_guarded(ctx, addr, size))
+        return FALSE;
+    if (addr >= ctx->stack_bottom && addr < ctx->stack_top && size <= ctx->stack_top - addr)
+        return TRUE;
+    return m68k_heap_pin(ctx, pin, addr, size);
+}
+
 /* -42: Read(D1=file, D2=buffer, D3=length) -> D0=actual */
 static IPTR thunk_dos_Read(struct M68KEmuContext *ctx, void *cpu)
 {
-    BPTR fh     = m68k_fh_in(ctx, THUNK_D(1), "Read");
-    void *buf   = m68k_to_host(ctx, THUNK_D(2));
+    BPTR native = m68k_fh_in(ctx, THUNK_D(1), "Read");
+    ULONG addr = THUNK_D(2);
+    void *buf = m68k_to_host(ctx, addr);
     LONG length = (LONG)THUNK_D(3);
-    if (!buf) return -1;
-    return (IPTR)Read(fh, buf, length);
+    struct Task *me = FindTask(NULL);
+    struct M68KTaskState *ts = me ? m68k_ts_find(ctx, me) : NULL;
+
+    if (!buf || dos_caller_stopped(ctx, me, ts))
+        return -1;
+
+    /* A negative length has no span to protect. DOS decides what it means.
+       A file, a console or a pipe takes the packet only while an interrupt
+       handler of the program is waiting to run, for a chipset interrupt or
+       a device reply. The choice is made once: a handler installed during a
+       native Read() waits for its end. */
+    BOOL eligible = native && length >= 0 && dos_packet_caller(ctx, cpu, native, me, ts) &&
+        (m68k_chipset_wait_source(ctx, M68KEmu_GetVBR(cpu), (M68KEmu_GetSR(cpu) >> 8) & 7) ||
+         (!ctx->disable && !(M68KEmu_GetSR(cpu) & 0x0700) && m68k_soft_reply_expected(ctx)));
+    struct MsgPort *dest = eligible ? m68k_fh_handler(native) : NULL;
+    struct M68KHeapPin pin = {0};
+    if (dest && length && !dos_buffer_pin(ctx, &pin, addr, length))
+        dest = NULL;
+    if (!dest)
+        return (IPTR)Read(native, buf, length);
+
+    SIPTR arg1 = ((struct FileHandle *)BADDR(native))->fh_Arg1;
+    SIPTR saved = IoErr();
+    m68k_window_flags_in(ctx);
+    struct M68KPacketResult result;
+    enum M68KPacketStatus status = m68k_file_packet(ctx, dest, ACTION_READ, arg1,
+                                                   (SIPTR)buf, length, &result);
+    if (pin.allocation)
+        m68k_heap_unpin(ctx, &pin);
+    if (status == M68K_PKT_NO_PORT)
+    {
+        /* Nothing was sent. DOS can still use the Process port. */
+        SetIoErr(saved);
+        return (IPTR)Read(native, buf, length);
+    }
+    return dos_packet_done(ctx, me, "Read", dest, ACTION_READ, status, &result, saved, (IPTR)-1);
 }
 
 /* -30: Open(D1=name, D2=accessMode) -> D0=filehandle */
@@ -3584,6 +4297,7 @@ static IPTR thunk_dos_Delay(struct M68KEmuContext *ctx, void *cpu)
 {
     m68k_window_flags_in(ctx);
     m68k_delay_ticks(ctx, (ULONG)THUNK_D(1));
+    idcmp_publish(ctx);
     return 0;
 }
 
@@ -4828,6 +5542,7 @@ static IPTR thunk_dos_Delay_m(struct M68KEmuContext *ctx, void *cpu)
 
     m68k_window_flags_in(ctx);
     m68k_delay_ticks(ctx, ticks);
+    idcmp_publish(ctx);
     return 0;
 }
 
@@ -5408,9 +6123,11 @@ const struct M68KThunkEntry m68kemu_thunks_dos[] = {
     { 354, thunk_dos_VFPrintf },
     {  54, thunk_dos_Input },
     {  60, thunk_dos_Output },
+    { 792, thunk_dos_CheckSignal_m },
     { 948, thunk_dos_PutStr },
     {  48, thunk_dos_Write },
     {  42, thunk_dos_Read },
+    { 204, thunk_dos_WaitForChar_m },
     {  30, thunk_dos_Open },
     {  36, thunk_dos_Close },
     {  66, thunk_dos_Seek },
@@ -6368,6 +7085,13 @@ static IPTR thunk_intuition_FreeSysRequest_m(struct M68KEmuContext *ctx, void *c
 
     if ((IPTR)req > 1)
     {
+        if (!m68k_console_close_window(ctx, req) || sysrequest_window(ctx, mw) != req)
+            return 0;
+        if (!idcmp_release_window(ctx, mw, req, req->UserPort, TRUE))
+        {
+            m68k_log(ctx, "FreeSysRequest refused: device reply port still in use");
+            return 0;
+        }
         struct M68KSysRequestText **entry = &ctx->sysrequest_texts;
         while (*entry && (*entry)->window != mw)
             entry = &(*entry)->next;
@@ -6387,12 +7111,21 @@ static IPTR thunk_intuition_FreeSysRequest_m(struct M68KEmuContext *ctx, void *c
    freed as a requester, then its texts. */
 void m68k_sysrequest_cleanup(struct M68KEmuContext *ctx)
 {
-    while (ctx->sysrequest_texts)
+    struct M68KSysRequestText **entry = &ctx->sysrequest_texts;
+    while (*entry)
     {
-        struct M68KSysRequestText *texts = ctx->sysrequest_texts;
+        struct M68KSysRequestText *texts = *entry;
         struct Window *req = (struct Window *)shadow_lookup(ctx, texts->window);
 
-        ctx->sysrequest_texts = texts->next;
+        /* Device cleanup can leave a stalled unit live, or a request that
+           still replies to this window's port. Keep the Window and the
+           texts Intuition borrows, without starting another wait. */
+        if (req && m68k_devices_need_window(ctx, req))
+        {
+            entry = &texts->next;
+            continue;
+        }
+        *entry = texts->next;
         if (req)
             FreeSysRequest(req);
         free_sysrequest_text(texts);
@@ -7601,6 +8334,14 @@ static BOOL requester_gadget_ended(struct M68KEmuContext *ctx, struct Gadget *g)
     return FALSE;
 }
 
+static BOOL requester_names_gadget(struct M68KClassicRequester *twin, struct IntuiMessage *im)
+{
+    if (im && im->IDCMPWindow == twin->owner)
+        for (struct Gadget *g = twin->native.ReqGadget; g; g = g->NextGadget)
+            if (im->IAddress == g) return TRUE;
+    return FALSE;
+}
+
 /* Whether a message still waiting on the window's port names one of the
    twin's gadgets. Every window's WindowPort is Intuition's one reply
    port (openwindow.c), and Intuition frees each message that comes back
@@ -7612,7 +8353,7 @@ static BOOL requester_gadget_ended(struct M68KEmuContext *ctx, struct Gadget *g)
    spinlock, so the walk also holds that lock for reading, as Intuition's
    own walks of a UserPort do (inputhandler.c). Nothing in the walk waits
    or calls out. */
-static BOOL requester_named_by_queued(struct M68KClassicRequester *twin)
+static BOOL requester_named_by_queued(struct M68KEmuContext *ctx, struct M68KClassicRequester *twin)
 {
     struct Window *w = twin->owner;
     struct MsgPort *port;
@@ -7631,17 +8372,20 @@ static BOOL requester_named_by_queued(struct M68KClassicRequester *twin)
         for (n = port->mp_MsgList.lh_Head; n->ln_Succ && !named; n = n->ln_Succ)
         {
             struct IntuiMessage *im = (struct IntuiMessage *)n;
-            if (im->ExecMessage.mn_ReplyPort != w->WindowPort || im->IDCMPWindow != w)
-                continue;
-            for (struct Gadget *g = twin->native.ReqGadget; g && !named; g = g->NextGadget)
-                named = im->IAddress == g;
+            if (im->ExecMessage.mn_ReplyPort == w->WindowPort)
+                named = requester_names_gadget(twin, im);
         }
 #if defined(__AROSEXEC_SMP__)
         if (ExecLockBase) ReleaseLock(&port->mp_SpinLock, 0);
 #endif
     }
     Permit();
-    return named;
+    /* gadgets_sync_back can retire a requester before the copy is linked. */
+    if (named || requester_names_gadget(twin, ctx->publishing)) return TRUE;
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].idcmp_port && requester_names_gadget(twin, ctx->shadow_map[i].native_ptr))
+            return TRUE;
+    return FALSE;
 }
 
 /* A twin that is no longer shown and is not the window's double-menu
@@ -7659,10 +8403,13 @@ static BOOL requester_retire(struct M68KEmuContext *ctx, UWORD i, BOOL wait)
     struct M68KClassicRequester *twin = ctx->shadow_map[i].native_ptr;
     if (!twin->ended)
     {
+        /* A program can hold a layer or Intuition lock across the wait.
+           Leave the final state to ordinary message conversion. */
+        if (ctx->publishing) return FALSE;
         if (wait) requester_wait_input(twin->owner);
         requester_end_state(ctx, ctx->shadow_map[i].m68k_addr, twin);
     }
-    if (requester_named_by_queued(twin))
+    if (requester_named_by_queued(ctx, twin))
         return FALSE;
     requester_remove(ctx, i);
     return TRUE;
@@ -7708,7 +8455,7 @@ static void requesters_drop_ended(struct M68KEmuContext *ctx)
    the requester stays. Other gadget kinds do not end a requester. */
 static void requester_end_on_gadgetup(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
 {
-    if (!ctx->num_requesters || imsg->Class != IDCMP_GADGETUP || !imsg->IAddress)
+    if (ctx->publishing || !ctx->num_requesters || imsg->Class != IDCMP_GADGETUP || !imsg->IAddress)
         return;
     for (UWORD i = 0; i < ctx->num_shadows; i++)
     {
@@ -9042,8 +9789,11 @@ static IPTR thunk_gadtools_GT_GetIMsg_t(struct M68KEmuContext *ctx, void *cpu)
     struct MsgPort *port = (struct MsgPort *)shadow_lookup(ctx, THUNK_A(0));
     struct IntuiMessage *imsg;
     if (!port) return 0;
+    idcmp_retire(ctx, port, TRUE);
     imsg = GT_GetIMsg(port);
-    return imsg ? imsg_to_m68k(ctx, imsg) : 0;
+    ULONG mi = imsg ? imsg_to_m68k(ctx, imsg) : 0;
+    if (imsg && !mi) GT_ReplyIMsg(imsg);
+    return mi;
 }
 
 static IPTR thunk_gadtools_GT_ReplyIMsg_t(struct M68KEmuContext *ctx, void *cpu)
@@ -9054,7 +9804,20 @@ static IPTR thunk_gadtools_GT_ReplyIMsg_t(struct M68KEmuContext *ctx, void *cpu)
     {
         if (imsg->Class == IDCMP_MENUVERIFY)
             imsg->Code = m68k_read16(ctx, m + 24);
-        GT_ReplyIMsg(imsg);
+        /* A still-linked head never passed through the GadTools filter.
+           Only a filtered message has the extension GT_ReplyIMsg reads. */
+        BOOL linked = FALSE;
+        for (UWORD i = 0; i < ctx->num_shadows; i++)
+            if (ctx->shadow_map[i].m68k_addr == m)
+            {
+                linked = idcmp_linked(ctx, i, TRUE);
+                break;
+            }
+        idcmp_collected(ctx, m);
+        if (linked)
+            ReplyMsg(&imsg->ExecMessage);
+        else
+            GT_ReplyIMsg(imsg);
         shadow_destroy(ctx, shadow_find_layout("IntuiMessage"), m);
     }
     return 0;
@@ -9643,7 +10406,13 @@ static IPTR thunk_intuition_ModifyIDCMP_p(struct M68KEmuContext *ctx, void *cpu)
     BOOL r;
 
     if (!w) return FALSE;
+    struct MsgPort *old = w->UserPort;
     window_userport_in(ctx, mw, w);
+    if (!THUNK_D(0) && !idcmp_release_window(ctx, mw, w, w->UserPort ? w->UserPort : old, FALSE))
+    {
+        m68k_log(ctx, "ModifyIDCMP refused: device reply port still in use");
+        return FALSE;
+    }
     r = ModifyIDCMP(w, THUNK_D(0));
     m68k_write32(ctx, mw + M68K_WIN_IDCMPFLAGS, w->IDCMPFlags);
     window_userport_sync(ctx, mw, w);
@@ -11432,8 +12201,8 @@ static IPTR thunk_diskfont_DisposeFontContents_m(struct M68KEmuContext *ctx, voi
    the thunk (tail_pc) calls the 68k hook once per character, the closing NUL
    included, with A0 = hook, A2 = object, A1 = character, then returns the
    call's result in D0. ── */
-#define PCH_DATA    0x60            /* hook, object, result */
-#define PCH_BUF     0x70
+#define PCH_DATA    4               /* after the block size: hook, object, result */
+#define PCH_BUF     (PCH_DATA + 12)
 #define PCH_BUFLEN  2048
 
 struct pch_collect
@@ -11455,39 +12224,48 @@ AROS_UFH3(static void, pch_collect_func,
     AROS_USERFUNC_EXIT
 }
 
+/* Only the code is shared. Keep this call's block on the stack across
+   hook calls, including a hook that formats again. Save the caller's
+   A6 before loading ExecBase from D0 for the hooks and FreeMem. */
 static ULONG pch_stub(struct M68KEmuContext *ctx)
 {
     static const UWORD code[] =
     {
-        0x48E7, 0x2030,                 /* movem.l d2/a2-a3,-(sp)   */
-        0x267C, 0x0000, 0x0000,         /* movea.l #buf,a3          */
+        0x48E7, 0x2032,                 /* movem.l d2/a2-a3/a6,-(sp) */
+        0x2C40,                         /* movea.l d0,a6             */
+        0x2F08,                         /* move.l a0,-(sp)          */
+        0x47E8, PCH_BUF,                /* lea buf(a0),a3           */
         0x7000,                         /* loop: moveq #0,d0        */
         0x101B,                         /* move.b (a3)+,d0          */
         0x2400,                         /* move.l d0,d2             */
         0x2240,                         /* movea.l d0,a1            */
-        0x2079, 0x0000, 0x0000,         /* movea.l hook,a0          */
-        0x2479, 0x0000, 0x0000,         /* movea.l object,a2        */
+        0x2057,                         /* movea.l (sp),a0          */
+        0x2468, PCH_DATA + 4,           /* movea.l object(a0),a2    */
+        0x2068, PCH_DATA,               /* movea.l hook(a0),a0      */
         0x487A, 0x0008,                 /* pea ret(pc)              */
         0x2F28, 0x0008,                 /* move.l h_Entry(a0),-(sp) */
         0x4E75,                         /* rts: call the hook       */
         0x4A82,                         /* ret: tst.l d2            */
-        0x66DE,                         /* bne.b loop               */
-        0x2039, 0x0000, 0x0000,         /* move.l result,d0         */
-        0x4CDF, 0x0C04,                 /* movem.l (sp)+,d2/a2-a3   */
+        0x66E0,                         /* bne.b loop               */
+        0x225F,                         /* movea.l (sp)+,a1         */
+        0x2F29, PCH_DATA + 8,           /* move.l result(a1),-(sp)  */
+        0x2011,                         /* move.l (a1),d0           */
+        0x4EAE, 0xFF2E,                 /* jsr FreeMem(a6)          */
+        0x201F,                         /* move.l (sp)+,d0          */
+        0x4CDF, 0x4C04,                 /* movem.l (sp)+,d2/a2-a3/a6 */
         0x4E75                          /* rts                      */
     };
     ULONG s = ctx->pch_stub, i;
 
     if (s)
         return s;
-    if (!(s = M68KEmu_HeapAlloc(ctx, PCH_BUF + PCH_BUFLEN, MEMF_CLEAR)))
+    /* A program can damage its free list. Check the whole span before
+       anything is written: MEMF_CLEAR would write inside the allocator. */
+    s = M68KEmu_HeapAlloc(ctx, sizeof(code), 0);
+    if (!s || !m68k_in_mem(ctx, s, sizeof(code)))
         return 0;
     for (i = 0; i < sizeof(code) / sizeof(code[0]); i++)
         m68k_write16(ctx, s + i * 2, code[i]);
-    m68k_write32(ctx, s + 6, s + PCH_BUF);
-    m68k_write32(ctx, s + 20, s + PCH_DATA);
-    m68k_write32(ctx, s + 26, s + PCH_DATA + 4);
-    m68k_write32(ctx, s + 46, s + PCH_DATA + 8);
     m68k_engine_invalidate(ctx);
     ctx->pch_stub = s;
     return s;
@@ -11495,24 +12273,30 @@ static ULONG pch_stub(struct M68KEmuContext *ctx)
 
 /* after the thunk, feed the collected characters to the 68k hook */
 static void pch_emit(struct M68KEmuContext *ctx, ULONG hook, ULONG object,
-                     struct pch_collect *c, ULONG result)
+                     ULONG caller_a6, struct pch_collect *c, ULONG result)
 {
-    ULONG s = pch_stub(ctx);
+    ULONG s = pch_stub(ctx), blk, size;
     struct M68KTaskState *ts;
 
     if (!s || !hook)
         return;
     if (!c->len || c->buf[c->len - 1])
         c->buf[c->len++] = 0;
-    memcpy(ctx->mem + s + PCH_BUF, c->buf, c->len);
-    m68k_write32(ctx, s + PCH_DATA, hook);
-    m68k_write32(ctx, s + PCH_DATA + 4, object);
-    m68k_write32(ctx, s + PCH_DATA + 8, result);
+    size = PCH_BUF + c->len;
+    /* The same check as for the shared routine. */
+    blk = M68KEmu_HeapAlloc(ctx, size, 0);
+    if (!blk || !m68k_in_mem(ctx, blk, size))
+        return;                     /* no tail call, keep the thunk's result */
+    m68k_write32(ctx, blk, size);
+    m68k_write32(ctx, blk + PCH_DATA, hook);
+    m68k_write32(ctx, blk + PCH_DATA + 4, object);
+    m68k_write32(ctx, blk + PCH_DATA + 8, result);
+    memcpy(ctx->mem + blk + PCH_BUF, c->buf, c->len);
     ts = m68k_ts(ctx);
+    ts->tail_d0 = ctx->m68k_sysbase;
+    ts->tail_a0 = blk;
+    ts->tail_a6 = caller_a6;
     ts->tail_pc = s;
-    ts->tail_d0 = result;
-    ts->tail_a0 = hook;
-    ts->tail_a6 = ctx->m68k_sysbase;
 }
 
 /* locale -60: FormatDate(A0=locale, A1=template, A2=date, A3=hook) */
@@ -11542,7 +12326,7 @@ static IPTR thunk_locale_FormatDate_m(struct M68KEmuContext *ctx, void *cpu)
     FormatDate(loc, tmpl, &ds, &h);
     if (own)
         CloseLocale(own);
-    pch_emit(ctx, THUNK_A(3), THUNK_A(0), &c, 0);
+    pch_emit(ctx, THUNK_A(3), THUNK_A(0), THUNK_A(6), &c, 0);
     return 0;
 }
 
@@ -11728,7 +12512,7 @@ static IPTR thunk_locale_FormatString_m(struct M68KEmuContext *ctx, void *cpu)
     FormatString(loc, tmpl, (RAWARG)stream, &h);
     if (stream)
         FreeMem(stream, offn[max + 1]);
-    pch_emit(ctx, THUNK_A(3), THUNK_A(0), &c, result);
+    pch_emit(ctx, THUNK_A(3), THUNK_A(0), THUNK_A(6), &c, result);
     return result;
 }
 
@@ -12575,10 +13359,11 @@ static IPTR thunk_gfx_UpdateBitMap_m(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_gfx_WaitTOF_m(struct M68KEmuContext *ctx, void *cpu)
 {
     m68k_window_flags_in(ctx);
-    if (m68k_chipset_wait_armed(ctx, cpu))
+    if (m68k_chipset_wait_armed(ctx, cpu) || m68k_soft_delay_ready(ctx))
         m68k_delay_ticks(ctx, 1);
     else
         WaitTOF();
+    idcmp_publish(ctx);
     return 0;
 }
 
@@ -12829,6 +13614,22 @@ static void blit_drain(struct M68KEmuContext *ctx, void *cpu)
     blit_release_owner(blt);
 }
 
+/* QBlit() and DisownBlitter() may not wait in an interrupt server. While one
+   runs during a private DOS wait, only a task that needs the program lock
+   could end a blit without DMA. Leave the queue to m68k_blitter_resume(). */
+static void blit_start_queue(struct M68KEmuContext *ctx, void *cpu)
+{
+    if (!ctx->packet_held)
+        blit_drain(ctx, cpu);
+}
+
+/* A private DOS wait has given back its hold on the program lock. Run the
+   nodes that its interrupt servers queued. Other tasks can run meanwhile. */
+void m68k_blitter_resume(struct M68KEmuContext *ctx, void *cpu)
+{
+    blit_drain(ctx, cpu);
+}
+
 static void blit_withdraw(struct M68KBlitter *blt, struct M68KBlitWaiter *waiter)
 {
     struct M68KBlitWaiter **at = &blt->wait_head, *prev = NULL;
@@ -12888,7 +13689,7 @@ static IPTR thunk_gfx_DisownBlitter(struct M68KEmuContext *ctx, void *cpu)
     if (blt->owner == FindTask(NULL) && !blt->draining)
     {
         blt->owner = NULL;
-        if (blt->queue[0].head || blt->queue[1].head)
+        if (!ctx->packet_held && (blt->queue[0].head || blt->queue[1].head))
             blit_drain(ctx, cpu);
         else
             blit_release_owner(blt);
@@ -12906,14 +13707,14 @@ static IPTR thunk_gfx_WaitBlit(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_gfx_QBlit(struct M68KEmuContext *ctx, void *cpu)
 {
     if (blit_enqueue(ctx, &ctx->chipset.blitter.queue[0], THUNK_A(1), THUNK_A(6)))
-        blit_drain(ctx, cpu);
+        blit_start_queue(ctx, cpu);
     return THUNK_D(0);
 }
 
 static IPTR thunk_gfx_QBSBlit(struct M68KEmuContext *ctx, void *cpu)
 {
     if (blit_enqueue(ctx, &ctx->chipset.blitter.queue[1], THUNK_A(1), THUNK_A(6)))
-        blit_drain(ctx, cpu);
+        blit_start_queue(ctx, cpu);
     return THUNK_D(0);
 }
 

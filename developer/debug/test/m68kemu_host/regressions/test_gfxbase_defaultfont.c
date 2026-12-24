@@ -100,6 +100,7 @@ struct TextFont {
 struct GfxBase {
     struct Library LibNode;
     struct TextFont *DefaultFont;
+    UWORD DisplayFlags;
     UBYTE ChipRevBits0;
     UBYTE MemType;
 };
@@ -322,10 +323,7 @@ int main(void)
     g_native_gb.LibNode.lib_Version = 41;
     g_native_gb.LibNode.lib_Revision = 2;
     g_native_gb.DefaultFont = &topaz8;
-
-    CHECK(HAS_PUBLISH_GFXBASE == 1, "m68k_publish_gfxbase() exists");
-    CHECK(HAS_GFXBASE_CLEANUP == 1, "m68k_gfxbase_cleanup() exists");
-    CHECK(HAS_DESTROY_CLEANUP_CALL == 1, "M68KEmu_DestroyContext() calls m68k_gfxbase_cleanup(ctx)");
+    g_native_gb.DisplayFlags = NTSC;
 
     /* 1. Opening graphics.library populates GfxBase->DefaultFont with a 68k
        TextFont shadow and holds an OpenFont() reference taken under Forbid(). */
@@ -334,6 +332,8 @@ int main(void)
     ULONG gb = M68KEmu_SetupLibBase(&ctx, 1, "graphics.library", 16, NULL, 0, NULL, 0);
     CHECK(gb != 0, "M68KEmu_SetupLibBase(graphics.library) succeeded");
 
+    CHECK(ctx.mem[gb + 207] == (PAL | REALLY_PAL) && g_native_gb.DisplayFlags == NTSC,
+          "publishing DefaultFont preserves the PAL flags on the program base");
     ULONG mdf = m68k_read32(&ctx, gb + M68K_GB_DEFAULTFONT);
     CHECK(mdf > 0 && mdf + 52 <= ctx.mem_size && mdf < M68KEMU_HANDLE_BASE,
           "GfxBase->DefaultFont (+154) is a valid 68k TextFont shadow address");
@@ -386,10 +386,8 @@ int main(void)
 
     /* 4. Context teardown releases the held OpenFont() reference exactly once. */
     g_closefont_calls = 0;
-#if HAS_GFXBASE_CLEANUP
     m68k_gfxbase_cleanup(&ctx);
     m68k_gfxbase_cleanup(&ctx);
-#endif
     CHECK(g_closefont_calls == 1 && g_last_closed_font == &topaz8 &&
           topaz8.tf_Accessors == 1 && ctx.default_font == NULL,
           "m68k_gfxbase_cleanup() calls CloseFont() once and clears ctx.default_font");

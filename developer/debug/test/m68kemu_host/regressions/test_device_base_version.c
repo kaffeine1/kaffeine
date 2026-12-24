@@ -18,6 +18,7 @@ typedef int32_t   LONG;
 typedef uintptr_t IPTR;
 typedef uintptr_t BPTR;
 typedef void     *APTR;
+typedef char *STRPTR;
 typedef const char *CONST_STRPTR;
 typedef int       BOOL;
 
@@ -29,6 +30,7 @@ typedef int       BOOL;
 #define MEMF_PUBLIC 1
 #define MEMF_CLEAR  2
 #define IOERR_OPENFAIL (-1)
+#define ADIOERR_ALLOCFAILED (-11)
 #define D(x) do { } while (0)
 
 struct M68KEmuContext;
@@ -69,26 +71,36 @@ struct IOStdReq {
     ULONG io_Offset;
 };
 struct timerequest { struct IORequest tr_node; ULONG tv_secs, tv_micro; };
-struct IOAudio { struct IORequest ioa_Request; WORD ioa_AllocKey; };
+struct IOAudio { struct IORequest ioa_Request; WORD ioa_AllocKey; ULONG ioa_Length; };
 
 struct M68KIoMap {
     ULONG m68k;
     struct IORequest *native;
     struct MsgPort *ownport;
     ULONG kind;
-    BOOL pending, queued, waiting, draining, close_deferred, lost_process_port;
+    BOOL refused, pending, queued, result_pending, waiting, draining, close_deferred, lost_process_port;
     BOOL retry_reply_port;
+    ULONG soft_port;
     struct Task *submitter;
     struct Task *departed;
     struct M68KIoMap *audio_owner;
+    struct M68KIoMap *copy_owner;
+    struct M68KPaulaGrant *paula_spare;
+    ULONG open_device, open_unit;
+    APTR console_window;
+    ULONG console_window_addr;
 };
 
 struct M68KEmuContext {
     UBYTE *mem;
     ULONG  mem_size;
     UWORD  num_libs;
+    UWORD num_shadows;
+    struct { ULONG m68k_addr; UWORD type; APTR native_ptr; } shadow_map[1];
     struct M68KFakeLibBase libs[M68KEMU_MAX_LIBS];
     struct M68KIoMap ioreqs[M68KEMU_MAX_IOREQS];
+    UWORD num_console_units;
+    BOOL console_blocks[4];
     char   program_name[32];
 };
 
@@ -100,10 +112,17 @@ static const struct M68KThunkEntry dev_std_tab[2];
 static const struct M68KThunkEntry dev_timer_tab[7];
 static const struct M68KThunkEntry dev_console_tab[3];
 
+typedef intptr_t SIPTR;
+#include "console_heap.h"
+#define M68KEmu_HeapAlloc console_heap_alloc
+#define M68KEmu_HeapFree console_heap_free
+static struct ConUnit console_unit;
 static struct Device g_console_dev;
+static int native_window;
 static struct Device g_timer_dev;
 static struct Unit   g_unit;
-static struct MsgPort g_port;
+/* Heap storage: the open path may free a port it owns, never this one. */
+static struct MsgPort *g_port;
 static struct Task g_task;
 static BYTE g_next_open_err = 0;
 static BOOL g_next_null_device = FALSE;
@@ -118,6 +137,7 @@ static void *m68k_to_host(struct M68KEmuContext *ctx, ULONG a)
 static APTR AllocVec(ULONG s, ULONG f) { return (f & MEMF_CLEAR) ? calloc(1, s) : malloc(s); }
 static void FreeVec(APTR p) { free(p); }
 static struct Task *FindTask(CONST_STRPTR n) { (void)n; return &g_task; }
+static void CloseDevice(const struct IORequest *io) { (void)io; abort(); }
 static unsigned library_opens;
 static struct Library native_lib = { .lib_Version = 47, .lib_Revision = 5 };
 
@@ -127,9 +147,22 @@ static struct Library *OpenLibrary(CONST_STRPTR name, ULONG ver)
     return (ver == 0 && !strcmp(name, "fixture.library")) ? &native_lib : NULL;
 }
 static void CloseLibrary(struct Library *lib) { (void)lib; }
-static const struct M68KStructLayout *shadow_find_layout(const char *n) { (void)n; return NULL; }
+static const struct M68KStructLayout *shadow_find_layout(const char *n)
+{
+    static const struct M68KStructLayout window = { "Window", 136, 101, NULL };
+    return !strcmp(n, "Window") ? &window : NULL;
+}
 static ULONG shadow_register(struct M68KEmuContext *ctx, ULONG a, void *p, UWORD t)
-{ (void)ctx; (void)a; (void)p; (void)t; return a; }
+{
+    if (t == 1)
+    {
+        ctx->num_shadows = 1;
+        ctx->shadow_map[0].m68k_addr = a;
+        ctx->shadow_map[0].native_ptr = p;
+        ctx->shadow_map[0].type = t;
+    }
+    return a;
+}
 static void shadow_sync(struct M68KEmuContext *ctx, const struct M68KStructLayout *l, ULONG a, void *p)
 { (void)ctx; (void)l; (void)a; (void)p; }
 static void m68k_engine_invalidate(struct M68KEmuContext *ctx) { (void)ctx; }
@@ -143,13 +176,29 @@ static void m68k_log(struct M68KEmuContext *ctx, const char *fmt, ...)
 { (void)ctx; (void)fmt; }
 static ULONG m68k_bptr_out(struct M68KEmuContext *ctx, BPTR b)
 { (void)ctx; return b ? 0x10000004u : 0; }
+static BOOL m68k_paula_reserve(struct M68KEmuContext *ctx, unsigned slot)
+{ (void)ctx; (void)slot; return TRUE; }
 static void m68k_paula_attach(struct M68KEmuContext *ctx, struct IORequest *io)
 { (void)ctx; (void)io; }
 static void io_port_task(struct MsgPort *p, struct Task *t) { (void)p; (void)t; }
+static BOOL io_port_usable(struct M68KEmuContext *ctx, ULONG mp) { (void)ctx; (void)mp; return TRUE; }
+static void io_bind_reply_port(struct M68KEmuContext *ctx, struct M68KIoMap *slot,
+                               ULONG mp, struct MsgPort *port, BOOL own)
+{
+    (void)ctx; (void)mp;
+    slot->ownport = own ? port : NULL;
+    slot->native->io_Message.mn_ReplyPort = port;
+}
 static void io_in(struct M68KEmuContext *ctx, struct M68KIoMap *slot)
 { (void)ctx; (void)slot; }
 static struct MsgPort *io_reply_port(struct M68KEmuContext *ctx, ULONG mp, BOOL *own)
-{ (void)ctx; (void)mp; *own = FALSE; return &g_port; }
+{
+    (void)ctx; (void)mp;
+    *own = FALSE;
+    if (!g_port)
+        g_port = calloc(1, sizeof(*g_port));
+    return g_port;
+}
 static struct M68KIoMap *io_open_slot(struct M68KEmuContext *ctx, ULONG mio)
 {
     for (ULONG i = 0; i < M68KEMU_MAX_IOREQS; i++)
@@ -161,7 +210,9 @@ static struct M68KIoMap *io_open_slot(struct M68KEmuContext *ctx, ULONG mio)
 
 static BYTE OpenDevice(CONST_STRPTR name, ULONG unit, struct IORequest *io, ULONG flags)
 {
-    (void)unit; (void)flags;
+    if (!strcmp(name, "console.device") &&
+        ((struct IOStdReq *)io)->io_Data != (unit == (ULONG)-1 ? NULL : &native_window))
+        return IOERR_OPENFAIL;
     if (g_next_open_err)
     {
         BYTE e = g_next_open_err;
@@ -179,7 +230,7 @@ static BYTE OpenDevice(CONST_STRPTR name, ULONG unit, struct IORequest *io, ULON
         io->io_Device = &g_timer_dev;
     else
         return IOERR_OPENFAIL;
-    io->io_Unit = &g_unit;
+    io->io_Unit = !strcmp(name, "console.device") ? (struct Unit *)&console_unit : &g_unit;
     return 0;
 }
 
@@ -229,6 +280,7 @@ static void init_ctx(struct M68KEmuContext *ctx)
     memset(g_arena, 0, sizeof(g_arena));
     ctx->mem = g_arena;
     ctx->mem_size = sizeof(g_arena);
+    shadow_register(ctx, 0x1800, &native_window, 1);
 }
 
 static void cleanup_ioreqs(struct M68KEmuContext *ctx)
@@ -309,6 +361,7 @@ int main(void)
           "timer.device 68k base lib_Version/lib_Revision == 41.12");
 
     /* 3. Re-opening console.device reuses the base and keeps version/revision */
+    m68k_write32(&ctx, io2 + 0x100 + IO_DATA, 0x1800);
     cpu.a[0] = name_addr;
     cpu.d[0] = 0;
     cpu.a[1] = io2 + 0x100;
@@ -325,6 +378,7 @@ int main(void)
     /* 4. Full library table (devbase == 0): must not write to low memory */
     init_ctx(&ctx);
     ctx.num_libs = M68KEMU_MAX_LIBS;
+    m68k_write32(&ctx, io1 + IO_DATA, 0x1800);
     snprintf((char *)(ctx.mem + name_addr), 32, "%s", "console.device");
     cpu.a[0] = name_addr;
     cpu.d[0] = 0;
@@ -340,6 +394,7 @@ int main(void)
     init_ctx(&ctx);
     snprintf((char *)(ctx.mem + name_addr), 32, "%s", "console.device");
     g_next_null_device = TRUE;
+    m68k_write32(&ctx, io1 + IO_DATA, 0x1800);
     cpu.a[0] = name_addr;
     cpu.d[0] = 0;
     cpu.a[1] = io1;

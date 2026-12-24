@@ -598,6 +598,13 @@ struct M68KFileHandle *m68k_fh_port(struct M68KEmuContext *ctx, ULONG port)
     return NULL;
 }
 
+/* Only the native packet port is meaningful here. The projected port
+   and token belong to the program's PutMsg and SendPkt interface. */
+struct MsgPort *m68k_fh_handler(BPTR native)
+{
+    return native ? ((struct FileHandle *)BADDR(native))->fh_Type : NULL;
+}
+
 /* A MsgPort the program gives to native code. The port in fh_Type of an
    Open() handle is in program memory: native gets the port in fh_Type of
    the native file instead, its handler's. The port of a closed handle
@@ -607,7 +614,7 @@ struct MsgPort *m68k_port_in(struct M68KEmuContext *ctx, ULONG port)
     struct M68KFileHandle *file = m68k_fh_port(ctx, port);
 
     if (file)
-        return file->native ? ((struct FileHandle *)BADDR(file->native))->fh_Type : NULL;
+        return m68k_fh_handler(file->native);
     return (struct MsgPort *)m68k_to_host_or_shadow(ctx, port);
 }
 

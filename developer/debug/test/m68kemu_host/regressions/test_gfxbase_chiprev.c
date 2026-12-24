@@ -24,7 +24,7 @@ struct M68KEmuContext {
     } shadow_map[1];
 };
 struct Library { UWORD lib_Version, lib_Revision; };
-struct GfxBase { struct Library lib; UBYTE ChipRevBits0, MemType; };
+struct GfxBase { struct Library lib; UWORD DisplayFlags; UBYTE ChipRevBits0, MemType; };
 static struct GfxBase gfx_native;
 static unsigned native_calls;
 static const struct { const char *name; } m68kemu_math_libs[] = {{ NULL }};
@@ -62,15 +62,20 @@ static unsigned check_copy(UBYTE initial, UBYTE next)
     ULONG requests[] = { 0, SETCHIPREV_ECS, SETCHIPREV_BEST };
     unsigned failed = 0;
     gfx_native.ChipRevBits0 = initial;
+    gfx_native.DisplayFlags = 0;
     ULONG base = M68KEmu_SetupLibBase(&ctx, 1, "graphics.library", 888 / M68K_JT_SLOT_SIZE,
                                      NULL, 0, NULL, 0);
     if (!base)
         return 1;
     UBYTE *guest = memory + base;
     failed += guest[236] != (initial | GFXF_BIG_BLITS);
+    failed += memory[base + 207] != (PAL | REALLY_PAL);
+    gfx_native.DisplayFlags = 0x8000 | NTSC | GENLOC;
     gfx_native.ChipRevBits0 = next;
     gfx_native.MemType = 0x40;
     shadow_sync(&ctx, &gfx_layout, base, &gfx_native);
+    failed += memory[base + 206] != 0x80 || memory[base + 207] != (PAL | REALLY_PAL | GENLOC) ||
+              gfx_native.DisplayFlags != (0x8000 | NTSC | GENLOC);
     failed += guest[236] != (next | GFXF_BIG_BLITS);
     failed += gfx_native.ChipRevBits0 != next;
     failed += guest[237] != 0x40;

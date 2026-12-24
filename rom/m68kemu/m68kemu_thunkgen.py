@@ -30,7 +30,7 @@ SKIP_LIBRARIES = {
 
 # ── Functions to SKIP (manual impl, dangerous, or internal) ──
 SKIP_FUNCTIONS = {
-    "AddPort", "AllocMem", "AllocPooled", "AllocVec", "AllocVecPooled",
+    "AddPort", "AllocMem", "AllocPooled", "AllocSignal", "AllocVec", "AllocVecPooled",
     "AvailMem", "CacheClearU", "Close", "CloseLibrary", "CloseScreen",
     "CloseWindow", "CopyMem", "CreatePool", "CurrentDir", "Delay",
     "DeleteFile", "DeletePool", "Draw", "Examine", "FPuts", "FindName",
@@ -40,7 +40,7 @@ SKIP_FUNCTIONS = {
     "OpenLibrary", "OpenScreen", "OpenWindowTagList", "Output", "Permit",
     "PutStr", "RawDoFmt", "Read", "ReadArgs", "RectFill",
     "ReleaseSemaphore", "RemPort", "Rename", "ReplyMsg", "ScrollRaster",
-    "Seek", "SetABPenDrMd", "SetAPen", "SetBPen", "SetDrMd", "SetFont",
+    "Seek", "SetABPenDrMd", "SetAPen", "SetBPen", "SetDrMd", "SetExcept", "SetFont",
     "SetIoErr", "SetProgramDir", "SetSignal", "Signal", "Text", "TextLength", "TypeOfMem", "UnLock",
     "VPrintf", "WaitPort", "Write",
     # AROS keeps these LVOs private - no public C prototype exists for them

@@ -46,7 +46,6 @@
 #include "m68kemu_intern.h"
 #include "m68kemu_offsets.h"
 #include "m68kemu_thunks.h"
-#include "config.inc"
 #include "test_engine_busy_native.h"
 
 #include <proto/exec.h>
@@ -239,6 +238,12 @@ void m68k_ts_main(struct M68KEmuContext *ctx)
 
 void m68k_gil_publish_task(struct M68KEmuContext *, struct Task *, ULONG) {}
 void m68k_blitter_task_drop(struct M68KEmuContext *, struct Task *) {}
+static unsigned blitter_resumes;
+void m68k_blitter_resume(struct M68KEmuContext *ctx, void *cpu)
+{
+    if (cpu && ctx->gil.owner == engine_busy_find_task(nullptr) && ctx->gil.depth == 1 && !ctx->packet_held)
+        blitter_resumes++;
+}
 /* Process layout for task exit and the extracted forget function. The reuse case has no shadows. */
 struct Process { struct Task pr_Task; struct MsgPort pr_MsgPort; };
 void m68k_devices_task_end(struct M68KEmuContext *, struct Task *, struct MsgPort *) {}
@@ -296,6 +301,17 @@ extern "C" void m68k_context_release(struct M68KEmuContext *ctx)
 #include "signal.inc"
 
 #include "reuse.inc"
+
+extern "C" {
+BOOL engine_busy_wait_until(struct M68KEmuContext *ctx, struct M68KTaskState *ts,
+                            struct M68KWait *wait, BOOL (*ready)(struct M68KWait *, void *),
+                            void *data)
+{
+    return wait_until(ctx, ts, wait, ready, data);
+}
+BOOL engine_busy_wait_req(struct M68KTaskState *ts) { return cia_wait_req(ts); }
+struct MsgPort *engine_busy_reply_port(void) { return packet_reply_port(); }
+}
 
 static bool is_task_waiting(HostTask &ht, ULONG mask, unsigned min_count = 1)
 {
@@ -954,11 +970,7 @@ static LONG eng_fpu_step(M68KEngCPU *cpu, M68KEngFPUStep *step)
             mmio_val = d->mmio_fpu_val;
             d->mmio_fpu_pc = 0;
             d->saw_active_in_fpu_step = (ctx->eng_active != FALSE);
-#if HAVE_ENG_WAIT_IDLE
             d->saw_caller_in_fpu_step = (ctx->eng_caller == FindTask(NULL));
-#else
-            d->saw_caller_in_fpu_step = false;
-#endif
         }
         d->log_event("fpu_step:enter");
     }
@@ -1910,10 +1922,8 @@ static void group4_fault_and_stop()
               d.count(&TestDomain::err_state_count) == 0,
               "4a: neither waiter attached or called the engine after waking on fault");
         check(c_ret == 0, "4a: child waiter did not execute FPU or return 42");
-#if HAVE_ENG_WAIT_IDLE
         check(ctx->eng_waiters == nullptr && ctx->eng_caller == nullptr,
               "4a: eng_waiters drained and eng_caller cleared");
-#endif
         destroy_ctx_clean(ctx);
     }
 
@@ -3269,11 +3279,13 @@ static void group9_abandoned_irq_in_service()
         emit16(p, 0x7063);
         emit16(p, 0x4E75);
     }
-    /* Level-4 AUD0 handler: increment aud0_count; if exit_on_aud0 != 0, clear it,
+    /* Acknowledge AUD0, increment aud0_count and, if exit_on_aud0 != 0, clear it,
        call the optional handler gate (-150) and then dos/Exit(77); otherwise RTS. */
     ULONG aud0_code = code + 0x20;
     {
         ULONG p = aud0_code;
+        /* MOVE.W #AUD0,INTREQ(A0) */
+        emit16(p, 0x317C); emit16(p, INTF_AUD0); emit16(p, CUSTOM_INTREQ);
         emit16(p, 0x52B9); emit32(p, aud0_count);       /* ADDQ.L #1,(aud0_count).L */
         emit16(p, 0x4AB9); emit32(p, exit_on_aud0);     /* TST.L (exit_on_aud0).L */
         ULONG beq_at = p;
@@ -3922,6 +3934,7 @@ static void group10_addtask_engine_and_irq()
         ULONG aud0_code = code + 0x20;
         {
             ULONG p = aud0_code;
+            emit16(p, 0x317C); emit16(p, INTF_AUD0); emit16(p, CUSTOM_INTREQ);
             emit16(p, 0x52B9); emit32(p, aud0_count);
             emit16(p, 0x4AB9); emit32(p, exit_on_aud0);
             ULONG beq_at = p;
@@ -4592,6 +4605,91 @@ static void remote_remtask_peers(bool remove_remover)
     destroy_ctx_clean(ctx);
 }
 
+enum class LostPort { deleted, replaced, foreign };
+
+/* A peer takes the port away while a task waits on it. The old native port
+   stays allocated and holds a message, so a read of its queue would return
+   one for an address that is no longer that port. */
+static void waitport_loses_binding(LostPort mode)
+{
+    M68KEmuLibBase base = {};
+    TestDomain domain;
+    g_audio_gate.reset();
+    reset_host_task(main_host_task);
+    auto *ctx = make_ctx(&base, &domain);
+    HostTask waiter;
+    reset_host_task(waiter);
+    struct MsgPort port = {}, other = {};
+    struct Message stale = {};
+    const bool soft = mode == LostPort::replaced;
+    const bool foreign = mode == LostPort::foreign;
+    const ULONG sig = soft ? SIGF_M68KEMU : 1UL << 20;
+
+    port.mp_Flags = PA_SIGNAL;
+    port.mp_SigBit = soft ? SIGB_M68KEMU : 20;
+    port.mp_SigTask = foreign ? &main_host_task.task : &waiter.task;
+    NEWLIST(&port.mp_MsgList);
+    NEWLIST(&other.mp_MsgList);
+
+    m68k_gil_obtain(ctx);
+    m68k_chipset_write16(ctx, 0x09A, 0x7FFF);
+    const ULONG port_addr = M68KEmu_HeapAlloc(ctx, M68K_SIZEOF_MSGPORT, MEMF_CLEAR);
+    const UWORD slot = ctx->num_shadows++;
+    std::memset(&ctx->shadow_map[slot], 0, sizeof(ctx->shadow_map[slot]));
+    ctx->shadow_map[slot].m68k_addr = port_addr;
+    ctx->shadow_map[slot].native_ptr = &port;
+    m68k_gil_release(ctx);
+
+    auto lose_port = [&] {
+        struct List &list = port.mp_MsgList;
+        stale.mn_Node.ln_Succ = reinterpret_cast<struct Node *>(&list.lh_Tail);
+        stale.mn_Node.ln_Pred = reinterpret_cast<struct Node *>(&list.lh_Head);
+        list.lh_Head = list.lh_TailPred = &stale.mn_Node;
+        if (soft)
+            ctx->shadow_map[slot].native_ptr = &other;
+        else
+            shadow_remove(ctx, port_addr);
+    };
+
+    std::atomic<bool> done{false};
+    IPTR result = 1;
+    WorkerThread thread([&] {
+        tls_task = &waiter;
+        m68k_gil_obtain(ctx);
+        {
+            AROSMoira cpu(ctx);
+            cpu.setA(0, port_addr);
+            result = engine_busy_thunk_WaitPort(ctx, &cpu);
+        }
+        m68k_ts_drop(ctx);
+        m68k_gil_release(ctx);
+        publish_checkpoint(done);
+    });
+    wait_blocked_or_done(waiter, done, 1, sig);
+    m68k_gil_obtain(ctx);
+    check(is_task_waiting(waiter, sig) && !done.load() && ctx->chipset_waiters,
+          "WaitPort sleeps on the empty port before the peer runs");
+    lose_port();
+    m68k_gil_release(ctx);
+    engine_busy_signal(&waiter.task, sig);
+    {
+        std::unique_lock<std::mutex> lk(g_event_mu);
+        if (!g_event_cv.wait_for(lk, std::chrono::seconds(2), [&] { return done.load(); }))
+        {
+            std::fprintf(stderr, "FAIL: WaitPort did not return after its port was lost\n");
+            std::_Exit(EXIT_FAILURE);
+        }
+    }
+    thread.join();
+    check(result == 0 && !ctx->faulted && !ctx->chipset_waiters,
+          foreign ? "a deleted port that signals another task ends WaitPort with zero"
+          : soft ? "a replaced soft port ends WaitPort with zero"
+                 : "a deleted port ends WaitPort with zero");
+    if (soft)
+        shadow_remove(ctx, port_addr);
+    destroy_ctx_clean(ctx);
+}
+
 static void group12_mementry_cleanup()
 {
     auto link_memlist = [](M68KEmuContext *ctx, ULONG task_addr, const std::vector<ULONG> &mls) {
@@ -5211,6 +5309,120 @@ static void group12_mementry_cleanup()
     finish_group("group12 AddTask tc_MemEntry cleanup");
 }
 
+/* A second task asks for the lock while a private DOS wait sleeps, wakes for
+   nothing and gets its reply. As in a native call it must not get in before
+   the waiter has the result, whether it would then write, end or block. */
+static void private_packet_keeps_lock(bool timer)
+{
+    M68KEmuLibBase base = {};
+    TestDomain domain;
+    setup_delay_timer(timer ? DelayTimer::pending : DelayTimer::disabled);
+    reset_host_task(main_host_task);
+    auto *ctx = make_ctx(&base, &domain);
+    HostTask reader, peer;
+    std::atomic<bool> peer_in{false}, peer_waited{false};
+    bool kept = false, held = false;
+    const unsigned resumes = blitter_resumes;
+    enum M68KPacketStatus status = M68K_PKT_STOPPED;
+    struct M68KPacketResult result = {};
+
+    WorkerThread wait_thread([&] {
+        tls_task = &reader;
+        m68k_gil_obtain(ctx);
+        {
+            AROSMoira cpu(ctx);
+            auto *ts = m68k_ts(ctx);
+            ts->cur_cpu = &cpu;
+            status = engine_busy_packet(ctx, &result);
+            kept = !peer_in.load();
+            held = ctx->gil.owner == &reader.task && ctx->gil.depth == 1 && !ctx->packet_held;
+            ts->cur_cpu = nullptr;
+            m68k_ts_timers_free(ts);
+        }
+        m68k_gil_release(ctx);
+    });
+    wait_for_checkpoint([&] { return is_task_waiting(reader, SIGF_M68KEMU); });
+    WorkerThread peer_thread([&] {
+        tls_task = &peer;
+        m68k_gil_obtain(ctx);
+        publish_checkpoint(peer_in);
+        m68k_gil_release(ctx);
+    });
+    wait_for_checkpoint([&] { return peer_in.load() || is_task_waiting(peer, SIGF_M68KEMU); });
+    peer_waited = !peer_in.load();
+    engine_busy_signal(&reader.task, SIGF_M68KEMU);
+    wait_for_checkpoint([&] { return is_task_waiting(reader, SIGF_M68KEMU, 2); });
+    check(peer_waited && !peer_in.load(), "a private DOS wait keeps the lock while it sleeps");
+    engine_busy_packet_answer();
+    wait_thread.join();
+    check(blitter_resumes == resumes + 1, "the blit queue runs with a single hold of the lock");
+    peer_thread.join();
+    check(status == M68K_PKT_REPLIED && result.res1 == 5 && result.res2 == 6 &&
+          result.no_timer == !timer, "the private DOS wait returns the handler's reply");
+    check(kept && held, "the waiter has its result before another task runs");
+    check(peer_in.load(), "the other task runs after the private DOS wait");
+    setup_delay_timer(DelayTimer::disabled);
+    destroy_ctx_clean(ctx);
+}
+
+static std::atomic<bool> control_waits;
+void engine_busy_control_wait(void)
+{
+    publish_checkpoint(control_waits);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+/* One task is out in DoIO() for an input handler command: it has given up
+   the program lock but keeps the control semaphore, and must take the lock
+   back first. Another one has given up the lock to wait for the semaphore.
+   An interrupt server that needs it during a private DOS wait would never
+   get it from either, so the wait must not begin. */
+static void input_control_keeps_native_call(void)
+{
+    M68KEmuLibBase base = {};
+    TestDomain domain;
+    reset_host_task(main_host_task);
+    auto *ctx = make_ctx(&base, &domain);
+    HostTask holder, next;
+    std::atomic<bool> out{false}, taken{false}, finish_holder{false}, finish_next{false};
+    control_waits.store(false);
+
+    auto peer_out = [&] {
+        m68k_gil_obtain(ctx);
+        const bool seen = m68k_chipset_peer_out(ctx);
+        m68k_gil_release(ctx);
+        return seen;
+    };
+    auto command = [&](HostTask &task, std::atomic<bool> &reached, std::atomic<bool> &finish) {
+        tls_task = &task;
+        m68k_gil_obtain(ctx);
+        engine_busy_control_obtain(ctx);
+        m68k_gil_release(ctx);
+        publish_checkpoint(reached);
+        wait_for_checkpoint([&] { return finish.load(); });
+        m68k_gil_obtain(ctx);
+        engine_busy_control_release(ctx);
+        m68k_gil_release(ctx);
+    };
+    check(!peer_out(), "no input handler command is out before the test");
+    WorkerThread holder_thread([&] { command(holder, out, finish_holder); });
+    wait_for_checkpoint([&] { return out.load(); });
+    check(peer_out(), "a task that keeps the control semaphore in DoIO() is seen");
+    WorkerThread next_thread([&] { command(next, taken, finish_next); });
+    wait_for_checkpoint([&] { return control_waits.load(); });
+    m68k_gil_obtain(ctx);
+    check(ctx->input_controls == 2, "a task that waits for the control semaphore is counted");
+    m68k_gil_release(ctx);
+    publish_checkpoint(finish_holder);
+    wait_for_checkpoint([&] { return taken.load(); });
+    holder_thread.join();
+    check(peer_out(), "the next holder of the control semaphore is seen");
+    publish_checkpoint(finish_next);
+    next_thread.join();
+    check(!peer_out(), "nothing is out after the last command");
+    destroy_ctx_clean(ctx);
+}
+
 static void check_task_callback(bool orphan)
 {
     M68KEmuLibBase base = {};
@@ -5233,7 +5445,13 @@ static void check_task_callback(bool orphan)
     {
         m68k_ts_main(ctx);
         m68k_gil_obtain(ctx);
+        auto *ts = m68k_ts(ctx);
+        ts->file_reply = packet_reply_port();
+        assert(ts->file_reply && !ts->cia_req);
+        SetSignal(SIGF_M68KEMU, SIGF_M68KEMU);
         m68k_ts_drop(ctx);
+        check(!ts->file_reply && !(SetSignal(0, 0) & SIGF_M68KEMU),
+              "task drop releases the private port and clears its wake before reuse");
         m68k_process_forget(ctx, FindTask(NULL));
         m68k_gil_release(ctx);
         ctx->tasks[1].task = FindTask(NULL);
@@ -5288,10 +5506,17 @@ int main()
     remote_remtask_wait(RemovalWait::fallback);
     remote_remtask_waitport(false);
     remote_remtask_waitport(true);
+    waitport_loses_binding(LostPort::deleted);
+    waitport_loses_binding(LostPort::replaced);
+    waitport_loses_binding(LostPort::foreign);
     remote_remtask_loop();
     remote_remtask_peers(false);
     remote_remtask_peers(true);
     group12_mementry_cleanup();
+    private_packet_keeps_lock(true);
+    private_packet_keeps_lock(false);
+    input_control_keeps_native_call();
+    finish_group("private DOS wait and the program lock");
     check_task_callback(false);
     check_task_callback(true);
     finish_group("First task address reuse and orphan state");

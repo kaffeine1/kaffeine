@@ -149,6 +149,13 @@ MemHeaders' chunk lists, so a program that walks `MemList` sees the real state;
   area, blocks with a bad header, and blocks already on the free list (the
   program's `FreeMem()` takes any pointer); then address-ordered insertion with
   forward and backward coalescing
+- **Pins**: `m68k_heap_pin()` keeps the one live block that holds a span
+  allocated while native code writes there and an interrupt handler of the
+  program can run. A free of that block is remembered and carried out by the
+  last `m68k_heap_unpin()`. A free that only touches it is ignored. The pin
+  covers the allocation as a whole. It does not follow parts that a program
+  hands out of the block itself with its own `MemHeader`, `Allocate()` and
+  `Deallocate()`: a part reused during the write is overwritten
 - **AvailMem**: `M68KEmu_HeapAvail()` handles `MEMF_CHIP`, `MEMF_FAST`,
   `MEMF_TOTAL` and `MEMF_LARGEST`
 - **AllocAbs**: `M68KEmu_HeapAllocAbs()` carves an aligned block spanning a fixed
@@ -464,6 +471,8 @@ containing `auto` alongside `m68kjit.library`. Setting `M68KEMU_CPU` to
    registers and the last instructions when tracing, stop the program
 3. Scan `ctx->libs[]` for the jump table containing PC; LVO = `lib->m68k_addr - pc`
 4. `m68k_sync_windowptr()` copies the program's `pr_WindowPtr` to the native process
+   unless this task has a file packet out. In that case `packetWaitAllows()`
+   checks the call before either table, including calls to saved original entries.
 5. Search the manual table (`lib->thunks[]`), then the generated one
    (`lib->gen_thunks[]`); the first entry with that LVO and a non-NULL function wins
 6. Pop the JSR return address, record `ts->cur_cpu`, call the thunk, record the
@@ -489,7 +498,7 @@ Both the interpreter and the JIT use this dispatch. The input callback CPU
 uses `inputThunk()` for `Signal()` and the same result rule without a task state.
 A disk library or a 68k replacement installed by `SetFunction()` returns its
 own flags. A call to a displaced native entry still gets the native result flags.
-An LVO without a thunk returns 0 by the same rule.
+An LVO that reaches lookup without a matching thunk returns 0 by the same rule.
 
 Outside the fault stub, jump tables and saved thunk entries, Moira stacks
 the opcode PC in a format 0 frame and follows the program's vector 10 at
@@ -630,27 +639,38 @@ the remaining E ticks up to microseconds.
 The run loop advances the chipset clocks every 1024
 instructions and checks the interrupt level before every instruction:
 `m68k_chipset_poll_irq()` raises the IPL of the highest pending and
-enabled level, except a level at or below one already in service
-(`irq_active`). A poll that reports no level also clears the CPU's previous
+enabled level, excluding requests held for retry and levels at or below
+one already in service (`irq_active`). A poll that reports no level also clears the CPU's previous
 sample. When the CPU takes the autovector, `didJumpToVector()` asks
 `m68k_chipset_irq_vector()` where to go: a guest vector stays in control; at
 the stub, a level already in service or with nothing pending returns through
 the RTE at 0x100, and
 a pending PORTS, COPER, VERTB or EXTER request with no handler is an empty
 server chain, acknowledged before the same RTE. An unhandled SOFTINT also
-gets acknowledged there. Other unhandled vector sources go to the FAULT
+gets acknowledged there. An audio request with no vector is acknowledged and
+its `INTENA` bit cleared, as `audio.device` does on Amiga hardware for a
+channel without a write. A program can therefore restore an empty vector
+before it masks the source. Other unhandled vector sources go to the FAULT
 stub. Otherwise the stub runs. At IRQ_FIRST and
 IRQ_RETURN `stepChipsetIRQ()` asks `m68k_chipset_irq_next()` for the next
 call and loads D1 = the pending request mask, A0 = $DFF000, A1 = `is_Data`,
 A5 = `is_Code`, A6 = SysBase before `jsr (a5)`. As in Exec, a server returning
-with the Z flag clear ends its chain; a sole vector handler gets its request
-already acknowledged, and a chain acknowledges its request at the end. The
+with the Z flag clear ends its chain. The dispatcher acknowledges a chain
+at the end. A `SetIntVector()` handler sees its bit set in `INTREQR` and
+clears it by writing `INTREQ`. If it clears other channels too, the dispatcher
+skips their sole handlers. Clearing a bit also cancels its retry. The
 stub jumps to IRQ_EXIT when no call is left or when another task owns the
-level in service. A task parked in a native `Wait()`
-runs the same chains on a nested CPU (`M68KEmu_ServiceWaitIRQs()`). ExecBase's
+level in service. A task parked in a native `Wait()` runs handlers and
+chains on a nested CPU (`M68KEmu_ServiceWaitIRQs()`).
+`m68k_chipset_wait_irq()` starts a pass and `m68k_chipset_wait_irq_next()`
+selects further requests in that pass. A sole handler that leaves its
+request set gets a positive retry delay in a native wait. A different
+deliverable request still gives an immediate deadline. The waiter checks
+level 3 ownership again after polling audio, which can release the program
+lock. ExecBase's
 `VBlankFrequency` and `PowerSupplyFrequency` read 50.
 
-A parked task takes an enabled audio request (AUD0 to AUD3, level 4) as
+A parked task takes a new enabled audio request (AUD0 to AUD3, level 4) as
 soon as it is pending, also when the program set the bit in `INTREQ` itself
 and the library holds no audio allocation of its own (`paula_wait_pending()`
 in `m68kemu_chipset.c`).
@@ -666,7 +686,9 @@ as on an Amiga, where the system's own servers keep the chain enabled.
 SOFTINT enable and request. It neither sets nor clears INTREQ.
 
 If a task ends in a handler, its active shared request is acknowledged and
-the rest of its chain is skipped. Other pending requests can still be served,
+the rest of its chain is skipped. The request of a `SetIntVector()` handler
+stays set if the handler had not cleared it, and another task can take it
+again. Other pending requests can still be served,
 including CIA sources. A nested call drops only levels it took and still owns.
 
 No interrupt service starts while another task's engine call is out (see
@@ -687,6 +709,8 @@ the program's code has a `struct M68KTaskState` (`m68kemu_intern.h`,
 |-------|---------|
 | `task` | the native task; NULL marks a free slot |
 | `cur_cpu`, `nest_cpu[8]`, `nest_depth` | the CPU whose library call is running, and the CPUs for nested calls into 68k code |
+| `file_reply` | private DOS reply port allocated on first use and released at task teardown |
+| `file_packet_out` | set from private send through exact reply collection, including drain |
 | `msgstack[16]`, `msgdepth` | BOOPSI methods passed to 68k dispatchers, so a superclass call gets the native method back |
 | `tail_pc`, `tail_d0/a0/a6` | 68k code to run after a thunk, as if the caller had called it |
 | `ccr_valid`, `ccr_val` | condition codes set by a thunk |
@@ -700,8 +724,8 @@ the program's code has a `struct M68KTaskState` (`m68kemu_intern.h`,
 Normal runner return and self-removal use nested CPU flags.
 
 `m68k_ts_drop()` drains
-eligible device requests before freeing the task's nested CPUs, timer requests
-and stash (see [Device I/O Path](#device-io-path)).
+eligible device requests before freeing the task's nested CPUs, timer requests,
+private DOS reply port and stash (see [Device I/O Path](#device-io-path)).
 It also releases any chipset interrupt levels the task still owns.
 Idle task timer requests have a zero message node type after setup or reply collection.
 
@@ -715,24 +739,150 @@ it clears `emu_task` and sets `main_task_reused`, keeping slot 0 reserved.
 Engine and nested callback checks use `ctx->running` only for a non-NULL
 `emu_task` match. Other states use their own `running`, including the orphan.
 
-The reply port belongs to the native task in that state and uses the
-Exec-reserved `SIGB_M68KEMU`. Guest semaphore handovers use the same bit and
-check the queued request for the grant. Native Exec semaphores use
-`SIGB_SINGLE` independently.
+The timer and private DOS reply ports belong to the native task in
+that state and use the Exec-reserved `SIGB_M68KEMU`. Program semaphore
+handovers use the same bit and check the queued request for the grant.
+Native Exec semaphores use `SIGB_SINGLE` independently.
 
 ### The Program Lock
 
 The emulator's state (memory, shadow registry, maps) is shared, so a CPU runs
 68k code only while its task holds `ctx->gil`. Its FIFO wait queue uses
 `SIGF_M68KEMU`. Each waiter checks its own grant after a wake because chipset
-timers and guest semaphore handovers share the bit. Guest `Signal`, `SetSignal`
-and `Wait` mask the bit at the thunk boundary.
+timers, private DOS replies and program semaphore handovers share the bit.
+Program calls to `Signal`, `SetSignal`, `Wait` and `CheckSignal` mask the
+bit at the thunk boundary.
+
+The private file packet sender allocates a reply port on first use and
+keeps it in the task state until `m68k_ts_timers_free()`, even if timer
+setup fails. The port shares the private signal bit. A wake is only a
+reason to check its queue. Collection requires the original message,
+its link to the packet and the packet's link back. A fault, removal or
+missing timer switches to a drain without interrupt service. Even one
+foreign message ends interrupt service for the rest of this call. The
+collector discards it without replying and drains until the exact reply
+arrives. The handler must reply exactly once. A missing reply can keep
+the task alive indefinitely.
+
+The program lock stays with the sending task until the reply has been
+collected, as during a native call. `m68k_file_packet()` holds it a
+second time, so a release in `wait_until()` or in an interrupt handler
+that waits only changes the depth. `ctx->packet_held` keeps
+`paula_drop_gil()` from giving up the whole depth. Interrupt handlers run
+on the waiting task. The other tasks of the program and its input
+handlers wait for the lock.
+
+Signal waits, timer-backed `Delay()`, pending timer device waits and
+private `WaitForChar()` and `Read()` calls with a timer share
+`wait_until()`. It tests the caller's condition under the GIL before
+sleep and after each wake unless a fault or removal ends the wait. A
+private wake alone cannot satisfy a program signal mask.
 
 Chipset waits register under the GIL before releasing it for native `Wait()`.
 An arming change or the release of an abandoned interrupt level detaches and
 signals those waiters once. After taking the GIL again they serve any due IRQ
 and recompute the deadline. The native wait mask includes the private bit even
 when there is no timer deadline.
+
+The wait services chipset interrupt servers. A server can call `Cause()`
+to run a software interrupt synchronously.
+
+Device replies on the twin of a program's `PA_SOFTINT` port share the
+private bit. Signal waits, private DOS waits and `WaitPort()` on such a
+port set `soft_replies`, so `wait_until()` looks for a reply interrupt under
+the lock before the first sleep and after each wake, including a wake for a
+program signal. After it has run one it signals the private bit again,
+because more replies can already be queued. A `Delay()` that waits on the
+bridge timer does the same. `Delay()` and `WaitTOF()` take that timer while
+a request of the task on a soft port still has its interrupt to run, also
+without a chipset interrupt. `WaitTOF()` then lasts one tick. If the timer
+cannot be opened, both stay native. Such a native wait, `WaitIO()` and
+`DoIO()` on the timer device and native calls that block leave these
+interrupts to the outer loops.
+
+`WaitPort()` on a native port waits in the bridge on the port's signal bit,
+also when the port signals another task or none. When it resumes, the same
+program address must still name the same native port. A missing or replaced
+binding returns zero before the queue is read. Deleting a port does not
+wake a waiter that sleeps on the port's own signal. The binding is then
+checked only once that signal arrives. The check compares the
+two addresses. If a port from `CreateMsgPort()` is deleted and created again
+with both the program block and the native port at the same addresses, the
+new port cannot be told from the old one. A freed twin stays allocated until
+the context ends, so this cannot happen to a port the program built.
+
+The server runs on the waiting task with the program lock held. A
+blocking DOS thunk would keep the server from ending, and the wait from
+serving other interrupts. A second private wait would share the first
+wait's port and could discard its reply as foreign, leaving the first
+wait stuck forever. A native DOS packet uses the separate Process port.
+The guard checks only `dos.library` vectors on the sending task until
+collection, including nested callbacks and saved entries. Other tasks
+cannot call DOS before the wait gives the lock back. The guard does not
+refuse `OpenLibrary()`, `OpenDiskFont()` or other library calls that
+perform DOS I/O in native code. They can still block with the program lock
+held.
+
+`packetWaitAllows()` admits local operations such as process field
+access, buffer changes, conversions, list traversal, nonblocking list
+locks and memory management. The private wait owns the packet and port,
+and no longer needs the stream buffer or the Process's selected handles.
+A private `Read()` still lends its destination to the handler: the pin on
+that heap block delays a free by a server, which may see the data arrive.
+`FreeArgs` releases parse storage. `FreeDosObject` is local except for
+`DOS_CLI`, whose command path can require `UnLock` packets. `ReplyPkt`
+can queue a native reply without waiting. Its thunk still rejects a
+packet in program memory. `AbortPkt` is a no-op on AROS.
+
+`Delay` has its own timer path. Its release only changes the depth here, so
+the lock stays with the waiting task. The same holds for every wait in a
+server and in a device reply interrupt. A wait that a device or a timer
+ends returns. A wait that only another task of the program or one of its
+input handlers can end never returns, and the DOS call does not return
+either:
+
+- `Wait()`, `WaitPort()`, `WaitIO()`, `DoIO()` and socket calls for a
+  signal, message, reply or data that such a task must send;
+- an `ADCMD_ALLOCATE` or an open of audio.device that waits for channels such
+  a task holds, without `ADIOF_NOWAIT`;
+- `ObtainSemaphore()`, its shared and list forms, and `OwnBlitter()` while
+  such a task is the owner;
+- `WaitBlit()`, and `OwnBlitter()` with nodes in the blit queue, when a blit
+  has no DMA and only such a task turns it on.
+
+AmigaOS does not allow interrupt code to wait. It runs above all tasks, on
+whichever task was interrupted, so the other task could not run there either.
+A native call runs no server until DOS returns, and a wait in the server then
+gives the lock to the other task.
+
+`Signal()`, `Cause()`, `PutMsg()`, `ReplyMsg()`, `GetMsg()`, `CheckIO()`,
+`AbortIO()`, `SendIO()`, `BeginIO()`, `Disable()`, `Forbid()`,
+`AttemptSemaphore()`, `QBlit()`, `QBSBlit()`, `DisownBlitter()` and accesses to
+the custom chips and CIAs do not wait for another task of the program.
+The blit calls leave their nodes for the end of the DOS call. If a blit has no
+DMA then, the call returns only when another task has enabled it, and never if
+only the waiting task would do so afterwards. See **Blit queue** under
+"Blitter and Paula Audio".
+`RemTask()` of another task is refused in a server. A command for
+clipboard.device is refused with `IOERR_UNITBUSY` until the reply is
+collected: the device does DOS I/O on the sending task and waits for a unit
+that another task can hold. `CBD_CURRENTREADID` and `CBD_CURRENTWRITEID` with
+a request that has no room for the ID still report `IOERR_BADLENGTH`.
+
+`SendPkt` still requires a nonzero, unshadowed packet address in program
+memory and passes through the usual packet checks. The guard also lets
+`PutMsg()` through. If either call sends a file packet to a projected file
+port on the waiting task, `m68k_fh_putmsg()` answers it with -1 and
+`ERROR_OBJECT_IN_USE` before any native DOS call. That call would wait on
+the Process port and could take a device reply queued there. Messages to
+other ports are not affected.
+
+For other DOS calls, `m68k_refuse_packet_call` sets `IoErr()` to
+`ERROR_OBJECT_IN_USE` and logs the first refusal per context. Call
+tracing records each refusal. The dispatcher returns the failure value
+through the normal call frame. A program cannot detect a refused void
+call from its result. Only an explicit error check before another call
+overwrites it can expose the refusal. The outer reply sets its error last.
 
 - `m68k_gil_obtain()` takes the lock and moves the task's saved Forbid()/Disable()
   nesting into `ctx->forbid/disable`; `m68k_gil_release()` saves it back. Exec
@@ -759,8 +909,10 @@ when there is no timer deadline.
 - Calls that wait release the lock around the native call: `Wait`, `WaitPort` on
   a native port, `Delay`, `DoIO`, `WaitIO`, `ObtainSemaphore` on a native
   semaphore, and the 68k semaphore and port waits.
-  A serviced timer request releases the lock for each sleep and collects
-  the completed reply under the lock.
+  A serviced timer request releases the lock for each sleep. The completed
+  reply of any request is collected under the lock.
+  A private `WaitForChar()` or `Read()` keeps the lock, as the native call
+  does.
   `RemTask` of another AddTask runner releases the lock while waiting for
   teardown or detachment.
 - `Forbid`/`Permit` count `ctx->forbid`; `Disable`/`Enable` count both
@@ -819,6 +971,14 @@ program's memory (up to 12 tags are passed on):
   with `m68k_bptr_in()`; `NP_Priority`, `NP_Close*`, `NP_Cli` and
   `NP_FreeSeglist` pass through (every `NP_FreeSeglist`, in its order; only the
   first active one decides who owns a copied 68k seglist).
+
+While the parent holds the program's lock, `create_proc` also writes
+`NP_ExitCode` and `NP_ExitData` to `pr_ExitCode` and `pr_ExitData` in the
+68k Process of a child running 68k code. The program can read both fields as
+data from its first instruction, with or without an exit code. The bridge
+uses the values saved in its child record for the exit call, so later changes
+to either field by the program have no effect on that call. Native children
+receive the bridge's own exit hook and context data.
 
 The parent counts the child in `ctx->num_children` before it runs and takes a
 hold on the context (below). `Cli()` decodes the caller's guest `pr_CLI` BPTR
@@ -890,8 +1050,7 @@ from starting removal.
 
 The private signal wakes the bridge wait after a full lock release and
 scheduling of the target. This covers `Wait()`, timer-backed `Delay()`, and
-`WaitPort()` on a program port or a native port with `mp_Flags == PA_SIGNAL`
-signalling the target. A stopped timer-backed Delay reaps its timer request.
+`WaitPort()` on a program port or a native port. A stopped timer-backed Delay reaps its timer request.
 A serviced timer request also wakes, then resumes the device's native stop
 and collection path.
 An AddTask runner with its own task state normally uses its `UNIT_MICROHZ`
@@ -929,8 +1088,8 @@ retook the lock following an earlier call. A full bridge-wait release marks
 the wait as exempt. On timeout the bridge logs the native wait and
 detaches the runner. A call returning at the last
 sample can still be reported before the runner registers for the lock.
-Native device I/O, native semaphore acquisition and native `WaitPort()`
-outside the bridge's signal path can ignore the private signal.
+Native device I/O and native semaphore acquisition can ignore the private
+signal.
 
 At either this bound or the polling `WaitIO()` bound, the bridge removes
 the shadow and clears the runner's Task address under the lock. `RemTask()`
@@ -987,6 +1146,13 @@ has returned.
 
 ### 68k Semaphores
 
+The manual Exec thunks for `InitSemaphore`, `ObtainSemaphore`,
+`ObtainSemaphoreShared`, `ReleaseSemaphore`, `ObtainSemaphoreList`,
+`ReleaseSemaphoreList`, `AddSemaphore` and `RemSemaphore` return the program's
+D0 to the dispatcher. A library can keep its base in D0 across these calls.
+`AttemptSemaphore` and `AttemptSemaphoreShared` still return success or
+failure in D0.
+
 A `SignalSemaphore` the program initialises lives in its memory in 68k layout
 (`ss_NestCount` 14, `ss_WaitQueue` 16, `ss_Owner` 40, `ss_QueueCount` 44) and is
 operated on there by `m68k_sem_init/obtain/release/list()` in `m68kemu_tasks.c`,
@@ -1029,7 +1195,9 @@ A message the program makes lives in its memory in 68k layout. `m68k_deliver()`
 A port the program built itself and passes to a native call (a reply port for
 `OpenDevice`, a commodities `CX_SEND` object) gets a native twin on the same task
 and signal bit (`m68k_port_twin()`), registered as its shadow under tag 19
-(`SHADOW_PORT_TWIN`). When `M68KEmu_HeapFree()` frees the guest block holding
+(`SHADOW_PORT_TWIN`). While a device request names it with a `PA_SOFTINT`
+action, the twin signals the submitting task on the private wake bit instead.
+When `M68KEmu_HeapFree()` frees the block holding
 such a port, `m68k_port_twins_freed()` drops its shadow entry and atomically
 disarms the old native port (`PA_IGNORE`, `mp_SigTask = NULL`) so a later port
 at that address gets a fresh twin for the new task while any in-flight reply
@@ -1113,6 +1281,8 @@ m68k base layout synced from the native base (`GfxBase`, `IntuitionBase`,
 `GfxBase->DefaultFont` via `OpenFont()` under `Forbid()`/`Permit()`, creates a
 68k `TextFont` shadow for it, and holds that reference until
 `M68KEmu_DestroyContext()` releases it via `m68k_gfxbase_cleanup()`.
+On each `shadow_sync()` of `GfxBase`, the program's `DisplayFlags` has
+`PAL` and `REALLY_PAL` set and `NTSC` clear. The other flags are the native ones.
 `m68k_publish_base()` names the base and links it into the ExecBase
 `LibList`, `DeviceList` or `ResourceList`. Devices get a base with 16 vectors at
 `OpenDevice()`, class libraries one with 24, the BOOPSI pseudo-library one with 8.
@@ -1157,8 +1327,8 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 
 | Table | Library | Entries | File |
 |-------|---------|---------|------|
-| `m68kemu_thunks_exec` | exec.library | 90 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_dos` | dos.library | 80 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_exec` | exec.library | 92 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_dos` | dos.library | 82 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_intuition_manual` | intuition.library | 49 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_graphics_manual` | graphics.library | 44 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_gadtools_manual` | gadtools.library | 15 | `m68kemu_thunks.c` |
@@ -1177,7 +1347,9 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `boopsi_tab` | "boopsi" pseudo-library | 1 | `m68kemu_boopsi.c` |
 | `clib_plain`, `clib_layout`, `clib_nodes`, `clib_listbrowser` | class libraries | 1, 3, 5, 6 | `m68kemu_boopsi.c` |
 
-The library tables together hold 454 entries.
+The library tables together hold 458 entries.
+The manual DOS entry at -204 takes precedence over the generated
+`WaitForChar()` entry.
 
 ### Handling Families
 
@@ -1214,7 +1386,8 @@ The library tables together hold 454 entries.
   `FindSemaphore` thunk: the program's own first, then exec's, which take
   exec's locks; `IntrList`, `TaskReady` and `TaskWait` are empty lists)
 - Tasks: `FindTask`, `Forbid`/`Permit`/`Disable`/`Enable`, `Wait`, `SetSignal`,
-  `Signal`, `SetTaskPri`, `StackSwap`, `SuperState`/`UserState`, `Supervisor`,
+  `SetExcept`, `AllocSignal`, `Signal`, `SetTaskPri`, `StackSwap`, `SuperState`/`UserState`,
+  `Supervisor`,
   `AllocTrap`/`FreeTrap` (on the task's own mask, see Missing Structs);
   `AddTask` validates the 68k `Task` and stack in program memory (defaulting a
   cleared `ln_Type` to `NT_TASK`), sets up its trap defaults, and runs it in
@@ -1256,6 +1429,70 @@ The library tables together hold 454 entries.
 - File handles, locks and seglists travel as native BPTR handles
   (`Open`, `Close`, `Read`, `Write`, `Seek`, `Lock`, `UnLock`, `CurrentDir`,
   `LoadSeg`, `UnLoadSeg`, `NewLoadSeg`, `Input`, `Output`)
+- `WaitForChar()` and `Read()` resolve D1 once. A live Process can wait
+  privately on a projected file, its opaque alias or a selected input or
+  output stream.
+  It must be on its current CPU with the program lock held once, outside
+  callbacks, `Cause()` and interrupt service. Its native port must signal
+  that task on `SIGB_DOS` and `pr_PktWait` must be null.
+  `m68k_chipset_peer_out()` must find no other task inside native audio I/O,
+  an engine call or an input handler command. The last one holds the
+  `input_control` semaphore, and `ctx->input_controls` also counts the tasks
+  that wait for it. An interrupt handler that needs any of them would have to
+  give up the lock until that task is done.
+- `IsInteractive()` tests the handle's interactive flag. `WaitForChar()`
+  waits privately only on streams that report interactive. `Read()` does not
+  ask: native DOS sends the same `ACTION_READ` to every handler, so files,
+  consoles, pipes and other streams are treated alike.
+- `Read()` takes the private port while `m68k_chipset_wait_source()` finds
+  an armed chipset interrupt with a program handler that a wait could
+  start, or while a request of the reading task on a `PA_SOFTINT` port still
+  has its interrupt to run. Music goes on while a file loads or a console
+  waits for a line.
+  The choice is made once per call, with the interrupt mask of the reading
+  task. If that task has raised its level to the handler's or above, or any
+  level for a device reply interrupt, the call stays
+  native and no handler runs, even when another task could take the
+  interrupt. A handler armed after a native read has begun waits for its end.
+- AROS `PIPE:` sets the flag on open and on open from a lock, so eligible
+  pipe waits go through the private port. Its handler takes the default
+  case for `ACTION_WAIT_CHAR`. Both paths give the program zero in D0 and
+  `ERROR_ACTION_NOT_KNOWN` in `IoErr()`.
+- For a stopped or faulted caller or a task with a private packet out,
+  the thunk returns zero, or -1 for `Read()`, without sending or changing
+  `IoErr()`. The dispatcher refuses a second call before it reaches the thunk.
+  Otherwise the thunk uses native DOS for null handles, streams without
+  a handler and callers ineligible for a private wait.
+- `m68k_file_packet()` sends `ACTION_WAIT_CHAR` to the native `fh_Type`
+  with signed D2 in microseconds, including zero. The handler decides
+  readiness and timeout. The wait consumes no input. The sender leaves
+  the Process queue alone and never dereferences the FileHandle after
+  submission. The busy flag still belongs to program packets.
+- `Read()` sends `ACTION_READ` with `fh_Arg1`, the host address of the
+  buffer and the length. The handler writes to program memory while
+  interrupt handlers of the program run, so the whole span must lie in the
+  fixed root stack or in one live heap block, which `m68k_heap_pin()` keeps
+  allocated until the reply is collected. Loaded hunks, pool blocks and the
+  stacks of other tasks are heap blocks. Any other buffer and a negative
+  length keep the native call. So does a heap block without a record,
+  because the allocation table could not grow when the block was
+  allocated. A zero length needs no pin.
+- Only interrupt handlers run during a private wait. Another task that
+  calls DOS, on this stream or another, gets the lock after the wait, so
+  the program has at most one private DOS wait at a time.
+- The console handler sends CTRL-C to the task whose `Open()`, `Read()` or
+  `Write()` it saw last. It takes that task from the reply port of the
+  packet, so a private `Read()` names the waiting task, as a native one does,
+  and no other task of the program can replace it before the reply. CTRL-C
+  does not end the read: the signal stays pending until the line is there.
+  `WaitForChar()` does not change that task, on the private or on the native
+  path. If another task of the program wrote last and ended before such a
+  wait began, CTRL-C can signal a task that no longer exists.
+- A bad port or failed packet allocation returns zero with the old
+  `IoErr()`. Failure to create the private port releases the unsent
+  packet, restores the old error and makes the native call.
+  After submission there is no retry. The reply supplies D0 and
+  `IoErr()`. Missing timer service is logged once per context.
 - After checking for a `LoadSeg()` or `NewLoadSeg()` record, `UnLoadSeg()`
   leaves the image with m68kemu and logs an Information entry only for a
   nonzero BPTR below `M68KEMU_HANDLE_BASE` with room for its four-byte
@@ -1700,7 +1937,19 @@ memory; `CallHookPkt` calls a 68k hook; `SDivMod32`, `UDivMod32`, `SMult64`,
 
 **locale.library**: `FormatDate` and `FormatString` use the character-hook
 mechanism (the native call collects the characters; a 68k stub run through
-`tail_pc` calls the program's hook once per character, NUL included);
+`tail_pc` calls the program's hook once per character, NUL included).
+Each call keeps its hook, object, result and bounded text in a separate
+block so a hook can format again and other tasks can format concurrently.
+The stub frees the block after the hook returns from the closing NUL.
+It takes the first zero character as the closing one, so `%c` with a zero
+argument ends delivery there. Native locale continues to the end of the
+format.
+If the hook never returns to the stub, the block stays allocated in the
+program's heap until the context ends. If the allocation of the block or
+of the shared routine fails, or gives a span that does not lie whole in
+program memory, the thunk writes nothing there, skips the hook and returns
+its usual result. A damaged heap that gives a span inside program memory is
+not detected.
 `FormatString` reads its template with locale's own grammar (positions
 `%n$`, lengths `l`, `ll` and `i`), lays the arguments out by position in the
 program's stream and in a native one, returns the program's stream behind the
@@ -1747,9 +1996,9 @@ are set through `ts->ccr_val`.
 
 ### Auto-Generated Thunk Type Translations
 
-`m68kemu_thunks_gen.c` holds 788 thunks for 17 libraries
+`m68kemu_thunks_gen.c` holds 786 thunks for 17 libraries
 (`m68kemu_all_gen_libs_count`): asl 8, commodities 29, cybergraphics 23,
-datatypes 30, diskfont 3, dos 112, exec 79, expansion 22, gadtools 17, graphics
+datatypes 30, diskfont 3, dos 112, exec 77, expansion 22, gadtools 17, graphics
 167, icon 21, iffparse 40, intuition 127, keymap 4, layers 40, locale 25,
 utility 41. The generator (`m68kemu_thunkgen.py`) classifies each parameter from
 the NDK prototype:
@@ -1770,7 +2019,7 @@ Return values: the 425 names in `VOID_FUNCTIONS` return 0; the 21 functions in
 `LockPubScreen`, `CreateGadgetA`, `CreateMenusA`, ...) wrap the result with
 `shadow_create_by_name()`; a `BPTR` result goes through `m68k_bptr_out()`;
 anything else is cast to IPTR and translated by the dispatcher. `SKIP_LIBRARIES`
-(78 names) and `SKIP_FUNCTIONS` (153 names, the manually implemented and the
+(78 names) and `SKIP_FUNCTIONS` (155 names, the manually implemented and the
 private ones) are left out.
 
 ## Shadow Struct Engine
@@ -1784,7 +2033,7 @@ private ones) are left out.
 | `shadow_destroy(ctx, layout, m68k_addr)` | Remove from the registry, free the m68k block. |
 | `shadow_find_layout(name)` | Linear scan of `shadow_gen_layouts[]`. |
 | `shadow_create_by_name(ctx, name, native)` | `shadow_find_layout` + `shadow_create`. |
-| `shadow_init_execbase(ctx, m68k_base, native)` | ExecBase init: syncs the layout, leaves the unmapped `AttnFlags` to `M68KEmu_Execute()`, sets `VBlankFrequency`/`PowerSupplyFrequency` = 50, `ThisTask` → a 228-byte Process stand-in with a 64-byte CLI (`cli_DefaultStack` 4096, `cli_CommandName`), `pr_CIS`/`pr_COS`, `ex_EClockFrequency`, `lib_IdString` -> ROM copy, the `MemList` with the two region MemHeaders, empty `LibList`/`DeviceList`/`ResourceList` (then publishes the bases made so far), and, through `m68k_execbase_private()`, five empty lists in the program's memory (`IntrList`, `PortList`, `TaskReady`, `TaskWait`, `SemaphoreList`) and the scheduler fields with values the emulator owns (`IdleCount`, `DispCount` 0, `Quantum`, `Elapsed` 4, `SysFlags`, `AttnResched` 0, `IDNestCnt`, `TDNestCnt`). Exec keeps these per CPU, for its scheduler alone or behind its own locks, so nothing of them comes from the native ExecBase. |
+| `shadow_init_execbase(ctx, m68k_base, native)` | ExecBase init: syncs the layout, leaves the unmapped `AttnFlags` to `M68KEmu_Execute()`, sets `VBlankFrequency`/`PowerSupplyFrequency` = 50, `ThisTask` → a 228-byte Process stand-in with a 64-byte CLI (`cli_DefaultStack` 4096, `cli_CommandName`), `pr_CIS`/`pr_COS`, `ex_EClockFrequency` = 709379, `lib_IdString` -> ROM copy, the `MemList` with the two region MemHeaders, empty `LibList`/`DeviceList`/`ResourceList` (then publishes the bases made so far), and, through `m68k_execbase_private()`, five empty lists in the program's memory (`IntrList`, `PortList`, `TaskReady`, `TaskWait`, `SemaphoreList`) and the scheduler fields with values the emulator owns (`IdleCount`, `DispCount` 0, `Quantum`, `Elapsed` 4, `SysFlags`, `AttnResched` 0, `IDNestCnt`, `TDNestCnt`). Exec keeps these per CPU, for its scheduler alone or behind its own locks, so nothing of them comes from the native ExecBase. |
 | `shadow_register(ctx, m68k_addr, native, type)` | Append to `shadow_map[]`; when full, logs once which two types fill it and returns 0. |
 | `shadow_lookup(ctx, m68k_addr)` | Linear scan by m68k address, returns the native pointer or NULL. |
 | `shadow_remove(ctx, m68k_addr)` | Linear scan + swap-with-last removal. |
@@ -1792,7 +2041,7 @@ private ones) are left out.
 | `m68k_to_native_struct(ctx, name, m68k_addr)` | Reverse sync m68k→native into an `AllocMem` block of `3 × m68k_size` bytes. |
 | `m68k_task_stack(ctx, mtask, task)` | Writes `tc_SPReg/tc_SPLower/tc_SPUpper` and Process `pr_StackSize/pr_StackBase` from the task's emulated or swapped stack (keeping native `pr_StackSize` when no emulated stack exists). |
 | `m68k_screen_extras(ctx, ms, scr)` | Screen fields the generated layout leaves out, `sc_Font` as a 68k `TextAttr`, ViewPort/RastPort/ColorMap registration, an AGA-like palette for the free pens of a deep screen. |
-| `m68k_sync_windowptr` / `m68k_restore_windowptr` | `pr_WindowPtr` of the program → native process before each call, restored at the end. |
+| `m68k_sync_windowptr` / `m68k_restore_windowptr` | `pr_WindowPtr` of the program → native process before each call except during a private packet wait, restored at the end. |
 
 After generic tag conversion, BOOPSI handles a `GA_Previous` list head
 with `previous_in` before construction and `previous_out` after mapping.
@@ -1833,6 +2082,9 @@ struct {
     BPTR  stream_native[3];     /* the native pr_CIS, pr_COS, pr_CES last written ... */
     ULONG stream_handle[3];     /* ... and the handles they had */
     UBYTE exec_task;            /* a Task the program started with AddTask() */
+    UBYTE program_window;       /* opened through an OpenWindow vector */
+    UBYTE idcmp_owed;           /* published, gadget state not copied back yet */
+    ULONG idcmp_port;           /* program port holding this linked IntuiMessage */
 } shadow_map[M68KEMU_MAX_SHADOWS];  /* 1024 */
 UWORD num_shadows;
 ```
@@ -1944,8 +2196,8 @@ RastPort, ColorMap, BitMap), `m68k_drawinfo_extras()` (pens, font),
 ## Shadow Struct Layouts
 
 `m68kemu_shadow_layouts.h` is generated and holds 297 layouts
-(`SHADOW_GEN_LAYOUT_COUNT`) with 3,163 field mappings; on a 64-bit target 1,290
-are `SF_PTR`, 574 `SF_LONG`, 751 `SF_WORD` and 548 `SF_BYTE`. Only the m68k
+(`SHADOW_GEN_LAYOUT_COUNT`) with 3,161 field mappings; on a 64-bit target 1,290
+are `SF_PTR`, 572 `SF_LONG`, 751 `SF_WORD` and 548 `SF_BYTE`. Only the m68k
 offsets are numbers. Each row is `SHADOW_FIELD(m68k offset, m68k size, Struct,
 member)`, and the compiler of the target fills in the native side: the offset by
 `offsetof()`, and for a 4-byte field whether the native member has 8 bytes and
@@ -1961,15 +2213,15 @@ them) thereby has the layout of the build. Format of the header comments: Name
 | GfxBase | 552B | 102 | graphics |
 | ExecBase | 632B | 63 | exec |
 | Screen | 346B | 62 | intuition |
-| Process | 228B | 51 | exec |
+| Process | 228B | 50 | exec |
 | Preferences | 232B | 48 | intuition |
 | Locale | 168B | 42 | locale |
-| ConUnit | 296B | 42 | devices |
+| ConUnit | 296B | 42 | devices, dedicated one-way copy for console units |
 | MonitorSpec | 160B | 41 | graphics |
 | PrtInfo | 128B | 37 | devices |
 | PrinterData | 6842B | 31 | devices |
 | ColorTextFont | 96B | 29 | graphics |
-| Task | 92B | 23 | exec |
+| Task | 92B | 22 | exec |
 
 ### Complete List
 
@@ -1978,8 +2230,8 @@ The full list is the `shadow_gen_layouts[]` table at the end of
 
 ### Missing Structs
 
-`m68k_offsets.txt` describes 298 structs in 3,318 field lines. 3,163 of them name
-a native member and are mapped. The other 155 include the six of
+`m68k_offsets.txt` describes 298 structs in 3,318 field lines. 3,161 of them name
+a native member and are mapped. The other 157 include the six of
 **RegionRectangle**, the one struct without a layout.
 
 The program owns `tc_TrapData`, `tc_TrapCode` and `tc_UserData` in its Task and
@@ -2005,6 +2257,9 @@ for an AddTask runner created with that mask. Native AROS chooses the lowest fre
 Allocation requests of 16 or above return -1. Freeing a number outside
 0 to 15 has no effect, and freeing 15 clears its initial reservation.
 Trap dispatch does not consult the mask.
+
+The bridge owns `tc_SigExcept` in the program's Task and Process. The field
+has no layout row in either structure and starts at zero.
 
 ## 68k Libraries and Relocations
 
@@ -2090,14 +2345,194 @@ stay at their original guest addresses. The table is freed at context teardown.
 Device I/O lives in `m68kemu_devices.c`. The program's `IORequest` stays in its
 memory in 68k layout (its own allocation, or the one `CreateIORequest` makes
 there, of the size asked for); a native twin is kept in `ctx->ioreqs[64]`
-(`struct M68KIoMap { m68k, native, kind, pending, queued, waiting, draining,
-close_deferred, lost_process_port, retry_reply_port, submitter, departed, ownport,
-audio_owner }`).
-Fields are copied in before each call (`io_in()`: `io_Command`, `io_Flags`, and per kind
-`tr_time`, the `IOAudio` fields, or `io_Length/io_Data/io_Offset`) and out after
-it (`m68k_ioreq_out()`: `io_Error`, `io_Flags`, `io_Actual` or the time, the
-audio key and length). A runner stopped during native `DoIO()` or `WaitIO()`
+(`struct M68KIoMap { m68k, native, kind, refused, pending, queued, result_pending,
+waiting, draining, close_deferred, lost_process_port, retry_reply_port, private_clip, submitter, departed, ownport,
+audio_owner, copy_owner, open_device, open_unit, console_window, console_window_addr,
+paula_grants, paula_key, paula_task }`).
+For a submission, `io_prepare()` reads `io_Command` and checks it against
+the device kind saved at open. For commands that pass, `io_in()` copies
+`io_Flags` and, according to the kind, `tr_time`, the `IOAudio` fields or
+`io_Actual/io_Length/io_Data/io_Offset`. `IND_SETTHRESH` and
+`IND_SETPERIOD` of `input.device` carry `tr_time` too. The native
+`io_Error` starts at zero, since `input.device` leaves it alone for
+several commands. After the call `m68k_ioreq_out()` copies back
+`io_Error`, `io_Flags` and the count, time or audio unit mask, key and
+length, plus the offset and any clip ID for clipboard requests. A runner
+stopped during native `DoIO()` or `WaitIO()`
 skips the result copy on return and clears pending on the matching binding.
+Before releasing the program lock for native `DoIO()`, the bridge sets
+`IOF_QUICK` and clears the node type. A peer closing the device then sees
+no abortable operation left over from an earlier quick completion.
+After an asynchronous submission the bridge copies `io_Flags` back at
+once, so the program sees that a request the device kept was not quick.
+
+`console.device` types a read `NT_MESSAGE` before it links the request
+to its queue, and an abort in between would unlink a node that is on no
+list. For a synchronous console read the bridge calls the device's
+`BeginIO()` before it releases the program lock, then waits.
+
+A successful audio open or `ADCMD_ALLOCATE` attaches the returned channels.
+The original slot stays marked during initial attachment. The open keeps
+each key it was granted in `paula_grants` until that key is freed, even if a
+copy allocated it or the request later changes. `paula_key` names the key that
+seems to have each unit now. Attachment can wait for the Paula port. It checks
+each saved key again before it writes the holder, and leaves a channel that
+another open took or that a free released meanwhile. Deleting the copy that
+made an allocation passes its channels to the original request, and they play
+on. Close sends `ADCMD_FREE` for each key on record before native close, also
+one that the program never collected, as `m68k_paula_granted()` has saved it.
+The device frees only the units that still have that key, so a grant that lost
+its unit does no harm. A key that two opens were granted is freed by the last
+of them. `m68k_paula_reserve()` gets the memory for the record before the
+device sees an `ADCMD_ALLOCATE` or an open with a length, and keeps it in the
+request's slot as `paula_spare`. One submission is granted one key at most, so
+a grant never lacks its record. Without that memory the command or the open
+fails with `ADIOERR_ALLOCFAILED`, without a unit and with the key that the
+program submitted, and nothing reaches the device. The program's request shows
+this before the reply, since a stopped wait copies no result. An allocation
+that fails or is aborted drops its record, and so does a released slot. A
+grant to a stopped wait is recorded too. A completed program `ADCMD_FREE`
+removes only the returned subset matching the device and key. Collecting a
+reply at task exit leaves an allocation attached while its open keeps a key.
+
+At DMA start a pending `ADCMD_LOCK` registers its submitter in
+`paula_task` for that channel. A theft reply ends playback but leaves
+the allocation reserved until free. Before draining replies,
+`m68k_devices_task_end()` waits for the Paula port even on a stopped
+runner and frees only the departing task's registered channels. If the
+device rejects the free, the bridge stops the reads and retains the key
+for close. The open itself stays, as in Exec, until the program closes it
+or the context is torn down. A task that locked a channel without starting
+its DMA is not registered, and its exit leaves the channel allocated.
+
+For an `IOStdReq`, a device that rejects a command such as `NSCMD_DEVICEQUERY`
+by setting only `io_Error` leaves the program's count intact. If the device
+sets `io_Actual` even on error, the program receives that value. The device
+uses the buffer directly. Successful native query structures and their
+command pointers have no 68k conversion.
+
+For `clipboard.device`, the open and each copy use a native `IOClipReq`.
+The bridge transfers `io_Offset` at byte 44 in both directions. For the
+signed `io_ClipID` at byte 48, it checks each request's own `mn_Length`
+(big-endian word at byte 18). If the length is at least 52 and the first
+52 bytes fit in program memory, `io_prepare()` reads the ID and
+`m68k_ioreq_out()` writes it back.
+
+For a shorter or unset (zero) length or when the first 52 bytes do not
+fit, the bridge never accesses the ID in program memory. The native twin
+starts with ID zero and keeps the device's ID across commands
+(`private_clip`). An ID left by a full request at the same address does
+not count. Before the next command, the bridge changes a private ID of -1
+to zero. Use the same request for the whole transaction and reset the
+offset before starting another one. A separate copy has its own twin.
+A copy that holds a live private ID is never evicted.
+
+`SendIO()` and `BeginIO()` release the program lock while the native
+clipboard device runs, because it can wait for the unit that another
+task of the program holds between commands. The slot is marked
+`draining` meanwhile, so nothing reuses it, a close waits for it and
+`CheckIO()` reports it unfinished. `WaitIO()` returns at once from a
+quick request, as Exec does, and leaves the result to the submitter.
+
+On an accepted clipboard command, the first copy-out returns the fields
+with `io_Actual`, including on error, quick completion or collection after
+`AbortIO()`. It clears `pending` and `result_pending`. After `CheckIO()`
+publishes the result, the reply remains queued but collecting it leaves
+the program's new field values alone.
+
+With a full request, a zero ID starts a write or read. The program
+keeps the returned ID and offset across chunks. `CMD_UPDATE` ends a write
+with ID -1. Reset both fields to zero before reading and continue through
+the zero-byte read that ends the read with ID -1. `CBD_CURRENTREADID` and
+`CBD_CURRENTWRITEID` both return the native unit's write ID on this device.
+
+For `console.device` units 0, 1 and 3, `io_Data` must identify a Window
+mapped in this program. After acquiring the request slot, open looks
+up a manual or generated Window entry in the program's shadow table.
+The native device gets the native Window. The program keeps its original
+address. Missing or wrong-type entries and the DOS -1 sentinel fail with
+`IOERR_OPENFAIL`. The native device rejects unsupported unit numbers.
+Unit -1 ignores the payload and returns -1 in `io_Unit`.
+Window units read and write ordinary byte buffers,
+including on a copy of the opened request.
+
+On a window unit, `io_Unit` points to a 296-byte public `ConUnit` in
+program memory. The open saves this address in `open_unit` until native
+close. A copied request shares it. If allocation fails the bridge closes
+the native unit and fails the open.
+`m68k_console_unit_out()` in `m68kemu_shadow.c` writes
+the program's Window address, both axes of the cursor, grid limits,
+cell size, raster origin and extent, minimum shrink and character
+cursor, plus tab stops, mask, pens, draw mode, minterms, algorithmic
+style, text flags and metrics, modes and raw event bits. It clears
+`cu_MP` (no public reply port here), `cu_KeyMapStruct` and `cu_Font`
+(no converted pointer tables or font), and the obsolete fields.
+Some native fields, including the text metrics, can themselves be zero.
+
+The bridge refreshes the copy on open, when native console writes
+return even before reply collection, and on request copy-out. This
+includes a `CheckIO` that finds a completed submission, a `WaitIO`
+that copies out a result and message collection. Polling an idle or
+unfinished request leaves the copy alone. Window synchronization on
+`GetMsg`, `WaitPort`, `Wait`, `Delay` and `WaitTOF` refreshes all open
+units. Each iteration of the `WaitSelect` loop refreshes them too.
+`Wait` also refreshes after waking. A native resize can still finish
+after a refresh.
+
+`CloseWindow` drains the console units bound to the native Window
+before the existing UserPort and menu cleanup. The bridge collects
+copies before their open. If a peer closes a request while the program
+lock is released, the scan starts again. Reusing both request addresses
+on another Window leaves that open alone. `CloseWindow` rechecks the
+Window mapping before native close. A later `CloseDevice` on an
+unmapped request does nothing.
+
+`FreeSysRequest` drains the requester window's units and checks the
+mapping again. It then detaches device requests from the window's
+`UserPort` as `CloseWindow` does, before unlinking the texts or freeing
+the requester. At program exit, device cleanup runs first. If a surviving
+unit still names a tracked system requester or a request still replies
+to its port, its Window and borrowed texts stay allocated.
+
+For `WM_CLOSE`, `WM_ICONIFY` and `OM_DISPOSE` in `do_method`, direct
+`DisposeObject` and independent superclass disposal, the bridge looks
+for `window.class` in the public class chain. It asks that class for
+`WINDOW_Window` directly, bypassing any program subclass for this query
+only. It drains the returned Window before dispatch and again when a
+program dispatcher forwards the method to its superclass. A dispatcher
+can open another unit in between. A refused superclass disposal leaves
+the object and Window mapped for the caller. If a peer closes
+the Window during disposal, the bridge can still destroy the object.
+It checks for a replacement Window and drains it first. After the units,
+`m68k_window_detach()` detaches device requests from the window's own
+`UserPort`. The native close deletes whatever port the Window still has.
+Before the native class runs, the bridge therefore takes the Window off
+a port the program made or another mapped window uses, and replies its
+input there. Requests that name such a port keep it. Window mappings
+remain available to a program dispatcher until the superclass returns.
+If the Window is gone by then, the bridge frees its mappings and the
+copy of its port before the dispatcher goes on.
+
+`OpenDevice()` takes no command payload from the program for clipboard,
+trackdisk or keyboard. On both the opened request and its copies,
+`DoIO()`, `SendIO()` and the device's `BeginIO()` refuse the
+commands listed under [Known Bugs and Limitations](#known-bugs-and-limitations)
+before `io_in()`. A copy inherits its owner's device kind. Its own native
+message carries the reply to the port selected for the copy.
+
+On a local refusal the bridge leaves the program's hook, interrupt or
+clipboard post port alone. The `refused` flag keeps completion from
+copying an old count, clipboard offset or clip ID out of the twin.
+Only `io_Error`, `io_Flags` and the message type are updated. The error is
+`IOERR_NOCMD` for unsupported commands and `IOERR_BADLENGTH` for the
+console key map commands and for clipboard ID queries without a result
+field.
+`DoIO()` returns the error immediately. `SendIO()` posts a reply.
+`BeginIO()` preserves the supplied flags and replies unless `IOF_QUICK`
+is set. `CheckIO()` reports completion without consuming the reply.
+`WaitIO()`, `GetMsg()` or the normal close or exit drain can collect it.
+An unread refusal follows the same reuse rule as any completed non-audio
+reply, including on a private queue.
 
 The main task and 68k children drain eligible async submissions as they
 leave. The drain checks both native reply destinations for the embedded
@@ -2112,9 +2547,9 @@ the request allocation and buffers live through completion and must not
 reuse the address during the drain.
 
 `CloseDevice()`, task exit and teardown cap the completion poll per request
-at 50 one-tick delays. If neither reply names the departing Process port,
-task exit skips requests on private queues and requests whose final reply
-port signals another task. On timeout it can disarm a reply port outside
+at 50 one-tick delays. In the ordinary drain after lock retirement, if
+neither reply names the departing Process port, task exit skips requests on
+private queues and requests whose final reply port signals another task. On timeout it can disarm a reply port outside
 the Process that signals the departing task. Total cleanup time can be
 longer. Input handler commands can leave a reply type on an unlinked
 message. Automatic cleanup leaves a possible handler reply, its request and
@@ -2138,7 +2573,8 @@ sets `close_deferred` and runs `io_drain_bounded()` with the program lock
 released within the same 50-tick bound: it aborts when the device has a
 unit (`DEV_TIMER` or `io_Unit != NULL`), polls completion, collects the
 reply, writes the completion fields the device kind carries (`io_Error`
-and `io_Flags`, `io_Actual` or the time of a timer request, and
+and `io_Flags`, `io_Actual` or the time of a timer request,
+`io_Offset` and any `io_ClipID` for clipboard requests, and
 `NT_FREEMSG` in `ln_Type`) back to the 68k request, and closes the device
 immediately so native units such as `console.device` dispose while
 resources like the program's window are still open. If a peer marks the
@@ -2161,6 +2597,52 @@ owner of a submitted copy. Native audio close can use a current-task
 queue for its close command; if the queue is needed and allocation fails,
 close defers.
 
+A program can copy an opened non-audio request byte for byte and submit the
+copy. When `BeginIO`, `DoIO` or `SendIO` finds no binding for the address and
+its `io_Device` and `io_Unit` equal those `OpenDevice` wrote into one of the
+program's open requests (`DEV_STD`, `DEV_TIMER`, `DEV_INPUT`, `DEV_CONSOLE`,
+`DEV_KEYBOARD`, `DEV_TRACKDISK` or `DEV_CLIPBOARD`) whose close is not
+deferred, the copy gets a binding of its own
+(`copy_owner` names the open): a native request of the open's size with the
+open's native `io_Device` and `io_Unit`, and a reply port chosen as
+`OpenDevice` chooses one. An audio copy is bound by its allocation key
+instead; any other unbound request is refused.
+`CheckIO`, `WaitIO` and `AbortIO` find the copy by its address like any
+other binding. The slot saves the published device base and unit handle at
+open. Overwriting the original program fields cannot change a match.
+`OpenDevice()` fails if a non-null unit gets no handle.
+The opening address stays bound until close. Opening again there fails,
+and submitting another device's copy at that address uses the original
+binding. `CloseDevice()` on a copy does nothing.
+
+Copies cannot distinguish equal opens. When an open closes, a surviving
+open of the same kind with the same native device and unit inherits its
+copies, outstanding work and unread replies intact. A handler installed
+through a copy follows that rule even after the copy is freed. A handler
+installed directly stays with its own open. The last matching open collects
+each remaining copy within a separate drain bound. A stalled copy defers
+close and blocks new work on the closing open. An open made later can
+still inherit it, and it then works again. Close publishes the completion
+fields of a reply it collects but never repeats a completed copy-out to an
+old frame.
+
+A completed copy can be deleted with `DeleteIORequest()`, replaced by an
+open at the same address or rebound on submission. Deletion frees the
+native request and any private queue before the thunk frees the program
+block by its message length. A busy copy stays bound and logs that the
+request is in use. Direct `FreeMem()` does not release a slot. Rebinding
+selects the new open and obtains its request and port before dropping
+the old reply or saved result. No match or allocation failure returns
+`IOERR_NOCMD` from `DoIO()`. Asynchronous submission then posts nothing.
+Teardown frees copies before opens.
+
+A full table can evict an idle copy, except a clipboard copy with a live
+private ID. An evicted copy answers `CheckIO()` with NULL until
+resubmission. Unread replies and results owed to peers (`result_pending`)
+are protected. Enough unclaimed results at different addresses can exhaust
+the table and prevent new opens and copies until collection, release or
+explicit reuse.
+
 After the owner of the Process port exits, a surviving task's
 `CloseDevice()` returns without closing a request retained on that
 binding, even if the task supplies a new reply port. The device stays
@@ -2170,7 +2652,9 @@ vector can still reach native abort. When the context is freed, its
 mapping table is freed with it. The native request can remain with
 its reply destination still set, and any bridge-owned reply queue for
 it remains allocated. DOS owns the embedded Process port and can
-reclaim it before a late native reply.
+reclaim it before a late native reply. A lost copy can permanently defer
+the last matching open's close and block submissions on that open and its
+other copies. Reassigning a live device's reply destination is unsafe.
 
 A request a child leaves outstanding (a timed-out drain, a binding retained
 on its Process port, or a queued submission task exit leaves in place, such
@@ -2179,7 +2663,10 @@ request, or a slot marked `waiting` or `draining`) holds only that child's
 stack, owned code copy and owned seglist record on `ctx->held_children` until
 those slots are collected, released or resubmitted after completion, or until
 context teardown; in-flight requests of other tasks do not hold back an
-exiting child's storage. At teardown, if a stuck request, a retained Process
+exiting child's storage. An unread local refusal on a private or peer
+port can also retain child storage. Collection can still write the
+program's request, even though no native device holds its data pointer.
+At teardown, if a stuck request, a retained Process
 binding or a retained engine domain (`ctx->eng_kept`) keeps the program arena
 allocated, the child's 68k blocks stay untouched in that arena while its
 native seglist record and child record are freed.
@@ -2187,12 +2674,28 @@ A native child's exit hook clears its
 registry slot and releases its context reference. The last release can
 run context cleanup.
 
+The program's E clock is the native one at the PAL rate of 709379 Hz.
+`ReadEClock()` scales the native count, rounding down, and returns that rate,
+which `shadow_init_execbase()` also stores in `ex_EClockFrequency`. For a
+`TR_ADDREQUEST` on `UNIT_ECLOCK` or `UNIT_WAITECLOCK`, `timer_eclock_in()`
+scales the count in the native request, rounding up. The unit stays the
+same and the program's own words are not touched. The native timer waits on
+the clock that `ReadEClock()` reads, so nothing has to be sampled at the
+submission. If the native clock can represent the scaled count, a deadline
+ends at the first native tick at which the program's clock has reached it.
+A larger count is held to the end of the native clock's range:
+`eclock_scale()` passes the largest 64-bit count for both units. Everything
+after the submission is the same for all units.
+
 For a pending `timer.device` request, `WaitIO()` uses the same sleep and
 interrupt dispatch as Exec `Wait()`. It checks the exact request before
 sleeping and after each wake. It includes a caller-owned signal port's bit
 and probes at least every 20 ms of scheduled sleep, since even a live port
 can be disarmed. Native `WaitIO()` removes only that reply. If other messages
-remain on the port, the bridge restores a consumed reply signal. A nested
+remain on the port, the bridge restores a consumed reply signal. A program
+port can lose its shadow during the wait. The bridge then goes on polling
+the request, but does not inspect or signal that queue again. A port that
+belongs to the request itself has no shadow and stays valid. A nested
 `WaitIO()` on the marked timer returns `IOERR_NOCMD`. Submissions cannot
 reuse the slot. If a program `GetMsg()` takes the reply first, it marks the
 native message free and leaves the slot hold for the waiter.
@@ -2217,32 +2720,160 @@ A request with a NULL guest reply port owns a private native queue. During
 `OpenDevice`, `DoIO` or native close, the queue can wake the current native caller on
 `SIGB_M68KEMU`. Otherwise it stays in `PA_IGNORE` mode without a task owner.
 For asynchronous replies, `WaitIO` checks completion with the guest lock
-released and calls native `WaitIO` to remove the completed reply.
+released, obtains the lock and calls native `WaitIO` to remove the
+completed reply. `DoIO()` does the same after `BeginIO()`. `GetMsg()` runs
+under the same lock and marks a reply that it takes from under a waiter as
+free, so a waiter returns the result without removing the node again. A
+waiter marks the reply that it collects in the same way for a second waiter,
+except on `audio.device`, see the limitations. If
+the Process port is lost in between, the waiter leaves the reply there.
+
+On an idle open or bound copy, `WaitIO()` returns the program's signed `io_Error` at
+once. This also applies after collection with `GetMsg()` or `WaitIO()`.
+An idle `CheckIO()` returns the address without overwriting fields prepared
+for the next submission. A local refusal has already copied out its error,
+so draining its reply at task exit leaves no result to publish.
+A non-audio task-exit drain or a stopped non-audio waiter can collect the
+reply without copying out the result. The slot then has `result_pending`
+set. A surviving task's `WaitIO()` copies the native result and returns
+its error without another removal, even when a stopped timer `DoIO()`
+left the node typed `NT_REPLYMSG`. Copy-out (including through `CheckIO()`)
+clears the mark, and collecting that reply later does not set it again.
+A new submission discards the previous result.
+If a stopped waiter skips copy-out on an original audio request,
+`result_pending` preserves the native error for later waits until reuse.
+These waits leave the program fields and Paula state alone.
+
+Reopening `input.device` can leave a handler command and an unlinked
+`NT_REPLYMSG` on the native request. Both opens and copies stay marked `waiting`
+while a handler control releases the program lock. During that interval,
+before the control posts its reply, a peer's `CheckIO()` returns NULL and
+its `WaitIO()` returns `IOERR_NOCMD`. A non-quick handler control sets
+`queued` before posting its reply. `CheckIO()` can clear `pending` while
+`queued` still reserves the reply for collection. A completed handler
+reply alone does not retain the program arena.
+
+Native `SendIO()` resets the type without removing the previous reply.
+A program's `Remove()` on its own request does not collect the native twin.
+To avoid linking it twice, the bridge retires a completed main reply
+before resubmitting the request. Explicit close, drain and disposal
+of a completed non-audio copy use the same removal rule. `io_unlink_reply()` checks
+membership from the live port's current head under Exec queue protection.
+It never follows stale links from a removed node or an earlier list.
+The search examines at most 4096 nodes. If it cannot reach the reply or
+the end, the bridge keeps the binding and reply. `DoIO()` returns
+`IOERR_NOCMD`, `SendIO()` and `BeginIO()` post nothing, and automatic
+collection, deletion or close cannot free the request. Collect the old
+reply before retrying. The bound also covers a cycle on a shared port.
+Only a queued completion can take that path. An ordinary submission adds
+no lock, allocation or table scan. A port in program memory has a separate
+native list. Rebuilding the program list alone does not clear the twin.
+
+The program can submit another write on the opened audio request after
+`CheckIO()` reports completion or the port signals the reply. If an
+`ADCMD_ALLOCATE` or `ADCMD_FREE` result is still pending, the bridge logs
+once per refused submission and keeps the reply.
+`CheckIO()`, `WaitIO()` or `GetMsg()` applies the result to Paula.
+An audio copy still requires collection of its final reply before reuse.
+
+Before freeing a port owned through `CreateMsgPort()`, deletion detaches
+completed non-audio replies and releases idle bindings, including both
+reply destinations of idle audio requests. Unpublished results stay
+available to a peer. A waiter, drain, lost binding, active operation,
+outstanding audio request or unread audio start message on that port
+prevents deletion. A refused `DeleteMsgPort()` logs once per call. The
+port and signal remain allocated until the program retries successfully.
+A search that reaches its limit can leave earlier replies collected.
+
+For a private UserPort, `CloseWindow()` detaches device requests and drops
+the port copy before Intuition drains and deletes the native port.
+A failed detach leaves the window open and logs the refusal.
+`ModifyIDCMP(window, 0)` also logs a failed detach and returns false.
+On a program-opened window, a program port or a port still shared with
+another window survives either operation with its device bindings intact.
+The bridge strips the window's messages in one linear pass over the
+queue under `Disable()`. It replies after `Enable()`. A long queue can
+therefore delay interrupts. For windows the program did not open itself,
+clear a shared `UserPort` before closing the window.
+Programs must serialize collection, replace stale port addresses before reuse and
+keep other foreign destinations alive. The bridge cannot observe a port
+freed outside these paths or collection by an independent native consumer.
 
 `OpenDevice` does not follow a non-zero `mn_ReplyPort` that is not 34 bytes
-inside the program's memory: a program may store the port only after the
+inside the program's memory, or that has the shadow of something other than
+a port: a program may store the port only after the
 open, and the field can hold stale bytes until then. Such a request gets the
 private queue too, marked `retry_reply_port`, and the next submission that
 finds a port in the program's memory moves the request to it and frees the
 private queue.
 
-A request keeps the native reply port `OpenDevice` resolved, and `io_in()`
-does not copy `mn_ReplyPort`. For a non-audio request, `io_submit_map()`,
-which `BeginIO`, `DoIO` and `SendIO` all go through, calls
-`io_refresh_reply_port()`: if the request was opened with a guest reply port
-or is marked `retry_reply_port`, and is idle (not `pending`, which is set at submit and cleared when the
-result is copied out or a stopped waiter collects it, and complete by
-`CheckIO()`), the guest `mn_ReplyPort`
-is resolved again with `m68k_port_twin()`. A port the program set since, or a
+Non-audio copies resolve the program port on every submission, switching
+between a private queue and a program port in either direction. A failed
+allocation preserves the previous binding. Port twins use `PA_SIGNAL` on
+the task that creates the twin. They do not inherit the program's port
+action or signal task, so a parent waiting for a child's signal can miss it.
+
+`io_in()` leaves `mn_ReplyPort` alone. For non-audio opens, `BeginIO`,
+`DoIO` and `SendIO` use `io_submit_map()` to call
+`io_refresh_reply_port()`. If the request started with a program port or
+has `retry_reply_port` set, the bridge resolves `mn_ReplyPort` again with
+`m68k_port_twin()` once `pending` is clear and `CheckIO()` reports completion.
+Asynchronous dispatch sets `pending`. Copy-out or collection by a stopped
+waiter clears it. A port the program set since, or a
 new port built where a freed one was (whose old twin is disarmed), then gets
-the reply. A request in flight, one opened with a zero port, a guest port
-that is zero or outside memory, or a lookup that fails (no memory, shadow
-table full) keeps the native port it has. Copied audio requests re-read the
-port in `audio_copy_reply_port()`; the request that opened `audio.device`
-keeps the one `OpenDevice` gave it.
-If task exit clears the final reply port of an original audio request,
-further submissions fail. A program can close and reopen the request if
-the binding remains usable.
+the reply. A request opened with a zero port keeps its private queue,
+unless the program now names a `PA_SOFTINT` port: only the twin of that
+port can run its interrupt. A zero program port ends a binding to a
+`PA_SOFTINT` port in favour of a private queue.
+Otherwise a zero, out-of-range or non-port address or a failed lookup
+leaves a live destination unchanged. After deletion or window detach, an open with
+no usable destination gets a private queue on its next submission and
+retries the program port on later submissions. Allocation failure leaves
+the request unsubmitted. Audio copies use `io_resolve_reply_port()`, which
+refuses the submission if the address is out of range or not a port.
+An audio original normally keeps its open port. After losing a Process
+port on task exit it can require close and reopen.
+It follows a `PA_SOFTINT` port on any submission. It also takes the port
+again while the twin it is bound to still has the private bit, for example
+after the last soft submitter ended and the program made the port ordinary.
+
+`io_bind_reply_port()` installs every one of these choices. For a program
+port with a twin and a `PA_SOFTINT` action it sets `soft_port` and points
+the twin at the submitter with `SIGB_M68KEMU`. If the program changes the
+action back, the next submission restores the program's own signal bit.
+A native port borrowed through another kind of shadow keeps its task and
+bit.
+
+A queued reply on a `soft_port` signals the submitting task. At a clock
+poll of the outer CPU loops, or in `wait_until()`, `m68k_service_softints()`
+picks one `NT_REPLYMSG` still bound to that twin and sets `soft_called`. The
+ports take turns among finished requests, and a handler that does not
+return holds up the others.
+Within a port the head of the queue goes first. Behind a
+head that was already notified and left there, the order is that of the
+request slots, not of completion. It then runs the interrupt that `mp_SigTask`
+of the program port names through `exec_cause()`, on the task's nested CPU
+with A1 = `is_Data`, A5 = `is_Code` and A6 = the 68k ExecBase.
+`Disable()`, a raised IPL, a chipset handler and another `Cause()` of the
+same task defer it. `Forbid()` does not. The handler runs under the program
+lock. If a native wait releases the lock, each active handler keeps its own
+task on `soft_owners` until it returns, and
+`m68k_chipset_irq_active_for()` counts it as a task in an interrupt.
+
+A handler can take the original 68k request with `GetMsg()` and submit it
+again. Each submission clears `soft_called`. Even an immediate reply waits
+for another poll or wait round. A reply left on the queue causes no repeat
+call, and `CheckIO()` leaves it there. `WaitIO()` and `DoIO()` collect their
+reply without running the interrupt, as do a close and a task exit.
+If another task takes the reply with `GetMsg()` while one waits in `WaitIO()`
+or `DoIO()`, the program's request gets the type of the reply and the slot
+hold stays with the waiter.
+`WaitPort()` tests the queue of a soft twin instead of a signal, since
+`Wait()` hides the private bit. Task exit disarms every twin that targets
+the task on the private bit, including one whose request is already closed.
+
+`io_close_ready()` handles the bounded non-audio wait and collection.
+Only a successful return lets the caller close and release the open.
 
 Audio `DoIO()` holds a waiting mark through collection and any result
 copy. Paula copy-out uses the other mark when it is available, so
@@ -2305,10 +2936,12 @@ operation. If the address names live native work, these calls can
 observe that work.
 
 An original audio request is visible before its Paula attachment
-finishes, and submissions on it check the waiting and draining marks. An
+finishes. The draining mark defers a close by another task until then, and
+submissions on it check the waiting and draining marks. An
 already-dequeued native reply can be returned by a collector while
-Paula work is still in progress. The marks do not arbitrate a race
-between native `GetMsg()` and `WaitIO()` removing the same reply.
+Paula work is still in progress. The program lock arbitrates between a
+program's `GetMsg()` and the `WaitIO()` of a single waiter removing the same
+reply, not between two waiters on an audio request.
 `WaitIO()` holds the binding across a release of the program lock so task
 exit, teardown and close can leave it in place. It does not serialize
 native collectors. Waiting for deferred native I/O can
@@ -2324,15 +2957,15 @@ the port again outside it. If a port is disarmed between those checks, the
 remover can count a polling interval as an uncontrolled native wait.
 When the poller sees the stop, it calls native `AbortIO()` once if the
 request is eligible and still incomplete. The deadline for a native call
-applies across the full plain releases for this abort and the stopped
-poller's native collection. The bounded reply poll starts after any abort
+applies across the full plain release for this abort. The stopped poller
+collects the reply under the lock. The bounded reply poll starts after any abort
 returns. If the request is still incomplete at the locked sample after
 50 one-tick delays, the poller detaches itself so the remover can return.
 It keeps the binding marked and polls until it can collect the reply.
 The program must keep the request and its buffers live throughout. Collection
 clears pending and sets `NT_FREEMSG` if the mapping still matches. The
 runner's `WaitIO()` thunk then skips copy-out.
-`DeleteIORequest()` can poll a draining copy during release. After the
+`DeleteIORequest()` can poll a draining audio copy during release. After the
 release attempt, it logs and refuses deletion if a native request is
 still bound at that address, including a replacement bound during the wait.
 A native sender can already have read the former wakeup
@@ -2341,7 +2974,11 @@ target when the bridge disarms a port.
 Only devices in `known_devices[]` open: `timer.device`, `audio.device`,
 `console.device`, `input.device`, `keyboard.device`, `gameport.device`,
 `trackdisk.device`, `clipboard.device`. `OpenDevice()` requires a 32-byte
-request header in program memory. With a valid header, an unsupported name
+request header in program memory. A clipboard copy needs room for a
+48-byte `IOStdReq`. It shares the unit with the open. It can exchange IDs
+with the program only if 52 bytes fit and its own `mn_Length` is at
+least 52. Otherwise the ID stays in that copy's native request.
+With a valid header, an unsupported name
 fails with `IOERR_OPENFAIL` and the log message "`<device>` is not supported
 for 68k programs yet".
 
@@ -2354,29 +2991,44 @@ m68k: CreateMsgPort()                     generated thunk → MsgPort shadow
 m68k: CreateIORequest(port, size)         size bytes in containment, mn_ReplyPort and mn_Length set
 m68k: OpenDevice(name, unit, io, flags)   reply port → native port (shadow or twin);
                                           native request of the right size (timerequest,
-                                          IOAudio or IOStdReq); native OpenDevice;
+                                          IOAudio, IOClipReq or IOStdReq); native OpenDevice;
                                           io_Device := an m68k device base (16 vectors) whose
                                           BeginIO/AbortIO (and timer.device's AddTime, SubTime,
                                           CmpTime, ReadEClock, GetSysTime; console.device's
                                           RawKeyConvert) are thunks; io_Unit as a handle
-m68k: DoIO / WaitIO                       DoIO: reply port resolved again if idle; io_in;
+                                          (ConUnit address or -1 for console)
+m68k: DoIO / WaitIO                       DoIO retires a completed main reply and refreshes the
+                                          reply port if idle. If io_prepare refuses the command,
+                                          DoIO returns the refusal's error. Otherwise io_prepare
+                                          calls io_in
                                           timer DoIO: BeginIO once, quick returns directly
                                           timer waits: service interrupts while pending
-                                          lock released around the native call
+                                          lock released around the native wait,
+                                          held again to collect the reply
                                           io_out unless stopped during the wait
-                                          WaitIO: IOERR_NOCMD on a retained Process binding
-                                          or a timer request with an active waiter
-m68k: SendIO / BeginIO                    reply port resolved again if idle; io_in; native
-                                          call; io_out at once for IOF_QUICK
+                                          WaitIO returns IOERR_NOCMD if unmapped, retained on
+                                          a departed Process port or already waiting on a timer
+                                          Idle open or copy returns the program's signed io_Error
+                                          A peer gets the saved non-audio result after a task
+                                          drain or stopped wait, without another removal
+                                          After a stopped wait on an audio original, a peer
+                                          gets the native error without audio copy-out
+m68k: SendIO / BeginIO                    retire a completed main reply and refresh the port if idle
+                                          io_prepare completes refusals with their error
+                                          and replies unless quick. Accepted commands go
+                                          through io_in and dispatch, io_out at once if quick
+                                          PA_SOFTINT reply wakes the submitter for its interrupt
 m68k: CheckIO                             zero if unmapped, unfinished, a marked audio copy,
                                           or retained on a departed Process port;
                                           otherwise returns the m68k request (io_out for
-                                          non-audio requests or pending audio results)
+                                          non-idle non-audio requests or pending audio results)
 m68k: AbortIO                             only for a request in flight; Exec skips draining audio
                                           copies and bindings retained on a departed Process port
                                           Returns zero even if native audio refuses the abort.
 m68k: GetMsg(replyport)                   a replied request is recognised (m68k_ioreq_of) and io_out run
-m68k: CloseDevice(io)                     aborts an in-flight non-audio request (including one
+m68k: CloseDevice(io)                     ignores non-audio copies, moves them to an equal open
+                                          or collects them before the last matching close
+                                          aborts an in-flight non-audio request (including one
                                           with waiting/draining at entry) when the device has a
                                           unit (or timer.device), polls completion and marks
                                           within one bound, writes back completion fields,
@@ -2386,9 +3038,13 @@ m68k: CloseDevice(io)                     aborts an in-flight non-audio request 
                                           binding (deferred close waits for CloseDevice retry or
                                           teardown); an audio original stays open if it still has
                                           copies after the close attempt
+                                          frees audio channels still allocated through this open
+                                          under their saved keys before the native close
                                           The last native audio close waits for worker exit.
 ```
 
+For `IND_ADDHANDLER` and `IND_REMHANDLER` the twin's `io_Data` stays null.
+The bridge sends its own request pointing to its own native interrupt.
 `IND_ADDHANDLER` installs a native input handler at the guest priority.
 The input task tries the program lock and runs the handler on a dedicated
 interpreter CPU and guest stack. The handler gets the guest event chain in
@@ -2449,19 +3105,51 @@ up to 16 chained `InputEvent`s.
 
 ### IDCMP Message Flow
 
-1. `OpenWindow` creates the Window shadow; `window_userport_sync()` gives the
-   native `UserPort` a 34-byte m68k MsgPort (`mp_Flags`, `mp_SigBit` copied, so
-   programs can `Wait()` on `1 << mp_SigBit` themselves) at `M68K_WIN_USERPORT`
-   (86); `ModifyIDCMP` makes it come and go
-2. `WaitPort`/`GetMsg` resolve the port shadow; `GetMsg` creates an IntuiMessage
-   shadow (`imsg_to_m68k()`), fills `MouseX/MouseY`, `Seconds/Micros`,
-   `IDCMPWindow` (reverse lookup of the Window shadow) and `IAddress` (the
-   program's own gadget through `gadmap`), updates the window's mouse position,
-   and syncs gadget and menu state back
-3. `ReplyMsg` replies natively and destroys the shadow; `GT_GetIMsg`/
-   `GT_ReplyIMsg` follow the same pattern
-4. A program that sets `Window->UserPort` itself (a shared port) has the native
-   window follow (`window_userport_in()`)
+Only the bridge's `OpenWindow` and `OpenWindowTagList` vectors mark
+a Window entry as `program_window`. `OpenWindowTags` calls the latter.
+A Window entry alone says nothing about who reads the port. System
+requesters use native `SysReqHandler` and `window.class` uses native
+`WM_HANDLEINPUT`. Their queues stay native, including a port shared
+with a known native window. Workbench and screen ports are outside
+this mechanism.
+
+1. `window_userport_sync()` copies an Intuition port into a 34-byte MsgPort
+   (type 4) at the address stored at Window offset 86. A program can instead
+   store its own port there and call `ModifyIDCMP`. `window_userport_in()`
+   attaches its native twin or a port from `CreateMsgPort`.
+2. On return from graphics `WaitTOF` or DOS `Delay`, `idcmp_publish()`
+   checks the calling task, the destination port and the empty program list.
+   Under the same exclusion as Exec `GetMsg`, `idcmp_take()` takes only
+   the native head. The reply port identifies Intuition and `IDCMPWindow`
+   identifies the window. Conversion and replies run outside the port lock.
+3. `imsg_to_m68k()` sets `mn_Length` to the 52 bytes of the copy, maps the
+   reply port, window and gadget, copies mouse coordinates and timestamps
+   and updates menu state. Outside publication it also copies the gadget
+   and string state back.
+   A classic requester's gadgets stay alive while a message naming them
+   is being converted for publication or is still published. Publication
+   leaves requesters and gadgets for the collection of the message.
+   `idcmp_collected()` then ends the
+   requester and copies the gadget and string state back, once, when
+   `GetMsg` takes the copy or, if the program unlinked it itself, before
+   its reply. The message entry records the program port address.
+   `ml_addtail()` links the copy at port offset 20. If the copy or its
+   reply port cannot be allocated, the native head is restored and an
+   entry just made for the reply port is given back.
+4. Publication leaves signals alone. `Wait`, `SetSignal` and `WaitPort`
+   publish nothing. `WaitPort` returns a published copy without taking it.
+   `GetMsg` unlinks and returns the copy first. For `GT_GetIMsg` the bridge
+   puts the original back at the native head for GadTools to filter.
+   A program can also unlink the copy itself. It must reply to input it
+   takes. `ReplyMsg` replies natively and retires the mapping.
+5. On private close the original goes back for Intuition's close drain.
+   On disable or shared close the bridge clears the native `UserPort`,
+   retires that window's linked copies and strips its input from the
+   current queue. It deletes a private port before calling native
+   `ModifyIDCMP(window, 0)`, which then sees a null port. Deleting an
+   owned port or freeing a twin retires the publication before address
+   reuse. Discarding a queued verify request clears its window, code
+   and qualifier as in Intuition's close drain.
 
 `OpenWindow`, `OpenWindowTagList` and system requester windows copy the native
 `IDCMPFlags` to offset 82, including zero. The `ModifyIDCMP` thunk writes back
@@ -2501,7 +3189,7 @@ there if the program had not cleared it through INTENA. All four CIA timer count
 | 0x010 | ADKCONR | stored `adkcon` (bits 0-14; stored bits have no effect yet) |
 | 0x016 | POTGOR | `POTGOR_DEFAULT` (`0x5500`, no buttons pressed) |
 | 0x01C | INTENAR | `intena` OR `intena_os` (bit 14 enables interrupts, bits 0-13 select sources) |
-| 0x01E | INTREQR | syncs CIAs (`cia_sync()`), then returns `intreq` (bits 0-14) |
+| 0x01E | INTREQR | syncs CIAs (`cia_sync()`), Paula word ends after DMA stops and the timed passes of locked channels with masked sources, then returns `intreq` (bits 0-14) |
 | other | - | 0 (includes `JOY*DAT`, `CLXDAT`, `DSK*`, `SERDATR`, `POT0/1DAT`, and `0x200-0xFFE`) |
 
 Every read calls `beam_advance(ctx, 2)`: 2 colour clocks per register access.
@@ -2522,11 +3210,11 @@ Every read calls `beam_advance(ctx, 2)`: 2 colour clocks per register access.
 | 0x05E | BLTSIZH | ECS start: `width = val & 0x7FF` (`0 -> 2048`; if `height == 0` uses `32768`), sets `busy = zero = TRUE`, runs `blit_run()` if `DMAEN \| BLTEN` enabled |
 | 0x060-0x066 | BLTxMOD | signed 16-bit word-aligned modulo `(WORD)(val & 0xFFFE)` for C, B, A, D (`0x068-0x06E` ignored) |
 | 0x070-0x074 | BLTxDAT | stores data word for C (`0x070`), B (`0x072`, also updates shifted `b_hold`), A (`0x074`) |
-| 0x096 | DMACON | set/clear (bit 15) on bits 0-10 (`0x07FF`); waits for Paula port idle, runs any pending blit if `DMAEN \| BLTEN` are now set, updates Paula audio DMA channels 0-3. Other DMA bits are stored for readback only |
-| 0x09A | INTENA | set/clear (bit 15) on bits 0-14 (`0x7FFF`); wakes chipset waiters if any bit became newly enabled |
-| 0x09C | INTREQ | syncs CIAs, set/clear (bit 15) on bits 0-14 (`0x7FFF`), masks `cia_requests &= intreq`, re-asserts active CIA `/IRQ` lines, wakes chipset waiters if any bit became newly set |
+| 0x096 | DMACON | waits for Paula port idle and settles due word ends and timed passes before set/clear (bit 15) on bits 0-10 (`0x07FF`). Starts word timing when a playing channel loses DMA and ends it when DMA resumes. Runs any pending blit if `DMAEN \| BLTEN` are now set, updates Paula audio DMA channels 0-3. Other DMA bits are stored for readback only |
+| 0x09A | INTENA | set/clear (bit 15) on bits 0-14 (`0x7FFF`); wakes chipset waiters if any bit became newly enabled. If an audio source became enabled while a locked channel plays without passes and has not queued a repeat, the write then waits for Paula port idle, which can release the program lock, and can move locked channels to passes |
+| 0x09C | INTREQ | syncs CIAs and settles due Paula word ends and timed passes before set/clear (bit 15) on bits 0-14 (`0x7FFF`), keeps only still-latched bits in `irq_retry` and `cia_requests`, re-asserts active CIA `/IRQ` lines, wakes chipset waiters for new requests |
 | 0x09E | ADKCON | set/clear (bit 15) on bits 0-14 (`0x7FFF`); stored for `ADKCONR` readback only, no hardware effect yet |
-| 0x0A0-0x0DF | AUD0-3 LCH/LCL/LEN/PER/VOL | per channel `ch = 0..3` at `0x0A0 + ch * 0x10`: `+0` `LCH` (bits 4-0 -> 21-bit chip addr), `+2` `LCL` (`val & 0xFFFE`; reevaluates DMA start if no guest holder, DMA off, and `LEN` written), `+4` `LEN` (stores raw word, marks valid; submits repeat write if guest-held with DMA on, else reevaluates DMA start if DMA off; `0 -> 65536` words), `+6` `PER` (stores raw word, `0 -> 0xFFFF` in native requests), `+8` `VOL` (`val & 0x7F` clamped to 64); `+0xA` (`AUDxDAT`), `+0xC`, `+0xE` ignored |
+| 0x0A0-0x0DF | AUD0-3 LCH/LCL/LEN/PER/VOL | per channel `ch = 0..3` at `0x0A0 + ch * 0x10`: `+0` `LCH` (bits 4-0 -> 21-bit chip addr), `+2` `LCL` (`val & 0xFFFE`; reevaluates DMA start if this channel has no program holder, DMA off, and `LEN` written), `+4` `LEN` (settles due word ends and timed passes, stores raw word, marks valid; if this channel has a program holder with DMA on and is played neither in passes nor in a vector group, submits a repeat write for the next pass unless the last one sent has the same pointer and length and still plays or waits, else reevaluates DMA start if DMA off; `0 -> 65536` words), `+6` `PER` (stores raw word, `0 -> 0xFFFF` in native requests, scaled by `m68k_audio_period()`), `+8` `VOL` (`val & 0x7F` clamped to 64); `+0xA` (`AUDxDAT`), `+0xC`, `+0xE` ignored |
 | other | - | ignored (includes copper `COP*`, disk `DSK*`, serial `SER*`, `POTGO`, display/bitplane `BPL*`/`DIW*`/`DDF*`/`FMODE`, sprites `SPR*`, `COLOR00-31`, and `0x200-0xFFE`) |
 
 `PER` and `VOL` send `ADCMD_PERVOL` only when the effective stored value changes,
@@ -2545,18 +3233,123 @@ DMA is active, and no reload is pending. Custom register tracing
   or `ctx->mem_size`) return 0; out-of-range or `low_guard`-protected writes are
   dropped; successful writes call `m68k_planar_touch()` only when
   `ctx->plane_base` is set. Completion sets `INTF_BLIT` in `intreq`.
-- **Paula audio**: uses the program's `audio.device` allocation when attached
-  via `m68k_paula_attach()`, or opens a private 4-channel `audio.device`
-  allocation (node priority `ADALLOC_MINPREC`, request flag `ADIOF_NOWAIT`) for
-  register-only players. Both paths submit a `cycles = 1` write on DMA start,
-  but `paula_poll()` only polls the private allocation, latching `INTF_AUD0..3`
-  in `intreq` after a successful completion.
-  A failed write clears that channel's `DMACONR` bit and leaves `INTREQR`
+- **Blit queue**: `QBlit()`, `QBSBlit()` and `DisownBlitter()` run the queue
+  at once and wait for a blit that has no DMA. In an interrupt server that runs
+  during a private DOS wait (`ctx->packet_held`) they only queue the node or
+  release the blitter, also when DMA is on. `m68k_file_packet()` gives back its
+  hold on the program lock and then calls `m68k_blitter_resume()`, which runs
+  the queue in the usual order: nodes of `QBSBlit()` before those of `QBlit()`.
+  A `QBSBlit()` node queued later in the wait can therefore run before an
+  earlier `QBlit()` node. If a blit still waits for DMA, the DOS call returns
+  when another task has enabled it. If only the waiting task would enable it,
+  after the call, the call never returns. A native call does not help such a
+  program: the server then runs on that task as soon as DOS has returned, and
+  its `QBlit()` waits there. While a task owns the blitter, its
+  `DisownBlitter()` runs the queue. Completion of a blit does not. After a
+  fault or a removal the queue does not run any further, and the cleanup
+  routines of the nodes left in it may never be called.
+- **Paula audio** records the holder request, device and allocation key on
+  each channel. `m68k_paula_attach()` updates only the channels in the
+  returned mask. Native writes and controls use that channel's saved key
+  and single unit bit. Separate opens can play together. At every audio
+  submission and collection `m68k_paula_granted()` saves the keys the device
+  has granted since the last one, so the program can collect the replies in any
+  order. A reply attaches only the channels whose saved key is still its own.
+  If several grants are new, the one with the higher precedence is taken for
+  the later. That guess decides only which open the sound is attached to.
+  With no program allocation, register-only playback requests all four
+  channels privately at `ADALLOC_MINPREC` with `ADIOF_NOWAIT`.
+  Both paths submit a `cycles = 1` write on DMA start.
+  On the private allocation, `paula_poll()` latches `INTF_AUD0..3`
+  in `intreq` after a successful completion. The next write waits while that
+  request is set and enabled, whatever the priority level, or while level 4
+  is in service.
+  On program channels played neither in passes nor in a vector group the `LEN`
+  write submits the loop as a `cycles = 0` write behind the first pass
+  (`paula_repeat()`). Writing the same `LC` and `LEN` again does not touch
+  that request, as players refresh them on every tick. Behind an active write
+  it is sent without `ADIOF_PERVOL`, so it keeps the period and volume that
+  the channel has when it starts. Another loop replaces a waiting one. If a
+  loop plays, the new one is queued behind it and `ADCMD_FINISH` with
+  `ADIOF_SYNCCYCLE` ends the playing one with its pass.
+  A failed private write clears that channel's `DMACONR` bit and leaves `INTREQR`
   unchanged. Polling does not retry it. The program can set the channel bit
   again in `DMACON` with or without clearing it first. On the next valid start,
   `ADIOERR_NOALLOCATION` requires a fresh open. After `IOERR_ABORTED`,
   `CMD_READ` checks whether the key still owns the channel. If ownership
   cannot be confirmed, the same private open is attempted again.
+  On a program allocation, `paula_lock_starts()` looks at DMA start for a
+  pending `ADCMD_LOCK` with the same device, key and channel. If the
+  `INTENA` bit is set for at least one of the locked channels that start
+  together under that key, or for one that already plays in passes under it,
+  `paula_start_pass()` plays them all one pass at a time. The state of
+  `INTEN` does not matter. If all are masked, they use the repeat path below.
+  `paula_time_repeat()` still sets the request of the start in `INTREQ`, and
+  `paula_sync_words()` sets it again at the end of each pass. The device does
+  not report those ends, so they are timed on the E clock from `LEN` and
+  `PER`, with periods below 124 counted as 124 like in the device. A pass ends
+  after the length that was sent for it, whatever the registers hold by then.
+  The next one has the length of the repeat that was sent, or of the register
+  if none was. A period change applies to the rest of the pass at once.
+  A later `INTENA` write that enables the source of such a channel, or of one
+  of the same key already in passes, reaches them through
+  `paula_lock_enable()`. It moves the channels of that key that have not
+  queued a repeat yet over to passes and ends the timing. A request that is
+  still set then interrupts, and one the program has cleared does not come
+  back. After a new `LEN` the repeat stays until the next DMA start. In both
+  cases the bridge remembers the request slot and rechecks it when polling.
+  Each accepted pass takes `LC` and `LEN` before setting the channel's request
+  in `INTREQ`. Completion makes the channel ready for reload. The bridge
+  collects the reply, but the next pass waits until an enabled request has
+  been served and its level 4 handler has returned, even if the handler
+  acknowledged it earlier. A disabled source does not hold the reload.
+  A write error stops DMA of a channel in passes. A channel on the timed
+  repeat keeps its DMA bit, but its requests end. The bridge looks for the error
+  before it sets the request for the end of a pass, so an error that the device
+  reports just after that look can still be followed by one request. Without a
+  repeat the requests also end after a pass if the registers then describe no
+  memory of the program. The next `LEN` with a
+  buffer that plays sets a request and starts the timing again.
+  Losing the key or the pending lock
+  retires the channel and clears its DMA and interrupt bits. The program
+  collects the lock reply and must still free a contested allocation.
+  Without a lock, an audio `SetIntVector()` handler with its source enabled
+  at DMA start can serve several channels. `INTEN` may still be clear then.
+  The requests stay set until it is turned on, while the passes go on
+  without waiting for the handler. Unlocked
+  channels started by the same `DMACON` write with the same holder, device
+  and key form a group. Each pass latches all their `LC` and `LEN` values
+  before setting every accepted channel's `INTREQ` bit, including masked
+  sources, and sends one cycle per channel. The group reloads after its
+  last write completes, no enabled request of the group remains and level 4
+  service of the group has returned. An older masked request alone does not
+  hold another group, which can reload while a handler polls `INTREQR`.
+  A stopped, freed or lost channel leaves its group and the others go on.
+  Freeing or losing it clears its request. A write error stops only that
+  channel of the group.
+  A `DMACON` stop leaves the request of a locked or grouped channel set and
+  starts word timing as below.
+  On a program allocation, polling checks both the initial write and the
+  repeat for loss. For a write aborted with `IOERR_ABORTED`, `CMD_READ`
+  checks the key. Confirmed loss removes only that channel from the
+  allocation mask.
+  A parked `Wait()` polls private playback, playback in passes and vector
+  groups at intervals of at most 1 ms when the wait timer is available.
+  For `ADCMD_FREE` the bridge matches the device and key and uses the
+  returned `io_Unit` mask, including the owned subset on
+  `ADIOERR_NOALLOCATION`. A copy and the holder can both free channels.
+  A free that overlaps an attached allocation waits for the Paula port
+  before native submission. The slot stays marked during the wait. Removal
+  during that wait leaves the command unsent. The native worker resets the
+  owned channels before acknowledging the free, so the bridge withdraws the
+  pending interrupts under the same program lock and collects the
+  write replies without another flush. Partial release retains `LC`, `LEN`,
+  the length-valid flag, `PER` and `VOL`. Freeing a channel or losing it to
+  another open withdraws its interrupt request, also one from a word that
+  ended after DMA was stopped. A handler that has already been entered runs
+  to its end.
+  If the command has completed at `BeginIO()` return, the bridge applies
+  the result immediately, leaving any asynchronous reply for collection.
   `audio.device` writes one 32-bit stereo stream (`AHIST_S32S`) to shared
   `ahi.device` unit 0 (V6 or later). Each side holds the sum of two channels
   without clipping. The mixer halves each contribution to leave room for
@@ -2575,6 +3368,40 @@ DMA is active, and no reload is pending. Custom register tracing
   The worker completes earlier commands
   and cycle ends before it applies a collected AHI error. The error fails
   outstanding writes and later audio commands until the device reopens.
+
+  A program gives periods in PAL colour clocks (3546895 Hz), while
+  `audio.device` divides 3579545 Hz unless the native `GfxBase` has the
+  `PAL` display flag. `m68k_audio_period()` makes the same choice and
+  scales the period for an NTSC clock, to the nearest one and at most
+  65535. Shorter periods count as 124 first. `io_in()`, `paula_send()` and
+  `paula_control()` pass it to the native request. The program's word and
+  `AUDxPER` keep their value, so a request sent again is not scaled twice.
+
+  On either allocation, clearing a playing channel or the DMA master in
+  `DMACON` stops native output and starts interrupt-driven word timing.
+  A word takes two periods. `AUDxPER` gives the period in colour clocks,
+  with zero counting as 65536, less than 124 counting as 124 like in the
+  device, and five clocks per PAL E tick. At each
+  word end Paula sets `INTF_AUDx` if it is clear. If it was already set,
+  the channel goes idle and leaves the request pending. Enabling DMA
+  again ends this mode and preserves any pending request.
+
+  `paula_sync_words()` advances all due words and timed passes on `INTREQR`
+  reads, before `INTREQ` and `DMACON` writes, on clock polls and during
+  chipset waits.
+  If a channel has a word in progress, a write that changes `AUDxPER`
+  settles due words at the old period before storing the new value.
+  A sole vector clears its request through `INTREQ`. Exec settles due
+  words before clearing a shared chain's audio request at the end of
+  the chain, even if the task exits.
+  A clear acknowledges any request already due. A clear before the first
+  word ends lets that word request an interrupt. An eligible level 4
+  handler gives a parked task a deadline at the next word end.
+
+  Allocation changes, failed writes and teardown do not start word timing.
+  On an attached channel a failed repeat leaves DMA selected if the key
+  still owns the channel. If the initial write succeeded, a later DMA stop
+  still starts word timing.
 
 ### Beam Counter
 
@@ -2631,7 +3458,7 @@ stub remaining installed for that level).
   Translations](#auto-generated-thunk-type-translations); without a prototype the
   generator falls back to register class (A registers are pointers, D registers
   scalars unless listed in `DPTR_OVERRIDES`)
-- **Skip lists**: `SKIP_LIBRARIES` (78), `SKIP_FUNCTIONS` (153), `VOID_FUNCTIONS`
+- **Skip lists**: `SKIP_LIBRARIES` (78), `SKIP_FUNCTIONS` (155), `VOID_FUNCTIONS`
   (425)
 
 ### gen_offset_extractor.py and gen_shadow_layouts.py
@@ -2657,10 +3484,10 @@ native member is 8 bytes wide, so on a 32-bit target no field would be one;
 
 The checked-in file is not one run of the extractor. 41 of its lines were rows
 of the header before they were lines of the file, and 143 lines name no member
-because the header never carried them; the `tc_UserData`, `tc_TrapData`,
-`tc_TrapCode`, `tc_TrapAlloc` and `tc_TrapAble` lines of `Task` and `Process`
-and the `TaskTrapCode` and `TaskTrapAlloc` lines of `ExecBase` name none on
-purpose (see Missing Structs). New lines are merged into it; a plain
+because the header never carried them; the `tc_SigExcept`, `tc_UserData`,
+`tc_TrapData`, `tc_TrapCode`, `tc_TrapAlloc` and `tc_TrapAble` lines of `Task`
+and `Process` and the `TaskTrapCode` and `TaskTrapAlloc` lines of `ExecBase`
+name none on purpose (see Missing Structs). New lines are merged into it; a plain
 replacement would change which fields a program sees.
 
 The three `DrawInfo` lines after `dri_Depth` (`dri_Resolution.X`,
@@ -2709,7 +3536,8 @@ keeps its `CMF_` bits, which have the same values in both headers.
 
 `developer/debug/test/m68kemu_host/Makefile` builds with `-std=c++20` against the
 stub headers in `stubs/` (`aros/`, `dos/`, `exec/`, `proto/`) and includes the
-production sources directly.
+production sources directly. The device runners require the current request,
+wait and task-exit definitions from the selected source tree.
 
 | Test | File | What it tests |
 |------|------|---------------|
@@ -2739,9 +3567,13 @@ production sources directly.
 | library loading bounds | regressions/run_library_loading_bounds.py, test_library_loading_bounds.cpp | the 68k disk library loader and its image helpers extracted from the sources, on well-formed libraries and malformed images (sizes, init tables, function tables, a Resident outside its hunk); a refused attempt gives back every block it took and no other; 27 cases |
 | hunk file loader | regressions/run_hunk_file_loader.py, test_hunk_file_loader.cpp | `M68KEmu_LoadHunksFromMemory()` and `rd32()` extracted from the sources, on well-formed and malformed hunk files; 33 cases |
 | seglist copy | regressions/run_seglist_copy.py, test_seglist_copy.cpp | `M68KEmu_LoadHunks()`, `M68KEmu_ImageHunk()` and `M68KEmu_FreeHunks()` extracted from the sources, on seglists in order and not, with the relocation list of `dos/doshunks.h`; 22 cases |
-| child projection | regressions/run_child_projection.py, test_child_projection.c | `create_proc`, `child_entry`, the `CreateNewProc` and `CreateProc` entries, the tag walker, the Process registry and the seglist copy extracted from the sources with a recording fixture: 191 checks in eight groups, among them a cancelled child, an owned copy and duplicate `NP_FreeSeglist` tags |
+| child projection | regressions/run_child_projection.py, test_child_projection.c | `create_proc`, `child_entry`, the `CreateNewProc` and `CreateProc` entries, the tag walker, the Process registry and the seglist copy extracted from the sources with a recording fixture: 193 checks in eight groups, among them a cancelled child, an owned copy and duplicate `NP_FreeSeglist` tags |
 | memory bounds | regressions/run_memory_bounds.py, test_memory_bounds.cpp | compiles `m68k_read16/32`, `m68k_write16/32` and `AROSMoira::read16/write16/read16OnReset/read16Dasm` extracted verbatim from the sources against a fixture; arenas of 0, 1, 2, 3, 4 and 17 bytes, the last complete word/longword, partial accesses, wrapping addresses near `UINT32_MAX`; rejected writes leave memory unchanged; custom-register dispatch, both sentinels and the low-vector guard; `--sanitize` adds ASan/UBSan |
 | device IORequests cleanup | regressions/run_device_ioreqs_cleanup.py, test_device_ioreqs_cleanup.c | task exit and teardown, peer submissions, audio reply routing and writeback, retained requests and late completion |
+| Paula allocations | regressions/run_chipset_bus.py, test_audio_allocations.inc | lock replies, reload after the handler, exit of a locking task, independent keys, partial frees and takeover |
+| device reply interrupts | regressions/run_device_softint.py, test_device_softint.inc | private wake, callback registers, resubmission, delays, a private DOS wait, collection and retirement |
+| unlocked audio vectors | regressions/run_audio_vector.py, test_audio_vector.inc | grouped DMA starts and reloads, level 4 dispatch, stop and key loss |
+| copied non-audio IORequests | regressions/run_io_copied_requests.py, test_io_copied_requests.c | timer, keyboard, console and input copies through the request paths, clipboard writes, update and reads across requests, clipboard, trackdisk and keyboard refusals with separate replies, unmatched copies, owner close with completing and stalled copies, slot pressure, saved results, address reuse and teardown; the PAL E clock and its waits on native clocks of several rates |
 | input close and drain | regressions/run_input_close_drain_race.py, test_input_close_drain_race.c | a drain during handler removal, deferred close and replacement during a close delay |
 
 `make test` runs all of them; `make test-memory-bounds` and
@@ -2760,20 +3592,24 @@ production sources directly.
 
 ### Test Gaps
 
-- No tests for the custom chip registers, the CIA model or beam advancement
+- The child IRQ fixture uses a simulated clock for CIA and VBlank.
+  Real interrupt and beam timing still need target coverage.
 - No tests for `Supervisor()` or the 68040 instruction emulation
-- No tests for the generated thunk fallback or for unimplemented LVOs
+- The packet guard fixture calls manual, generated and saved entries.
+  Coverage of unimplemented vectors remains limited.
 - The hunk loaders, the seglist copy and the 68k library loader are tested on the
   host only, through the extracted functions above, not on AROS
 - No tests for the heap regions, `AllocAbs`, pools or heap exhaustion
-- No tests for tasks, the program lock, 68k semaphores or ports
+- The child IRQ and file packet fixtures use simulated scheduling and
+  replies. Console timing and SMP need target coverage.
 - No tests for the shadow engine, the taglist translation or device I/O
 
 ## Known Bugs and Limitations
 
 Messages the code prints mark the first group.
 
-- An LVO without a thunk returns 0: "`<lib>` function -N is not supported yet"
+- An LVO that reaches lookup without a matching thunk returns 0 and logs
+  "`<lib>` function -N is not supported yet"
   (`m68kemu_moira.cpp`).
 - A 68k library whose Resident is not `RTF_AUTOINIT` is not loaded
   (`m68kemu_m68klib.c`).
@@ -2781,6 +3617,93 @@ Messages the code prints mark the first group.
   Program](#loading-a-program) (overlays among them) fail the load
   (`m68kemu_memory.c`).
 - Devices outside `known_devices[]` do not open (`m68kemu_devices.c`).
+- A mapped Window can belong to another program.
+  A close outside the bridged paths above bypasses console cleanup.
+  Keep the native Window live until the unit is closed.
+- When tasks of the same program close the same Window through
+  `CloseWindow` or `FreeSysRequest`, the later close can match a
+  replacement Window that reuses its native and program addresses.
+- Closing a window drops the entries of its Window and port. The copies
+  of its `RastPort` and `Layer` stay until the program ends.
+- If `WM_ICONIFY` leaves the window open, device requests on its
+  `UserPort` have already been detached. A finished one keeps its result
+  for `WaitIO` and posts no message to the port.
+- A stalled drain, repeated new opens or a busy UserPort can defer window closure.
+  Earlier units may already be closed. A stalled unit marked
+  `close_deferred` refuses further commands on the open and its copies.
+  `CloseWindow`, `FreeSysRequest` and `DisposeObject` return no status
+  to signal refusal. The program must retry a deferred close itself.
+  Once a request has lost its Process port (`lost_process_port`), the
+  drain cannot succeed on retry.
+- A retry that passes the initial drain runs the program's destructor
+  again after a refused superclass disposal.
+- `WM_CLOSE` can return zero when a peer has already closed the
+  Window during the drain. The bridge skips the second close.
+- If native `WM_ICONIFY` leaves the window open, its mapping remains
+  but its console units have already been closed.
+  This happens on a second `WM_ICONIFY` after reopening with `WM_OPEN`.
+- If the program's dispatcher handles `WM_CLOSE` or `WM_ICONIFY` without
+  closing the window, the console units drained before dispatch stay
+  closed.
+- Finish reads before closing the window. A close can abort a pending
+  read and consume its reply, leaving `IOERR_ABORTED` in the request.
+  A task in `Wait` may wake to an empty port and `WaitPort` may keep
+  waiting. A reader already in `WaitIO` can collect the abort itself.
+  After the binding is gone, `WaitIO` returns `IOERR_NOCMD`.
+- `RawKeyConvert` returns -1 once window closure removes the last
+  console open, even through a saved `io_Device`. Keep unit -1
+  (`CONU_LIBRARY`) open for independent conversion. `CDInputHandler`
+  has no thunk and the normal unsupported vector returns zero.
+- The console unit copy can lag native changes. Refresh discards
+  program edits. Close invalidates the copy. Discard the old request
+  and all its copies before reusing a unit. If a later open reuses the
+  same `ConUnit` address, the stale `io_Device` and `io_Unit` pair can
+  match that open and direct I/O to its window.
+- On a console open or a copy, including unit -1, the bridge refuses
+  `CD_ASKKEYMAP`, `CD_ASKDEFAULTKEYMAP`, `CD_SETKEYMAP` and
+  `CD_SETDEFAULTKEYMAP` locally with `IOERR_BADLENGTH` for any size. The
+  native pointer tables have no 68k conversion, and the native device
+  would keep a default map in program memory after the program exits.
+  A program cannot install a key map. `RawKeyConvert` uses the default map.
+- `trackdisk.device` refuses the extended commands (`ETD_READ` and the
+  others with `TDF_EXTCOM`) with `IOERR_NOCMD`. The native request has no
+  `iotd_Count` or `iotd_SecLabel` for the driver to read. Use the plain
+  commands.
+- `input.device` refuses `IND_ADDEVENT` with `IOERR_NOCMD`. The device
+  would read the program's events with native fields. `IND_WRITEEVENT`
+  has one translated copy of up to 16 events for all requests. Wait for
+  one such request before sending the next.
+- `KBD_READEVENT` passes the program's buffer and length to the native
+  `keyboard.device`. One native event is larger than the 22 bytes of a 68k
+  `InputEvent`, so a buffer for one event returns `IOERR_BADLENGTH` and a
+  larger one receives native events.
+- `AbortIO()` returns zero whatever the native device answers. Collect the
+  request with `WaitIO()`. It does not reach a command that another task
+  runs through `DoIO()`, other than on `timer.device` and `audio.device`.
+  A console read there waits for input or for the device to close.
+- When no 68k device base can be allocated, `OpenDevice()` still succeeds
+  and `io_Device` is zero. That request works only through the bridge's
+  Exec calls, such as `DoIO()` and `SendIO()`: it has no base for calls
+  through a device vector. Its copies are refused.
+- The clipboard, trackdisk, keyboard and input refusals in this list apply
+  equally to the opened request and copies matched to that open.
+- `clipboard.device` refuses `CBD_CHANGEHOOK` with `IOERR_NOCMD` for both
+  installation and removal. Clipboard changes cannot invoke a program hook.
+- `clipboard.device` refuses `CBD_POST` with `IOERR_NOCMD`. Deferred writes
+  would let a later reader send a native message to a program port that
+  may no longer exist. Programs can write directly with one or more
+  `CMD_WRITE` calls followed by `CMD_UPDATE`.
+- `clipboard.device` refuses `CBD_CURRENTREADID` and `CBD_CURRENTWRITEID`
+  locally with `IOERR_BADLENGTH` when the request lacks a usable ID field.
+  The only result would replace the private transaction ID.
+- `trackdisk.device` refuses `TD_ADDCHANGEINT` and `TD_REMCHANGEINT` with
+  `IOERR_NOCMD`. No disk change interrupt is installed.
+- `trackdisk.device` refuses `TD_REMOVE` with `IOERR_NOCMD` when `io_Data`
+  is nonzero. A null `io_Data` leaves the result to the native driver.
+- `keyboard.device` refuses `KBD_ADDRESETHANDLER` and `KBD_REMRESETHANDLER`
+  with `IOERR_NOCMD`. The program cannot join the reset handler list.
+- `keyboard.device` also refuses `KBD_RESETHANDLERDONE` with `IOERR_NOCMD`
+  even with null data. The program cannot acknowledge a native reset.
 - A 68k input handler (`IND_ADDHANDLER`) may call `RawKeyConvert()` of
   console.device, `Signal()`, `AllocMem()`, `FreeMem()`, `AllocVec()`,
   `FreeVec()` and `PutMsg()` within the input bridge's limits. A refused
@@ -2827,6 +3750,76 @@ Messages the code prints mark the first group.
 
 Further limitations visible in the code:
 
+- Periods above 64937 play up to 1% too high on a native NTSC audio
+  clock, which cannot count them. `audio.device` reads the `PAL` flag when
+  it starts and the bridge at each request, so a change of the flag in
+  between scales periods for the wrong clock.
+- The program's `GfxBase` reports PAL whatever the native display is. Display
+  modes and monitor geometry are still the native ones.
+- The program's E clock has the resolution of the native one and jumps with
+  it. The PC timer counts its E clock from the system time, so setting that
+  time moves the program's clock and its `UNIT_WAITECLOCK` deadlines too.
+- An E clock count above (2^64 - 1) * 709379 / native rate does not fit in
+  the native clock. That is above 10967107112308292139 ticks at 1193180 Hz
+  and above 13085732864264008015 at 1000000 Hz. A deadline that large ends
+  with the native clock's range, before the program's clock has reached it.
+  The native timer keeps a delay that would pass the end of its range until
+  it is aborted.
+- Program memory bounds cannot identify allocation boundaries. If a
+  clipboard request declares 52 bytes or more in `mn_Length` and its
+  allocation is smaller, the bridge reads the next four bytes as an ID
+  and overwrites them on completion.
+- A full `IOClipReq` with `mn_Length` unset is served as a short one: its
+  `io_ClipID` is neither read nor written, the two current-ID queries
+  return `IOERR_BADLENGTH` and a copy cannot continue its transaction.
+  Nothing tells such a request from a 48-byte one that ends there.
+- A private ID belongs to one native twin. Resetting the offset cannot
+  cancel an unfinished transaction. If a program abandons a short read,
+  writes with a stale read ID fail, unless the device's current write ID
+  has the same number. `CMD_UPDATE` clears that private ID. It fails and
+  leaves the read lock held, or ends the read when the numbers match. A
+  copy with a live private ID keeps its slot until the transaction or
+  the open ends, so enough abandoned ones can fill the table.
+- `CloseDevice()` or program exit during a read or write transaction
+  leaves the native unit locked while another open keeps the unit. The
+  last close frees it. This applies to full requests too.
+  This behavior predates the clipboard changes.
+- `SendIO()` and `BeginIO()` of a clipboard command return only when the
+  native device has run it, as the native device does its work in the
+  caller. If the unit is held by another task or program, the calling
+  task waits for it and the program's other tasks run on.
+- Polling exposes at most one IntuiMessage per port. A nonempty program
+  list, a device reply or other native message at the head blocks further
+  publication. `MENUVERIFY`, `SIZEVERIFY` and `REQVERIFY` stay native.
+  Collect them with `GetMsg` before polling for subsequent events.
+  Polling without `WaitTOF` or `Delay` reveals no new messages.
+- When the shadow table is full, `GetMsg` cannot convert an IntuiMessage.
+  It returns zero and the message it took is lost.
+- Publication requires a valid list and a `PA_SIGNAL` port targeting the
+  calling program task. The bridge never publishes to a Process's
+  `pr_MsgPort` or to a borrowed port found through native `FindPort`.
+  Looking up the program's own public port preserves its ownership.
+  Publication is suppressed during `Forbid`, `Disable` and interrupt
+  handling. Pointer state may be sampled at the wait.
+  Intuition can coalesce only messages still on its native queue. Avoid
+  sharing a polled port with independent native readers unknown to the bridge.
+- Drain the old port before changing a window's destination. Teardown
+  finds linked copies by window, but cannot drain an earlier native
+  queue. Close windows before task exit. Native class disposal and an
+  implicit child close can leave stale window entries in the bridge.
+- On SMP a sender on another CPU may already hold a port pointer when
+  the bridge clears `UserPort`. The queue lock protects list operations
+  and cannot keep that pointer alive across deletion.
+- `create_proc` stops reading `CreateNewProc()` tags once it has twelve
+  to pass on, so an exit tag after them is missed. If `NP_ExitCode` or
+  `NP_ExitData` appears twice, the last value counts. Native dos uses the
+  first.
+- `SetExcept()` keeps the mask in the bridge for each task and mirrors it
+  in the program's `tc_SigExcept`. The bridge never calls the program's
+  exception code (`tc_ExceptCode`). An armed signal stays an ordinary
+  pending signal. `AllocSignal()` and `CreateMsgPort()` clear the bit of the
+  signal they allocate from the mask. A signal that another native call
+  allocates for itself, such as that of a window's `UserPort`, keeps its bit.
 - The Window copy leaves `NextWindow`, `FirstRequest`, `DMRequest`,
   `BorderRPort`, `Parent`, `Descendant`, `Pointer`, `WindowPort`, `MessageKey`,
   `CheckMark`, `ScreenTitle`, `ExtData` and `IFont` untranslated and initially
@@ -2835,6 +3828,9 @@ Further limitations visible in the code:
   count, pens, pointer dimensions and offsets, GZZ fields and `MoreFlags` are
   snapshots at open. A native class that calls `ModifyIDCMP` directly, such as
   `window.class` setting `WA_IDCMP` on an open window, bypasses the mask update.
+- `WaitPort` returns the address of the port, not of the message, when
+  the first message is a native one that has no copy yet and is no
+  device reply. Take the message with `GetMsg`.
 - The bridge ignores `GTLV_CallBack` and uses the native listview renderer.
   An unrecognized `GTLV_ShowSelected` gadget becomes `NULL`.
 - `m68kjit` sees current memory where uninterrupted execution in Moira
@@ -2903,16 +3899,170 @@ Further limitations visible in the code:
   have thunks.
 - Missed vertical blanks share one VERTB request. A program counting
   deliveries can lose time if several periods pass between polls.
+- On a program allocation that repeats inside the device, a new loop pointer
+  is taken over while DMA is on only with the next `LEN` write. One written without `LEN`
+  or after it is not used, and the new `LEN` then plays with the old pointer.
+  Hardware takes both for the next pass. If a pass ends just between the
+  device requests that queue a new loop and end the old one, the old loop
+  plays once more. If the loop that waits starts to play just as another one
+  replaces it, its pass is cut and the newest loop starts at once. Channels in
+  passes and vector groups read both registers for each pass instead.
+- A `SetIntVector()` handler that returns without clearing its request
+  leaves the bit latched. Hardware can interrupt again immediately. The
+  bridge retries at the next clock poll or wait service pass with no level
+  in service, allowing other tasks to run. An audio request left set also
+  holds back the next buffer of that channel on the private allocation
+  while the source is enabled.
+- The requests that a level serves are chosen when it is entered. If one of
+  its handlers masks another of them in `INTENA` without clearing its request,
+  the handler of that source still runs once. Hardware does not enter it.
+- After DMA stops, Paula models interrupt timing only. The channel stays
+  silent and does not replay the data register. Timing starts with a full
+  word at the `DMACON` write. A period change applies to the next word.
+  A running program sees a word end at its next clock poll or `INTREQR`
+  read. With a short period the following word can end before the handler
+  has cleared the request. The channel then goes idle after one request,
+  and a program that waits for a second one can wait forever.
+- A buffer of private playback can end and the program stop its DMA before
+  the next clock poll. That end then sets no request of its own. The next
+  word end sets one, unless DMA starts again first.
+- Two opens can wait for the same channel. If a native program takes it between
+  their two grants, the one with the lower precedence can come last. The bridge
+  then attaches the sound to the wrong open, and the channel is silent until
+  the program allocates it again. The reservations are not affected.
+- The bridge cannot tell a key that lost its channel from a new allocation with
+  the same number. The device numbers its keys with 16 bits. If a native
+  program gets a number that is still on record in an open, closing that open
+  frees the channel of the native program.
+- A stopped wait copies no result to the program's request. If the device
+  reported an error to it, a surviving task that looks at the request, mainly
+  a copy of one, can still see the result from before the command.
+- The saved keys cover allocations made through the bridge. If a native program
+  takes a channel before the reply is collected, the older allocation is still
+  attached, and the loss is noticed only when a write is refused.
+- A partial program allocation leaves the other channels silent. The
+  private open cannot fill gaps while any program allocation is attached.
+- A locked audio channel started with the sources of its key masked repeats
+  inside the device. Its bit in `INTREQ` is set at the start and at the end of
+  each pass. The ends are timed, not reported by the device, so they can
+  differ from what is heard by the delay of the native output, and drift from
+  it over a long repeat, as the device rounds the sample rate. If a timed
+  end comes before the real one, a buffer that the program sets then replaces
+  the one that still waits, which is not heard. A pointer written without a
+  length, or after it, waits for the next length. Until the first `LEN` write
+  the buffer plays once, while the timed requests go on. Words and
+  passes are timed with the PAL colour clock on every system.
+- Among channels in passes, one with a masked source does not wait for the
+  handler of another. If its pass ends while that handler sets its registers,
+  it can take the new pointer with the old length for one pass.
+- Enabling a source after a new length was written leaves the channel on
+  its repeat until the next DMA start. The timed requests then interrupt, with
+  the same limits. Such a channel does not follow a channel of the same key
+  that starts later with its source enabled. An `INTENA` write does not move
+  a channel whose DMA start is still in progress in another task either.
+- If the first pass of a locked channel started with masked sources ends
+  before one of them is enabled, with no new length written, a timed request
+  that is still set interrupts, and the pass that starts then sets its own.
+  The handler runs once more than on hardware.
+- Theft of a lock withdraws the requests of the channel, also one of a start
+  that the program has not read yet. A channel whose first native write is
+  refused at once sets none. A DMA start after the theft sets none either. If
+  private playback can take over all four channels, the first request comes at
+  the end of a pass. Hardware sets the bit whoever owns the channel, so a
+  program that polls `INTREQR` for the start waits forever in the other cases,
+  and may never collect the lock reply that reports the theft. The theft of a
+  channel whose DMA is off is noticed only when DMA starts again or the
+  program frees it. Until then a request of its last word stays set.
+- An unlocked channel on a program allocation sets no bit in `INTREQ` while
+  it plays from its registers outside a vector group. A program that polls
+  `INTREQR` for it waits forever.
+- Unlocked audio groups are selected only at `DMACON` start, among channels
+  whose `LEN` has been written. Setting it for the first time, installing a
+  vector or enabling it later leaves ordinary playback unchanged. A partial
+  restart cannot join channels already playing. The slowest native write
+  sets the earliest reload time for the group.
 - Replacing a lost private Paula allocation stops the other voices sharing
   it. Selected voices restart from their registers only if all four channels
   can be allocated together. If that allocation is refused, the channel
   stays silent with its bit set in `DMACONR`, as after a refused first start.
+- When two tasks wait at the same time in `WaitIO()` or `DoIO()` for the same
+  request, opened or copied, `timer.device` refuses the second waiter. On
+  `audio.device` both can collect the reply. The second then removes a node
+  that is no longer on the port's list, which can damage memory. On other
+  devices one removes the reply and both return the result. Until both have
+  returned, the program must not close the request or use it again. If it
+  sends it again too early, the outcome for the late waiter depends on the
+  new command:
+  - If it is in flight and the late waiter has not yet seen the first
+    completion, the late waiter waits for it. This is typical of a waiter
+    that polls because the reply port belongs to another task.
+  - If it is in flight and the late waiter has seen the first completion but
+    did not yet have the program lock, the late waiter returns `IOERR_NOCMD`
+    and leaves the request alone. Only a late `WaitIO()` waits instead, if
+    another task waits for the new command.
+  - If it has completed, the late waiter collects its reply. A task in
+    `WaitPort()` does not find that reply.
+  - If it is a `DoIO()` still inside `BeginIO()`, the late waiter can return
+    early, as described in the next entry.
+  - If `GetMsg()` has taken its reply, the late waiter can remove the node a
+    second time, which can damage memory. `GetMsg()` marks a reply only
+    while a waiter is recorded, and the first waiter cleared that record.
+  - A late waiter that is being removed with `RemTask()` can abort it.
+- `WaitIO()` can return early if another task is still inside `DoIO()` for
+  the same request on a device other than `timer.device` and `audio.device`.
+  Until the device's `BeginIO()` returns, the quick flag that `DoIO()` set
+  makes the request look complete. The early return also clears the waiting
+  mark of that `DoIO()`. Until the `DoIO()` has returned, the program must
+  not use the request again or close it: the bridge no longer refuses that,
+  so a request that the device has queued can be linked twice or freed, which
+  can damage memory. A console read is not affected. Two results of the same
+  window:
+  - `WaitIO()` can return `IOERR_NOCMD` although nothing was sent again. This
+    happens if the device clears the quick flag between the two tests that
+    `WaitIO()` makes, or if a third task's early return has cleared the
+    waiting mark. Only the result is wrong, the request is left alone.
+  - A task that is stopped by `RemTask()` in this `WaitIO()` marks the request
+    free. If the device has already set the message type and then queues the
+    request, it looks complete while it is in flight. `DoIO()` can then
+    return early, and sending the request again can damage memory.
 - A task waiting in `WaitIO()` or `DoIO()` on a device other than
   timer.device, or in a DOS call that blocks, is not served chipset
-  interrupts until the call returns.
+  interrupts until the call returns, except during a private `WaitForChar()`
+  or `Read()` with timer service before a drain. Handlers that require the
+  Process port or retain a reply port after replying are unsupported.
+  A handler that never replies stops every task of the program, as during
+  the native call.
+- `WaitForChar()`, `Read()`, `Write()`, `ReadArgs()` and the buffered calls
+  (`FGetC()`, `FGets()`, `FRead()`, `FPutC()` and the like) hold the program
+  lock until DOS returns. Until then no input handler and no other task of
+  the program runs, also when the call waits for a console. If the tasks of
+  one program read and write the same `PIPE:`, a reader that comes first or a
+  writer that sends more than the pipe holds therefore stops the program for
+  good. Interrupt handlers run only during a private wait. A `Read()` has
+  none while no chipset interrupt can be delivered at the caller's interrupt
+  level and no device reply interrupt of the caller is still to run.
 - `Cause()` runs the software interrupt before it returns, also under
   `Disable()`: it is not queued behind a pending interrupt of a higher
   level, as exec does.
+- Device reply interrupts cover the final reply of a request on a
+  `PA_SOFTINT` port that the program built itself. Use one submitting task
+  per such port. Borrowed native ports, the separate audio start message and
+  ordinary `PutMsg()` or `ReplyMsg()` traffic do not get them. A native call
+  that blocks outside `wait_until()` delays them until it returns, and so do
+  `WaitIO()` and `DoIO()` on the timer device.
+- A device reply interrupt runs in the task that waits. A long handler makes
+  its `Delay()`, `WaitTOF()`, `Wait()`, `WaitForChar()` or `Read()` return
+  late, and one that never returns holds it for good.
+- `Wait()` does not lift a `Disable()` as Exec does. A program that waits
+  under `Disable()` for a signal only its device reply interrupt sends
+  never wakes.
+- The action of a reply port counts when the request is submitted. If the
+  program changes it while the request is in flight, that reply runs no
+  interrupt. After a change from `PA_SOFTINT` to `PA_SIGNAL` it also signals
+  the private bit instead of the program's own.
+- Task exit disarms the twin of a `PA_SOFTINT` port for later messages. A
+  native sender can already have read the task pointer and signal the task
+  after it has exited.
 - `workbench.library` App* registrations succeed with a token, but no
   AppMessage is ever delivered.
 - `FindSemaphore` on a system semaphore returns a handle whose fields the

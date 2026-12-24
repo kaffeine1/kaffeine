@@ -174,6 +174,11 @@ static inline void m68k_write32(struct M68KEmuContext *ctx, ULONG addr, ULONG va
     }
 }
 
+static ULONG read_port_word(const UBYTE *p)
+{
+    return (ULONG(p[0]) << 24) | (ULONG(p[1]) << 16) | (ULONG(p[2]) << 8) | p[3];
+}
+
 /* Recording 68k heap stub with strict address/size tracking */
 static ULONG g_m68k_heap_cur = 0x2000;
 static std::map<ULONG, ULONG> g_m68k_alloc_map;
@@ -224,6 +229,7 @@ static int g_log_calls = 0;
 static void m68k_log(struct M68KEmuContext *, const char *, ...) { g_log_calls++; }
 #define D(x) do { (void)0; } while (0)
 
+static void m68k_signal_allocated(struct M68KEmuContext *, BYTE) {}
 static void m68k_screen_extras(struct M68KEmuContext *, ULONG, struct Screen *) {}
 static void m68k_drawinfo_extras(struct M68KEmuContext *, ULONG, struct DrawInfo *) {}
 static void m68k_textfont_extras(struct M68KEmuContext *, ULONG, struct TextFont *) {}
@@ -301,6 +307,16 @@ static struct MsgPort *FindPort(CONST_STRPTR name)
     auto it = g_public_ports.find(name);
     return (it == g_public_ports.end()) ? nullptr : it->second;
 }
+
+/* Device ownership is exercised separately in the request fixture. */
+static bool device_busy;
+static BOOL m68k_devices_detach_port(struct M68KEmuContext *, struct MsgPort *port)
+{
+    return !device_busy && g_live_native_ports.count(port) != 0;
+}
+
+static BOOL m68k_idcmp_delete(struct M68KEmuContext *ctx, struct MsgPort *port)
+{ (void)ctx; (void)port; return FALSE; }
 
 #include "delport_extracted.inc"
 
@@ -419,6 +435,9 @@ int main(void)
         reset_env(&ctx, mem);
         ULONG p1 = call_CreateMsgPort(&ctx);
         CHECK(p1 != 0);
+        CHECK(read_port_word(ctx.mem + p1 + 20) == p1 + 24 &&
+              read_port_word(ctx.mem + p1 + 24) == 0 &&
+              read_port_word(ctx.mem + p1 + 28) == p1 + 20);
         CHECK(ctx.num_shadows == 1);
         CHECK(ctx.num_owned_ports == 1);
         CHECK(shadow_lookup(&ctx, p1) != nullptr);
@@ -426,7 +445,16 @@ int main(void)
         CHECK(g_live_native_ports.size() == 1);
         CHECK(g_task.tc_SigAlloc != 0x0000FFFFU);
 
+        const ULONG allocated = g_task.tc_SigAlloc;
+        device_busy = true;
         call_DeleteMsgPort(&ctx, p1);
+        CHECK(g_log_calls == 1 && g_native_delete_calls == 0);
+        CHECK(ctx.num_owned_ports == 1 && shadow_lookup(&ctx, p1) == ctx.owned_ports[0]);
+        CHECK(g_task.tc_SigAlloc == allocated && g_m68k_live_allocs == 1);
+
+        device_busy = false;
+        call_DeleteMsgPort(&ctx, p1);
+        CHECK(g_log_calls == 1);
         CHECK(ctx.num_shadows == 0);
         CHECK(ctx.num_owned_ports == 0);
         CHECK(shadow_lookup(&ctx, p1) == nullptr);

@@ -111,6 +111,7 @@ struct M68KEmuContext
     struct M68KInputHandler *input_handlers;
     struct M68KGil gil;
     struct SignalSemaphore input_control;
+    ULONG input_controls;
     struct InputTestChipset chipset;
     struct Task *emu_task, *this_task;
     BOOL main_task_reused;
@@ -122,6 +123,7 @@ struct M68KEmuContext
     struct MsgPort *owned_ports[1];
     UWORD num_owned_ports;
     BOOL running, faulted, low_guard, trace_calls, trace_end, eng_yield_needed;
+    BOOL packet_held;
 };
 
 static void m68k_low_write_trap(struct M68KEmuContext *ctx, ULONG addr, const char *what)
@@ -308,14 +310,6 @@ static void guest_resume(struct M68KEmuContext *ctx)
 
 #include "input_yield.inc"
 
-#ifndef FIXTURE_INPUT_TIMED_HANDOFF
-static BOOL gil_poll_due(const struct M68KEmuContext *ctx, unsigned long before, unsigned long after)
-{
-    (void)ctx;
-    return (before >> 16) != (after >> 16);
-}
-#endif
-
 static ULONG M68KEmu_FindLibBase(struct M68KEmuContext *ctx, const char *name)
 {
     return ctx->num_shadows && !strcmp(name, "intuition.library") ? IBASE : 0;
@@ -497,6 +491,8 @@ static void M68KEmu_HeapFree(struct M68KEmuContext *ctx, ULONG addr, ULONG bytes
     --guest_blocks;
 }
 
+static void (*control_peer)(void);
+
 static LONG DoIO(struct IORequest *io)
 {
     struct Interrupt *handler = ((struct IOStdReq *)io)->io_Data;
@@ -506,6 +502,10 @@ static LONG DoIO(struct IORequest *io)
           "handler command borrows the open on a reply port owned by its caller");
     if (context->gil.owner == current)
         ++controls_with_gil;
+    check(context->input_controls == (context->input_control.ss_Owner ? 1 : 0),
+          "a private DOS wait can see the holder of the control semaphore");
+    if (control_peer)
+        control_peer();
     if (dispatch_before_control)
         forward(context, &control_event);
     if (io->io_Command == IND_ADDHANDLER)
@@ -675,7 +675,7 @@ static void DeleteMsgPort(struct MsgPort *port) { (void)port; abort(); }
 
 static struct M68KIoMap *io_find(struct M68KEmuContext *ctx, ULONG addr)
 {
-    for (unsigned i = 0; i < 2; ++i)
+    for (unsigned i = 0; i < M68KEMU_MAX_IOREQS; ++i)
         if (ctx->ioreqs[i].native && ctx->ioreqs[i].m68k == addr)
             return &ctx->ioreqs[i];
     return NULL;
@@ -697,12 +697,6 @@ static BOOL audio_copy_done(const struct M68KIoMap *m)
 {
     (void)m;
     return FALSE;
-}
-
-static void io_in(struct M68KEmuContext *ctx, struct M68KIoMap *m)
-{
-    m->native->io_Command = m68k_read16(ctx, m->m68k + IO_COMMAND);
-    m->native->io_Flags = ctx->mem[m->m68k + IO_FLAGS];
 }
 
 static ULONG m68k_ioreq_of(struct M68KEmuContext *ctx, APTR native)
@@ -745,9 +739,10 @@ static void audio_close(struct M68KEmuContext *ctx, struct M68KIoMap *m, BOOL te
     abort();
 }
 
-static LONG io_wait(struct M68KEmuContext *ctx, struct M68KIoMap *m)
+static LONG io_wait(struct M68KEmuContext *ctx, struct M68KIoMap *m, BOOL *mine)
 {
     (void)ctx;
+    *mine = TRUE;
     return WaitIO(m->native);
 }
 
@@ -770,6 +765,8 @@ static void m68k_child_hold_clear(struct M68KEmuContext *ctx, ULONG slot)
     (void)slot;
 }
 
+static void m68k_paula_granted(struct M68KEmuContext *ctx, const struct IORequest *io)
+{ (void)ctx; (void)io; }
 static BOOL m68k_paula_holder(struct M68KEmuContext *ctx, struct IORequest *io)
 {
     (void)ctx;
@@ -777,9 +774,12 @@ static BOOL m68k_paula_holder(struct M68KEmuContext *ctx, struct IORequest *io)
     return FALSE;
 }
 
-static void m68k_paula_free(struct M68KEmuContext *ctx)
+static void m68k_paula_detach(struct M68KEmuContext *ctx, const struct IORequest *io,
+                              const struct IORequest *heir)
 {
     (void)ctx;
+    (void)io;
+    (void)heir;
 }
 
 static void audio_discard_write_msg(struct Message *msg)
@@ -802,7 +802,35 @@ static void io_release(struct M68KEmuContext *ctx, struct M68KIoMap *m)
     memset(m, 0, sizeof(*m));
 }
 
+static void Disable(void) {}
+static void Enable(void) {}
+static void Remove(struct Node *node) { (void)REMOVE(node); }
+
+/* The console slot here is only a library base for RawKeyConvert. */
+static void m68k_console_unit_out(const struct M68KEmuContext *ctx, const struct M68KIoMap *m)
+{
+    (void)ctx; (void)m;
+    abort();
+}
+static void m68k_console_unit_free(const struct M68KEmuContext *ctx, const struct M68KIoMap *m)
+{
+    (void)ctx; (void)m;
+    abort();
+}
+/* These cases model a native PAL display. */
+static UWORD m68k_audio_period(UWORD period) { return period; }
+/* No case here submits an E clock wait. */
+static void timer_eclock_in(const struct M68KIoMap *m) { (void)m; }
 #include "input_bridge.inc"
+
+static void wait_during_control(void)
+{
+    struct CPU cpu = {{0, OTHER_REQUEST}, {0}};
+    control_peer = NULL;
+    check(context->ioreqs[1].waiting && !context->ioreqs[1].queued &&
+          !m68k_CheckIO(context, &cpu) && (LONG)m68k_WaitIO(context, &cpu) == IOERR_NOCMD,
+          "a peer cannot see or collect an open's handler command before it posts");
+}
 
 static void m68k_gil_publish_task(struct M68KEmuContext *ctx, struct Task *task, ULONG addr)
 {
@@ -821,7 +849,7 @@ static void m68k_socket_task_end(struct M68KEmuContext *ctx, struct M68KTaskStat
 { (void)ctx; (void)ts; }
 static void M68KEmu_FreeNestCpus(struct M68KEmuContext *ctx, struct M68KTaskState *ts)
 { (void)ctx; (void)ts; }
-static void Remove(struct Node *node) { (void)node; abort(); }
+
 static void FreeMem(APTR block, IPTR size) { (void)block; (void)size; abort(); }
 #include "input_lifetime.inc"
 
@@ -847,6 +875,10 @@ static void PutMsg(struct MsgPort *port, struct Message *msg)
 }
 
 #include "input_ports.inc"
+static BOOL idcmp_linked(struct M68KEmuContext *ctx, UWORD slot, BOOL take)
+{ (void)ctx; (void)slot; (void)take; return FALSE; }
+static void idcmp_collected(struct M68KEmuContext *ctx, ULONG mi) { (void)ctx; (void)mi; }
+
 #include "input_exec_memory.inc"
 
 static void CopyMem(const void *src, void *dst, ULONG len) { memcpy(dst, src, len); }
@@ -951,15 +983,6 @@ static BOOL callback_key(struct M68KEmuContext *ctx, ULONG code, ULONG first, UL
     entry->thunk(ctx, &cpu);
     return TRUE;
 }
-
-#ifndef FIXTURE_INPUT_TIMED_HANDOFF
-static void m68k_input_init(struct M68KEmuContext *ctx) { (void)ctx; }
-#endif
-
-#ifndef FIXTURE_INPUT_BRIDGE
-static void m68k_input_task_end(struct M68KEmuContext *ctx) { (void)ctx; }
-static void m68k_input_cleanup(struct M68KEmuContext *ctx) { (void)ctx; }
-#endif
 
 static void open_request(struct M68KEmuContext *ctx, ULONG addr, unsigned slot, struct MsgPort *port)
 {
@@ -1333,6 +1356,8 @@ int main(void)
     check(control(&ctx, &cpu, IND_ADDHANDLER, FIRST) == 0 && (BYTE)mem[REQUEST + IO_ERROR] == 0,
           "IND_ADDHANDLER completes through DoIO");
     check(handler_count == 1 && additions == 1, "DoIO actually registers a native handler");
+    check(!((struct IOStdReq *)ctx.ioreqs[0].native)->io_Data,
+          "the request twin never carries the program's interrupt");
     if (handler_count != 1)
         goto finish;
     check(handlers[0]->is_Node.ln_Pri == -15 && handlers[0]->is_Node.ln_Type == NT_INTERRUPT,
@@ -1588,12 +1613,16 @@ int main(void)
     cpu.a[1] = OTHER_REQUEST;
     m68k_write16(&ctx, OTHER_REQUEST + IO_COMMAND, IND_ADDHANDLER);
     m68k_write32(&ctx, OTHER_REQUEST + IO_DATA, SECOND);
+    control_peer = wait_during_control;
     m68k_SendIO(&ctx, &cpu);
+    check(!control_peer && !ctx.ioreqs[1].waiting, "the control released its mark");
     check(handler_count == 2 && handlers[0]->is_Node.ln_Pri == 20 && handlers[1]->is_Node.ln_Pri == -15,
           "native device sees both priorities and runs the higher one first");
-    check(!IsMsgPortEmpty(&port) && m68k_CheckIO(&ctx, &cpu) == OTHER_REQUEST &&
-          m68k_WaitIO(&ctx, &cpu) == 0 && IsMsgPortEmpty(&port),
-          "SendIO queues a completion consumable by CheckIO and WaitIO");
+    check(ctx.ioreqs[1].queued && !IsMsgPortEmpty(&port) &&
+          m68k_CheckIO(&ctx, &cpu) == OTHER_REQUEST && ctx.ioreqs[1].queued,
+          "CheckIO leaves the posted handler reply for collection");
+    check(m68k_WaitIO(&ctx, &cpu) == 0 && !ctx.ioreqs[1].queued && IsMsgPortEmpty(&port),
+          "WaitIO collects the handler reply and clears queued");
 
     check_key_conversion(&ctx);
 
@@ -1623,19 +1652,57 @@ int main(void)
     m68k_write32(&ctx, REQUEST + IO_DATA, FIRST);
     mem[REQUEST + IO_FLAGS] = IOF_QUICK;
     dev_BeginIO(&ctx, &cpu);
-    check(handler_count == 1 && IsMsgPortEmpty(&port), "quick BeginIO registers and completes without a reply");
+    check(handler_count == 1 && !ctx.ioreqs[0].queued && IsMsgPortEmpty(&port),
+          "quick BeginIO registers and completes without a reply");
 
     m68k_write32(&ctx, REQUEST + IO_DATA, SECOND);
     m68k_SendIO(&ctx, &cpu);
     reply = GetMsg(&port);
-    check(reply && m68k_ioreq_getmsg(&ctx, reply) == REQUEST,
-          "GetMsg returns the handler command reply");
+    check(reply && m68k_ioreq_getmsg(&ctx, reply) == REQUEST && !ctx.ioreqs[0].queued,
+          "GetMsg collects the handler command reply and clears queued");
     ReplyMsg(&second_reply);
     m68k_CloseDevice(&ctx, &cpu);
     check(handler_count == 0 && closes == 1, "CloseDevice withdraws its handlers before closing");
     check(GetMsg(&port) == &second_reply, "CloseDevice preserves the next reply after GetMsg");
 
+    open_request(&ctx, REQUEST, 0, &port);
+    m68k_write16(&ctx, REQUEST + IO_COMMAND, IND_REMHANDLER);
+    m68k_SendIO(&ctx, &cpu);
+    check((BYTE)mem[REQUEST + IO_ERROR] == IOERR_BADADDRESS && ctx.ioreqs[0].queued &&
+          port.mp_MsgList.lh_Head == &ctx.ioreqs[0].native->io_Message.mn_Node,
+          "a failed handler command also posts a reply");
+    ReplyMsg(&second_reply);
+    m68k_CloseDevice(&ctx, &cpu);
+    check(closes == 2 && !ctx.ioreqs[0].native && mem[REQUEST + IO_MSGTYPE] == NT_FREEMSG &&
+          port.mp_MsgList.lh_Head == &second_reply.mn_Node &&
+          GetMsg(&port) == &second_reply && IsMsgPortEmpty(&port),
+          "close collects the outstanding handler reply and preserves the next message");
+
+    /* Supply a bound copy to the real handler and close paths. */
+    open_request(&ctx, REQUEST, 0, &port);
+    ctx.ioreqs[0].copy_owner = &ctx.ioreqs[1];
+    cpu.a[1] = REQUEST;
+    m68k_write16(&ctx, REQUEST + IO_COMMAND, IND_ADDHANDLER);
+    m68k_write32(&ctx, REQUEST + IO_DATA, FIRST);
+    m68k_SendIO(&ctx, &cpu);
+    check(handler_count == 1 && ctx.input_handlers && ctx.input_handlers->open == &ctx.ioreqs[1] &&
+          !ctx.ioreqs[0].waiting && !ctx.ioreqs[0].refused && ctx.ioreqs[0].queued &&
+          !((struct IOStdReq *)ctx.ioreqs[0].native)->io_Data &&
+          port.mp_MsgList.lh_Head == &ctx.ioreqs[0].native->io_Message.mn_Node,
+          "the copy owns the reply and the open owns the input handler");
+    open_request(&ctx, OTHER_REQUEST + 0x100, 2, &port);
     cpu.a[1] = OTHER_REQUEST;
+    m68k_CloseDevice(&ctx, &cpu);
+    check(handler_count == 1 && closes == 3 && !ctx.ioreqs[1].native &&
+          ctx.input_handlers && ctx.input_handlers->open == &ctx.ioreqs[2] &&
+          ctx.ioreqs[0].copy_owner == &ctx.ioreqs[2] && ctx.ioreqs[0].queued,
+          "the copy and its installed handler survive an equal open's close");
+    cpu.a[1] = OTHER_REQUEST + 0x100;
+    m68k_CloseDevice(&ctx, &cpu);
+    check(!handler_count && closes == 4 && !ctx.ioreqs[0].native && !ctx.ioreqs[2].native &&
+          IsMsgPortEmpty(&port), "last close collects the copy and removes its handler once");
+    cpu.a[1] = OTHER_REQUEST;
+    open_request(&ctx, OTHER_REQUEST, 1, &port);
     check(control(&ctx, &cpu, IND_ADDHANDLER, SECOND) == 0 && handler_count == 1,
           "second open still supports registering a handler");
     m68k_gil_release(&ctx);

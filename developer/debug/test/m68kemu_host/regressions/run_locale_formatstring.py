@@ -2,12 +2,11 @@
 """locale.library FormatString() from 68k code: the bridge's thunk against a native stand-in."""
 # Copyright (C) 2026, The AROS Development Team. All rights reserved.
 #
-# The thunk, the template reader it uses, the character-hook block it shares
+# The thunk, the template reader it uses, the character-hook code it shares
 # with FormatDate() and the generated FormatString() thunk come verbatim from
 # m68kemu_thunks.c and m68kemu_thunks_gen.c. The call is dispatched as the
 # bridge does: the manual table of locale.library first, then the generated
-# one. On a tree without the manual thunk the generated one runs, hands the
-# program's 68k Hook to the native call, and the fixture fails.
+# one. Both manual entries must be present.
 import argparse
 import os
 import re
@@ -17,7 +16,7 @@ import tempfile
 from pathlib import Path
 
 
-def extract_function(source, signature, filename, required=True):
+def extract_function(source, signature, filename):
     """Return the definition that starts with `signature` at a line start, up to its closing brace."""
     # A prototype is skipped. Braces are counted plainly: none of the extracted
     # functions has a brace in a string, a character constant or a comment.
@@ -33,9 +32,7 @@ def extract_function(source, signature, filename, required=True):
                 depth -= 1
                 if depth == 0:
                     return source[m.start():i + 1] + '\n'
-    if required:
-        raise SystemExit('%s: no definition of %r' % (filename, signature))
-    return None
+    raise SystemExit('%s: no definition of %r' % (filename, signature))
 
 
 def main():
@@ -47,10 +44,9 @@ def main():
     args = parser.parse_args()
     man = (args.source_root / 'rom/m68kemu/m68kemu_thunks.c').read_text(encoding='latin-1')
     gen = (args.source_root / 'rom/m68kemu/m68kemu_thunks_gen.c').read_text(encoding='latin-1')
-    manual = extract_function(man, 'static IPTR thunk_locale_FormatString_m(', 'm68kemu_thunks.c', required=False)
-    emit = extract_function(man, 'static void pch_emit(', 'm68kemu_thunks.c')
+    manual = extract_function(man, 'static IPTR thunk_locale_FormatString_m(', 'm68kemu_thunks.c')
     a = man.index('#define PCH_DATA')
-    block = man[a:man.index(emit) + len(emit)]            # the defines, struct pch_collect, pch_collect_func, pch_stub, pch_emit
+    block = man[a:man.index(manual) + len(manual)]  # character hooks, FormatDate, template reader and FormatString
     t = re.search(r'const struct M68KThunkEntry m68kemu_thunks_locale_manual\[\] = \{(.*?)\};', man, re.S)
     count = re.search(r'const ULONG m68kemu_thunks_locale_manual_count = (\d+);', man)
     if not t or not count:
@@ -59,32 +55,23 @@ def main():
     table = dict((int(lvo), name) for lvo, name in entries)
     if table.get(60) != 'thunk_locale_FormatDate_m':
         raise SystemExit('the manual table has no FormatDate entry: the fixture control is gone')
+    if table.get(66) != 'thunk_locale_FormatString_m':
+        raise SystemExit('the manual table does not route -66 to thunk_locale_FormatString_m')
     if not re.search(r'\{\s*66\s*,\s*thunk_locale_FormatString\s*\}', gen):
         raise SystemExit('m68kemu_thunks_gen.c: no generated entry for FormatString')
     guards = []
-    if manual:
-        if table.get(66) != 'thunk_locale_FormatString_m':
-            guards.append('the manual table does not route -66 to thunk_locale_FormatString_m')
-        if int(count.group(1)) != len(entries):
-            guards.append('the manual table count is %s for %d entries' % (count.group(1), len(entries)))
-        if 'THUNK_PTR(3)' in manual or not re.search(r'FormatString\(loc, tmpl, \(RAWARG\)stream, &h\)', manual):
-            guards.append('the manual thunk does not call native FormatString with its own collecting hook')
+    if int(count.group(1)) != len(entries):
+        guards.append('the manual table count is %s for %d entries' % (count.group(1), len(entries)))
+    if 'THUNK_PTR(3)' in manual or not re.search(r'FormatString\(loc, tmpl, \(RAWARG\)stream, &h\)', manual):
+        guards.append('the manual thunk does not call native FormatString with its own collecting hook')
     parts = [
         # the RawDoFmt() stream helpers: only the generated thunk uses them
         extract_function(man, 'static IPTR *translate_fmt_args(', 'm68kemu_thunks.c'),
         extract_function(man, 'APTR m68k_to_native_fmt_stream(', 'm68kemu_thunks.c'),
         block,
-        extract_function(man, 'static IPTR thunk_locale_FormatDate_m(', 'm68kemu_thunks.c'),
         extract_function(gen, 'static IPTR thunk_locale_FormatString(', 'm68kemu_thunks_gen.c'),
     ]
-    rows = ['    { 60, thunk_locale_FormatDate_m },']
-    if manual and table.get(66) == 'thunk_locale_FormatString_m':
-        # the template reader and its definitions stand right before the thunk
-        marker = '/* One argument position of a locale FormatString() template'
-        if marker in man:
-            parts.append(man[man.index(marker):man.index(manual)])
-        parts.append(manual)
-        rows.append('    { 66, thunk_locale_FormatString_m },')
+    rows = ['    { %d, %s },' % (lvo, table[lvo]) for lvo in (60, 66)]
     parts.append('static const struct M68KThunkEntry fixture_manual[] = {\n%s\n    { 0, 0 }\n};\n' % '\n'.join(rows))
     parts.append('static const struct M68KThunkEntry fixture_gen[] = {\n    { 66, thunk_locale_FormatString },\n    { 0, 0 }\n};\n')
     with tempfile.TemporaryDirectory() as tmp:
@@ -102,7 +89,7 @@ def main():
         rc = subprocess.run([str(exe)]).returncode  # nosec B603 - the fixture built above
     for g in guards:
         print('FAIL source guard: ' + g)
-    print('source guards: %s' % ('%d failed' % len(guards) if guards else ('PASS' if manual else 'not applicable (candidate absent)')))
+    print('source guards: %s' % ('%d failed' % len(guards) if guards else 'PASS'))
     return 1 if rc or guards else 0
 
 

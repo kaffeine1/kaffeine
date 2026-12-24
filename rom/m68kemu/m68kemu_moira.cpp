@@ -89,8 +89,8 @@ static const struct M68KThunkEntry *input_thunk_entry(const struct M68KFakeLibBa
     return NULL;
 }
 
-/* The regular free thunks can reply to an IntuiMessage at a shadow address. */
-static bool input_free_address(const struct M68KEmuContext *ctx, ULONG addr)
+/* A shadow can name a native message or packet even inside program memory. */
+static bool unshadowed_address(const struct M68KEmuContext *ctx, ULONG addr)
 {
     if (addr >= ctx->mem_size)
         return false;
@@ -310,7 +310,7 @@ public:
             return;
         }
 
-        if (is_exec && (lvo == 210 || lvo == 690) && !input_free_address(ctx, getA(1)))
+        if (is_exec && (lvo == 210 || lvo == 690) && !unshadowed_address(ctx, getA(1)))
         {
             failInput("FreeMem/FreeVec requires ordinary program memory");
             return;
@@ -1568,6 +1568,10 @@ public:
         ULONG claimed = pc == M68KEMU_IRQ_RETURN && !(getSR() & 0x0004);
         if (!m68k_chipset_irq_next(ctx, level, claimed, &call))
         {
+            /* A long handler can overlap every periodic yield. Give queued
+               tasks a turn at the next safe boundary before a retry. */
+            if (irq.mask & chip.irq_retry)
+                ctx->eng_yield_needed = TRUE;
             engSetPC(M68KEMU_IRQ_EXIT);
             return;
         }
@@ -1788,6 +1792,114 @@ public:
         borrowLineAVector(linea_target);
     }
 
+    /* Positive magnitudes of dos.library offsets, checked against dos.conf. */
+    enum PacketDosVector : ULONG {
+        Dos_Read = 42, Dos_Write = 48, Dos_Input = 54, Dos_Output = 60, Dos_Seek = 66,
+        Dos_CurrentDir = 126, Dos_IoErr = 132, Dos_DateStamp = 192, Dos_Delay = 198,
+        Dos_IsInteractive = 216, Dos_AllocDosObject = 228, Dos_FreeDosObject = 234,
+        Dos_SendPkt = 246, Dos_ReplyPkt = 258, Dos_AbortPkt = 264,
+        Dos_SelectInput = 294, Dos_SelectOutput = 300, Dos_FGetC = 306, Dos_FPutC = 312,
+        Dos_UnGetC = 318, Dos_FRead = 324, Dos_FWrite = 330, Dos_FPuts = 342,
+        Dos_VFWritef = 348, Dos_VFPrintf = 354, Dos_SetVBuf = 366,
+        Dos_SplitName = 414, Dos_SameLock = 420, Dos_ReadLink = 438,
+        Dos_SetFileSize = 456, Dos_SetIoErr = 462, Dos_Fault = 468, Dos_ErrorReport = 480,
+        Dos_DisplayError = 486, Dos_Cli = 492, Dos_RunCommand = 504,
+        Dos_GetConsoleTask = 510, Dos_SetConsoleTask = 516, Dos_GetFileSysTask = 522,
+        Dos_SetFileSysTask = 528, Dos_GetArgStr = 534, Dos_SetArgStr = 540, Dos_MaxCli = 552,
+        Dos_SetCurrentDirName = 558, Dos_SetProgramName = 570, Dos_GetProgramName = 576,
+        Dos_SetPrompt = 582, Dos_GetPrompt = 588, Dos_SetProgramDir = 594,
+        Dos_GetProgramDir = 600, Dos_SystemTagList = 606, Dos_UnLockDosList = 660,
+        Dos_AttemptLockDosList = 666, Dos_FindDosEntry = 684, Dos_NextDosEntry = 690,
+        Dos_MakeDosEntry = 696, Dos_FreeDosEntry = 702, Dos_CompareDates = 738,
+        Dos_DateToStr = 744, Dos_StrToDate = 750, Dos_AddSegment = 774,
+        Dos_FindSegment = 780, Dos_CheckSignal = 792, Dos_FindArg = 804,
+        Dos_ReadItem = 810, Dos_StrToLong = 816, Dos_MatchFirst = 822,
+        Dos_MatchNext = 828, Dos_ParsePattern = 840, Dos_MatchPattern = 846,
+        Dos_FreeArgs = 858, Dos_FilePart = 870, Dos_PathPart = 876, Dos_AddPart = 882,
+        Dos_GetVar = 906, Dos_FindVar = 918, Dos_CliInit = 924, Dos_WriteChars = 942,
+        Dos_PutStr = 948, Dos_VPrintf = 954, Dos_ParsePatternNoCase = 966,
+        Dos_MatchPatternNoCase = 972, Dos_DosGetString = 978, Dos_SameDevice = 984,
+        Dos_ScanVars = 1014
+    };
+
+    /* The sending CPU cannot resume before collection. Any call on its
+       task in the meantime is nested, even through further callbacks. */
+    bool packetWaitAllows(const M68KFakeLibBase &lib, ULONG lvo)
+    {
+        if (strcmp(lib.name, "dos.library"))
+            return true;
+        switch (lvo)
+        {
+        case Dos_AllocDosObject: case Dos_FreeArgs: case Dos_ReplyPkt: case Dos_AbortPkt:
+        case Dos_UnLockDosList: case Dos_AttemptLockDosList:
+        case Dos_FindDosEntry: case Dos_NextDosEntry: case Dos_MakeDosEntry: case Dos_FreeDosEntry:
+        case Dos_SelectInput: case Dos_SelectOutput: case Dos_UnGetC: case Dos_SetVBuf:
+        case Dos_GetConsoleTask: case Dos_SetConsoleTask: case Dos_GetFileSysTask: case Dos_SetFileSysTask:
+        case Dos_GetArgStr: case Dos_SetArgStr: case Dos_MaxCli: case Dos_SetCurrentDirName:
+        case Dos_SetProgramName: case Dos_GetProgramName: case Dos_SetPrompt: case Dos_GetPrompt:
+        case Dos_CurrentDir: case Dos_SetProgramDir: case Dos_GetProgramDir: case Dos_SameDevice:
+        case Dos_AddSegment: case Dos_FindSegment: case Dos_FindVar:
+        case Dos_Input: case Dos_Output: case Dos_IoErr: case Dos_SetIoErr: case Dos_Cli:
+        case Dos_CheckSignal: case Dos_IsInteractive: case Dos_Delay:
+        case Dos_DateStamp: case Dos_CompareDates: case Dos_DateToStr: case Dos_StrToDate:
+        case Dos_SplitName: case Dos_FilePart: case Dos_PathPart: case Dos_AddPart:
+        case Dos_FindArg: case Dos_StrToLong: case Dos_Fault: case Dos_DosGetString:
+        case Dos_ParsePattern: case Dos_MatchPattern:
+        case Dos_ParsePatternNoCase: case Dos_MatchPatternNoCase:
+            return true;
+        case Dos_FreeDosObject:
+        {
+            /* Freeing a CLI can send UnLock packets for its command path. */
+            constexpr ULONG cliObject = 4;  /* DOS_CLI in dos/dos.h */
+            return getD(1) != cliObject;
+        }
+        case Dos_SendPkt:
+            return getD(1) && unshadowed_address(ctx, getD(1));
+        default:
+            return false;
+        }
+    }
+
+    static u32 packetFailure(ULONG lvo, ULONG error)
+    {
+        switch (lvo)
+        {
+        case Dos_Read: case Dos_Write: case Dos_Seek: case Dos_FGetC: case Dos_FPutC:
+        case Dos_FRead: case Dos_FWrite: case Dos_FPuts: case Dos_VFWritef: case Dos_VFPrintf:
+        case Dos_SameLock: case Dos_ReadLink: case Dos_SetFileSize:
+        case Dos_ErrorReport:                 /* DOSTRUE cancels */
+        case Dos_RunCommand: case Dos_SystemTagList: case Dos_ReadItem: case Dos_GetVar:
+        case Dos_WriteChars: case Dos_PutStr: case Dos_VPrintf:
+            return static_cast<u32>(-1);
+        case Dos_DisplayError:
+            return 1;
+        case Dos_MatchFirst: case Dos_MatchNext: case Dos_CliInit: case Dos_ScanVars:
+            return error;
+        default:
+            return 0;
+        }
+    }
+
+    /* Return through the same JSR frame and condition codes as a thunk.
+       The outer operation will install its own Result2 after collection. */
+    void refusePacketCall(ULONG lvo)
+    {
+        ULONG error = m68k_refuse_packet_call(ctx, lvo);
+        u32 sp = getA(7);
+        u32 ret = m68k_read32(ctx, sp);
+        setA(7, sp + 4);
+        u32 result = packetFailure(lvo, error);
+        if (ctx->trace_calls)
+            bug("[m68kemu] CALL dos.library LVO -%lu refused d0 %08x d1 %08x ret %08x result %08x\n",
+                (unsigned long)lvo, (unsigned)getD(0), (unsigned)getD(1), (unsigned)ret, (unsigned)result);
+        if (ctx->trace_end)
+            ctx->callring[ctx->callring_pos++ & 2047] =
+                {"dos.library", lvo, getD(0), getD(1), getA(0), getA(1), result, ret};
+        setThunkResult(result);
+        setPC0(ret);
+        setPC(ret + 2);
+    }
+
     /* Library calls use the RTE or the Supervisor trampoline. Only an
        unclaimed instruction needs the fault stub as a fallback. */
     void handleLineA()
@@ -1824,7 +1936,15 @@ public:
                     inputThunk(*lib, lvo_offset);
                     return;
                 }
-                m68k_sync_windowptr(ctx);
+                /* The window cache is shared. Do not copy a change from
+                   a nested call into the waiting Process. */
+                if (!ts->file_packet_out)
+                    m68k_sync_windowptr(ctx);
+                else if (!packetWaitAllows(*lib, lvo_offset))
+                {
+                    refusePacketCall(lvo_offset);
+                    return;
+                }
 
                 /* CacheClearU(), CacheClearE(), CacheControl(): the program
                    says it wrote code, an engine translates it again */
@@ -2130,7 +2250,8 @@ void M68KEmu_ServiceWaitIRQs(struct M68KEmuContext *ctx, void *cpu)
     const UWORD zero_flag = 1U << 2;
     for (unsigned n = 0; n < 4 && !ctx->faulted && !m68k_task_removed(ctx); n++)
     {
-        unsigned level = m68k_chipset_wait_irq(ctx, vbr, ipl);
+        unsigned level = (n == 0) ? m68k_chipset_wait_irq(ctx, vbr, ipl)
+                                  : m68k_chipset_wait_irq_next(ctx, vbr, ipl);
         if (!level)
             break;
         struct M68KIrqCall call;
@@ -2291,6 +2412,9 @@ static ULONG run_task(struct M68KEmuContext *ctx, ULONG entry, ULONG sp,
             task_start(c, final, sp);
             final = 0;
         }
+        if (poll_clock && ctx->num_port_twins && m68k_service_softints(ctx, &c) &&
+            (!c.ts->running || ctx->faulted || c.taskRemoved()))
+            break;
         bool irq_pending = c.pollChipsetIRQ(poll_clock);
         ULONG pc = c.getPC0();
         if (pc >= ctx->mem_size)
@@ -2512,6 +2636,9 @@ LONG M68KEmu_Execute(struct M68KEmuContext *ctx)
         bool poll_clock = true;
         while (ctx->running)
         {
+            if (poll_clock && ctx->num_port_twins && m68k_service_softints(ctx, &cpu) &&
+                !ctx->running)
+                break;
             bool irq_pending = cpu.pollChipsetIRQ(poll_clock, ctx->irq_stack_top);
             ULONG pc = cpu.getPC0();
             ctx->pc_ring[ctx->pc_ring_pos++ & 511] = pc;

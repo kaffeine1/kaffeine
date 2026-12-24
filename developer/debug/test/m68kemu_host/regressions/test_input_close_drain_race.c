@@ -30,6 +30,7 @@ typedef int32_t  LONG;
 typedef uintptr_t IPTR;
 typedef int BOOL;
 typedef void *APTR;
+typedef char *STRPTR;
 typedef const char *CONST_STRPTR;
 typedef IPTR BPTR;
 
@@ -54,9 +55,12 @@ typedef IPTR BPTR;
 
 #define IOF_QUICK          1
 #define IOERR_OPENFAIL    (-1)
+#define ADIOERR_ALLOCFAILED (-11)
 #define IOERR_ABORTED (-2)
+#define IOERR_BADLENGTH (-4)
 #define IOERR_UNITBUSY (-6)
 #define IOERR_NOCMD       (-3)
+#define IOERR_BADLENGTH    (-4)
 
 #define CMD_READ            2
 #define CMD_WRITE           3
@@ -70,7 +74,7 @@ typedef IPTR BPTR;
 #define D(x) ((void)0)
 #define bug(...) ((void)0)
 
-struct Node {
+struct __attribute__((__may_alias__)) Node {
     struct Node *ln_Succ;
     struct Node *ln_Pred;
     UBYTE ln_Type;
@@ -78,7 +82,7 @@ struct Node {
     char *ln_Name;
 };
 
-struct List {
+struct __attribute__((__may_alias__)) List {
     struct Node *lh_Head;
     struct Node *lh_Tail;
     struct Node *lh_TailPred;
@@ -177,6 +181,7 @@ struct M68KEmuContext {
     BOOL shadow_full_logged;
     struct M68KIoMap ioreqs[M68KEMU_MAX_IOREQS];
     struct M68KChild *held_children;
+    BOOL packet_held;
 };
 
 struct FakeCpu {
@@ -380,6 +385,8 @@ static void SendIO(struct IORequest *io)
     io->io_Message.mn_Node.ln_Type = NT_MESSAGE;
 }
 
+static void BeginIO(struct IORequest *io) { SendIO(io); }
+
 static struct IORequest *CheckIO(struct IORequest *io)
 {
     if (is_freed(io))
@@ -389,6 +396,7 @@ static struct IORequest *CheckIO(struct IORequest *io)
     }
     return g_req_in_flight ? NULL : io;
 }
+static ULONG Wait(ULONG mask) { (void)mask; abort(); }
 
 static void AbortIO(struct IORequest *io)
 {
@@ -403,6 +411,10 @@ static void AbortIO(struct IORequest *io)
         io->io_Message.mn_Node.ln_Type = NT_REPLYMSG;
     }
 }
+
+static void Disable(void) {}
+static void Enable(void) {}
+static void Remove(struct Node *node) { (void)node; abort(); }
 
 static BYTE WaitIO(struct IORequest *io)
 {
@@ -423,20 +435,26 @@ static void Delay(ULONG ticks)
         g_delay_hook();
 }
 
+static BOOL m68k_paula_reserve(struct M68KEmuContext *ctx, unsigned slot)
+{ (void)ctx; (void)slot; return TRUE; }
+static unsigned m68k_paula_key_slot(const struct M68KEmuContext *ctx, UWORD key)
+{ (void)ctx; (void)key; return M68KEMU_MAX_IOREQS; }
+static void m68k_paula_granted(struct M68KEmuContext *ctx, const struct IORequest *io)
+{ (void)ctx; (void)io; }
 static BOOL m68k_paula_holder(struct M68KEmuContext *ctx, struct IORequest *io)
 { (void)ctx; (void)io; return FALSE; }
-static void m68k_paula_free(struct M68KEmuContext *ctx) { (void)ctx; }
+static void m68k_paula_detach(struct M68KEmuContext *ctx, const struct IORequest *io,
+                              const struct IORequest *heir)
+{ (void)ctx; (void)io; (void)heir; }
+static void m68k_paula_release(struct M68KEmuContext *ctx, const struct IORequest *io)
+{ (void)ctx; (void)io; }
 static void m68k_paula_attach(struct M68KEmuContext *ctx, struct IORequest *io)
 { (void)ctx; (void)io; }
 static void audio_begin(struct M68KEmuContext *ctx, struct M68KIoMap *m, UBYTE flags)
 { (void)ctx; (void)m; (void)flags; }
-#ifdef FIXTURE_TASK_END
+static void ReplyMsg(struct Message *msg) { (void)msg; abort(); }
 static void audio_close(struct M68KEmuContext *ctx, struct M68KIoMap *m, BOOL teardown)
 { (void)ctx; (void)m; (void)teardown; }
-#else
-static void audio_close(struct M68KEmuContext *ctx, struct M68KIoMap *m)
-{ (void)ctx; (void)m; }
-#endif
 static void audio_discard_write_msg(struct Message *msg) { (void)msg; }
 static BOOL input_request(struct M68KEmuContext *ctx, struct M68KIoMap *m, UBYTE flags)
 { (void)ctx; (void)m; (void)flags; return FALSE; }
@@ -472,6 +490,19 @@ static void m68k_gil_release_wait(struct M68KEmuContext *ctx)
 static void m68k_exec_detach(struct M68KEmuContext *ctx, struct Task *task)
 { (void)ctx; (void)task; abort(); }
 
+#include "no_console_window.h"
+
+struct M68KStructLayout { UWORD shadow_type; };
+static const struct M68KStructLayout *shadow_find_layout(const char *name)
+{
+    static const struct M68KStructLayout port = { 193 };
+    return !strcmp(name, "MsgPort") ? &port : NULL;
+}
+
+/* These cases model a native PAL display. */
+static UWORD m68k_audio_period(UWORD period) { return period; }
+/* No case here submits an E clock wait. */
+static void timer_eclock_in(const struct M68KIoMap *m) { (void)m; }
 #include "production.inc"
 
 static int g_checks = 0;
@@ -576,10 +607,8 @@ static void step_child_drain_poll(void)
                 WaitIO(g_race_io);
             g_race_io->io_Message.mn_Node.ln_Type = NT_FREEMSG;
             g_race_slot->pending = FALSE;
-#ifdef FIXTURE_TASK_END
             g_race_slot->queued = FALSE;
             g_race_slot->submitter = NULL;
-#endif
         }
         g_child_drain_finished = TRUE;
     }
