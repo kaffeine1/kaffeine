@@ -7,18 +7,78 @@ Author: Michele Dipace (@kaffeine1)
 
 [Manifesto](MANIFESTO.md) | [Current implementation](../../README.KAFFEINE.md)
 
-## AROS baseline, 29 November 2026
+## AROS baseline, 24 December 2026
 
 This tree integrates AROS master
+[`8ccf1f68`](https://github.com/aros-development-team/AROS/commit/8ccf1f68268d68287c432f438a67c98fde200d74),
+through three further synchronizations after the one described below
+(#129, #130 and #131). As before, each is a merge that keeps both
+histories, and the tree differs from AROS master only by Kaffeine's own
+added files and five overrides (`.github/FUNDING.yml`, two workflow files,
+`.gitmodules` and `README.md`).
+
+The list below names what was merged into AROS between `83004d5c` and
+`8ccf1f68` and is therefore part of this tree. It is a list of merged
+changes, each with its AROS pull request, and not a list of application
+results: the demonstrations and checks on the other pages keep their own
+dates and environments, and none of them was repeated on this baseline.
+
+- **CPU and FPU.** The MC68040 FPU instructions in software (#2503) and
+  the FPU profile selected in `m68kemu.library` (#2544); the remaining
+  transcendental instructions in the JIT (#2723, #2724 and #2725);
+  enabled FPU arithmetic exceptions delivered to the program (#2672);
+  CPU state and exceptions a program can observe (#2839), `tc_TrapCode`
+  (#2718) and the exception vector slots (#2689); the 68040 MMU registers
+  with translation off (#2746 and #2796); rewritten code seen by the JIT
+  (#2840); and `ENVARC:M68KEMU_CPU=auto` generated on standalone targets
+  (#2795).
+- **Chipset and timing.** The chipset registers used by 68k applications
+  (#2502), the custom chip and CIA register tables (#2571), ADKCON
+  (#2542), and chipset interrupts and timing (#2838).
+- **Tasks, processes and libraries.** Tasks a program adds with
+  `AddTask()` (#2719), interrupts and device requests given up when a task
+  leaves (#2690 and #2720), `SetFunction()` (#2519) and `InitStruct()`
+  (#2567), the 68k library table that grows on demand (#2522), process
+  message ports, stack fields and current directories (#2564, #2647 and
+  #2607), and hunks placed in the memory their file asks for (#2580).
+- **DOS.** A real FileHandle for `Open()` with file packets (#2606),
+  `SendPkt()` for packets in program memory (#2692), lock handles held more
+  than once (#2534 and #2570), and `ReadArgs()` with an RDArgs the program
+  supplies (#2818).
+- **Audio and devices.** Guest audio I/O (#2490), the four channels mixed
+  into one shared AHI stream (#2798), and the related fixes in
+  `audio.device` and `ahi.device` (#2765, #2778 and #2792); device bases
+  and `OpenDevice()` reply ports (#2681 and #2844); waits on the E clock
+  units of `timer.device` (#2823).
+- **Input and Commodities.** `input.device` handlers written in 68k code
+  (#2517 and #2797), input events passed on while a program waits (#2764),
+  and Commodities objects (#2708 and #2791).
+- **Intuition, graphics and GadTools.** The requesters a program polls
+  itself (#2566), IDCMP flags and menus in a program's copy of a window
+  (#2841), gadget links, labels, class methods and hooks (#2843), ASL
+  requester fields (#2680), screens on the program's own bitmap (#2694),
+  picture datatypes and their palettes (#2443 and #2501), GELS (#2673),
+  sprites (#2674), font lists from `diskfont.library` (#2677), iffparse
+  streams (#2649), and IPv4 `bsdsocket.library` (#2470).
+- **Host tests.** The `m68kemu_host` and `m68kjit_host` suites build with
+  GCC on Linux (#2662), which is what the host workflow of this repository
+  runs.
+
+Work that is still under review in AROS, or not yet submitted, is not in
+this tree.
+
+## Earlier baseline, 29 November 2026
+
+On that date the tree integrated AROS master
 [`83004d5c`](https://github.com/aros-development-team/AROS/commit/83004d5cc9f5b3703d531c26f421d45d7a35f9fb).
-Its default build uses the AROS modules `m68kemu.library` and the optional
-`m68kjit.library`. Moira remains the default. The JIT interface was merged
+Its default build used the AROS modules `m68kemu.library` and the optional
+`m68kjit.library`. Moira was the default. The JIT interface was merged
 in #2359, and the original AArch64 engine in #2360. AROS commit
 [`82580b7b`](https://github.com/aros-development-team/AROS/commit/82580b7b5325c1b3fbac8e7fc1278cec33ce8950)
 adds the x86-64 and RISC-V 64 generators and moves the architecture
 code under `arch/`.
 
-The baseline also includes the merged compatibility work: native structure
+That baseline also included the merged compatibility work: native structure
 offsets (#2341), HUNK loading and child seglists (#2342), DOS calls and
 native handles (#2361 and #2362), Exec ports and I/O requests (#2366),
 BOOPSI class storage (#2384), Task and Process shadow layouts (#2385),
