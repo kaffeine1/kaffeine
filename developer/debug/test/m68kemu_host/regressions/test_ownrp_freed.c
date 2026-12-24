@@ -326,6 +326,14 @@ static BOOL heap_free_pinned(struct M68KEmuContext *ctx, ULONG addr, ULONG size)
 { (void)ctx; (void)addr; (void)size; return FALSE; }
 static void m68k_heap_track_done(struct M68KEmuContext *ctx) { (void)ctx; }
 
+/* This fixture registers no layers. */
+static struct Layer *own_rp_layer(const struct M68KEmuContext *ctx, ULONG ml)
+{
+    (void)ctx;
+    (void)ml;
+    return NULL;
+}
+
 #include "production.inc"
 
 static int g_checks = 0;

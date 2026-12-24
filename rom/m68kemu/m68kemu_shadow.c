@@ -742,6 +742,8 @@ void shadow_destroy(struct M68KEmuContext *ctx,
 {
     if (layout && !strcmp(layout->name, "Screen"))
         shadow_remove(ctx, m68k_addr + M68K_SCR_LAYERINFO);   /* its embedded Layer_Info entry */
+    if (layout && !strcmp(layout->name, "Window"))
+        m68k_layer_disown(ctx, m68k_addr);
     shadow_remove(ctx, m68k_addr);
     M68KEmu_HeapFree(ctx, m68k_addr, layout->m68k_size);
 }

@@ -255,7 +255,7 @@ struct M68KEmuContext
     ULONG   pch_stub;           /* 68k routine feeding characters to a hook */
     ULONG   fmt_stub;           /* 68k routine feeding characters to a PutChProc */
     UWORD   num_own_rps;        /* live SHADOW_OWNRP twins in shadow_map[] */
-    struct                      /* rp_seen(): window and screen RastPorts */
+    struct                      /* rp_seen(): native RastPorts */
     {
         ULONG   mrp;
         APTR    rp;
@@ -552,6 +552,9 @@ struct M68KEmuContext
         ULONG m68k_addr; void *native_ptr; UWORD type;
         UBYTE streams_valid;
         UBYTE saved_addr_only;
+        UBYTE child_window;         /* a Window with a parent, or a Layer copy of one */
+        ULONG layer_owner;          /* Window that owns the borrowed Layer */
+        ULONG window_layer;         /* the Layer copy made for this Window */
         BPTR  stream_native[3];
         ULONG stream_handle[3];
         UBYTE curdir_valid;

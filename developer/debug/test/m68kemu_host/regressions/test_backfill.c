@@ -63,6 +63,7 @@ struct Window {
     struct RastPort *RPort;
     struct Layer *WLayer;
     struct MsgPort *UserPort;
+    struct Window *parent;
 };
 struct M68KEmuContext {
     UBYTE *mem;
@@ -71,7 +72,7 @@ struct M68KEmuContext {
     APTR *handles;
     ULONG num_handles;
     UWORD num_shadows;
-    struct { ULONG m68k_addr; APTR native_ptr; UWORD type; UBYTE program_window; } shadow_map[M68KEMU_MAX_SHADOWS];
+    struct { ULONG m68k_addr; APTR native_ptr; UWORD type; UBYTE program_window; UBYTE child_window; ULONG window_layer; } shadow_map[M68KEMU_MAX_SHADOWS];
     BOOL shadow_full_logged;
     char program_name[1];
     struct { APTR win; WORD dw, dh; } grown[M68KEMU_MAX_GROWN];
@@ -108,7 +109,7 @@ static APTR AllocVec(size_t bytes, ULONG flags) { return calloc(1, bytes); }
 static void (*volatile FreeVec)(void *) = free;
 static void bug(const char *format, ...) { abort(); }
 #define m68k_log(...) abort()
-#define CloseWindow(w) abort()
+#define window_close_native(c, w) abort()
 /* No program-owned ports or public screen copies in this fixture. */
 #define m68k_port_twin(c, addr, own) ((void)(own), abort(), (struct MsgPort *)NULL)
 #define m68k_port_twin_pin(c, port) ((void)(port))
@@ -125,6 +126,15 @@ static ULONG GetVPModeID(struct ViewPort *vp) { return INVALID_ID; }
 static ULONG GetBitMapAttr(struct BitMap *bm, ULONG attr) { return 8; }
 static BOOL CloseScreen(struct Screen *s) { return TRUE; }
 static void m68k_screen_extras(struct M68KEmuContext *c, ULONG addr, struct Screen *s) {}
+static ULONG m68k_layer_shadow(const struct M68KEmuContext *c, const struct Layer *l, ULONG owner)
+{
+    if (l) abort();
+    return 0;
+}
+static void m68k_layer_refresh(const struct M68KEmuContext *c, const struct Layer *l)
+{
+    if (l) abort();
+}
 static void rp_state_out(struct M68KEmuContext *c, ULONG mrp, struct RastPort *rp, BOOL font) {}
 static void note_screen_in_bases(struct M68KEmuContext *c, ULONG addr, BOOL opened) {}
 /* screens on the program's own BitMap are not under test here */

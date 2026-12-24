@@ -953,6 +953,8 @@ static ULONG shadow_create(struct M68KEmuContext *ctx, const struct M68KStructLa
     return shadow_register(ctx, PORT, p, layout->shadow_type);
 }
 static unsigned window_copies_freed;
+/* the layer pair is under test in rastport-fields-in */
+#define m68k_layer_release(ctx, mw) ((void)(ctx), (void)(mw))
 static void shadow_destroy(struct M68KEmuContext *ctx, const struct M68KStructLayout *layout,
                            ULONG addr)
 {

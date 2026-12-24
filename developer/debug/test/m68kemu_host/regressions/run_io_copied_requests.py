@@ -51,7 +51,7 @@ def prepare(root, output):
     offsets += definitions((bridge / 'm68kemu_shadow.h').read_text(), ('M68K_SHADOW_WINDOW',))
     (output / 'console_thunks.inc').write_text(
         offsets + ''.join(extract_function(bridge / 'm68kemu_thunks.c', name) for name in (
-            'thunk_intuition_CloseWindow', 'm68k_window_flags_in', 'thunk_exec_GetMsg',
+            'window_close_native', 'thunk_intuition_CloseWindow', 'm68k_window_flags_in', 'thunk_exec_GetMsg',
             'thunk_exec_Wait_m', 'thunk_exec_WaitPort', 'sysrequest_window',
             'thunk_intuition_FreeSysRequest_m', 'idcmp_program_port', 'm68k_window_detach')))
 

@@ -250,6 +250,8 @@ static void m68k_heap_track_add(struct M68KEmuContext *, ULONG, ULONG, ULONG) {}
 static void m68k_heap_track_del(struct M68KEmuContext *, ULONG) {}
 /* Nothing pins a block here */
 static BOOL heap_free_pinned(struct M68KEmuContext *, ULONG, ULONG) { return FALSE; }
+static void m68k_layer_release(const struct M68KEmuContext *, ULONG) { std::abort(); }
+static void m68k_layer_disown(const struct M68KEmuContext *, ULONG) { std::abort(); }
 static void m68k_screen_extras(struct M68KEmuContext *, ULONG, struct Screen *) {}
 static void m68k_drawinfo_extras(struct M68KEmuContext *, ULONG, struct DrawInfo *) {}
 static void m68k_own_rps_freed(struct M68KEmuContext *, ULONG, ULONG) {}

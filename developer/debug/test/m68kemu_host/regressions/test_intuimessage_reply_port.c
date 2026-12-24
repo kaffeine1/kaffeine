@@ -200,6 +200,8 @@ static ULONG shadow_create(struct M68KEmuContext *ctx, const struct M68KStructLa
     }
     return m;
 }
+/* the layer pair is under test in rastport-fields-in */
+#define m68k_layer_release(ctx, mw) ((void)(ctx), (void)(mw))
 static void shadow_destroy(struct M68KEmuContext *ctx, const struct M68KStructLayout *l, ULONG a)
 {
     shadow_remove(ctx, a);

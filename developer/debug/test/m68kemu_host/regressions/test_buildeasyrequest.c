@@ -138,6 +138,8 @@ static const struct M68KStructLayout *shadow_find_layout(const char *name)
 {
     return strcmp(name, "Window") ? NULL : &fixture_window_layout;
 }
+/* the layer pair is under test in rastport-fields-in */
+#define m68k_layer_release(ctx, mw) ((void)(ctx), (void)(mw))
 static void shadow_destroy(struct M68KEmuContext *ctx, const struct M68KStructLayout *layout, ULONG addr)
 {
     CHECK(layout == &fixture_window_layout && addr == FIX_HEAP);

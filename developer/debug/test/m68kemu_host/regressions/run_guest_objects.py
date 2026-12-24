@@ -84,12 +84,6 @@ def extract_thunk(source, name, filename):
     return extract_body(source, match.start(), name, filename)
 
 
-def extract_optional_function(source, name, filename):
-    if re.search(r'^(?:static )?(?:BOOL |void |struct TagItem \*)' + re.escape(name) + r'\s*\(', source, re.M):
-        return extract_function(source, name, filename)
-    return ''  # Allow the same fixture to run on the parent.
-
-
 def write_guest_new_fields(intern, output):
     match = re.search(r'(?ms)^    UWORD +msgdepth;[^\n]*\n(.*?)^    ULONG +tail_pc;', intern)
     if not match:
@@ -117,27 +111,27 @@ def write_previous(root, output):
     (output / 'previous.inc').write_text(''.join(parts), encoding='latin-1')
 
 
-KINDS = {'struct': extract_struct, 'define': extract_define, 'function': extract_function, 'optional': extract_optional_function, 'hook': extract_hook, 'thunk': extract_thunk}
+KINDS = {'struct': extract_struct, 'define': extract_define, 'function': extract_function, 'hook': extract_hook, 'thunk': extract_thunk}
 
 # in source order within each file
 PARTS = {
     'intern.inc': ('m68kemu_intern.h', [('define', 'M68KEMU_HEAP_BASE'), ('function', 'm68k_in_mem'), ('function', 'm68k_read32'),
                                         ('function', 'm68k_write_allowed'), ('function', 'm68k_write32'), ('function', 'm68k_to_host_or_shadow')]),
-    'shadow.inc': ('m68kemu_shadow.c', [('optional', 'm68k_to_native_taglist_typed'),
+    'shadow.inc': ('m68kemu_shadow.c', [('function', 'm68k_to_native_taglist_typed'),
                                         ('function', 'm68k_to_native_taglist')]),
     'boopsi.inc': ('m68kemu_boopsi.c', [('define', 'SHADOW_BOBJ'), ('define', 'SHADOW_BCLASS'), ('define', 'O_HEADER'), ('define', 'CL_ENTRY'), ('define', 'CL_SIZE'),
                                         ('function', 'mirror_free'),
                                         ('function', 'gobj_block'), ('function', 'gobj_slot'), ('function', 'gobj_room'), ('function', 'gobj_drop_at'), ('function', 'guest_owned'), ('function', 'guest_own'), ('function', 'guest_disown'),
                                         ('function', 'M68KEmu_GuestObjectsFreed'), ('function', 'guest_class_gone'),
                                         ('function', 'guest_withheld_said'), ('function', 'M68KEmu_GuestValue'), ('function', 'reads_attrs'),
-                                        ('optional', 'native_bitmap_tags'),
+                                        ('function', 'native_bitmap_tags'),
                                         ('function', 'guest_list_withheld'), ('function', 'native_hook_tags'),
                                         ('function', 'native_super_list'), ('function', 'shadow_typed'), ('function', 'guest_class'),
                                         ('function', 'guest_method'), ('function', 'm68k_tag_item'), ('function', 'tags_in'),
-                                        ('optional', 'object_tags_in'),
+                                        ('function', 'object_tags_in'),
                                         ('function', 'native_to_m68k'), ('function', 'finish_object_dispose'),
                                         ('function', 'object_dispose_active'),
-                                        ('optional', 'guest_in_new'),
+                                        ('function', 'guest_in_new'),
                                         ('function', 'head_in_ram'),
                                         ('function', 'previous_in'),
                                         ('function', 'previous_out'),
@@ -154,7 +148,8 @@ def write_class_methods(root, output):
     types = []
     for path, macros, structs in (
         (emu / 'm68kemu_intern.h', ('M68KEMU_RP_SEEN_SIZE', 'M68KEMU_RP_SEEN_MAX'), ()),
-        (emu / 'm68kemu_offsets.h', ('M68K_SIZEOF_RASTPORT', 'M68K_RP_LAYER'), ()),
+        (emu / 'm68kemu_offsets.h', ('M68K_SIZEOF_RASTPORT', 'M68K_SIZEOF_LAYER_SHADOW',
+                                       'M68K_RP_LAYER'), ()),
         (emu / 'm68kemu_shadow.h', ('M68K_SHADOW_WINDOW', 'M68K_SHADOW_LAYER'),
          ('M68KStructLayout',)),
         (thunks, ('SHADOW_NATIVE_RP', 'SHADOW_OWNRP', 'M68K_RP_FLAGS_PUBLIC'), ()),
@@ -179,12 +174,12 @@ def write_class_methods(root, output):
 
     layouts = (emu / 'm68kemu_shadow_layouts.h').read_text()
     rows = [re.search(r'(?m)^ +\{ "' + name + r'",.*\},$', layouts)[0]
-            for name in ('GadgetInfo', 'DrawInfo')]
+            for name in ('GadgetInfo', 'DrawInfo', 'Layer')]
     (output / 'method-layouts.inc').write_text('\n'.join(rows) + '\n')
     source = thunks.read_text()
     parts = [re.search(r'(?m)^struct M68KOwnRP\b[^\n]*', source)[0]]
     parts.extend(extract_c_function(thunks, n) for n in (
-        'rp_seen', 'rp_fields_in', 'own_rp_in', 'resolve_rp', 'rp_state_out',
+        'rp_seen', 'rp_fields_in', 'own_rp_layer', 'own_rp_in', 'resolve_rp', 'rp_state_out',
         'm68k_method_rp', 'thunk_gfx_SetAPen'))
     parts.extend(extract_c_function(boopsi, n) for n in (
         'method_port_free', 'method_done', 'method_port', 'method_drawinfo',
@@ -199,12 +194,7 @@ def write_bitmap_handoff(args, output):
     thunks = emu / 'm68kemu_thunks.c'
     intern = emu / 'm68kemu_intern.h'
     headers = args.source_root / 'compiler/include'
-    if 'void m68k_bitmap_detach(' not in thunks.read_text(encoding='latin-1'):
-        (output / 'bitmap-defines.inc').write_text('')
-        (output / 'bitmap-methods.inc').write_text('')
-        (output / 'bitmap-planes.inc').write_text('')
-        return
-    defines = ['#define HAS_BITMAP_HANDOFF 1\n']
+    defines = []
     for path, names in (
         (headers / 'utility/tagitem.h', ('TAG_USER',)),
         (headers / 'datatypes/datatypesclass.h', ('DTA_Dummy',)),

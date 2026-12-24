@@ -231,7 +231,6 @@ struct Window;
 struct Requester;
 struct Gadget { int unused; };
 
-#ifdef HAS_BITMAP_HANDOFF
 using PLANEPTR = UBYTE *;
 struct BitMap { UWORD BytesPerRow, Rows; UBYTE Flags, Depth; UWORD pad; PLANEPTR Planes[8]; };
 void m68k_bitmap_detach(M68KEmuContext *c, BitMap *bm);
@@ -282,20 +281,15 @@ static IPTR picture_dispatch(Object *o, Msg msg)
     }
     return 1;
 }
-#endif
 
 static void DisposeObject(Object *o)
 {
     ++native_dispose;
-#ifdef HAS_BITMAP_HANDOFF
     if (o == picture_object && picture_bitmap)
     {
         FreeBitMap(picture_bitmap);
         picture_bitmap = nullptr;
     }
-#else
-    (void)o;
-#endif
 }
 
 static Class string_class = { {}, nullptr, "string.gadget", 0x0d80 };
@@ -315,7 +309,6 @@ static IPTR SetAttrsA(Object *o, TagItem *tags)
     ++native_setattrs;
     if (o == string_object)
         record_string_tags(tags);
-#ifdef HAS_BITMAP_HANDOFF
     if (o == picture_object)
     {
         opSet msg = { OM_SET, tags, nullptr };
@@ -324,10 +317,6 @@ static IPTR SetAttrsA(Object *o, TagItem *tags)
             return m68k_class_hook(&cl->cl_Dispatcher, o, reinterpret_cast<Msg>(&msg));
         return picture_dispatch(o, reinterpret_cast<Msg>(&msg));
     }
-#else
-    (void)o;
-    (void)tags;
-#endif
     return native_setattrs;
 }
 
@@ -367,14 +356,8 @@ static IPTR CoerceMethodA(Class *cl, APTR o, Msg msg)
         record_string_tags(reinterpret_cast<opSet *>(msg)->ops_AttrList);
         return 0;
     }
-#ifdef HAS_BITMAP_HANDOFF
     if (cl == &picture_class)
         return picture_dispatch(static_cast<Object *>(o), msg);
-#else
-    (void)cl;
-    (void)o;
-    (void)msg;
-#endif
     std::abort();
 }
 static IPTR CoerceMethod(Class *, APTR, ULONG) { std::abort(); }
@@ -448,13 +431,11 @@ static Object *NewObjectA(Class *cl, unsigned char *id, TagItem *t)
         string_gadget.header.o_Class = cl;
         return string_object;
     }
-#ifdef HAS_BITMAP_HANDOFF
     if (cl == &picture_class)
     {
         opSet m = { OM_NEW, t, nullptr };
         return reinterpret_cast<Object *>(picture_dispatch(reinterpret_cast<Object *>(cl), reinterpret_cast<Msg>(&m)));
     }
-#endif
     if (!cl || !class_rec(nullptr, cl))
         return nullptr;   /* a native class: only what it got is looked at */
     if (constructor_override)
@@ -480,7 +461,6 @@ static BOOL window_dispose_refused(const M68KTaskState *, APTR) { return FALSE; 
 #include "boopsi.inc"
 #include "shadow.inc"
 
-#ifdef HAS_BITMAP_HANDOFF
 static BitMap *m68k_bitmap_in(M68KEmuContext *c, ULONG addr, BitMap *) { return shadow_lookup(c, addr); }
 static BitMap *AllocBitMap(ULONG width, ULONG rows, ULONG depth, ULONG flags, BitMap *friend_bitmap)
 {
@@ -502,6 +482,7 @@ static void shadow_remove(M68KEmuContext *, ULONG addr) { remove_shadow(addr); }
 /* the layout rows name their field tables, which this fixture does not use */
 static constexpr const M68KFieldMap *shadow_fields_GadgetInfo = nullptr;
 static constexpr const M68KFieldMap *shadow_fields_DrawInfo = nullptr;
+static constexpr const M68KFieldMap *shadow_fields_Layer = nullptr;
 static const M68KStructLayout *shadow_find_layout(const char *name)
 {
     static const M68KStructLayout layouts[] = {
@@ -539,9 +520,6 @@ static void CopyMem(const void *src, void *dst, ULONG size) { std::memcpy(dst, s
 static ULONG value_to_m68k(M68KEmuContext *, IPTR value) { return (ULONG)value; }
 #include "bitmap-planes.inc"
 #include "bitmap-methods.inc"
-#else
-static IPTR do_method(M68KEmuContext *, ULONG, Object *, ULONG, Window *, Requester *, BOOL) { std::abort(); }
-#endif
 
 struct Layer {};
 static RastPort *painted;
@@ -553,6 +531,12 @@ static void SetAPen(RastPort *rp, ULONG pen)
 static void SetABPenDrMd(RastPort *, ULONG, ULONG, ULONG) { std::abort(); }
 static void SetFont(RastPort *, TextFont *) { std::abort(); }
 static void InitRastPort(RastPort *) { std::abort(); }
+/* The choice of the pair is under test in rastport-fields-in. */
+static ULONG m68k_layer_pair(struct M68KEmuContext *c, const struct Layer *l)
+{
+    return native_to_m68k(c, const_cast<struct Layer *>(l), M68K_SHADOW_LAYER);
+}
+static BOOL m68k_layer_borrowed(const struct M68KEmuContext *, ULONG) { return FALSE; }
 #include "method-functions.inc"
 
 static unsigned checks;
@@ -799,7 +783,6 @@ static void test_native_hooks()
     remove_shadow(hook);
 }
 
-#ifdef HAS_BITMAP_HANDOFF
 static unsigned test_bitmap_handoff(Class *subclass)
 {
     enum Route { SET_ATTRS, SET_GADGET_ATTRS, NEW_OBJECT, DO_METHOD, SUPER_NEW, SUPER_SET,
@@ -926,7 +909,6 @@ static unsigned test_bitmap_handoff(Class *subclass)
     std::printf("m68kemu bitmap hand-back: %zu cases, %u failed\n", sizeof(cases) / sizeof(cases[0]), failed);
     return failed;
 }
-#endif
 
 static bool released(ULONG addr)
 {
@@ -1471,7 +1453,5 @@ int main()
     test_previous();
     test_render_methods(h);
     std::printf("m68kemu guest objects: %u checks, 0 failed\n", checks);
-#ifdef HAS_BITMAP_HANDOFF
     return test_bitmap_handoff(h) ? 1 : 0;
-#endif
 }

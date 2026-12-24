@@ -146,6 +146,13 @@ static void m68k_screen_extras(struct M68KEmuContext *ctx,ULONG p,struct Screen 
 static void m68k_drawinfo_extras(struct M68KEmuContext *ctx,ULONG p,struct DrawInfo *s) {(void)ctx;(void)p;(void)s;assert(0);}
 static void m68k_textfont_extras(struct M68KEmuContext *ctx,ULONG p,struct TextFont *s) {(void)ctx;(void)p;(void)s;assert(0);}
 static void m68k_iorequest_extras(struct M68KEmuContext *ctx,ULONG p,struct IORequest *s) {(void)ctx;(void)p;(void)s;assert(0);}
+static void m68k_layer_release(const struct M68KEmuContext *ctx, ULONG addr)
+{
+    (void)ctx;
+    (void)addr;
+    abort();
+}
+#define m68k_layer_disown(ctx, addr) abort()
 #include "factory.inc"
 #include "bitmap-consumer.inc"
 #include "plane-snapshot.inc"

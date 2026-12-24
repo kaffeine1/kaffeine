@@ -199,12 +199,19 @@
 #define M68K_CLASSIC_SIZEWIDTH      18      /* hires sizing gadget */
 #define M68K_CLASSIC_SIZEHEIGHT     10
 #define M68K_RP_LAYER               0
+#define M68K_RP_BITMAP              4
 #define M68K_RP_AREAPTRN            8
 #define M68K_RP_TMPRAS              12
 #define M68K_RP_AREAINFO            16
 #define M68K_RP_AREAPTSZ            29
 #define M68K_LAYER_RP               12
 #define M68K_LAYER_BOUNDS           16
+#define M68K_LAYER_FLAGS            30
+#define M68K_LAYER_SUPERBITMAP      32
+#define M68K_LAYER_WINDOW           40
+#define M68K_LAYER_SCROLL_X         44
+#define M68K_LAYER_SCROLL_Y         46
+#define M68K_LAYER_INFO             68
 #define M68K_SIZEOF_LAYER_SHADOW    160
 
 /* ── NewScreen struct offsets (m68k) ─────────────────────────────── */

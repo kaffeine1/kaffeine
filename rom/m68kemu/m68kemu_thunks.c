@@ -107,8 +107,10 @@ extern const ULONG m68kemu_thunks_iffparse_manual_count;
 ULONG shadow_register(struct M68KEmuContext *ctx, ULONG m68k_addr, void *native, UWORD type);
 void *shadow_lookup(struct M68KEmuContext *ctx, ULONG m68k_addr);
 void shadow_remove(struct M68KEmuContext *ctx, ULONG m68k_addr);
-static ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w);
-ULONG m68k_window_shadow(struct M68KEmuContext *ctx, struct Window *w);
+ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w);
+static void m68k_layer_refresh(struct M68KEmuContext *ctx, const struct Layer *layer);
+static BOOL m68k_layer_borrowed(const struct M68KEmuContext *ctx, ULONG ml);
+static ULONG m68k_window_shadow(struct M68KEmuContext *ctx, struct Window *w);
 static void rp_state_out(struct M68KEmuContext *ctx, ULONG mrp, struct RastPort *rp, BOOL font);
 IPTR m68k_NewObjectA(struct M68KEmuContext *ctx, void *cpu);
 IPTR m68k_MakeClass(struct M68KEmuContext *ctx, void *cpu);
@@ -2273,7 +2275,7 @@ static int newwindow_tags(struct M68KEmuContext *ctx, ULONG nw, struct TagItem *
 }
 
 /* Only the program's OpenWindow and OpenWindowTagList vectors come here.
-   BOOPSI also uses m68k_window_shadow. The Window is registered first. */
+   BOOPSI uses setup_window_shadow. The Window is registered first. */
 static ULONG program_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
 {
     UWORD slot = ctx->num_shadows;
@@ -2308,11 +2310,27 @@ static IPTR thunk_intuition_OpenWindow(struct M68KEmuContext *ctx, void *cpu)
     return (IPTR)program_window_shadow(ctx, w);
 }
 
-/* Shared with native window classes. */
-ULONG m68k_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
+/* Close a window this bridge opened, with the size and image records
+   that the open calls made for it. */
+static void window_close_native(struct M68KEmuContext *ctx, struct Window *w)
+{
+    struct Image *check = w->CheckMark;
+    struct DrawInfo *dri = GetScreenDrawInfo(w->WScreen);
+    if (dri)
+    {
+        if (check == dri->dri_CheckMark) check = NULL;
+        FreeScreenDrawInfo(w->WScreen, dri);
+    }
+    grow_forget(ctx, w);
+    CloseWindow(w);
+    if (check) image_free(check);
+}
+
+/* For the open calls: a window that could not be copied is closed. */
+static ULONG m68k_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
 {
     ULONG mw = setup_window_shadow(ctx, w);
-    if (!mw) CloseWindow(w);
+    if (!mw) window_close_native(ctx, w);
     return mw;
 }
 
@@ -2356,14 +2374,64 @@ static void window_userport_sync(struct M68KEmuContext *ctx, ULONG mw, struct Wi
     }
 }
 
+/* A window with a parent, or a layer copy of one. Its layer is placed in its
+   parent's layer, which nothing tells the bridge about later. The layer copy
+   has the bounds from the open and its port, and nothing writes it after
+   that: newer values would not match the bounds. */
+static BOOL child_window_copy(const struct M68KEmuContext *ctx, ULONG addr)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == addr)
+            return ctx->shadow_map[i].child_window;
+    return FALSE;
+}
+
+static void layer_bounds_out(struct M68KEmuContext *ctx, ULONG ml, WORD left, WORD top, WORD right, WORD bottom)
+{
+    m68k_write16(ctx, ml + M68K_LAYER_BOUNDS, (UWORD)left);
+    m68k_write16(ctx, ml + M68K_LAYER_BOUNDS + 2, (UWORD)top);
+    m68k_write16(ctx, ml + M68K_LAYER_BOUNDS + 4, (UWORD)right);
+    m68k_write16(ctx, ml + M68K_LAYER_BOUNDS + 6, (UWORD)bottom);
+}
+
+/* The bounds of the window's layer, from the window's own fields: they are
+   in screen coordinates, and only the inner size of a GimmeZeroZero window
+   belongs to it. The layer itself is not read, as a window that the caller
+   may read can be the memory of one that closed. */
+static void window_layer_box_out(struct M68KEmuContext *ctx, ULONG mw, const struct Window *w)
+{
+    WORD left = w->LeftEdge, top = w->TopEdge, width = w->Width, height = w->Height;
+    ULONG ml = 0;
+
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == mw)
+            { ml = ctx->shadow_map[i].window_layer; break; }
+    if (!ml || !m68k_in_mem(ctx, ml, M68K_SIZEOF_LAYER_SHADOW) || child_window_copy(ctx, ml))
+        return;
+    if (w->Flags & WFLG_GIMMEZEROZERO)
+    {
+        left += w->BorderLeft;
+        top += w->BorderTop;
+        width = w->GZZWidth;
+        height = w->GZZHeight;
+    }
+    layer_bounds_out(ctx, ml, left, top, left + width - 1, top + height - 1);
+}
+
 /* 0 when the program's heap has no room: the window stays open then, for
    the caller to free as it was made */
-static ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
+ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
 {
     /* m68k Window shadow */
     ULONG mw = M68KEmu_HeapAlloc(ctx, M68K_SIZEOF_WINDOW_SHADOW, MEMF_CLEAR);
     if (!mw) return 0;
-    shadow_register(ctx, mw, w, M68K_SHADOW_WINDOW);
+    if (!shadow_register(ctx, mw, w, M68K_SHADOW_WINDOW))
+    {
+        M68KEmu_HeapFree(ctx, mw, M68K_SIZEOF_WINDOW_SHADOW);
+        return 0;
+    }
+    /* Intuition sets the parent at open only. */
+    ctx->shadow_map[ctx->num_shadows - 1].child_window = w->parent != NULL;
 
     /* Sync scalar fields */
     m68k_write16(ctx, mw + M68K_WIN_LEFTEDGE, (UWORD)w->LeftEdge);
@@ -2400,37 +2468,19 @@ static ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
     m68k_write16(ctx, mw + M68K_WIN_GZZHEIGHT, (UWORD)w->GZZHeight);
     m68k_write32(ctx, mw + M68K_WIN_MOREFLAGS, w->MoreFlags);
 
-    /* RPort — shadow the Window's RastPort */
-    if (w->RPort)
+    /* Intuition sets RPort to WLayer->rp. Keep the two links together. */
+    ULONG ml = m68k_layer_shadow(ctx, w->WLayer, mw);
+    if (w->WLayer && !ml)
     {
-        ULONG mrp = M68KEmu_HeapAlloc(ctx, M68K_SIZEOF_RASTPORT, MEMF_CLEAR);
-        if (mrp)
-        {
-            shadow_register(ctx, mrp, w->RPort, 3);
-            m68k_write32(ctx, mw + M68K_WIN_RPORT, mrp);
-            rp_state_out(ctx, mrp, w->RPort, TRUE);
-        }
+        shadow_remove(ctx, mw);
+        M68KEmu_HeapFree(ctx, mw, M68K_SIZEOF_WINDOW_SHADOW);
+        return 0;
     }
-
-    /* WLayer (and the RastPort's rp_Layer): programs lock it and read its
-       RastPort and bounds; the shadow resolves to the native layer */
-    if (w->WLayer)
-    {
-        ULONG ml = M68KEmu_HeapAlloc(ctx, M68K_SIZEOF_LAYER_SHADOW, 0);
-        if (ml)
-        {
-            ULONG mrp = m68k_read32(ctx, mw + M68K_WIN_RPORT);
-            memset(ctx->mem + ml, 0, M68K_SIZEOF_LAYER_SHADOW);
-            m68k_write32(ctx, ml + M68K_LAYER_RP, mrp);
-            m68k_write16(ctx, ml + M68K_LAYER_BOUNDS + 0, (UWORD)w->WLayer->bounds.MinX);
-            m68k_write16(ctx, ml + M68K_LAYER_BOUNDS + 2, (UWORD)w->WLayer->bounds.MinY);
-            m68k_write16(ctx, ml + M68K_LAYER_BOUNDS + 4, (UWORD)w->WLayer->bounds.MaxX);
-            m68k_write16(ctx, ml + M68K_LAYER_BOUNDS + 6, (UWORD)w->WLayer->bounds.MaxY);
-            shadow_register(ctx, ml, w->WLayer, M68K_SHADOW_LAYER);
-            m68k_write32(ctx, mw + M68K_WIN_WLAYER, ml);
-            if (mrp) m68k_write32(ctx, mrp + M68K_RP_LAYER, ml);
-        }
-    }
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == mw)
+            { ctx->shadow_map[i].window_layer = ml; break; }
+    m68k_write32(ctx, mw + M68K_WIN_WLAYER, ml);
+    m68k_write32(ctx, mw + M68K_WIN_RPORT, ml ? m68k_read32(ctx, ml + M68K_LAYER_RP) : 0);
 
     /* UserPort — shadow the MsgPort for WaitPort/GetMsg */
     window_userport_sync(ctx, mw, w);
@@ -2454,6 +2504,11 @@ static ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
                 m68k_write32(ctx, mrp + 4, ms + M68K_SCR_BITMAP);
         }
     }
+
+    m68k_layer_refresh(ctx, w->WLayer);
+    if (ml && child_window_copy(ctx, ml))
+        layer_bounds_out(ctx, ml, w->WLayer->bounds.MinX, w->WLayer->bounds.MinY,
+                         w->WLayer->bounds.MaxX, w->WLayer->bounds.MaxY);
 
     /* Title */
     if (w->Title)
@@ -2590,17 +2645,9 @@ static IPTR thunk_intuition_CloseWindow(struct M68KEmuContext *ctx, void *cpu)
         }
         strip_detach_window(ctx, w);
         m68k_write32(ctx, mw + M68K_WIN_MENUSTRIP, 0);
-        struct Image *check = w->CheckMark;
-        struct DrawInfo *dri = GetScreenDrawInfo(w->WScreen);
-        if (dri)
-        {
-            if (check == dri->dri_CheckMark) check = NULL;
-            FreeScreenDrawInfo(w->WScreen, dri);
-        }
-        grow_forget(ctx, w);
-        CloseWindow(w);
+        window_close_native(ctx, w);
         requesters_close_window(ctx, mw);
-        if (check) image_free(check);
+        m68k_layer_release(ctx, mw);
         shadow_destroy(ctx, shadow_find_layout("Window"), mw);
     }
     return 0;
@@ -7096,7 +7143,10 @@ static IPTR thunk_intuition_FreeSysRequest_m(struct M68KEmuContext *ctx, void *c
     if (texts)
         free_sysrequest_text(texts);
     if ((IPTR)req > 1)
+    {
+        m68k_layer_release(ctx, mw);
         shadow_destroy(ctx, shadow_find_layout("Window"), mw);
+    }
     return 0;
 }
 
@@ -7162,11 +7212,11 @@ struct BitMap *m68k_bitmap_in(struct M68KEmuContext *ctx, ULONG mb, struct BitMa
    gets a native twin, made once; the program's fields are copied in before
    every call, and rp_state_out() copies pens and text state back after */
 #define SHADOW_OWNRP 14
-#define SHADOW_NATIVE_RP 3  /* Window, Screen or BOOPSI method RastPort */
+#define SHADOW_NATIVE_RP 3  /* Layer, Screen or BOOPSI method RastPort */
 struct M68KOwnRP { struct RastPort rp; struct BitMap bm; UBYTE seen[M68KEMU_RP_SEEN_SIZE]; };
 
 /* Where the bridge keeps what it last saw or wrote in a 68k RastPort:
-   in the twin of the program's own one, else for a window's or screen's
+   in the twin of the program's own one, else for a native RastPort
    in a small table (NULL for any other shadow). A missing entry starts
    from the bytes there now, so nothing is copied in that the program has
    not changed since. */
@@ -7183,10 +7233,16 @@ static UBYTE *rp_seen(struct M68KEmuContext *ctx, ULONG mrp, struct RastPort *rp
                 return NULL;
             break;
         }
+    /* Reuse a released pair's slot before evicting a live port. */
+    UWORD vacant = M68KEMU_RP_SEEN_MAX;
     for (i = 0; i < M68KEMU_RP_SEEN_MAX; i++)
+    {
         if (ctx->rp_seen[i].mrp == mrp && ctx->rp_seen[i].rp == rp)
             return ctx->rp_seen[i].seen;
-    i = ctx->rp_seen_next++ % M68KEMU_RP_SEEN_MAX;
+        if (!ctx->rp_seen[i].mrp && vacant == M68KEMU_RP_SEEN_MAX)
+            vacant = i;
+    }
+    i = vacant < M68KEMU_RP_SEEN_MAX ? vacant : ctx->rp_seen_next++ % M68KEMU_RP_SEEN_MAX;
     ctx->rp_seen[i].mrp = mrp;
     ctx->rp_seen[i].rp = rp;
     memcpy(ctx->rp_seen[i].seen, ctx->mem + mrp + 24, M68KEMU_RP_SEEN_SIZE);
@@ -7245,6 +7301,21 @@ static void rp_fields_in(struct M68KEmuContext *ctx, ULONG mrp, struct RastPort 
 #undef RP_CHANGED
 }
 
+/* A copied RastPort can outlive its Layer and its address can be reused. */
+static struct Layer *own_rp_layer(const struct M68KEmuContext *ctx, ULONG ml)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == ml)
+        {
+            UWORD type = ctx->shadow_map[i].type;
+            if (type == M68K_SHADOW_LAYER || (!ctx->shadow_map[i].saved_addr_only &&
+                                              type == shadow_find_layout("Layer")->shadow_type))
+                return (struct Layer *)ctx->shadow_map[i].native_ptr;
+            break;
+        }
+    return NULL;
+}
+
 static struct RastPort *own_rp_in(struct M68KEmuContext *ctx, ULONG mrp, struct M68KOwnRP *own,
                                   BOOL fresh)
 {
@@ -7253,7 +7324,7 @@ static struct RastPort *own_rp_in(struct M68KEmuContext *ctx, ULONG mrp, struct 
     ULONG ml = m68k_read32(ctx, mrp);
 
     rp->BitMap = m68k_bitmap_in(ctx, m68k_read32(ctx, mrp + 4), &own->bm);
-    rp->Layer = ml ? (struct Layer *)shadow_lookup(ctx, ml) : NULL;
+    rp->Layer = ml ? own_rp_layer(ctx, ml) : NULL;
     if (tf && rp->Font != tf)
         SetFont(rp, tf);
     rp_fields_in(ctx, mrp, rp, own->seen, fresh);
@@ -7384,11 +7455,12 @@ static void rp_state_out(struct M68KEmuContext *ctx, ULONG mrp, struct RastPort 
    Only the call that registered the port removes it, even across nested draws. */
 ULONG m68k_method_rp(struct M68KEmuContext *ctx, struct RastPort *rp, ULONG *owned)
 {
-    ULONG mrp, layer = 0, bitmap = 0;
+    ULONG mrp, layer, bitmap = 0;
 
     *owned = 0;
     if (!rp)
         return 0;
+    layer = m68k_layer_pair(ctx, rp->Layer);
     for (UWORD i = 0; i < ctx->num_shadows; i++)
     {
         APTR p = ctx->shadow_map[i].native_ptr;
@@ -7397,9 +7469,12 @@ ULONG m68k_method_rp(struct M68KEmuContext *ctx, struct RastPort *rp, ULONG *own
         if (!p || ctx->shadow_map[i].saved_addr_only)
             continue;
         if (p == rp && (type == SHADOW_NATIVE_RP || type == SHADOW_OWNRP))
-            return ctx->shadow_map[i].m68k_addr;
-        if (p == rp->Layer && type == M68K_SHADOW_LAYER)
-            layer = ctx->shadow_map[i].m68k_addr;
+        {
+            /* The port of another layer's pair is a port that is gone. */
+            ULONG ml = ctx->shadow_map[i].m68k_addr - M68K_SIZEOF_LAYER_SHADOW;
+            if (ml == layer || !m68k_layer_borrowed(ctx, ml))
+                return ctx->shadow_map[i].m68k_addr;
+        }
         if (p == rp->BitMap)
             bitmap = ctx->shadow_map[i].m68k_addr;
     }
@@ -7416,6 +7491,174 @@ ULONG m68k_method_rp(struct M68KEmuContext *ctx, struct RastPort *rp, ULONG *own
     m68k_write32(ctx, mrp + 4, bitmap);
     rp_state_out(ctx, mrp, rp, TRUE);
     return mrp;
+}
+
+/* The layer of this pair is gone. The pair keeps its block, and both
+   addresses still resolve, as the program may have them. No native address
+   leads to it any more. */
+static void layer_retire(struct M68KEmuContext *ctx, ULONG ml)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == ml || ctx->shadow_map[i].m68k_addr == ml + M68K_SIZEOF_LAYER_SHADOW)
+            ctx->shadow_map[i].saved_addr_only = TRUE;
+}
+
+/* The pair that answers for this layer, which the caller has from this very
+   call. Its address can be that of a closed window's layer. A layer names
+   its window from the open to the close, so a pair whose owner maps another
+   window, or none, is of a layer that is gone. */
+ULONG m68k_layer_pair(struct M68KEmuContext *ctx, const struct Layer *l)
+{
+    for (UWORD i = 0; l && i < ctx->num_shadows; i++)
+    {
+        if (ctx->shadow_map[i].type != M68K_SHADOW_LAYER || ctx->shadow_map[i].saved_addr_only ||
+            ctx->shadow_map[i].native_ptr != l)
+            continue;
+        ULONG ml = ctx->shadow_map[i].m68k_addr;
+        for (UWORD j = 0; j < ctx->num_shadows; j++)
+            if (ctx->shadow_map[j].m68k_addr == ctx->shadow_map[i].layer_owner &&
+                ctx->shadow_map[j].type == M68K_SHADOW_WINDOW && ctx->shadow_map[j].native_ptr == l->Window)
+                return ml;
+        layer_retire(ctx, ml);
+    }
+    return 0;
+}
+
+/* Only a borrowed Layer has space for a RastPort after it. */
+static BOOL m68k_layer_borrowed(const struct M68KEmuContext *ctx, ULONG ml)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == ml)
+            return ctx->shadow_map[i].type == M68K_SHADOW_LAYER;
+    return FALSE;
+}
+
+/* What stays the same as long as the pair does. */
+static void layer_links_out(struct M68KEmuContext *ctx, ULONG ml)
+{
+    ULONG mrp = ml + M68K_SIZEOF_LAYER_SHADOW;
+    m68k_write32(ctx, ml + M68K_LAYER_RP, mrp);
+    m68k_write32(ctx, mrp + M68K_RP_LAYER, ml);
+}
+
+/* The caller has the layer from this very call. The links to the
+   window, the Layer_Info, a SuperBitMap and the layers in front and behind
+   stay zero: what they name can go while the pair stays. */
+static void layer_fields(struct M68KEmuContext *ctx, ULONG ml, const struct Layer *l)
+{
+    ULONG mrp = ml + M68K_SIZEOF_LAYER_SHADOW;
+    if (!m68k_layer_borrowed(ctx, ml) || shadow_lookup(ctx, ml) != l ||
+        !l->rp || shadow_lookup(ctx, mrp) != l->rp || child_window_copy(ctx, ml))
+        return;
+
+    layer_links_out(ctx, ml);
+    layer_bounds_out(ctx, ml, l->bounds.MinX, l->bounds.MinY, l->bounds.MaxX, l->bounds.MaxY);
+    m68k_write16(ctx, ml + M68K_LAYER_FLAGS, l->Flags);
+    m68k_write16(ctx, ml + M68K_LAYER_SCROLL_X, (UWORD)l->Scroll_X);
+    m68k_write16(ctx, ml + M68K_LAYER_SCROLL_Y, (UWORD)l->Scroll_Y);
+}
+
+static void m68k_layer_refresh(struct M68KEmuContext *ctx, const struct Layer *layer)
+{
+    ULONG ml = m68k_layer_pair(ctx, layer);
+    if (ml)
+        layer_fields(ctx, ml, layer);
+}
+
+/* The pair that this owner already has for the layer. A pair of another
+   owner is of a closed layer whose address is in use again. */
+static ULONG layer_owned(const struct M68KEmuContext *ctx, const struct Layer *layer, ULONG owner)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].type == M68K_SHADOW_LAYER && !ctx->shadow_map[i].saved_addr_only &&
+            ctx->shadow_map[i].native_ptr == layer && ctx->shadow_map[i].layer_owner == owner)
+            return ctx->shadow_map[i].m68k_addr;
+    return 0;
+}
+
+/* A new pair answers for this layer from now on. An older one keeps its
+   block and its mapping, as the program may still have its address. */
+static void layer_supersede(struct M68KEmuContext *ctx, const struct Layer *layer, ULONG ml)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+    {
+        ULONG old = ctx->shadow_map[i].m68k_addr;
+        if (ctx->shadow_map[i].type != M68K_SHADOW_LAYER || ctx->shadow_map[i].native_ptr != layer || old == ml)
+            continue;
+        layer_retire(ctx, old);
+    }
+}
+
+/* Both addresses live in one allocation. Only the native layer owns the
+   actual RastPort. Seed the pen state once, preserving later program writes. */
+ULONG m68k_layer_shadow(struct M68KEmuContext *ctx, struct Layer *layer, ULONG owner)
+{
+    if (!owner || !layer || !layer->rp)
+        return 0;
+    ULONG ml = layer_owned(ctx, layer, owner);
+    if (!ml)
+    {
+        ULONG size = M68K_SIZEOF_LAYER_SHADOW + M68K_SIZEOF_RASTPORT;
+        UWORD type = M68K_SHADOW_LAYER;
+        if (!(ml = M68KEmu_HeapAlloc(ctx, size, MEMF_CLEAR)))
+            return 0;
+        /* A draw after close may have made a twin in this free block. */
+        m68k_own_rps_freed(ctx, ml, ml + size);
+        ULONG mrp = ml + M68K_SIZEOF_LAYER_SHADOW;
+        if (!shadow_register(ctx, ml, layer, type) ||
+            !shadow_register(ctx, mrp, layer->rp, SHADOW_NATIVE_RP))
+        {
+            shadow_remove(ctx, ml);
+            M68KEmu_HeapFree(ctx, ml, size);
+            return 0;
+        }
+        for (UWORD i = 0; i < ctx->num_shadows; i++)
+            if (ctx->shadow_map[i].m68k_addr == ml)
+            {
+                ctx->shadow_map[i].layer_owner = owner;
+                ctx->shadow_map[i].child_window = child_window_copy(ctx, owner);
+            }
+        layer_supersede(ctx, layer, ml);
+        rp_state_out(ctx, mrp, layer->rp, TRUE);
+        layer_links_out(ctx, ml);
+    }
+    layer_fields(ctx, ml, layer);
+    return ml;
+}
+
+/* The copy of a window goes and its pair stays: after a close by the class a
+   dispatcher of the program can still hold the pair's addresses. The
+   address of the copy can be given out again, so what comes there must
+   neither find the pair nor release it. The native layer is gone too. */
+void m68k_layer_disown(struct M68KEmuContext *ctx, ULONG addr)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].type == M68K_SHADOW_LAYER && ctx->shadow_map[i].layer_owner == addr)
+        {
+            ctx->shadow_map[i].layer_owner = 0;
+            layer_retire(ctx, ctx->shadow_map[i].m68k_addr);
+        }
+}
+
+/* Match the recorded owner without reading the closed window or
+   following the program's writable pointers. Only CloseWindow() and
+   FreeSysRequest() end a window's pair. */
+void m68k_layer_release(struct M68KEmuContext *ctx, ULONG addr)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; )
+    {
+        UWORD slot = i++;
+        if (ctx->shadow_map[slot].type != M68K_SHADOW_LAYER || ctx->shadow_map[slot].layer_owner != addr)
+            continue;
+        ULONG ml = ctx->shadow_map[slot].m68k_addr, mrp = ml + M68K_SIZEOF_LAYER_SHADOW;
+        for (UWORD j = 0; j < M68KEMU_RP_SEEN_MAX; j++)
+            if (ctx->rp_seen[j].mrp == mrp)
+                memset(&ctx->rp_seen[j], 0, sizeof(ctx->rp_seen[j]));
+        shadow_remove(ctx, mrp);
+        shadow_remove(ctx, ml);
+        M68KEmu_HeapFree(ctx, ml, M68K_SIZEOF_LAYER_SHADOW + M68K_SIZEOF_RASTPORT);
+        i = 0;
+    }
 }
 
 /* graphics -240: Move(A1=rp, D0=x, D1=y) */
@@ -10753,6 +10996,7 @@ static void sync_window_box(struct M68KEmuContext *ctx, ULONG mw, struct Window 
     grow_of(ctx, w, &width, &height);
     m68k_write16(ctx, mw + M68K_WIN_WIDTH,    (UWORD)(w->Width - width));
     m68k_write16(ctx, mw + M68K_WIN_HEIGHT,   (UWORD)(w->Height - height));
+    window_layer_box_out(ctx, mw, w);
 }
 
 /* intuition -168: MoveWindow(A0=window, D0=dx, D1=dy) - Intuition only uses the low words */
@@ -13344,9 +13588,17 @@ static IPTR thunk_layers_CollectPixelsLayer_m(struct M68KEmuContext *ctx, void *
     return 0;
 }
 
+static IPTR thunk_layers_DeleteLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    if (m68k_layer_borrowed(ctx, THUNK_A(1)))
+        return FALSE;
+    return (IPTR)DeleteLayer(THUNK_A(0), THUNK_PTR(1));
+}
+
 const struct M68KThunkEntry m68kemu_thunks_layers_manual[] = {
     { 36, thunk_layers_CreateUpfrontLayer_m },
     { 42, thunk_layers_CreateBehindLayer_m },
+    { 90, thunk_layers_DeleteLayer_m },
     { 186, thunk_layers_CreateUpfrontHookLayer_m },
     { 192, thunk_layers_CreateBehindHookLayer_m },
     { 198, thunk_layers_InstallLayerHook_m },

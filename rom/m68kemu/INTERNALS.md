@@ -1317,7 +1317,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `m68kemu_thunks_gadtools_manual` | gadtools.library | 15 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_utility_manual` | utility.library | 20 | `m68kemu_thunks.c`, `m68kemu_tags.c` |
 | `m68kemu_thunks_locale_manual` | locale.library | 5 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_layers_manual` | layers.library | 11 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_layers_manual` | layers.library | 12 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_diskfont_manual` | diskfont.library | 4 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_iffparse_manual` | iffparse.library | 38 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_asl_manual` | asl.library | 8 | `m68kemu_thunks.c` |
@@ -1331,7 +1331,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `boopsi_tab` | "boopsi" pseudo-library | 1 | `m68kemu_boopsi.c` |
 | `clib_plain`, `clib_layout`, `clib_nodes`, `clib_listbrowser` | class libraries | 1, 3, 5, 6 | `m68kemu_boopsi.c` |
 
-The library tables together hold 481 entries.
+The library tables together hold 482 entries.
 The manual DOS entry at -204 takes precedence over the generated
 `WaitForChar()` entry.
 
@@ -1706,6 +1706,91 @@ can be a clone distinct from `gi_RastPort`. Graphics calls through
 created a temporary port or `GadgetInfo` shadow removes it on return.
 If a required shadow cannot be made, the native superclass handles the
 original message, as it does for calls outside the program's tasks.
+
+**Window layers** (`m68kemu_thunks.c`, `m68kemu_shadow.c`, `m68kemu_boopsi.c`)
+
+`setup_window_shadow()` gives `Window.WLayer` a 160-byte Layer followed
+by a 100-byte RastPort. `WLayer->rp` and `Window.RPort` name the same
+port, whose `Layer` points back. Each address resolves independently.
+Failure to register either half unwinds the block. The ordinary open
+path closes the native window on failure and drops its growth record and
+copied check image. A class still owns its window and can retry through
+`WINDOW_Window`.
+
+Before registering either address, `m68k_layer_shadow()` evicts twins
+created by late draws in the recycled block. A copied port resolves its
+Layer only through a borrowed or generated Layer entry. `DeleteLayer`
+refuses a borrowed address.
+
+`m68k_layer_shadow()` seeds the drawing state once. `layer_fields()`
+refreshes the bounds, flags and scroll offsets, for a layer that the
+caller has from the same call. The port's BitMap is the one in the copy
+of the window's screen, set once. That link leads out of the pair, as
+before. `Layer.Window`, LayerInfo, SuperBitMap and the layers in front
+and behind read zero, as their copies can go while the pair stays. The
+bridge leaves DamageList, ClipRect, ClipRegion, SuperClipRect, Lock and
+BackFill clear. Scroll offsets and the port's Layer and BitMap are
+one-way snapshots. Normal pen and text edits use the RastPort bridge.
+The bridge reuses drawing history slots from released pairs before
+evicting a live entry. A full table can still lose an edit on eviction.
+
+The layer copy of a child window, one with a parent, is left as the open
+made it: `rp`, the bounds, and zero in all other fields. The child's
+layer is placed in its parent's layer, which the child's fields do not
+give, so nothing could keep its bounds current without a layer call, and
+newer values in other fields would not match them. The native origin of
+a layer that was scrolled and moved is its new bounds less its new
+scroll offsets, for one. Setup tests `Window.parent`, which Intuition
+sets at open only, and notes the answer as `child_window` in the record
+of the window. `m68k_layer_shadow()` copies it to the records of the
+pairs made for that window. `shadow_register()` clears a slot before it
+fills it, and a record that moves to a vacated slot takes its own value
+along, so a later window at the same address does not inherit it.
+
+`MoveWindow` and `SizeWindow` refresh the bounds when
+`sync_window_box()` finishes polling. `window_layer_box_out()` works
+them out from the window's own fields and does not read the native
+layer. The bounds in the layer copy of a child window stay as at the
+open. A change to one window field ends the wait, so the layer may still
+be moving. A user drag can leave old bounds until another refresh.
+
+`CloseWindow` and `FreeSysRequest` release the pair before they destroy
+the window's copy. `m68k_layer_release()` finds it by the recorded
+program address of the window. No other close releases one. When
+`window.class` has closed a window in `WM_CLOSE`, `WM_ICONIFY` or
+disposal, `window_unmap()` destroys the window's copy, but a program
+dispatcher around that call can still read the pair through addresses it
+saved. The pair keeps its block and its entries until the program ends.
+The entries name a native layer and port that are gone, so drawing
+through that port is an error of the program that nothing catches. As
+the address of the window's copy can be given out again,
+`m68k_layer_disown()` clears the recorded address, so no later window or
+screen finds or releases the pair. The bridge cannot see every close:
+other native code can close a window that the program knows. The record
+of the window then stays as well.
+
+A kept pair, and such a record, can meet a new window at the same native
+address. A window that the bridge copies always gets a pair of its own.
+Every lookup that has a native layer in hand goes through
+`m68k_layer_pair()`. The pair of a window answers only if the window
+that its owner's record maps is the one the layer names. Otherwise its
+own layer is gone, and `layer_retire()` marks both of its records
+`saved_addr_only`: the program's addresses still resolve, but no lookup
+by native address gives them, and no refresh writes into the kept block.
+`m68k_layer_disown()` marks them at once at a class close, and
+`layer_supersede()` when a new pair is made for the layer. The window
+record has no such mark, so that lookup still finds the old window copy
+first, and an object's answer gives that copy.
+
+Limit: `native_to_m68k()` with type 0, for a pointer that an attribute
+or a method returns, has a bare address and cannot tell that it is a
+layer, so it does not check the owner. After a close that the bridge did
+not see, it can still give the kept copy for a native address that is
+used again, as it gives a stale copy of any structure. That ends when a
+lookup with the new layer in hand, or a new pair for that layer, retires
+the kept one. If only the address of the port is used again nothing
+retires the pair: `m68k_method_rp()` makes a port of its own, but a
+lookup without a type goes on giving the old port.
 
 **graphics.library** (`m68kemu_thunks.c`)
 
@@ -2100,7 +2185,10 @@ A flat array in `M68KEmuContext`:
 struct {
     ULONG m68k_addr; void *native_ptr; UWORD type;
     UBYTE streams_valid;        /* a Process entry: its streams were written once */
-    UBYTE saved_addr_only;      /* the first Task or port after native address reuse */
+    UBYTE saved_addr_only;      /* the older Task, port or borrowed Layer after native address reuse */
+    UBYTE child_window;         /* a Window with a parent, or a Layer copy of one */
+    ULONG layer_owner;          /* owner address of a borrowed Layer */
+    ULONG window_layer;         /* the Layer copy made for this Window */
     BPTR  stream_native[3];     /* the native pr_CIS, pr_COS, pr_CES last written ... */
     ULONG stream_handle[3];     /* ... and the handles they had */
     UBYTE exec_task;            /* a Task the program started with AddTask() */
@@ -2192,12 +2280,13 @@ UWORD num_shadows;
 
 Hand-assigned type tags: 1 Window, 3 RastPort, 4 MsgPort, 5 Screen, 6 ViewPort,
 9 DrawInfo pen table, 12 DosList copy, 13 font glyph block, 14 program-owned
-RastPort twin, 17 ExecBase list, 18 ExAllControl, 19 port twin, 30 Layer, 31 BOOPSI object,
+RastPort twin, 17 ExecBase list, 18 ExAllControl, 19 port twin, 31 BOOPSI object,
 32 BOOPSI class, 33 BOOPSI label node, 34 DiskObject, 36 DevProc, 40 AreaInfo,
-41 TmpRas, 42 TextAttr. The generated layouts are numbered 20–316 in table order
-(`gen_shadow_layouts.py` reserves 0–19), so the hand-assigned tags from 30 up
-share their numbers with generated layouts (30 is also `AppWindowDropZoneMsg`,
-31 `AreaInfo`, 32 `AssignList`, 33 `BadBlockBlock`, 34 `BadBlockEntry`, 36
+41 TmpRas, 42 TextAttr, 401 borrowed Layer. The generated Layer (172)
+has room only for the Layer itself. The generated layouts are numbered
+20–316 in table order (`gen_shadow_layouts.py` reserves 0–19). Some
+manual tags still share numbers with generated layouts (31 `AreaInfo`,
+32 `AssignList`, 33 `BadBlockBlock`, 34 `BadBlockEntry`, 36
 `BitMapHeader`, 40 `BootNode`, 41 `Border`, 42 `CDInfo`). Lookups by address
 are unaffected; the dedup by `(native_ptr, type)` would only be confused if the
 same native object were registered under both. No hand-assigned tag may share
@@ -3621,8 +3710,9 @@ Messages the code prints mark the first group.
 - When tasks of the same program close the same Window through
   `CloseWindow` or `FreeSysRequest`, the later close can match a
   replacement Window that reuses its native and program addresses.
-- Closing a window drops the entries of its Window and port. The copies
-  of its `RastPort` and `Layer` stay until the program ends.
+- A window that `window.class` closes drops the entries of its Window and
+  port. The copies of its `RastPort` and `Layer` stay until the program
+  ends.
 - If `WM_ICONIFY` leaves the window open, device requests on its
   `UserPort` have already been detached. A finished one keeps its result
   for `WaitIO` and posts no message to the port.

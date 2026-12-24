@@ -60,7 +60,7 @@
 void *shadow_lookup(struct M68KEmuContext *ctx, ULONG m68k_addr);
 void  shadow_remove(struct M68KEmuContext *ctx, ULONG m68k_addr);
 ULONG shadow_register(struct M68KEmuContext *ctx, ULONG m68k_addr, void *native, UWORD type);
-ULONG m68k_window_shadow(struct M68KEmuContext *ctx, struct Window *w);
+ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w);
 
 #define SHADOW_BOBJ   31
 #define SHADOW_BCLASS 32
@@ -1050,7 +1050,8 @@ static ULONG attr_out(struct M68KEmuContext *ctx, ULONG mo, ULONG attr, IPTR v)
     case WINDOW_Window:
         if (!v) return 0;
         buf = native_to_m68k(ctx, (APTR)v, 1);
-        return buf ? buf : m68k_window_shadow(ctx, (struct Window *)v);
+        /* The class keeps a window that could not be copied. */
+        return buf ? buf : setup_window_shadow(ctx, (struct Window *)v);
     case STRINGA_TextVal:
         if (!v || !b) return 0;
         if ((buf = obj_buffer(ctx, mo, &b->strbuf, &b->strsize, strlen((char *)v) + 1)))
@@ -1504,7 +1505,7 @@ static IPTR do_method(struct M68KEmuContext *ctx, ULONG mo, Object *o, ULONG mms
                     g->LeftEdge, g->TopEdge, g->Width, g->Height, g->Flags, g->Activation, g->GadgetType, (unsigned long)hit);
             }
         }
-        r = w ? (mw ? mw : m68k_window_shadow(ctx, w)) : 0;
+        r = w ? (mw ? mw : setup_window_shadow(ctx, w)) : 0;
         return r;
     }
     case WM_HANDLEINPUT:
@@ -2797,7 +2798,7 @@ static BOOL method_ginfo(struct M68KEmuContext *ctx, ULONG field, struct GadgetI
     m68k_write32(ctx, m, native_to_m68k(ctx, gi->gi_Screen, 0));
     m68k_write32(ctx, m + 4, native_to_m68k(ctx, gi->gi_Window, M68K_SHADOW_WINDOW));
     m68k_write32(ctx, m + 8, native_to_m68k(ctx, gi->gi_Requester, 0));
-    m68k_write32(ctx, m + 16, native_to_m68k(ctx, gi->gi_Layer, M68K_SHADOW_LAYER));
+    m68k_write32(ctx, m + 16, m68k_layer_pair(ctx, gi->gi_Layer));
     m68k_write16(ctx, m + 20, gi->gi_Domain.Left);
     m68k_write16(ctx, m + 22, gi->gi_Domain.Top);
     m68k_write16(ctx, m + 24, gi->gi_Domain.Width);

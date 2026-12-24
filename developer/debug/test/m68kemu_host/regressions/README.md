@@ -2170,6 +2170,55 @@ compiles the production `open_screen()` with a heap that hands out stale
 bytes, and checks that the 68k RastPort of the new screen holds the native
 fields and that a copy of it, drawn into, gets a twin with those fields.
 
+The same fixture opens a window copy, follows both WLayer and RPort, and
+checks the port's BitMap, move and size refresh and a direct pen edit.
+It compares ordinary and class open failures and the records they leave,
+and checks that `DeleteLayer` refuses a borrowed layer. The bounds of a
+plain and of a GimmeZeroZero window follow the window's box while the
+native layer is out of reach, and the links out of the pair read zero.
+The layer copy of a child window, of a plain or a GimmeZeroZero parent,
+keeps the bounds from the open when it moves and when the bridge has its
+layer in hand. All else in it but its port reads zero. A window without
+a parent that gets the slot or the program address of a closed child
+follows its own box. A live Layer_Info at the address of a closed
+screen's does not lead the bridge to that screen. `CloseWindow` and
+`FreeSysRequest` release the pair. A `CloseWindow` refused because a
+device request still names the port keeps it for the next call. A draw after close creates a twin
+before the fixture reissues the same addresses. A copied port accepts
+both Layer tags and rejects an address reused for a BitMap.
+
+The class cases have native windows in memory of their own, for the
+sanitizer. A window that window.class closes in `WM_CLOSE`, `WM_ICONIFY`
+or disposal loses its copy. Its layer and port keep their block, their
+bytes and what they resolve to, also when a program dispatcher made the
+call and goes on. While the class still names the window, or refuses to,
+every mapping stays. A window named by two objects, or an unknown one in
+the answer, changes nothing for the first. When a closed window's
+address comes back, with a new layer or with the same one, the new
+window gets copies of its own, also when its copy gets the program
+address of the old one. Closing it, or the release for a screen whose
+record has that address, leaves the older layer and port alone. A new
+window at the native address of the old layer, the old port or both does
+not get them either from a refresh or a method's RastPort, also before
+it has a copy, and their bytes stay. Two known limits are pinned there.
+After a close the bridge did not see, a lookup without a type
+(`native_to_m68k()` with type 0) still gives the old layer or port copy
+for an address that is used again, until a call that has the new layer
+in hand retires the pair. If only the port's address is used again
+nothing retires it: a method gets a port of its own, but the lookup
+without a type goes on giving the old port, also after the new window
+has its copy. After a close the bridge did not see, an answer gives the
+old copy, and an open makes a second record that a lookup by address
+does not find, which is master's defect. The old blocks stay allocated
+in every case.
+
+No pair gives a link to its window, its Layer_Info, a SuperBitMap or
+another layer. The port of a pair still leads to the BitMap of its
+screen, as before. The fixture reads those fields when a pair is made,
+after each call that writes one, and after the window closed unseen and
+its screen closed as well. It does so for a plain and for a child
+window.
+
 ## LoadSeg() and NewLoadSeg() for 68k programs
 
 ## bsdsocket.library for 68k programs (TCP subset)
