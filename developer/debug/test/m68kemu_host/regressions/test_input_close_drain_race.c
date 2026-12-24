@@ -499,6 +499,8 @@ static const struct M68KStructLayout *shadow_find_layout(const char *name)
     return !strcmp(name, "MsgPort") ? &port : NULL;
 }
 
+/* No case here submits an E clock wait. */
+static void timer_eclock_in(const struct M68KIoMap *m) { (void)m; }
 #include "production.inc"
 
 static int g_checks = 0;

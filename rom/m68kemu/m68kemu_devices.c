@@ -1367,6 +1367,51 @@ static void audio_begin(struct M68KEmuContext *ctx, struct M68KIoMap *m, UBYTE f
     }
 }
 
+/* The native E clock and its rate. As for the vertical blank clock, a
+   device that reports no rate is taken for one that counts PAL ticks. */
+static ULONG eclock_read(struct Device *TimerBase, UQUAD *now)
+{
+    struct EClockVal ev;
+    (void)TimerBase;     /* used by the ReadEClock() macro */
+    ULONG rate = ReadEClock(&ev);
+
+    *now = ((UQUAD)ev.ev_hi << 32) | ev.ev_lo;
+    return rate ? rate : CIA_ECLOCK;
+}
+
+/* Scale a count of ticks from one rate to the other. The rates have 32 bits,
+   so the product for the part of a second fits in 64. A result beyond 64 bits
+   becomes the largest count. For a wait on either unit that stands for "no
+   later than the native clock can count". */
+static UQUAD eclock_scale(UQUAD ticks, ULONG from, ULONG to, BOOL up)
+{
+    UQUAD seconds = ticks / from;
+    UQUAD rest = ((ticks % from) * to + (up ? from - 1 : 0)) / from;
+
+    return (seconds > (~(UQUAD)0 - rest) / to) ? ~(UQUAD)0 : seconds * to + rest;
+}
+
+/* The program counts PAL ticks, and the device waits on the clock that
+   ReadEClock() reads. A delay or a deadline only changes its scale. Rounded
+   up here and down in tm_ReadEClock(), a deadline is the first native tick
+   at which the program's clock has reached it, and no delay is short, as far
+   as the native clock can count. */
+static void timer_eclock_in(struct M68KIoMap *m)
+{
+    struct IORequest *io = m->native;
+    ULONG unit = (ULONG)(IPTR)io->io_Unit;
+
+    if (m->kind != DEV_TIMER || !io->io_Device || io->io_Command != TR_ADDREQUEST ||
+        (unit != UNIT_ECLOCK && unit != UNIT_WAITECLOCK))
+        return;
+
+    struct timerequest *tr = (struct timerequest *)io;
+    UQUAD now, ticks = ((UQUAD)tr->tr_time.tv_secs << 32) | tr->tr_time.tv_micro;
+    ticks = eclock_scale(ticks, CIA_ECLOCK, eclock_read(io->io_Device, &now), TRUE);
+    tr->tr_time.tv_secs = (ULONG)(ticks >> 32);
+    tr->tr_time.tv_micro = (ULONG)ticks;
+}
+
 /* Use the open binding, since command numbers overlap and the program can
    change io_Device. Keep hooks, interrupts and clipboard post ports out of
    the native request. A non-quick refusal posts a real reply. */
@@ -1432,6 +1477,7 @@ static BOOL io_prepare(struct M68KEmuContext *ctx, struct M68KIoMap *m, UBYTE fl
     if (!m->refused)
     {
         io_in(ctx, m);
+        timer_eclock_in(m);
         return TRUE;
     }
 
@@ -1574,12 +1620,13 @@ static IPTR tm_CmpTime(struct M68KEmuContext *ctx, void *cpu)
 static IPTR tm_ReadEClock(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Device *TimerBase = timer_base(ctx);
-    struct EClockVal ev;
-    ULONG f, a = M68KEmu_GetA(cpu, 0);
+    UQUAD ticks;
+    ULONG rate, a = M68KEmu_GetA(cpu, 0);
     if (!TimerBase) return 0;
-    f = ReadEClock(&ev);
-    if (a) { m68k_write32(ctx, a, ev.ev_hi); m68k_write32(ctx, a + 4, ev.ev_lo); }
-    return f;
+    rate = eclock_read(TimerBase, &ticks);
+    ticks = eclock_scale(ticks, rate, CIA_ECLOCK, FALSE);
+    if (a) { m68k_write32(ctx, a, (ULONG)(ticks >> 32)); m68k_write32(ctx, a + 4, (ULONG)ticks); }
+    return CIA_ECLOCK;
 }
 
 static IPTR tm_GetSysTime(struct M68KEmuContext *ctx, void *cpu)

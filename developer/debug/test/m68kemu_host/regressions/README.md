@@ -2539,6 +2539,18 @@ not, a full table, an open and a different copy at a copy's address, and
 teardown. The fixture requires the copied-request and command preparation
 paths in the selected tree.
 
+The E clock cases run `ReadEClock()` and both E clock units on native
+clocks of several rates, slower and faster than the PAL one. They compare
+each deadline with the program's clock at that native tick and at the one
+before, and each delay with the time the program's clock counts, also around
+the carry into the high word and for waits of many years. The largest count
+that fits in the native clock is converted exactly and the next one is passed
+as the largest native count. A count with all bits set is passed as that count
+too, or as the exact smaller one if the native rate is below 709379 Hz, and an
+abort ends that wait. Two tasks abort
+one wait, and a stopped task waits for the native reply without an abort.
+Requests in seconds and microseconds and other commands are not scaled.
+
 The runner takes `IOClipReq` and the command numbers from the public
 headers. A model clipboard receives two writes and an update on one
 request. The program resets the ID and offset, reads the bytes in two

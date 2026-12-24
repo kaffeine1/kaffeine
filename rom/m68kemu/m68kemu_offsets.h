@@ -341,6 +341,7 @@
 
 #define PAL_CLOCKS_PER_LINE         227
 #define PAL_LINES_PER_FRAME         313
+#define CIA_ECLOCK                  709379
 
 /* ── Custom chip constants ───────────────────────────────────────── */
 

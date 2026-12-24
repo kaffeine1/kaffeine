@@ -1058,6 +1058,8 @@ static ULONG notifymsg_to_m68k(const struct M68KEmuContext *ctx, const struct No
 static ULONG imsg_to_m68k(const struct M68KEmuContext *ctx, const struct IntuiMessage *msg)
 { (void)ctx; (void)msg; abort(); }
 
+/* No case here submits an E clock wait. */
+static void timer_eclock_in(const struct M68KIoMap *m) { (void)m; }
 #include "production.inc"
 
 /* ---- Test assertions ---- */

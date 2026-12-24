@@ -62,7 +62,6 @@
 #define PAULA_WAIT_US   1000
 #define VBL_HZ          50
 #define INT_CONTROL_BITS 0x7FFF
-#define CIA_ECLOCK      709379
 #define PAULA_CLOCK     (5 * CIA_ECLOCK)
 #define CIA_ICR_SOURCES 0x1F
 #define CIA_ICR_IRQ     0x80

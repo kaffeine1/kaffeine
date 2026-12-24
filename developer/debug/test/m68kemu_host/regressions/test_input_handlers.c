@@ -822,6 +822,8 @@ static void m68k_console_unit_free(const struct M68KEmuContext *ctx, const struc
     (void)ctx; (void)m;
     abort();
 }
+/* No case here submits an E clock wait. */
+static void timer_eclock_in(const struct M68KIoMap *m) { (void)m; }
 #include "input_bridge.inc"
 
 static void wait_during_control(void)

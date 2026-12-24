@@ -16,6 +16,7 @@
 #include <exec/memory.h>
 #include <exec/tasks.h>
 #include <proto/alib.h>
+#include <stdlib.h>
 #include <utility/tagitem.h>
 
 #define M68KEMU_HOST_CUSTOM_IO
@@ -257,4 +258,6 @@ void m68k_child_hold_clear(struct M68KEmuContext *ctx, ULONG slot)
 static const struct M68KThunkEntry dev_std_tab[2], dev_console_tab[3], dev_timer_tab[7];
 
 #include "no_console_window.h"
+/* No case here submits an E clock wait. */
+static ULONG ReadEClock(struct EClockVal *value) { (void)value; abort(); }
 #include "devices.inc"

@@ -24,6 +24,7 @@ typedef void *APTR;
 typedef char *STRPTR;
 typedef const char *CONST_STRPTR;
 typedef uint32_t ULONG;
+typedef uint64_t UQUAD;
 typedef uintptr_t IPTR, BPTR;
 typedef int32_t LONG;
 typedef uint16_t UWORD;
@@ -48,11 +49,15 @@ typedef bool BOOL;
 #define IOERR_UNITBUSY (-6)
 #define TR_ADDREQUEST (CMD_NONSTD + 0)
 #define TR_GETSYSTIME (CMD_NONSTD + 1)
+#define TR_SETSYSTIME (CMD_NONSTD + 2)
 #define IND_ADDHANDLER (CMD_NONSTD + 0)
 #define IND_REMHANDLER (CMD_NONSTD + 1)
 #define IND_WRITEEVENT (CMD_NONSTD + 2)
 #define UNIT_MICROHZ 0
 #define UNIT_VBLANK 1
+#define UNIT_ECLOCK 2
+#define UNIT_WAITUNTIL 3
+#define UNIT_WAITECLOCK 4
 #define ADCMD_FREE 9
 #define ADCMD_ALLOCATE 32
 #define ADIOERR_ALLOCFAILED (-11)
@@ -425,7 +430,20 @@ static void AddTime(const struct timeval *d, const struct timeval *s) {}
 static void SubTime(const struct timeval *d, const struct timeval *s) {}
 static LONG CmpTime(const struct timeval *d, const struct timeval *s) { return 0; }
 static void GetSysTime(struct timeval *t) { memset(t, 0, sizeof(*t)); }
-static ULONG ReadEClock(struct EClockVal *e) { memset(e, 0, sizeof(*e)); return 0; }
+static uint64_t native_ticks;    /* the native E clock */
+static ULONG native_rate;
+static ULONG ReadEClock(struct EClockVal *e)
+{
+    e->ev_hi = (ULONG)(native_ticks >> 32);
+    e->ev_lo = (ULONG)native_ticks;
+    return native_rate;
+}
+static ULONG m68k_eclock_now(const struct M68KEmuContext *ctx, ULONG *freq)
+{
+    if (freq)
+        *freq = native_rate;
+    return (ULONG)native_ticks;
+}
 static LONG RawKeyConvert(const struct InputEvent *event, STRPTR str, LONG len, const void *map)
 {
     if (len != 1 || map)
@@ -947,6 +965,7 @@ static void M68KEmu_HeapFree(struct M68KEmuContext *ctx, ULONG addr, ULONG size)
 
 struct Window { APTR UserPort, WScreen; struct Image *CheckMark; ULONG Flags; };
 #include "io_copy_bridge.inc"
+#include "clock_rate.inc"
 
 static ULONG shadow_create(struct M68KEmuContext *ctx, const struct M68KStructLayout *layout, APTR p)
 {
@@ -3969,6 +3988,217 @@ static void test_table_pressure(void)
     finish(&ctx, "the kept requests are freed afterwards");
 }
 
+/* ---- the PAL E clock ---- */
+
+#define PAL_ECLOCK 709379
+
+/* ReadEClock() as the program calls it. */
+static uint64_t program_clock(struct M68KEmuContext *ctx, struct Cpu *cpu)
+{
+    cpu->a[0] = BUFFER;
+    CHECK(tm_ReadEClock(ctx, cpu) == PAL_ECLOCK, "ReadEClock returns the PAL rate");
+    return ((uint64_t)m68k_read32(ctx, BUFFER) << 32) | m68k_read32(ctx, BUFFER + 4);
+}
+
+/* Queue a wait and return the count that the native timer got. */
+static uint64_t eclock_wait(struct M68KEmuContext *ctx, struct Cpu *cpu, ULONG addr, uint64_t ticks)
+{
+    command(ctx, addr, TR_ADDREQUEST);
+    m68k_write32(ctx, addr + IO_ACTUAL, (ULONG)(ticks >> 32));
+    m68k_write32(ctx, addr + IO_LENGTH, (ULONG)ticks);
+    send_io(ctx, cpu, addr);
+    CHECK(m68k_read32(ctx, addr + IO_ACTUAL) == (ULONG)(ticks >> 32) &&
+          m68k_read32(ctx, addr + IO_LENGTH) == (ULONG)ticks, "the program keeps its own count");
+    const struct timeval *sent = &((struct timerequest *)last_begin)->tr_time;
+    return ((uint64_t)sent->tv_secs << 32) | sent->tv_micro;
+}
+
+static void end_wait(struct M68KEmuContext *ctx, struct Cpu *cpu, ULONG addr)
+{
+    complete(last_begin, 0);
+    CHECK(!wait_io(ctx, cpu, addr), "the wait is collected");
+}
+
+/* Rates of native clocks, among them the PAL one, and no rate at all. */
+static const ULONG clock_rates[] = { 1193180, 1000000, 10000000, 715909, PAL_ECLOCK, 100, 0 };
+
+static void test_eclock_waits(ULONG rate)
+{
+    /* Around the carry into the high word, and a century of uptime. */
+    static const uint64_t counts[] = {
+        0, 1, 2, 14187, 709378, 709379, 709380, 0xffffffffu, 0x100000000u, 0x100000001u,
+        (uint64_t)PAL_ECLOCK * 0x7fffffffu, (uint64_t)PAL_ECLOCK * 0xffffffffu + 5
+    };
+    const uint64_t hz = rate ? rate : PAL_ECLOCK;
+    struct M68KEmuContext ctx;
+    struct Cpu cpu;
+
+    reset(&ctx, &cpu);
+    native_rate = rate;
+    CHECK(!open_device(&ctx, &cpu, TIMER, REQ, UNIT_WAITECLOCK, PORT) &&
+          !open_device(&ctx, &cpu, TIMER, REQ2, UNIT_ECLOCK, PORT), "open both E clock units");
+    copy_request(&ctx, COPY, REQ2, TR_SIZE);
+    for (unsigned i = 0; i < sizeof(counts) / sizeof(counts[0]); i++)
+    {
+        const uint64_t deadline = eclock_wait(&ctx, &cpu, REQ, counts[i]);
+
+        CHECK((IPTR)last_begin->io_Unit == UNIT_WAITECLOCK, "a deadline stays on its unit");
+        end_wait(&ctx, &cpu, REQ);
+        native_ticks = deadline;
+        CHECK(program_clock(&ctx, &cpu) >= counts[i], "the clock has reached the deadline when it ends");
+        if (deadline)
+        {
+            native_ticks = deadline - 1;
+            CHECK(program_clock(&ctx, &cpu) < counts[i], "no earlier native tick reaches the deadline");
+        }
+        for (unsigned j = 0; j < sizeof(counts) / sizeof(counts[0]); j++)
+        {
+            native_ticks = counts[j] / PAL_ECLOCK * hz + counts[j] % hz;
+            const uint64_t before = program_clock(&ctx, &cpu);
+            const uint64_t delay = eclock_wait(&ctx, &cpu, (j & 1) ? COPY : REQ2, counts[i]);
+
+            CHECK((IPTR)last_begin->io_Unit == UNIT_ECLOCK, "a delay stays on its unit");
+            CHECK(delay == counts[i] / PAL_ECLOCK * hz +
+                           (counts[i] % PAL_ECLOCK * hz + PAL_ECLOCK - 1) / PAL_ECLOCK,
+                  "a delay is scaled and rounded up, whatever its length");
+            native_ticks += delay;
+            CHECK(program_clock(&ctx, &cpu) - before >= counts[i], "the clock has counted the whole delay");
+            end_wait(&ctx, &cpu, (j & 1) ? COPY : REQ2);
+        }
+    }
+    init_clock_rate(&ctx, BUFFER);
+    CHECK(m68k_read32(&ctx, BUFFER + 568) == PAL_ECLOCK, "ExecBase names the rate of ReadEClock");
+    close_device(&ctx, &cpu, REQ);
+    close_device(&ctx, &cpu, REQ2);
+    finish(&ctx, "E clock waits collected");
+    native_ticks = native_rate = 0;
+}
+
+/* The end of the native clock's range. A count that does not fit is held to
+   that end, on both units alike. */
+static void test_eclock_range(ULONG rate)
+{
+    const uint64_t hz = rate ? rate : PAL_ECLOCK, end = ~(uint64_t)0;
+    const BOOL all_fit = hz <= PAL_ECLOCK;
+    const uint64_t last = all_fit ? end : (uint64_t)((unsigned __int128)end * PAL_ECLOCK / hz);
+    const uint64_t exact = (uint64_t)(((unsigned __int128)last * hz + PAL_ECLOCK - 1) / PAL_ECLOCK);
+
+    CHECK(rate != 1193180 || last == 10967107112308292139u, "the documented limit at 1193180 Hz");
+    CHECK(rate != 1000000 || last == 13085732864264008015u, "the documented limit at 1000000 Hz");
+    for (unsigned i = 0; i < 2; i++)
+    {
+        const ULONG unit = i ? UNIT_ECLOCK : UNIT_WAITECLOCK;
+        struct M68KEmuContext ctx;
+        struct Cpu cpu;
+
+        reset(&ctx, &cpu);
+        native_rate = rate;
+        CHECK(!open_device(&ctx, &cpu, TIMER, REQ, unit, PORT), "open for the end of the range");
+        CHECK(eclock_wait(&ctx, &cpu, REQ, last - 1) <= exact, "the count before the last fits");
+        end_wait(&ctx, &cpu, REQ);
+        CHECK(eclock_wait(&ctx, &cpu, REQ, last) == exact, "the last count that fits is exact");
+        end_wait(&ctx, &cpu, REQ);
+        native_ticks = exact;
+        CHECK(program_clock(&ctx, &cpu) >= last, "the clock reaches the last count that fits");
+        if (!all_fit)
+        {
+            CHECK(eclock_wait(&ctx, &cpu, REQ, last + 1) == end, "the next count is held to the end");
+            end_wait(&ctx, &cpu, REQ);
+            native_ticks = end;
+            CHECK(program_clock(&ctx, &cpu) == last, "the program's clock ends below that count");
+        }
+        native_ticks = 1;
+        CHECK(eclock_wait(&ctx, &cpu, REQ, end) == (all_fit ? exact : end),
+              "a count with all bits set is the largest one");
+        CHECK(!CheckIO(last_begin) && (IPTR)last_begin->io_Unit == unit, "it waits on its unit");
+        cpu.a[1] = REQ;
+        m68k_AbortIO(&ctx, &cpu);
+        CHECK(aborts == 1 && wait_io(&ctx, &cpu, REQ) == IOERR_ABORTED, "an abort ends it");
+        close_device(&ctx, &cpu, REQ);
+        finish(&ctx, "waits at the end of the range collected");
+    }
+    native_ticks = native_rate = 0;
+}
+
+static void test_eclock_other_requests(void)
+{
+    static const struct { ULONG unit; UWORD command; } plain[] = {
+        { UNIT_MICROHZ, TR_ADDREQUEST }, { UNIT_VBLANK, TR_ADDREQUEST }, { UNIT_WAITUNTIL, TR_ADDREQUEST },
+        { UNIT_ECLOCK, TR_SETSYSTIME }, { UNIT_WAITECLOCK, TR_SETSYSTIME }
+    };
+
+    for (unsigned i = 0; i < sizeof(plain) / sizeof(plain[0]); i++)
+    {
+        struct M68KEmuContext ctx;
+        struct Cpu cpu;
+
+        reset(&ctx, &cpu);
+        native_rate = 1193180;
+        CHECK(!open_device(&ctx, &cpu, TIMER, REQ, plain[i].unit, PORT), "open a unit in seconds");
+        command(&ctx, REQ, plain[i].command);
+        m68k_write32(&ctx, REQ + IO_ACTUAL, 3);
+        m68k_write32(&ctx, REQ + IO_LENGTH, 250000);
+        send_io(&ctx, &cpu, REQ);
+        const struct timeval *sent = &((struct timerequest *)last_begin)->tr_time;
+        CHECK(sent->tv_secs == 3 && sent->tv_micro == 250000, "seconds and microseconds are not scaled");
+        if (plain[i].command == TR_ADDREQUEST)
+            end_wait(&ctx, &cpu, REQ);
+        else
+            wait_io(&ctx, &cpu, REQ);
+        close_device(&ctx, &cpu, REQ);
+        finish(&ctx, "plain timer requests collected");
+    }
+    native_rate = 0;
+}
+
+static void stop_and_reply(void)
+{
+    task_stopped = TRUE;
+    complete(last_begin, 0);
+}
+
+/* The bridge does not cancel an E clock wait by itself. It ends when the
+   native timer replies, or when the program aborts it. */
+static void test_eclock_abort(void)
+{
+    struct M68KEmuContext ctx;
+    struct Cpu cpu;
+    struct Task peer = { 0 };
+
+    for (unsigned i = 0; i < 4; i++)
+    {
+        const ULONG unit = (i & 1) ? UNIT_ECLOCK : UNIT_WAITECLOCK;
+        const BOOL synchronous = (i & 2) != 0;
+
+        reset(&ctx, &cpu);
+        native_rate = 1193180;
+        CHECK(!open_device(&ctx, &cpu, TIMER, REQ, unit, PORT), "open for an abort");
+        eclock_wait(&ctx, &cpu, REQ, 5 * PAL_ECLOCK);
+        cpu.a[1] = REQ;
+        m68k_AbortIO(&ctx, &cpu);
+        current_task = &peer;
+        m68k_AbortIO(&ctx, &cpu);
+        current_task = &task;
+        CHECK(aborts == 1 && !bad_unlinks, "a second task's abort does not reach the native timer");
+        CHECK(wait_io(&ctx, &cpu, REQ) == IOERR_ABORTED, "the abort is collected once");
+
+        command(&ctx, REQ, TR_ADDREQUEST);
+        m68k_write32(&ctx, REQ + IO_ACTUAL, 0);
+        m68k_write32(&ctx, REQ + IO_LENGTH, 5 * PAL_ECLOCK);
+        if (!synchronous)
+            send_io(&ctx, &cpu, REQ);
+        stop_later = TRUE;
+        wait_hook = stop_and_reply;
+        const LONG err = synchronous ? do_io(&ctx, &cpu, REQ) : wait_io(&ctx, &cpu, REQ);
+        CHECK(!err && !wait_hook && aborts == 1 && !bad_unlinks && !bad_waits,
+              "a stopped task's wait ends with the native reply, without an abort");
+        stop_later = task_stopped = FALSE;
+        close_device(&ctx, &cpu, REQ);
+        finish(&ctx, "aborted E clock waits collected");
+    }
+    native_rate = 0;
+}
+
 int main(void)
 {
     test_delete_copy();
@@ -4055,6 +4285,12 @@ int main(void)
     test_input_error();
     test_input_intervals();
     test_quick_flag();
+    for (unsigned i = 0; i < sizeof(clock_rates) / sizeof(clock_rates[0]); i++)
+        test_eclock_waits(clock_rates[i]);
+    for (unsigned i = 0; i < sizeof(clock_rates) / sizeof(clock_rates[0]); i++)
+        test_eclock_range(clock_rates[i]);
+    test_eclock_other_requests();
+    test_eclock_abort();
     test_table_pressure();
     printf("io_copied_requests: %u checks, %u failures\n", checks, failures);
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
