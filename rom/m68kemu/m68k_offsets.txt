@@ -2567,7 +2567,7 @@ OFF|Process|tc_TDNestCnt|17|1|pr_Task.tc_TDNestCnt|
 OFF|Process|tc_SigAlloc|18|4|pr_Task.tc_SigAlloc|
 OFF|Process|tc_SigWait|22|4|pr_Task.tc_SigWait|
 OFF|Process|tc_SigRecvd|26|4|pr_Task.tc_SigRecvd|
-OFF|Process|tc_SigExcept|30|4|pr_Task.tc_SigExcept|
+OFF|Process|tc_SigExcept|30|4|
 OFF|Process|tc_TrapAlloc|34|2|
 OFF|Process|tc_TrapAble|36|2|
 OFF|Process|tc_ExceptData|38|4|pr_Task.tc_ExceptData|
@@ -3140,7 +3140,7 @@ OFF|Task|tc_TDNestCnt|17|1|tc_TDNestCnt|
 OFF|Task|tc_SigAlloc|18|4|tc_SigAlloc|
 OFF|Task|tc_SigWait|22|4|tc_SigWait|
 OFF|Task|tc_SigRecvd|26|4|tc_SigRecvd|
-OFF|Task|tc_SigExcept|30|4|tc_SigExcept|
+OFF|Task|tc_SigExcept|30|4|
 OFF|Task|tc_TrapAlloc|34|2|
 OFF|Task|tc_TrapAble|36|2|
 OFF|Task|tc_ExceptData|38|4|tc_ExceptData|

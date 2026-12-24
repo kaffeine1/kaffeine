@@ -11,6 +11,8 @@ import shlex
 import subprocess  # nosec B404 - this developer test runs a selected compiler
 import tempfile
 
+from device_commands import device_commands
+
 
 def function(source, name):
     """Extract one top-level AROS C definition, including its body."""
@@ -26,13 +28,19 @@ def device_prelude(intern):
     return ''.join(line + '\n' for line in re.findall(rf'^#define (?:{names}) [^\n]+', intern, re.M))
 
 
-def audio_device_bridge(source, intern):
+def audio_device_bridge(root, source, intern):
     # The stubs supply the host Exec calls. Keep the device map, dispatch
     # table and the audio request paths wired together as in production.
     bridge = source[source.index('void *shadow_lookup'):]
-    bridge = device_prelude(intern) + bridge
-    if 'struct M68KInputHandler\n{' not in bridge:
-        return bridge
+    timer = (root / 'compiler/include/devices/timer.h').read_text(encoding='latin1')
+    offsets = (root / 'rom/m68kemu/m68kemu_offsets.h').read_text()
+    clock = ''.join(re.search(rf'^#define[ \t]+{name}[ \t]+.*$', text, re.M)[0] + '\n' for text, name in (
+        (timer, 'TR_ADDREQUEST'), (timer, 'UNIT_ECLOCK'), (timer, 'UNIT_WAITECLOCK'),
+        (offsets, 'CIA_ECLOCK')))
+    gfxbase = (root / 'compiler/include/graphics/gfxbase.h').read_text(encoding='latin1')
+    clock += re.search(r'^#define[ \t]+PAL[ \t]+.*$', gfxbase, re.M)[0] + '\n'
+    clock += function((root / 'rom/m68kemu/m68kemu_shadow.c').read_text(), 'm68k_audio_period') + '\n'
+    bridge = device_commands(root) + clock + device_prelude(intern) + bridge
     start = bridge.index('/* The m68k InputEvent union')
     end = bridge.index('static struct InputEvent input_events', start)
     # A call to either input-only operation is a dispatch error in these tests.
@@ -57,9 +65,8 @@ def prepare(root, output):
 
     intern = (root / 'rom/m68kemu/m68kemu_intern.h').read_text()
     fields = re.search(r'struct M68KIoMap\s*\{[^}]*\}', intern, re.S).group()
-    separate_paula = '#define FIXTURE_SEPARATE_PAULA 1\n' if 'm68k_paula_holder(' in source else ''
-    (output / 'audio_map.inc').write_text(separate_paula + fields + ';\n')
-    (output / 'audio_bridge.inc').write_text(audio_device_bridge(source, intern))
+    (output / 'audio_map.inc').write_text(fields + ';\n')
+    (output / 'audio_bridge.inc').write_text(audio_device_bridge(root, source, intern))
     thunks = (root / 'rom/m68kemu/m68kemu_thunks.c').read_text()
     names = ('thunk_exec_GetMsg', 'thunk_exec_DeleteIORequest_m',
              'thunk_exec_AllocMem', 'thunk_exec_FreeMem')

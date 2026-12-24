@@ -1,8 +1,10 @@
 /* Copyright (C) 2026, The AROS Development Team. All rights reserved.
 
-   Guest Exec heap alignment through the production allocation thunks. */
+   Guest Exec heap alignment and pinned blocks through the production
+   allocation thunks. */
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef uint8_t UBYTE;
@@ -15,6 +17,7 @@ typedef int BOOL;
 
 #include "constants.inc"
 #include "heap_constants.inc"
+#include "heap_records.inc"
 
 struct M68KHeapRegion { ULONG start, end, free, avail, mh; };
 struct M68KEmuContext
@@ -26,6 +29,10 @@ struct M68KEmuContext
     unsigned num_gobjs;
     unsigned num_own_rps;
     unsigned num_port_twins;
+    struct M68KHeapAlloc *heap_allocs;
+    ULONG heap_alloc_cap, heap_alloc_live, heap_alloc_used;
+    struct M68KHeapPin *heap_pins;
+    ULONG heap_pin_hint;
 };
 struct Regs { ULONG d[2], a[2]; };
 #define THUNK_D(n) (((struct Regs *)cpu)->d[n])
@@ -59,18 +66,15 @@ static void m68k_port_twins_freed(struct M68KEmuContext *ctx, ULONG start, ULONG
     (void)end;
 }
 
-static void m68k_heap_track_add(struct M68KEmuContext *ctx, ULONG blk, ULONG addr, ULONG size)
+static void *AllocVec(size_t size, ULONG flags)
 {
-    (void)ctx;
-    (void)blk;
-    (void)addr;
-    (void)size;
+    (void)flags;
+    return calloc(1, size);
 }
 
-static void m68k_heap_track_del(struct M68KEmuContext *ctx, ULONG blk)
+static void FreeVec(void *block)
 {
-    (void)ctx;
-    (void)blk;
+    free(block);
 }
 
 static void imsg_copy_freed(struct M68KEmuContext *ctx, ULONG addr)
@@ -81,6 +85,7 @@ static void imsg_copy_freed(struct M68KEmuContext *ctx, ULONG addr)
 
 #include "accessors.inc"
 #include "memheader.inc"
+static void M68KEmu_HeapFree(struct M68KEmuContext *ctx, ULONG addr, ULONG size);
 #include "heap.inc"
 
 #define CHIP_START 0x1000u
@@ -111,6 +116,7 @@ static void region(int index, ULONG start, ULONG bytes, ULONG mh)
 
 static void reset(void)
 {
+    m68k_heap_track_done(&ctx);
     memset(arena, 0xa5, sizeof(arena));
     ctx = (struct M68KEmuContext){.mem = arena, .mem_size = sizeof(arena),
         .heap_start = CHIP_START, .heap_end = sizeof(arena)};
@@ -208,11 +214,139 @@ static void absolute_allocation(void)
           "FreeMem finds the absolute block header and coalesces both fragments");
 }
 
+static ULONG alloc_mem(ULONG size, ULONG flags)
+{
+    return exec_call(thunk_exec_AllocMem, size, flags, 0, 0);
+}
+
+static void free_mem(ULONG addr, ULONG size)
+{
+    exec_call(thunk_exec_FreeMem, size, 0, 0, addr);
+}
+
+static void pinned_free(void)
+{
+    struct M68KHeapPin pin;
+    ULONG before, block, after, avail, next;
+
+    reset();
+    before = alloc_mem(40, MEMF_CHIP);
+    block = alloc_mem(200, MEMF_CHIP);
+    after = alloc_mem(40, MEMF_CHIP);
+    avail = available(MEMF_CHIP);
+    check(m68k_heap_pin(&ctx, &pin, block, 200), "a whole block can be pinned");
+    free_mem(block, 200);
+    check(pin.free_pending && available(MEMF_CHIP) == avail,
+          "FreeMem of a pinned block is kept for later");
+    free_mem(block, 200);
+    check(available(MEMF_CHIP) == avail, "a second FreeMem changes nothing");
+    next = alloc_mem(200, MEMF_CHIP);
+    check(next && (next >= block + 200 || next + 200 <= block),
+          "the next allocation does not get the pinned block");
+    free_mem(next, 200);
+    free_mem(before, 40);
+    free_mem(after, 40);
+    check(available(MEMF_CHIP) == avail + 2 * (40 + M68KEMU_HEAP_HDR),
+          "the neighbours of a pinned block are freed at once");
+    m68k_heap_unpin(&ctx, &pin);
+    check(!ctx.heap_pins && available(MEMF_CHIP) == CHIP_BYTES &&
+          available(MEMF_CHIP | MEMF_LARGEST) == CHIP_BYTES - M68KEMU_HEAP_HDR,
+          "the unpin carries the free out once");
+
+    block = alloc_mem(200, MEMF_CHIP);
+    avail = available(MEMF_CHIP);
+    check(m68k_heap_pin(&ctx, &pin, block + 16, 64), "an interior span can be pinned");
+    /* Data being written can look like a block header */
+    m68k_write32(&ctx, block + 24, 16);
+    free_mem(block + 24 + M68KEMU_HEAP_HDR, 8);
+    check(!pin.free_pending && available(MEMF_CHIP) == avail,
+          "FreeMem inside a pinned block is ignored");
+    m68k_heap_unpin(&ctx, &pin);
+    check(available(MEMF_CHIP) == avail, "an unpin without a free keeps the block");
+    free_mem(block, 200);
+    check(available(MEMF_CHIP) == CHIP_BYTES, "the block can be freed after the unpin");
+}
+
+static void pinned_vec_and_pool(void)
+{
+    struct M68KHeapPin first, second;
+    ULONG vec, pool, p, q;
+
+    reset();
+    vec = exec_call(thunk_exec_AllocVec, 100, MEMF_CHIP, 0, 0);
+    check(m68k_heap_pin(&ctx, &first, vec + 4, 20) && m68k_heap_pin(&ctx, &second, vec + 40, 8),
+          "two spans of one block can be pinned");
+    exec_call(thunk_exec_FreeVec, 0, 0, 0, vec);
+    m68k_heap_unpin(&ctx, &first);
+    check(available(MEMF_CHIP) != CHIP_BYTES, "the other pin keeps a block given to FreeVec");
+    m68k_heap_unpin(&ctx, &second);
+    check(available(MEMF_CHIP) == CHIP_BYTES, "the last unpin frees it");
+
+    pool = exec_call(thunk_exec_CreatePool, MEMF_CHIP, 0, 0, 0);
+    p = exec_call(thunk_exec_AllocPooled, 64, 0, pool, 0);
+    q = exec_call(thunk_exec_AllocPooled, 64, 0, pool, 0);
+    check(m68k_heap_pin(&ctx, &first, p, 64) && m68k_heap_pin(&ctx, &second, q, 64),
+          "pool blocks can be pinned");
+    exec_call(thunk_exec_FreePooled, 64, 0, pool, p);
+    exec_call(thunk_exec_DeletePool, 0, 0, pool, 0);
+    check(first.free_pending && second.free_pending,
+          "FreePooled and DeletePool wait for the pinned blocks");
+    m68k_heap_unpin(&ctx, &second);
+    m68k_heap_unpin(&ctx, &first);
+    check(!ctx.heap_pins && available(MEMF_CHIP) == CHIP_BYTES,
+          "pool blocks are freed once without their pool");
+}
+
+static void pin_lookup(void)
+{
+    enum { BLOCKS = 400, BYTES = 20 };
+    static ULONG blocks[BLOCKS];
+    struct M68KHeapPin pin, early;
+    BOOL found = TRUE, refused = TRUE;
+    ULONG first;
+
+    reset();
+    check(!m68k_heap_pin(&ctx, &pin, CHIP_START + 64, 4), "an empty table has nothing to pin");
+    first = alloc_mem(BYTES, MEMF_CHIP);
+    check(m68k_heap_pin(&ctx, &early, first, BYTES), "pin a block before the table grows");
+    for (unsigned i = 0; i < BLOCKS; i++)
+        blocks[i] = alloc_mem(BYTES, MEMF_CHIP);
+    free_mem(first, BYTES);
+    m68k_heap_unpin(&ctx, &early);
+    check(!m68k_heap_pin(&ctx, &pin, first, 1), "the growth of the table does not lose the pin");
+    for (unsigned i = 0; i < BLOCKS; i += 2)
+        free_mem(blocks[i], BYTES);
+    for (unsigned i = 0; i < BLOCKS; i++)
+    {
+        for (ULONG at = 0; at < BYTES; at += 9)
+        {
+            if (!m68k_heap_pin(&ctx, &pin, blocks[i] + at, BYTES - at))
+            {
+                found = found && !(i & 1);
+                continue;
+            }
+            found = found && (i & 1) && pin.allocation == blocks[i];
+            m68k_heap_unpin(&ctx, &pin);
+        }
+        refused = refused && !m68k_heap_pin(&ctx, &pin, blocks[i], BYTES + 1) &&
+            !m68k_heap_pin(&ctx, &pin, blocks[i] + 4, 0xFFFFFFFEu) &&
+            !m68k_heap_pin(&ctx, &pin, blocks[i] - 1, 2);
+    }
+    check(found, "only live blocks are found, from their start or inside");
+    check(refused, "a span that leaves its block is refused");
+    check(!m68k_heap_pin(&ctx, &pin, 0, 4) && !m68k_heap_pin(&ctx, &pin, sizeof(arena), 4) &&
+          !ctx.heap_pins, "addresses outside the heap are refused");
+}
+
 int main(void)
 {
     private_pool_in_allocmem();
     vec_and_pooled();
     absolute_allocation();
+    pinned_free();
+    pinned_vec_and_pool();
+    pin_lookup();
+    m68k_heap_track_done(&ctx);
     printf("guest heap alignment: %u/%u checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;
 }

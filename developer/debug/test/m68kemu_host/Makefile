@@ -316,6 +316,17 @@ test-semaphore-routing-sanitize:
 
 .PHONY: test-semaphore-routing test-semaphore-routing-sanitize
 
+SETEXCEPT_ARGS ?=
+test: test-setexcept
+
+test-setexcept:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_setexcept.py" --cc "$(CC)" $(SETEXCEPT_ARGS)
+
+test-setexcept-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_setexcept.py" --cc "$(CC)" --sanitize $(SETEXCEPT_ARGS)
+
+.PHONY: test-setexcept test-setexcept-sanitize
+
 # Initial Process arguments: ordinary fixture in test, sanitizer optional.
 INITIAL_ARGUMENTS_ARGS ?=
 test: test-initial-arguments
@@ -1037,6 +1048,17 @@ test-audio-copied-requests-sanitize:
 
 .PHONY: test-audio-copied-requests test-audio-copied-requests-sanitize
 
+# Focused io-copied-requests regression.
+test: test-io-copied-requests
+
+test-io-copied-requests:
+	python3 regressions/run_io_copied_requests.py --cc "$(CC)"
+
+test-io-copied-requests-sanitize:
+	python3 regressions/run_io_copied_requests.py --cc "$(CC)" --sanitize
+
+.PHONY: test-io-copied-requests test-io-copied-requests-sanitize
+
 # Focused audio-write-start-reply regression.
 test: test-audio-write-start-reply
 
@@ -1278,6 +1300,14 @@ test-paula-beginio-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_chipset_bus.py" --cxx "$(CXX)" --paula-only --sanitize $(CHIPSET_BUS_ARGS)
 
 .PHONY: test-chipset-bus test-chipset-bus-sanitize test-paula-beginio test-paula-beginio-sanitize
+
+test-audio-vector:
+	CXX="$(CXX)" $(PYTHON) "$(TEST_DIR)/regressions/run_audio_vector.py"
+
+test-audio-vector-sanitize:
+	CXX="$(CXX)" $(PYTHON) "$(TEST_DIR)/regressions/run_audio_vector.py" --sanitize
+
+.PHONY: test-audio-vector test-audio-vector-sanitize
 
 # Per-program custom and CIA register access histogram.
 CHIPSET_REGTRACE_ARGS ?=
@@ -1608,6 +1638,14 @@ test-device-ioreqs-cleanup-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_device_ioreqs_cleanup.py" --cc "$(CC)" --sanitize $(DEVICE_IOREQS_CLEANUP_ARGS)
 
 .PHONY: test-device-ioreqs-cleanup test-device-ioreqs-cleanup-sanitize
+
+test-device-softint:
+	CC="$(CC)" $(PYTHON) "$(TEST_DIR)/regressions/run_device_softint.py"
+
+test-device-softint-sanitize:
+	CC="$(CC)" $(PYTHON) "$(TEST_DIR)/regressions/run_device_softint.py" --sanitize
+
+.PHONY: test-device-softint test-device-softint-sanitize
 
 # input.device CloseDevice() checks its request again after removing its handlers.
 INPUT_CLOSE_DRAIN_RACE_ARGS ?=

@@ -21,6 +21,7 @@ typedef uint16_t UWORD;
 typedef uint32_t ULONG;
 typedef int32_t LONG;
 typedef uintptr_t IPTR;
+typedef intptr_t SIPTR;
 typedef uintptr_t BPTR;
 typedef int BOOL;
 typedef void *APTR;
@@ -30,11 +31,12 @@ typedef APTR RAWARG;
 
 #include "constants.inc"
 #include "file-record.inc"
+#include "heap-pin.inc"
 
 enum {
     FALSE = 0, TRUE = 1, MEMF_ANY = 0, MEMF_CLEAR = 1, MEMF_PUBLIC = 2,
-    NT_MSGPORT = 4, NT_MESSAGE = 5, NT_REPLYMSG = 7,
-    PA_SIGNAL = 0, PA_IGNORE = 2, PF_ACTION = 3,
+    NT_MESSAGE = 5, NT_REPLYMSG = 7,
+    PA_IGNORE = 2, PF_ACTION = 3,
     NOTIFY_CLASS = 1, NOTIFY_CODE = 2,
     GSLI_68KHUNK = 5
 };
@@ -49,31 +51,43 @@ enum {
 #define bug(...) do { } while (0)
 
 struct Registers { ULONG a[8], d[8]; };
-struct Task { LONG ioerr; };
-struct Process { struct Task pr_Task; };
+struct Task { SIPTR ioerr; struct { UBYTE ln_Type; char *ln_Name; } tc_Node; };
 struct TagItem { ULONG ti_Tag; IPTR ti_Data; };
 struct Message { struct { char *ln_Name; } mn_Node; UWORD mn_Length; };
 struct List { struct Message *lh_Head; };
 struct MsgPort {
+    struct { UBYTE ln_Type; } mp_Node;
     struct Task *mp_SigTask;
     UBYTE mp_Flags, mp_SigBit;
     struct List mp_MsgList;
+};
+struct Process {
+    struct Task pr_Task;
+    struct MsgPort pr_MsgPort;
+    APTR pr_PktWait;
+    BPTR pr_CIS, pr_COS;
 };
 struct IntuiMessage { struct Message ExecMessage; };
 struct NotifyMessage { struct Message msg; ULONG nm_Class, nm_Code; };
 struct WBStartup { struct Message msg; };
 struct WBArg { LONG stub; };
 struct FileInfoBlock { LONG fib_Size; };
-struct FileHandle { struct MsgPort *fh_Type; };
+struct FileHandle { struct MsgPort *fh_Type; SIPTR fh_Arg1; };
 struct M68KStructLayout { UWORD shadow_type; ULONG m68k_size; };
-struct M68KGuestSeg { ULONG entry; };
+
+#include "irq-levels.inc"
+struct M68KChipset {
+    struct M68KSoftOwner *soft_owners;
+    UBYTE irq_active;
+    struct { struct Task *owner; } irq[M68KEMU_IRQ_LEVELS + 1];
+};
 
 struct M68KEmuContext {
     UBYTE *mem;
-    ULONG mem_size;
+    ULONG mem_size, stack_bottom, stack_top;
     ULONG pc_ring[512];
     ULONG pc_ring_pos;
-    BOOL trace_calls, trace_end, low_guard, fh_refused_said, faulted;
+    BOOL trace_calls, trace_end, low_guard, fh_refused_said, faulted, disable;
     BPTR *handles;
     ULONG num_handles;
     UBYTE handle_lock[M68KEMU_MAX_HANDLES];
@@ -81,12 +95,12 @@ struct M68KEmuContext {
     UWORD handle_owned[M68KEMU_MAX_HANDLES];
     UBYTE handle_lent[M68KEMU_MAX_HANDLES];
     struct M68KFileHandle *files;
-#if HAVE_FILE_PORTS
     struct M68KFileHandle *files_closed;
     ULONG file_token;
-#else
-    ULONG file_port, file_token;
-#endif
+    BOOL packet_timer_said;
+    BOOL running;
+    struct M68KChipset chipset;
+    struct { struct Task *owner; ULONG depth; } gil;
     UWORD num_shadows;
     struct Task *emu_task;
     struct { struct Task *task; } tasks[1];
@@ -120,7 +134,7 @@ static const BPTR returned_lock = UINT64_C(0x10300b010);
     }                                                                             \
 } while (0)
 
-static void m68k_low_write_trap(struct M68KEmuContext *ctx, ULONG addr, const char *who)
+static void m68k_low_write_trap(const struct M68KEmuContext *ctx, ULONG addr, const char *who)
 {
     abort();
 }
@@ -190,14 +204,21 @@ static const struct M68KStructLayout *shadow_find_layout(const char *name)
     return !strcmp(name, "MsgPort") ? &port : NULL;
 }
 
-static LONG IoErr(void) { return caller.ioerr; }
-static void SetIoErr(LONG err) { caller.ioerr = err; }
+static SIPTR IoErr(void) { return caller.ioerr; }
+static SIPTR SetIoErr(SIPTR err)
+{
+    SIPTR old = IoErr();
+    caller.ioerr = err;
+    return old;
+}
 static struct Task *FindTask(void *name) { (void)name; return &caller; }
 static void Forbid(void) {}
 static void Permit(void) {}
 static void m68k_gil_release(struct M68KEmuContext *ctx) { (void)ctx; }
 static void m68k_gil_obtain(struct M68KEmuContext *ctx) { (void)ctx; }
 static void m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG mask) { (void)ctx; (void)mask; abort(); }
+static void m68k_wait_native_port(struct M68KEmuContext *ctx, ULONG mp, const struct MsgPort *port)
+{ (void)ctx; (void)mp; (void)port; abort(); }
 static void m68k_window_flags_in(struct M68KEmuContext *ctx) { (void)ctx; }
 static ULONG m68k_ioreq_of(struct M68KEmuContext *ctx, struct Message *msg) { (void)ctx; (void)msg; return 0; }
 static ULONG m68k_ioreq_getmsg(struct M68KEmuContext *ctx, struct Message *msg) { (void)ctx; (void)msg; return 0; }
@@ -208,7 +229,6 @@ static BOOL deliver_wbstartup(struct M68KEmuContext *ctx, struct MsgPort *port, 
 static BOOL IsListEmpty(struct List *list) { return !list->lh_Head; }
 static void Signal(struct Task *task, ULONG mask) { (void)task; (void)mask; }
 static void PutMsg(struct MsgPort *port, struct Message *msg) { port->mp_MsgList.lh_Head = msg; }
-static struct Message *WaitPort(struct MsgPort *port) { return port->mp_MsgList.lh_Head; }
 static struct Message *GetMsg(struct MsgPort *port) { struct Message *m = port->mp_MsgList.lh_Head; port->mp_MsgList.lh_Head = NULL; return m; }
 static ULONG m68k_process_of(struct M68KEmuContext *ctx, struct Task *task) { (void)ctx; (void)task; return 0x200; }
 static void m68k_process_stream_selected(struct M68KEmuContext *ctx, ULONG mp, struct Task *t, int which, BPTR stream)
@@ -332,7 +352,14 @@ static BOOL m68k_lock_in_use(struct M68KEmuContext *ctx, BPTR b, BOOL taken)
 }
 
 /* create_proc() copies the creator's pair; this fixture has no task states */
-struct M68KTaskState { ULONG handler_port[2]; struct MsgPort *handler_native[2]; };
+struct M68KTaskState {
+    ULONG handler_port[2];
+    struct MsgPort *handler_native[2];
+    struct Task *task;
+    void *cur_cpu;
+    BOOL process, exec_task, running, file_packet_out;
+    UWORD nest_depth, cause_depth;
+};
 static BOOL m68k_port_remembered(struct M68KEmuContext *ctx, ULONG port) { (void)ctx; (void)port; return FALSE; }
 static struct M68KTaskState *m68k_ts_find(struct M68KEmuContext *ctx, struct Task *task)
 {
@@ -356,6 +383,28 @@ static BOOL m68k_task_removed(struct M68KEmuContext *ctx)
 }
 
 #include "tasks.inc"
+static ULONG idcmp_head(struct M68KEmuContext *ctx, struct MsgPort *port, BOOL take)
+{ (void)ctx; (void)port; (void)take; return 0; }
+static void idcmp_collected(struct M68KEmuContext *ctx, ULONG mi) { (void)ctx; (void)mi; }
+
+/* No task is bound here. Even a live file must use native DOS. */
+static ULONG M68KEmu_GetVBR(const void *cpu) { abort(); }
+static UWORD M68KEmu_GetSR(const void *cpu) { abort(); }
+static BOOL m68k_chipset_wait_source(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl) { abort(); }
+static BOOL m68k_soft_reply_expected(const struct M68KEmuContext *ctx) { abort(); }
+#include "packet-api.inc"
+enum M68KPacketStatus m68k_file_packet(struct M68KEmuContext *ctx, struct MsgPort *dest,
+                                       LONG action, SIPTR arg1, SIPTR arg2, SIPTR arg3,
+                                       struct M68KPacketResult *result)
+{
+    abort();
+}
+static BOOL m68k_chipset_peer_out(const struct M68KEmuContext *ctx) { abort(); }
+static BOOL m68k_heap_pin(struct M68KEmuContext *ctx, struct M68KHeapPin *pin, ULONG addr, ULONG size)
+{
+    abort();
+}
+static void m68k_heap_unpin(struct M68KEmuContext *ctx, struct M68KHeapPin *pin) { abort(); }
 #include "thunks.inc"
 
 enum {
@@ -431,10 +480,14 @@ static void check_all_fh_calls(struct M68KEmuContext *ctx, ULONG fh, BPTR expect
     m68k_dos_CreateNewProc(ctx, &cpu);
     CHECK(last_np_in == expect && last_np_out == expect && last_np_err == expect);
 
-    /* Generated DOS FileHandle thunks */
+    /* Manual WaitForChar and generated DOS FileHandle thunks */
     memset(&cpu, 0, sizeof(cpu));
     cpu.d[1] = fh; cpu.d[2] = BUFFER; cpu.d[3] = 4; cpu.d[4] = 1;
-    last_fh = (BPTR)-1; thunk_dos_WaitForChar(ctx, &cpu); CHECK(last_fh == expect);
+    unsigned before_wait = native_calls;
+    last_fh = (BPTR)-1;
+    SetIoErr(321);
+    CHECK((LONG)thunk_dos_WaitForChar_m(ctx, &cpu) == (expect ? DOSTRUE : DOSFALSE));
+    CHECK(native_calls == before_wait + 1 && last_fh == expect && IoErr() == 321);
     last_fh = (BPTR)-1; thunk_dos_IsInteractive(ctx, &cpu); CHECK(last_fh == expect);
     last_fh = (BPTR)-1; thunk_dos_LockRecord(ctx, &cpu); CHECK(last_fh == expect);
     last_fh = (BPTR)-1; thunk_dos_UnLockRecord(ctx, &cpu); CHECK(last_fh == expect);
@@ -630,7 +683,6 @@ int main(void)
     CHECK(last_np_in == BNULL && last_np_home == owned_lock);
     CHECK(m68k_bptr_in(&ctx, lock_h) == BNULL); /* NP_HomeDir ownership dropped */
 
-#if HAVE_FILE_PORTS
     while (ctx.files_closed)
     {
         struct M68KFileHandle *file = ctx.files_closed;
@@ -638,7 +690,6 @@ int main(void)
         ctx.files_closed = file->next;
         FreeVec(file);
     }
-#endif
     FreeVec(ctx.handles);
     printf("filehandle_stale: %u checks, %u failed\n", checks, failures);
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;

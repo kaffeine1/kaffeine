@@ -21,6 +21,9 @@ void  m68k_publish_base(struct M68KEmuContext *, ULONG, const char *) {}
 #ifndef M68KEMU_HOST_CUSTOM_TASK_REMOVED
 BOOL  m68k_task_removed(struct M68KEmuContext *) { return FALSE; }
 #endif
+ULONG m68k_refuse_packet_call(struct M68KEmuContext *, ULONG) { std::abort(); }
+BOOL  m68k_service_softints(struct M68KEmuContext *, void *) { return FALSE; }
+BOOL  m68k_soft_reply_expected(const struct M68KEmuContext *) { return FALSE; }
 void  m68k_log(struct M68KEmuContext *, const char *, ...) {}
 ULONG m68k_bptr_out(struct M68KEmuContext *, BPTR b) { return (ULONG)(IPTR)b; }
 #ifndef M68KEMU_HOST_CUSTOM_GIL
@@ -79,6 +82,8 @@ const struct M68KStructLayout *shadow_find_layout(const char *) { return nullptr
 static ULONG Wait(ULONG) { std::abort(); }
 static void Signal(struct Task *, ULONG) { std::abort(); }
 #endif
+/* These cases model a native PAL display. */
+UWORD m68k_audio_period(UWORD period) { return period; }
 /* Run the real register decoder with host substitutes for native I/O. */
 #include "m68kemu_chipset.c"
 
@@ -141,9 +146,11 @@ void  m68k_program_stop(struct M68KEmuContext *ctx, BOOL fault)
 #endif
 #ifndef M68KEMU_HOST_CUSTOM_GIL
 /* the program lock has an owner, so that a slice without it is refused */
+#ifndef M68KEMU_HOST_NESTED_GIL
 void  m68k_gil_obtain(struct M68KEmuContext *ctx) { ctx->gil.owner = FindTask(NULL); }
 void  m68k_gil_release(struct M68KEmuContext *ctx) { ctx->gil.owner = nullptr; }
 void  m68k_gil_release_wait(struct M68KEmuContext *ctx) { m68k_gil_release(ctx); }
+#endif
 void  m68k_gil_yield(struct M68KEmuContext *) {}
 BOOL  m68k_eng_wait_idle(struct M68KEmuContext *ctx)
 {

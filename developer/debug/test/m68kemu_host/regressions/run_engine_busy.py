@@ -13,8 +13,9 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-from run_execbase_private import extract_function, extract_gil_queue
+from run_execbase_private import extract_function
 from run_child_projection import extract_struct
+from run_lock_boundary import extract_define, extract_struct as extract_record
 
 HERE = Path(__file__).resolve().parent
 BRIDGE = Path("rom/m68kemu")
@@ -41,10 +42,27 @@ def write_port_thunks(bridge, thunks, output):
         for pat in (r"^#define SHADOW_PORT_TWIN [^\n]+", r"^enum \{ DEV_STD[^\n]+")
     )
     port_code = port_defs + extract_function(thunks, "shadow_register")
-    dev_port_funcs = ("m68k_port_twin", "io_port_task", "m68k_port_twins_freed",
+    dev_port_funcs = ("port_shadow_type", "m68k_port_twin", "io_port_signal", "io_port_task", "m68k_port_twins_freed",
                       "port_twin_in_ioreqs", "m68k_port_twins_cleanup")
     port_code += "".join(extract_function(devices, name) for name in dev_port_funcs)
     (output / "ports.inc").write_text(port_code)
+
+
+def write_packet(bridge, tasks, output):
+    dos = bridge.parents[1] / "compiler/include/dos"
+    types = (dos / "dosextens.h").read_text(encoding="latin1")
+    code = extract_record(types, "DosPacket", "dosextens.h")
+    code += extract_define((dos / "dos.h").read_text(encoding="latin1"), "DOS_STDPKT", "dos.h")
+    (output / "packet-types.inc").write_text(code)
+    code = extract_struct(tasks, "M68KWait") + extract_struct(tasks, "PacketWait")
+    code += "".join(extract_function(tasks, name) for name in (
+        "packet_arrived", "collect_packet", "m68k_file_packet",
+    ))
+    (output / "packet.inc").write_text(code)
+    code = "".join(extract_function(bridge / "m68kemu_devices.c", name) for name in (
+        "input_control_obtain", "input_control_release",
+    ))
+    (output / "input-control.inc").write_text(code)
 
 
 def prepare(bridge, output):
@@ -54,27 +72,24 @@ def prepare(bridge, output):
     thunks = bridge / "m68kemu_thunks.c"
 
     tasks_text = tasks.read_text()
-    has_eng_wait = bool(re.search(r"^BOOL m68k_eng_wait_idle\(", tasks_text, re.M))
-    (output / "config.inc").write_text(
-        f"#define HAVE_ENG_WAIT_IDLE {1 if has_eng_wait else 0}\n"
-    )
-
-    gil_code = extract_gil_queue(tasks)
-    names = ["m68k_gil_init", "m68k_gil_obtain", "m68k_gil_release", "m68k_gil_yield"]
-    if has_eng_wait:
-        names = ["m68k_eng_wake_waiters"] + names + ["m68k_eng_wait_idle"]
-    names.insert(names.index("m68k_gil_release"), "gil_release")
-    names.insert(names.index("m68k_gil_yield"), "m68k_gil_release_wait")
+    gil_code = extract_struct(tasks, "M68KGilWaiter") + extract_struct(tasks, "M68KEngWaiter")
+    names = ("gil_lock", "gil_unlock", "gil_enqueue", "gil_take", "gil_give",
+             "m68k_gil_hold", "m68k_gil_unhold", "eng_waiter_add", "gil_wait_engine_raw",
+             "m68k_eng_wake_waiters", "m68k_gil_init", "m68k_gil_obtain",
+             "gil_release", "m68k_gil_release", "m68k_gil_release_wait",
+             "m68k_gil_yield", "m68k_eng_wait_idle")
     gil_code += "".join(extract_function(tasks, name) for name in names)
     (output / "gil.inc").write_text(gil_code)
 
     wait_code = tasks_text[tasks_text.index("struct M68KChipsetWaiter\n{"):
                            tasks_text.index("static BOOL cia_wait_req(")]
+    wait_code += extract_struct(tasks, "M68KWait") + extract_struct(tasks, "PortWait")
     wait_code += "".join(extract_function(tasks, name) for name in (
-        "cia_wait_req", "timer_reap", "m68k_ts_timers_free",
+        "cia_wait_req", "timer_reap", "m68k_ts_timers_free", "packet_reply_port",
         "m68k_task_removed",
-        "wait_cycle",
-        "wait_core", "m68k_wait_sigs", "m68k_ts_drop",
+        "wait_cycle", "wait_until", "wait_requested",
+        "wait_core", "m68k_wait_sigs", "port_filled", "m68k_wait_native_port",
+        "m68k_ts_drop",
         "m68k_chipset_wait_armed", "delay_native", "m68k_delay_ticks",
     ))
     wait_code += extract_function(tasks, "m68k_program_stop")
@@ -111,7 +126,7 @@ def prepare(bridge, output):
             "thunk_exec_Disable_m",
             "thunk_exec_Enable_m",
             "thunk_exec_Permit",
-            "thunk_exec_Cause",
+            "exec_cause", "thunk_exec_Cause",
             "thunk_exec_RemTask_m",
             "thunk_exec_AllocEntry_m",
         )
@@ -119,7 +134,7 @@ def prepare(bridge, output):
     (output / "thunks.inc").write_text(thunk_code)
     (output / "exit.inc").write_text(extract_function(thunks, "thunk_dos_Exit_m"))
     write_waitport(output, tasks, tasks_text, thunks)
-
+    write_packet(bridge, tasks, output)
 
     signal_code = "".join(
         extract_function(thunks, name)

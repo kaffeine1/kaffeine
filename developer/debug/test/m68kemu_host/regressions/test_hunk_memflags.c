@@ -100,6 +100,8 @@ static void m68k_own_rps_freed(struct M68KEmuContext *context, ULONG start, ULON
 static void m68k_port_twins_freed(struct M68KEmuContext *context, ULONG start, ULONG end) {}
 static void m68k_heap_track_add(struct M68KEmuContext *context, ULONG blk, ULONG addr, ULONG size) {}
 static void m68k_heap_track_del(struct M68KEmuContext *context, ULONG blk) {}
+/* Nothing pins a block here */
+static BOOL heap_free_pinned(struct M68KEmuContext *context, ULONG addr, ULONG size) { return FALSE; }
 
 #include "hunk_placement.inc"
 

@@ -53,6 +53,7 @@
 #define M68K_TASK_TYPE              8
 #define M68K_TASK_PRI               9
 #define M68K_TASK_NAME              10
+#define M68K_TC_SIGEXCEPT           30
 #define M68K_TC_SPREG               54
 #define M68K_TC_SPLOWER             58
 #define M68K_TC_SPUPPER             62
@@ -79,6 +80,8 @@
 #define M68K_PR_CLI                 172
 #define M68K_PR_WINDOWPTR           184
 #define M68K_PR_MSGPORT             92
+#define M68K_PR_EXITCODE            196
+#define M68K_PR_EXITDATA            (M68K_PR_EXITCODE + 4)
 #define M68K_PR_ARGUMENTS           204
 #define M68K_PR_PAD                 126
 
@@ -128,6 +131,7 @@
 
 /* GfxBase offsets (m68k) */
 #define M68K_GB_DEFAULTFONT        154
+#define M68K_GB_DISPLAYFLAGS       206
 #define M68K_GB_CHIPREVBITS0       236
 
 /* ── NewWindow struct offsets (m68k) ─────────────────────────────── */
@@ -314,6 +318,7 @@
 
 #define PAL_CLOCKS_PER_LINE         227
 #define PAL_LINES_PER_FRAME         313
+#define CIA_ECLOCK                  709379
 
 /* ── Custom chip constants ───────────────────────────────────────── */
 

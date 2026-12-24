@@ -30,14 +30,14 @@
 
 struct HJBlock
 {
-    struct HJBlock *next;   /* bucket chain */
-    uint32_t pc, end;       /* guest bytes [pc, end) */
-    uint32_t epoch;
-    uint32_t bytes;
-    const uint8_t *code;
-    const UBYTE *guest;     /* the guest bytes when translated */
-    const uint16_t *starts; /* the offset from pc of each instruction */
+    uint32_t pc, epoch;
+    uint32_t length;        /* saved program bytes starting at pc */
     uint16_t ninsns;        /* instructions in the block */
+    uint16_t word;          /* inline copy for a two-byte interval */
+    const uint8_t *code;
+    struct HJBlock *next;   /* bucket chain */
+    const UBYTE *saved;
+    const uint16_t *starts; /* the offset from pc of each instruction */
 };
 
 struct HJStats
@@ -126,9 +126,15 @@ static int mj_fetchable(const struct M68KEngDomain *dom, uint32_t at)
     return 1;
 }
 
+/* The caller has checked both bytes with mj_fetchable(). */
+static UWORD mj_word(const struct M68KEngDomain *dom, uint32_t pc)
+{
+    return (UWORD)(dom->base[pc] << 8 | dom->base[pc + 1]);
+}
+
 static ULONG mj_opcode(const struct M68KEngDomain *dom, uint32_t pc)
 {
-    return mj_fetchable(dom, pc) ? (ULONG)(dom->base[pc] << 8 | dom->base[pc + 1]) : 0;
+    return mj_fetchable(dom, pc) ? mj_word(dom, pc) : 0;
 }
 
 static uint16_t fetch16(struct HJDec *d)
@@ -147,7 +153,7 @@ static uint16_t fetch16(struct HJDec *d)
         d->bad = 1;
     }
     else
-        v = (uint16_t)(d->dom->base[d->at] << 8 | d->dom->base[d->at + 1]);
+        v = mj_word(d->dom, d->at);
     d->at += 2;
     return v;
 }
@@ -1202,14 +1208,15 @@ static struct HJBlock *translate(struct HJBackend *b, uint32_t pc)
 
     blk = &b->blocks[b->nblocks++];
     blk->pc = pc;
-    blk->end = end;
+    blk->length = end - pc;
     blk->epoch = b->dom->epoch;
-    blk->bytes = (uint32_t)bytes;
     blk->code = b->code + b->code_used;
     /* the next block starts aligned for every code generator */
     b->code_used += (bytes + 15u) & ~(size_t)15u;
     memcpy(b->guest_bytes + b->guest_used, b->dom->base + pc, end - pc);
-    blk->guest = b->guest_bytes + b->guest_used;
+    blk->saved = b->guest_bytes + b->guest_used;
+    if (blk->length == 2)
+        __builtin_memcpy(&blk->word, blk->saved, sizeof(blk->word));
     b->guest_used += (end - pc + 3u) & ~3u;
     /* the instruction offsets beside the guest bytes; the room check above
        leaves space for both */
@@ -1229,24 +1236,69 @@ static struct HJBlock *translate(struct HJBackend *b, uint32_t pc)
     return blk;
 }
 
-/* Compare the whole saved interval once after a possible change. */
-static struct HJBlock *get_block(struct HJCpu *c, uint32_t pc)
+/* Compare in host byte order. Fixed-size copies allow unaligned input.
+   The first and last loads may overlap but together cover every byte. */
+static inline int same_bytes(const struct HJBlock *blk, const UBYTE *p)
 {
-    struct HJBackend *b = c->b;
+    uint32_t n = blk->length;
+    const UBYTE *s;
+
+    if (n == 2)
+    {
+        uint16_t word;
+
+        __builtin_memcpy(&word, p, sizeof(word));
+        return word == blk->word;
+    }
+    s = blk->saved;
+    if (n > 16)
+        return memcmp(p, s, n) == 0;
+    if (n >= 8)
+    {
+        uint64_t a, b, x, y;
+
+        __builtin_memcpy(&a, p, 8);
+        __builtin_memcpy(&b, s, 8);
+        __builtin_memcpy(&x, p + (n - 8), 8);
+        __builtin_memcpy(&y, s + (n - 8), 8);
+        return ((a ^ b) | (x ^ y)) == 0;
+    }
+    if (n >= 4)
+    {
+        uint32_t a, b, x, y;
+
+        __builtin_memcpy(&a, p, 4);
+        __builtin_memcpy(&b, s, 4);
+        __builtin_memcpy(&x, p + (n - 4), 4);
+        __builtin_memcpy(&y, s + (n - 4), 4);
+        return ((a ^ b) | (x ^ y)) == 0;
+    }
+    /* A failed fetch can leave an odd tail at the end of memory. */
+    for (uint32_t i = 0; i < n; i++)
+        if (p[i] != s[i])
+            return 0;
+    return 1;
+}
+
+/* Sample the current epoch at each lookup. Even a block that returned
+   normally may have called the host and advanced it. */
+static inline struct HJBlock *get_block(struct HJBackend *b, struct M68KEngDomain *dom, uint32_t pc)
+{
+    uint32_t epoch = dom->epoch;
     struct HJBlock **link = &b->buckets[bucket_of(pc)], *blk;
 
     for (blk = *link; blk; link = &blk->next, blk = blk->next)
     {
         if (blk->pc != pc)
             continue;
-        if (blk->epoch == b->dom->epoch)
+        if (blk->epoch == epoch)
             return blk;
 #ifdef M68KJIT_TEST_SEAMS
-        b->dom->comparisons++;
+        dom->comparisons++;
 #endif
-        if (memcmp(b->dom->base + pc, blk->guest, blk->end - pc) == 0)
+        if (same_bytes(blk, dom->base + pc))
         {
-            blk->epoch = b->dom->epoch;
+            blk->epoch = epoch;
             return blk;
         }
         *link = blk->next;
@@ -4439,7 +4491,7 @@ static void mj_classify(const struct M68KEngDomain *dom, struct M68KEngExit *x, 
 
 static int mj_at_aline(const struct M68KEngDomain *dom, uint32_t pc)
 {
-    return !(pc & 1) && mj_fetchable(dom, pc) && (mj_opcode(dom, pc) & 0xF000u) == 0xA000u;
+    return !(pc & 1) && mj_fetchable(dom, pc) && (mj_word(dom, pc) & 0xF000u) == 0xA000u;
 }
 
 /* A code write alone returns to lookup in this run. Restore the fast
@@ -4475,7 +4527,7 @@ void mj_tr_run(struct M68KEngCPU *owner, ULONG budget, struct M68KEngExit *x, in
 {
     struct HJCpu *c = owner->tr;
     struct HJBackend *b = c->b;
-    const struct M68KEngDomain *dom = owner->domain;
+    struct M68KEngDomain *dom = owner->domain;
     struct HJState *st = c->st;
     ULONG retired = 0;
 
@@ -4489,7 +4541,6 @@ void mj_tr_run(struct M68KEngCPU *owner, ULONG budget, struct M68KEngExit *x, in
         uint32_t pc = st->pc, reason;
         ULONG opcode = 0;
         struct HJBlock *blk;
-        int whole;
 
         if (pc & 1)
         {
@@ -4507,7 +4558,7 @@ void mj_tr_run(struct M68KEngCPU *owner, ULONG budget, struct M68KEngExit *x, in
         /* An FP instruction begins in C after the preceding block has
            committed its integer registers. No FP code is emitted. */
         if (dom->fpu_enabled)
-            opcode = mj_opcode(dom, pc);
+            opcode = mj_word(dom, pc);
         if (mj_fpu_candidate((UWORD)opcode))
         {
             struct MJFPUTrap trap = {0};
@@ -4530,7 +4581,7 @@ void mj_tr_run(struct M68KEngCPU *owner, ULONG budget, struct M68KEngExit *x, in
                     break;
                 }
                 if (!frame)
-                    extension = (UWORD)mj_opcode(dom, pc + 2);
+                    extension = mj_word(dom, pc + 2);
                 result = mj_fpu_from_block(owner, pc, (UWORD)opcode, extension, &trap);
             }
             if (result == M68KENG_OK)
@@ -4574,7 +4625,7 @@ void mj_tr_run(struct M68KEngCPU *owner, ULONG budget, struct M68KEngExit *x, in
                 mj_classify(dom, x, pc, retired);
             break;
         }
-        blk = get_block(c, pc);
+        blk = get_block(b, dom, pc);
         if (!blk)
         {
             mj_exit(x, M68KENG_STOP_FAULT, pc, retired);
@@ -4585,13 +4636,21 @@ void mj_tr_run(struct M68KEngCPU *owner, ULONG budget, struct M68KEngExit *x, in
         reason = b->enter(st, blk->code);
         if (reason < HJ_EXIT_COUNT)
             b->stats.exits[reason]++;
-        /* A call has already set the target PC and retired the whole
-           block. Otherwise a code write can stop at the store's next
-           PC, even through a decoded A-line or fault there. Discard
-           that decode and look up the PC anew. An abort still wins. */
-        whole = reason == HJ_EXIT_BUDGET || reason == HJ_EXIT_LOOKUP;
-        retired += whole ? blk->ninsns : count_before(blk, st->pc);
-        if (whole || ((st->yield & MJ_YIELD_CODE) && reason != HJ_EXIT_ABORT))
+        /* A call has already set the target PC and retired the whole block. */
+        if (reason == HJ_EXIT_BUDGET || reason == HJ_EXIT_LOOKUP)
+        {
+            retired += blk->ninsns;
+            if (retired < budget && !st->yield)
+                continue;
+            if (mj_end_slice(dom, st, x, retired, budget))
+                break;
+            continue;
+        }
+        /* A code write can stop at the store's next PC, even through a
+           decoded A-line or fault there. Discard that decode and look
+           up the PC anew. An abort still wins. */
+        retired += count_before(blk, st->pc);
+        if ((st->yield & MJ_YIELD_CODE) && reason != HJ_EXIT_ABORT)
         {
             if (mj_end_slice(dom, st, x, retired, budget))
                 break;

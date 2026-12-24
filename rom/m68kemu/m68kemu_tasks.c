@@ -31,6 +31,9 @@
 #include <dos/dosextens.h>
 #include <workbench/startup.h>
 #include <proto/exec.h>
+#if defined(__AROSEXEC_SMP__)
+#include <proto/kernel.h>
+#endif
 #include <proto/dos.h>
 #include <string.h>
 
@@ -200,6 +203,15 @@ static void timer_reap(struct IORequest *io, BOOL cancel)
 
 void m68k_ts_timers_free(struct M68KTaskState *ts)
 {
+    /* The packet port also exists when timer setup failed. Even a
+       stopped caller collects its carrier before dropping this state. */
+    if (ts->file_reply)
+    {
+        FreeMem(ts->file_reply, sizeof(*ts->file_reply));
+        ts->file_reply = NULL;
+        if (!ts->cia_req)
+            SetSignal(0, SIGF_M68KEMU);
+    }
     if (!ts->cia_req)
         return;
     timer_reap(&ts->cia_req->tr_node, TRUE);
@@ -256,86 +268,308 @@ static ULONG wait_cycle(struct M68KEmuContext *ctx, struct M68KTaskState *ts,
     return r;
 }
 
+struct M68KWait
+{
+    ULONG sigs;             /* The predicate can update the mask before each sleep. */
+    ULONG limit_us;         /* Zero leaves the chipset deadline alone. */
+    ULONG received;
+    BOOL slept;
+    BOOL soft_replies;      /* Run the interrupts of soft reply ports as well. */
+};
+
+/* Test under the program lock before sleeping and after every wake.
+   A private wake alone never satisfies a request for program signals. */
+static BOOL wait_until(struct M68KEmuContext *ctx, struct M68KTaskState *ts,
+                       struct M68KWait *wait, BOOL (*ready)(struct M68KWait *, void *),
+                       void *data)
+{
+    ULONG vbr = M68KEmu_GetVBR(ts->cur_cpu);
+    unsigned ipl = (M68KEmu_GetSR(ts->cur_cpu) >> 8) & 7;
+    BOOL served = wait->soft_replies && m68k_service_softints(ctx, ts->cur_cpu);
+
+    while (!ctx->faulted && !m68k_task_removed(ctx))
+    {
+        if (ready(wait, data))
+            return TRUE;
+        ULONG us = m68k_chipset_wait_us(ctx, vbr, ipl);
+        if (wait->limit_us && us > wait->limit_us)
+            us = wait->limit_us;
+        ULONG sigs = wait->sigs & ~SIGF_M68KEMU;
+        /* Another reply can be queued already. Come back for it after the
+           requested signals had a turn, even without a timer deadline. */
+        if (served)
+            Signal(ts->task, SIGF_M68KEMU);
+        wait->received |= wait_cycle(ctx, ts, sigs, us) & sigs;
+        wait->slept = TRUE;
+        /* The private bit is shared. Look at the queues after every wake. */
+        served = wait->soft_replies && m68k_service_softints(ctx, ts->cur_cpu);
+    }
+    return FALSE;
+}
+
+static struct MsgPort *packet_reply_port(void)
+{
+#if defined(__AROSEXEC_SMP__)
+    APTR KernelBase = OpenResource((CONST_STRPTR)"kernel.resource");
+    if (!KernelBase)
+        return NULL;
+#endif
+    struct MsgPort *port = AllocMem(sizeof(*port), MEMF_PUBLIC | MEMF_CLEAR);
+    if (!port)
+        return NULL;
+    port->mp_Node.ln_Type = NT_MSGPORT;
+    port->mp_Flags = PA_SIGNAL;
+    port->mp_SigBit = SIGB_M68KEMU;
+    port->mp_SigTask = FindTask(NULL);
+#if defined(__AROSEXEC_SMP__)
+    KrnSpinInit(&port->mp_SpinLock);
+#endif
+    NEWLIST(&port->mp_MsgList);
+    return port;
+}
+
+struct PacketWait
+{
+    struct MsgPort *port;
+    struct Message *message;
+};
+
+static BOOL packet_arrived(struct M68KWait *wait, void *data)
+{
+    struct PacketWait *reply = data;
+
+    (void)wait;
+    reply->message = GetMsg(reply->port);
+    return reply->message != NULL;
+}
+
+static void collect_packet(struct M68KEmuContext *ctx, struct M68KTaskState *ts,
+                           struct PacketWait *reply, struct DosPacket *dp,
+                           const struct Message *carrier, struct M68KPacketResult *result)
+{
+    struct M68KWait wait = {0, 0, 0, FALSE, TRUE};
+
+    if (!result->no_timer)
+        wait_until(ctx, ts, &wait, packet_arrived, reply);
+    for (;;)
+    {
+        /* A stop, fault or missing timer leaves ownership with the handler. */
+        while (!reply->message && !packet_arrived(&wait, reply))
+            Wait(SIGF_M68KEMU);
+        /* Never abandon a sent packet. The port can be reused only
+           after this exact carrier and both links have been seen. */
+        if (reply->message == carrier && carrier->mn_Node.ln_Name == (char *)dp &&
+            dp->dp_Link == carrier)
+            break;
+        if (!result->protocol_error)
+            result->protocol_error = reply->message;
+        reply->message = NULL;
+    }
+    result->res1 = dp->dp_Res1;
+    result->res2 = dp->dp_Res2;
+}
+
+enum M68KPacketStatus m68k_file_packet(struct M68KEmuContext *ctx, struct MsgPort *dest,
+                                       LONG action, SIPTR arg1, SIPTR arg2, SIPTR arg3,
+                                       struct M68KPacketResult *result)
+{
+    *result = (struct M68KPacketResult){0};
+    if (!dest || !TypeOfMem(dest) || dest->mp_Node.ln_Type != NT_MSGPORT)
+        return M68K_PKT_BAD_DEST;
+    if (ctx->faulted || m68k_task_removed(ctx))
+        return M68K_PKT_STOPPED;
+    struct M68KTaskState *ts = m68k_ts(ctx);
+    if (!ts->task || ts->task != FindTask(NULL) || ts->file_packet_out)
+        return M68K_PKT_STOPPED;
+    /* Reserve the same packet DOS would need first. A first-use port
+       must not take the last memory available for that packet. */
+    struct DosPacket *dp = AllocDosObject(DOS_STDPKT, NULL);
+    if (!dp)
+        return M68K_PKT_NO_PACKET;
+    if (!ts->file_reply)
+        ts->file_reply = packet_reply_port();
+    if (!ts->file_reply)
+    {
+        FreeDosObject(DOS_STDPKT, dp);
+        return M68K_PKT_NO_PORT;
+    }
+    struct PacketWait reply = {ts->file_reply, NULL};
+    const struct Message *carrier = dp->dp_Link;
+    result->no_timer = !cia_wait_req(ts);
+    dp->dp_Type = action;
+    dp->dp_Arg1 = arg1;
+    dp->dp_Arg2 = arg2;
+    dp->dp_Arg3 = arg3;
+    dp->dp_Arg4 = dp->dp_Arg5 = dp->dp_Arg6 = dp->dp_Arg7 = 0;
+    dp->dp_Res1 = dp->dp_Res2 = 0;
+    /* A native call would keep the program lock until it returns. So does
+       this wait: the second hold turns each release in the wait loop, or in
+       an interrupt handler that waits itself, into a change of depth. */
+    m68k_gil_obtain(ctx);
+    ctx->packet_held = TRUE;
+    ts->file_packet_out = TRUE;
+    SendPkt(dp, dest, reply.port);
+    collect_packet(ctx, ts, &reply, dp, carrier, result);
+    ts->file_packet_out = FALSE;
+    ctx->packet_held = FALSE;
+    m68k_gil_release(ctx);
+    FreeDosObject(DOS_STDPKT, dp);
+    m68k_blitter_resume(ctx, ts->cur_cpu);
+    return M68K_PKT_REPLIED;
+}
+
+ULONG m68k_refuse_packet_call(struct M68KEmuContext *ctx, ULONG lvo)
+{
+    if (!ctx->packet_refused_said)
+    {
+        ctx->packet_refused_said = TRUE;
+        m68k_log(ctx, "Refused dos.library -%lu during a private file wait", (unsigned long)lvo);
+    }
+    SetIoErr(ERROR_OBJECT_IN_USE);
+    return ERROR_OBJECT_IN_USE;
+}
+
+struct TimerWait
+{
+    const struct M68KIoMap *map;
+    struct IORequest *io;
+    ULONG addr;
+    struct MsgPort *port;   /* NULL once the program's port is gone */
+    struct M68KTaskState *ts;
+    struct M68KEmuContext *ctx;
+    ULONG port_addr;        /* zero for the request's private queue */
+};
+
+static BOOL timer_lost(const struct TimerWait *timer)
+{
+    const struct M68KIoMap *m = timer->map;
+
+    return m->native != timer->io || m->m68k != timer->addr || m->lost_process_port;
+}
+
+/* The program address that a reply port is bound to, zero if none. */
+static ULONG port_address(struct M68KEmuContext *ctx, const struct MsgPort *port)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].native_ptr == port &&
+            shadow_lookup(ctx, ctx->shadow_map[i].m68k_addr) == port)
+            return ctx->shadow_map[i].m68k_addr;
+    return 0;
+}
+
+/* A borrowed reply port can lose its shadow independently of the request.
+   Keep polling the request then, but never look at the queue again. */
+static struct MsgPort *timer_port(struct TimerWait *timer)
+{
+    if (timer->port && (timer->io->io_Message.mn_ReplyPort != timer->port ||
+                        (timer->port_addr &&
+                         shadow_lookup(timer->ctx, timer->port_addr) != timer->port)))
+        timer->port = NULL;
+    return timer->port;
+}
+
+static BOOL timer_ready(struct M68KWait *wait, void *data)
+{
+    struct TimerWait *timer = (struct TimerWait *)data;
+
+    /* DOS can reclaim an embedded Process port during the sleep. */
+    if ((wait->slept && timer_lost(timer)) || CheckIO(timer->io))
+        return TRUE;
+    const struct MsgPort *port = timer_port(timer);
+    wait->sigs = 0;
+    if (port && (port->mp_Flags & PF_ACTION) == PA_SIGNAL && port->mp_SigTask == timer->ts->task &&
+        port->mp_SigBit < 32)
+        wait->sigs = 1UL << port->mp_SigBit;
+    return FALSE;
+}
+
 /* The device owns this request. Only the private deadline goes to timer_reap().
    Return FALSE to leave native collection and stopped waits to the device bridge. */
 BOOL m68k_wait_timer(struct M68KEmuContext *ctx, const struct M68KIoMap *m)
 {
     struct M68KTaskState *ts = m68k_ts(ctx);
     struct IORequest *io = m->native;
-    ULONG addr = m->m68k;
     struct MsgPort *port = io->io_Message.mn_ReplyPort;
-    ULONG consumed = 0;
+    struct TimerWait timer = {m, io, m->m68k, port, ts, ctx, 0};
 
     if (!port || !ts->cur_cpu || ctx->gil.depth > 1 || ctx->faulted ||
         m68k_task_removed(ctx) || CheckIO(io) || !cia_wait_req(ts))
         return FALSE;
 
-    ULONG vbr = M68KEmu_GetVBR(ts->cur_cpu);
-    unsigned ipl = (M68KEmu_GetSR(ts->cur_cpu) >> 8) & 7;
-    while (!ctx->faulted && !m68k_task_removed(ctx) && !CheckIO(io))
-    {
-        ULONG sigs = 0;
-        ULONG us = m68k_chipset_wait_us(ctx, vbr, ipl);
-
-        if ((port->mp_Flags & PF_ACTION) == PA_SIGNAL && port->mp_SigTask == ts->task &&
-            port->mp_SigBit < 32)
-            sigs = 1UL << port->mp_SigBit;
-        /* Even a signalling twin can be disarmed during the lock drop. */
-        if (us > 20000)
-            us = 20000;
-        consumed |= wait_cycle(ctx, ts, sigs, us) & sigs & ~SIGF_M68KEMU;
-        /* DOS can reclaim an embedded Process port during the sleep. */
-        if (m->native != io || m->m68k != addr || m->lost_process_port)
-            return FALSE;
-    }
+    if (port != m->ownport && !(timer.port_addr = port_address(ctx, port)))
+        timer.port = NULL;
+    /* Even a signalling twin can be disarmed during the lock drop. */
+    struct M68KWait wait = {0, 20000, 0, FALSE, FALSE};
+    wait_until(ctx, ts, &wait, timer_ready, &timer);
+    if (wait.slept && timer_lost(&timer))
+        return FALSE;
     BOOL done = CheckIO(io) != NULL && !m68k_task_removed(ctx);
+    port = timer_port(&timer);
     if (done)
         WaitIO(io);
-    if (consumed && !IsListEmpty(&port->mp_MsgList) &&
+    if (wait.received && port && !IsListEmpty(&port->mp_MsgList) &&
         (port->mp_Flags & PF_ACTION) == PA_SIGNAL && port->mp_SigTask == ts->task)
-        SetSignal(consumed, consumed);
+        SetSignal(wait.received, wait.received);
     return done;
 }
 
-/* Wait() for sigs, or until the request completes, serving the timers */
+static BOOL wait_requested(struct M68KWait *wait, void *data)
+{
+    struct IORequest *until = (struct IORequest *)data;
+
+    return wait->received || (until && CheckIO(until));
+}
+
 static ULONG wait_core(struct M68KEmuContext *ctx, ULONG sigs, struct IORequest *until)
 {
-    struct M68KTaskState *ts = m68k_ts(ctx);
-    ULONG vbr = M68KEmu_GetVBR(ts->cur_cpu);
-    unsigned ipl = (M68KEmu_GetSR(ts->cur_cpu) >> 8) & 7;
+    struct M68KWait wait = {sigs, 0, 0, FALSE, TRUE};
+    BOOL done = wait_until(ctx, m68k_ts(ctx), &wait, wait_requested, until);
 
-    if (ctx->faulted || m68k_task_removed(ctx))
-    {
-        if (until)
-            timer_reap(until, TRUE);
+    if (done && wait.received)
+        return wait.received;
+    if (until)
+        timer_reap(until, !done);
+    /* On a stop after sleep, wait_cycle already cleared the private bit. */
+    if (done || !wait.slept)
         SetSignal(0, SIGF_M68KEMU);
-        return 0;
-    }
-    sigs &= ~SIGF_M68KEMU;
-    for (;;)
-    {
-        if (until && CheckIO(until))
-        {
-            timer_reap(until, FALSE);
-            SetSignal(0, SIGF_M68KEMU);
-            return 0;
-        }
-        ULONG us = m68k_chipset_wait_us(ctx, vbr, ipl);
-        ULONG r = wait_cycle(ctx, ts, sigs, us);
-        if (ctx->faulted || m68k_task_removed(ctx))
-        {
-            if (until)
-                timer_reap(until, TRUE);
-            return 0;
-        }
-        if (r & sigs)
-            return r & sigs;
-    }
+    return 0;
 }
 
 ULONG m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG sigs)
 {
     return wait_core(ctx, sigs, NULL);
+}
+
+struct PortWait
+{
+    struct M68KEmuContext *ctx;
+    ULONG addr;
+    const struct MsgPort *port;
+};
+
+/* A deleted port ends the wait before its queue is read. */
+static BOOL port_filled(struct M68KWait *wait, void *data)
+{
+    const struct PortWait *reply = (const struct PortWait *)data;
+
+    (void)wait;
+    return shadow_lookup(reply->ctx, reply->addr) != reply->port ||
+           !IsListEmpty(&reply->port->mp_MsgList);
+}
+
+/* A soft twin signals only the private bit, which Wait() hides. Test its
+   queue instead. The interrupt can also leave the reply there. */
+void m68k_wait_native_port(struct M68KEmuContext *ctx, ULONG mp, const struct MsgPort *port)
+{
+    if (port->mp_SigBit != SIGB_M68KEMU)
+    {
+        m68k_wait_sigs(ctx, 1UL << port->mp_SigBit);
+        return;
+    }
+    struct M68KWait wait = {0, 0, 0, FALSE, TRUE};
+    struct PortWait reply = {ctx, mp, port};
+    if (wait_until(ctx, m68k_ts(ctx), &wait, port_filled, &reply))
+        SetSignal(0, SIGF_M68KEMU);
 }
 
 static void delay_native(struct M68KEmuContext *ctx, ULONG ticks, BOOL removable)
@@ -351,6 +585,12 @@ static void delay_native(struct M68KEmuContext *ctx, ULONG ticks, BOOL removable
     } while (removable && ticks && --ticks && !ctx->faulted && !m68k_task_removed(ctx));
 }
 
+/* Whether a reply interrupt is still to run and a delay can wait for it. */
+BOOL m68k_soft_delay_ready(struct M68KEmuContext *ctx)
+{
+    return m68k_soft_reply_expected(ctx) && cia_wait_req(m68k_ts(ctx));
+}
+
 void m68k_delay_ticks(struct M68KEmuContext *ctx, ULONG ticks)
 {
     struct M68KTaskState *ts = m68k_ts(ctx);
@@ -359,7 +599,8 @@ void m68k_delay_ticks(struct M68KEmuContext *ctx, ULONG ticks)
 
     if (m68k_task_removed(ctx))
         return;
-    if ((!ts->exec_task && !m68k_chipset_wait_armed(ctx, ts->cur_cpu)) || !cia_wait_req(ts))
+    if ((!ts->exec_task && !m68k_chipset_wait_armed(ctx, ts->cur_cpu) &&
+         !m68k_soft_reply_expected(ctx)) || !cia_wait_req(ts))
     {
         delay_native(ctx, ticks, ts->exec_task);
         return;
@@ -1430,10 +1671,13 @@ static BOOL fh_reply_port_valid(struct M68KEmuContext *ctx, ULONG port, ULONG ms
 
 /* The caller owns the packet, buffer and reply port until it receives the
    message again. Native I/O completes on this task, with the other 68k
-   tasks free to run meanwhile. */
+   tasks free to run meanwhile. A handler that runs during a private DOS
+   wait gets the packet back refused, as from a file call: native DOS would
+   wait on the Process port and could take another reply queued there. */
 BOOL m68k_fh_putmsg(struct M68KEmuContext *ctx, ULONG port, ULONG msg)
 {
     struct M68KFileHandle *file = m68k_fh_port(ctx, port);
+    const struct M68KTaskState *ts;
     ULONG packet, reply, token, arg2;
     LONG action, arg3, res1 = -1, res2;
     BOOL transfer;
@@ -1458,6 +1702,7 @@ BOOL m68k_fh_putmsg(struct M68KEmuContext *ctx, ULONG port, ULONG msg)
     arg2 = m68k_read32(ctx, packet + M68K_DP_ARG2);
     arg3 = (LONG)m68k_read32(ctx, packet + M68K_DP_ARG3);
     transfer = action == ACTION_READ || action == ACTION_WRITE;
+    ts = m68k_ts_find(ctx, FindTask(NULL));
 
     if (!transfer && action != ACTION_SEEK && action != ACTION_SET_FILE_SIZE)
     {
@@ -1466,7 +1711,7 @@ BOOL m68k_fh_putmsg(struct M68KEmuContext *ctx, ULONG port, ULONG msg)
     }
     else if (!file->native || file->token != token)
         res2 = ERROR_INVALID_LOCK;
-    else if (file->busy)
+    else if (file->busy || (ts && ts->file_packet_out))
         res2 = ERROR_OBJECT_IN_USE;
     else if (transfer && (arg3 < 0 ||
              (arg3 && (!m68k_in_mem(ctx, arg2, arg3) ||
@@ -2658,6 +2903,7 @@ IPTR m68k_exec_AddTask(struct M68KEmuContext *ctx, ULONG task, ULONG entry, ULON
         m68k_write32(ctx, trap_code_addr, m68k_read32(ctx, eb + M68K_EXECBASE_TASKTRAPCODE));
     m68k_write16(ctx, task + M68K_TC_TRAPALLOC, m68k_read16(ctx, eb + M68K_EXECBASE_TASKTRAPALLOC));
     m68k_write16(ctx, task + M68K_TC_TRAPABLE, 0);
+    m68k_write32(ctx, task + M68K_TC_SIGEXCEPT, 0);
     if (!shadow_register(ctx, task, &p->pr_Task, layout->shadow_type))
         return 0;
     ctx->mem[task + M68K_TASK_TYPE] = NT_TASK;
@@ -2897,6 +3143,8 @@ static IPTR create_proc(struct M68KEmuContext *ctx, void *cpu, ULONG state,
     /* counted before it runs: the parent may return first */
     ctx->num_children++;
     m68k_context_hold(ctx);
+    /* Save the exit fields to publish before the child takes the program's lock. */
+    ULONG pr_exitcode = ch->exitcode, pr_exitdata = ch->exitdata;
     p = CreateNewProc(t);
     FreeVec(name);
     if (p)   /* the new process owns these locks now, even if it is cancelled below (its native exit frees them) */
@@ -2920,6 +3168,12 @@ static IPTR create_proc(struct M68KEmuContext *ctx, void *cpu, ULONG state,
     m68k_process_forget(ctx, &p->pr_Task);
     ULONG mproc = m68k_process_of(ctx, &p->pr_Task);
     m68k_set_child_stack(ctx, mproc, &p->pr_Task, ch->stack, ch->stack + ch->stacksize);
+    if (mproc)
+    {
+        /* The program can read these at entry, even without an exit code. */
+        m68k_write32(ctx, mproc + M68K_PR_EXITCODE, pr_exitcode);
+        m68k_write32(ctx, mproc + M68K_PR_EXITDATA, pr_exitdata);
+    }
     /* A copy of a seglist that dos would unload when the process ends
        (NP_FreeSeglist TRUE) belongs to the child from here, which gives it
        back after its last use; set while the parent holds the lock, before

@@ -46,6 +46,12 @@ struct M68KIrqDispatch
     UBYTE cia_pending;
 };
 
+struct M68KSoftOwner
+{
+    struct M68KSoftOwner *next;
+    struct Task *task;
+};
+
 struct M68KIrqCall
 {
     ULONG code, data;
@@ -112,7 +118,10 @@ struct M68KChipset
     struct M68KPaula *paula;    /* the audio registers, forwarded to audio.device */
     struct M68KIntVector vectors[INTB_INTEN + 1];
     struct M68KIrqDispatch irq[M68KEMU_IRQ_LEVELS + 1];
+    struct M68KSoftOwner *soft_owners; /* tasks running a device reply interrupt */
     UBYTE irq_active;           /* one bit per IPL in service */
+    UWORD irq_retry;            /* INTREQ bits a sole vector left set */
+    UWORD paula_hold;           /* selected voices and new passes published during level 4 */
     ULONG   vbl_count;
     APTR    vbl_timerport;
     APTR    vbl_timerio;
@@ -134,14 +143,17 @@ struct M68KChipset
     struct M68KChipsetTrace *regtrace; /* allocated only when tracing */
 };
 
-/* TRUE when task is currently servicing a chipset IRQ level (or an unowned
+/* TRUE when task is servicing a reply interrupt or a chipset IRQ level (or an unowned
    synthetic level bit is set). Distinct from global chip->irq_active, which
    also keeps other tasks from entering an in-service or lower level while
    its owner waits on the GIL. */
-static inline BOOL m68k_chipset_irq_active_for(const struct M68KChipset *chip, struct Task *task)
+static inline BOOL m68k_chipset_irq_active_for(const struct M68KChipset *chip, const struct Task *task)
 {
     UBYTE active = chip->irq_active;
 
+    for (const struct M68KSoftOwner *s = chip->soft_owners; s; s = s->next)
+        if (s->task == task)
+            return TRUE;
     if (!active)
         return FALSE;
     for (unsigned level = 1; level <= M68KEMU_IRQ_LEVELS; level++)
@@ -185,18 +197,33 @@ void  m68k_chipset_irq_task_drop(struct M68KEmuContext *ctx, struct Task *task);
 void  m68k_chipset_close(struct M68KEmuContext *ctx);
 void  m68k_blitter_free_nodes(struct M68KBlitNode *node);
 void  m68k_blitter_task_drop(struct M68KEmuContext *ctx, struct Task *task);
+void  m68k_blitter_resume(struct M68KEmuContext *ctx, void *cpu);
 BOOL  m68k_vbl_due(struct M68KEmuContext *ctx);
 void  m68k_vbl_close(struct M68KEmuContext *ctx);
 ULONG m68k_eclock_now(struct M68KEmuContext *ctx, ULONG *freq);
+UWORD m68k_audio_period(UWORD period);
 ULONG m68k_cia_vector(struct M68KEmuContext *ctx, int chip, ULONG bit, ULONG server, BOOL add);
 UBYTE m68k_cia_able(struct M68KEmuContext *ctx, int chip, ULONG mask);
 UBYTE m68k_cia_set(struct M68KEmuContext *ctx, int chip, ULONG mask);
 BOOL  m68k_chipset_wait_armed(struct M68KEmuContext *ctx, void *cpu);
+BOOL  m68k_chipset_peer_out(const struct M68KEmuContext *ctx);
+BOOL  m68k_chipset_wait_source(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl);
 ULONG m68k_chipset_wait_us(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl);
+/* A service pass offers a request its vector left set once. The first call
+   of a pass allows the retry, the next calls take only other requests. */
 unsigned m68k_chipset_wait_irq(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl);
+unsigned m68k_chipset_wait_irq_next(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl);
 
-void  m68k_paula_attach(struct M68KEmuContext *ctx, struct IORequest *io);
-BOOL  m68k_paula_holder(struct M68KEmuContext *ctx, struct IORequest *io);
+void  m68k_paula_attach(struct M68KEmuContext *ctx, const struct IORequest *io);
+void  m68k_paula_granted(struct M68KEmuContext *ctx, const struct IORequest *io);
+void  m68k_paula_detach(struct M68KEmuContext *ctx, const struct IORequest *io,
+                        const struct IORequest *heir);
+BOOL  m68k_paula_wait_free(struct M68KEmuContext *ctx, const struct IORequest *io);
+void  m68k_paula_release(struct M68KEmuContext *ctx, const struct IORequest *io);
+unsigned m68k_paula_key_slot(const struct M68KEmuContext *ctx, UWORD key);
+BOOL  m68k_paula_reserve(struct M68KEmuContext *ctx, unsigned slot);
+BOOL  m68k_paula_retire(struct M68KEmuContext *ctx, unsigned slot, const struct Task *task);
+BOOL  m68k_paula_holder(struct M68KEmuContext *ctx, const struct IORequest *io);
 void  m68k_paula_free(struct M68KEmuContext *ctx);
 
 #ifdef __cplusplus

@@ -13,6 +13,7 @@ typedef void *APTR;
 typedef char *STRPTR;
 typedef const char *CONST_STRPTR;
 typedef uint32_t ULONG;
+typedef uint64_t UQUAD;
 typedef uintptr_t IPTR, BPTR;
 typedef int32_t LONG;
 typedef uint16_t UWORD;
@@ -53,6 +54,7 @@ typedef bool BOOL;
 #define NT_FREEMSG 6
 #define NT_REPLYMSG 7
 #define PF_ACTION 3
+#define PA_SOFTINT 1
 #define PA_SIGNAL 0
 #define PA_IGNORE 2
 #define IND_ADDHANDLER 9
@@ -69,13 +71,13 @@ typedef bool BOOL;
 struct Device { struct { UWORD lib_Version, lib_Revision; } dd_Library; };
 struct Unit;
 struct Task { ULONG tc_SigAlloc; };
-struct Node {
+struct __attribute__((__may_alias__)) Node {
     struct Node *ln_Succ, *ln_Pred;
     UBYTE ln_Type;
     BYTE ln_Pri;
     char *ln_Name;
 };
-struct List {
+struct __attribute__((__may_alias__)) List {
     struct Node *lh_Head, *lh_Tail, *lh_TailPred;
     UBYTE lh_Type, l_pad;
 };
@@ -137,6 +139,7 @@ struct M68KEmuContext {
     struct IORequest *paula_holder;
     struct Message *wb_startup;
     struct { ULONG m68k_addr; UWORD type; APTR native_ptr; } shadow_map[32];
+    BOOL packet_held;
 };
 struct M68KStructLayout { UWORD shadow_type; };
 struct M68KThunkEntry {
@@ -320,6 +323,7 @@ static struct IORequest *CheckIO(struct IORequest *io)
 {
     return (io->io_Flags & IOF_QUICK) || io->io_Message.mn_Node.ln_Type != NT_MESSAGE ? io : NULL;
 }
+static ULONG Wait(ULONG mask) { (void)mask; abort(); }
 static BYTE WaitIO(struct IORequest *io)
 {
     if (io->io_Message.mn_Node.ln_Type == NT_REPLYMSG)
@@ -370,7 +374,6 @@ static BYTE DoIO(struct IORequest *io) { io->io_Flags = IOF_QUICK; BeginIO(io); 
 
 /* Waveform DMA is outside this fixture. Preserve the allocation owner
    when the device bridge and the register decoder are separate. */
-#ifdef FIXTURE_SEPARATE_PAULA
 static void m68k_paula_attach(struct M68KEmuContext *ctx, struct IORequest *io)
 {
     ctx->paula_holder = io;
@@ -385,11 +388,47 @@ static void m68k_paula_free(struct M68KEmuContext *ctx)
 {
     ctx->paula_holder = NULL;
 }
-#else
-void m68k_paula_attach(struct M68KEmuContext *ctx, struct IORequest *io);
-void m68k_paula_free(struct M68KEmuContext *ctx);
-#endif
-BOOL m68k_release_audio_copy(struct M68KEmuContext *ctx, struct M68KIoMap *m);
+
+static BOOL m68k_paula_reserve(struct M68KEmuContext *ctx, unsigned slot)
+{ (void)ctx; (void)slot; return TRUE; }
+/* The chipset bus fixture covers locked DMA and key retirement. */
+static unsigned m68k_paula_key_slot(const struct M68KEmuContext *ctx, UWORD key)
+{ (void)ctx; (void)key; return M68KEMU_MAX_IOREQS; }
+static void m68k_paula_granted(struct M68KEmuContext *ctx, const struct IORequest *io)
+{ (void)ctx; (void)io; }
+static BOOL m68k_paula_retire(struct M68KEmuContext *ctx, unsigned slot,
+                              const struct Task *owner)
+{
+    (void)ctx;
+    (void)slot;
+    (void)owner;
+    return TRUE;
+}
+
+static void m68k_paula_detach(struct M68KEmuContext *ctx, const struct IORequest *io,
+                              const struct IORequest *heir)
+{
+    (void)heir;
+    if (ctx->paula_holder == io)
+        m68k_paula_free(ctx);
+}
+
+static unsigned releases;
+static BOOL m68k_paula_wait_free(struct M68KEmuContext *ctx, const struct IORequest *io)
+{
+    (void)ctx;
+    (void)io;
+    return TRUE;
+}
+
+static void m68k_paula_release(struct M68KEmuContext *ctx, const struct IORequest *io)
+{
+    (void)ctx;
+    if (io->io_Command == ADCMD_FREE)
+        releases++;
+}
+
+BOOL m68k_release_copy(struct M68KEmuContext *ctx, struct M68KIoMap *m);
 IPTR m68k_AbortIO(struct M68KEmuContext *ctx, void *cpu);
 static void Delay(ULONG ticks)
 {
@@ -423,6 +462,21 @@ static void m68k_exec_detach(struct M68KEmuContext *ctx, struct Task *task)
     abort();
 }
 
+static BOOL m68k_idcmp_delete(struct M68KEmuContext *ctx, struct MsgPort *port)
+{ (void)ctx; (void)port; return FALSE; }
+static ULONG idcmp_head(struct M68KEmuContext *ctx, struct MsgPort *port, BOOL take)
+{ (void)ctx; (void)port; (void)take; return 0; }
+static void idcmp_collected(struct M68KEmuContext *ctx, ULONG mi) { (void)ctx; (void)mi; }
+
+#include "no_console_window.h"
+
+static const struct M68KStructLayout *shadow_find_layout(const char *name)
+{
+    static const struct M68KStructLayout port = { 193 };
+    return !strcmp(name, "MsgPort") ? &port : NULL;
+}
+
+static struct { UWORD DisplayFlags; } gfx_base, *const GfxBase = &gfx_base;
 #include "audio_bridge.inc"
 
 
@@ -494,7 +548,6 @@ static ULONG imsg_to_m68k(struct M68KEmuContext *ctx, struct IntuiMessage *msg)
     return 0;
 }
 
-static const struct M68KStructLayout *shadow_find_layout(CONST_STRPTR name) { return NULL; }
 static void shadow_destroy(struct M68KEmuContext *ctx, const struct M68KStructLayout *layout,
                            ULONG addr) {}
 static void DeleteIORequest(struct IORequest *io) { FreeVec(io); }
@@ -545,9 +598,14 @@ static void test_copy_lifecycle(struct M68KEmuContext *ctx, struct Cpu *cpu)
 {
     ULONG unread = COPY_POOL;
 
+    gfx_base.DisplayFlags = 0;
+    m68k_write16(ctx, REQ + IOA_PERIOD, 400);
     copy_control(ctx, cpu, COPY, START_PORT);
+    CHECK(((struct IOAudio *)last_begin)->ioa_Period == 404);
     cpu->a[0] = START_PORT;
     CHECK(thunk_exec_GetMsg(ctx, cpu) == COPY);
+    CHECK(m68k_read16(ctx, COPY + IOA_PERIOD) == 400);
+    gfx_base.DisplayFlags = PAL;
     copy_control(ctx, cpu, COPY, REUSED_PORT);
     CHECK(thunk_exec_GetMsg(ctx, cpu) == 0);
     cpu->a[0] = REUSED_PORT;
@@ -671,6 +729,7 @@ static void test_copied_requests(void)
 
     open_audio(&ctx, &cpu);
     m68k_write16(&ctx, REQ + IOA_ALLOCKEY, 0x7152);
+    mem[START_PORT + 14] = PA_SOFTINT;
     send_copy(&ctx, &cpu);
     CHECK(starts == 1);
     CHECK(last_flags == 0);
@@ -683,6 +742,9 @@ static void test_copied_requests(void)
         CHECK(copy->io_Device == ctx.ioreqs[0].native->io_Device);
         CHECK(copy->io_Message.mn_ReplyPort == shadow_lookup(&ctx, START_PORT));
         CHECK(((struct IOAudio *)copy)->ioa_AllocKey == 0x7152);
+        CHECK(copy->io_Message.mn_ReplyPort->mp_SigBit == SIGB_M68KEMU);
+        CHECK(io_find(&ctx, COPY)->soft_port == START_PORT && io_find(&ctx, COPY)->queued);
+        CHECK(io_find(&ctx, COPY)->pending && io_find(&ctx, COPY)->submitter == &task);
         cpu.a[0] = COPY;
         thunk_exec_DeleteIORequest_m(&ctx, &cpu);
         CHECK(heap_frees == 0);
@@ -703,6 +765,30 @@ static void test_copied_requests(void)
     cpu.a[1] = REQ;
     CHECK(m68k_DoIO(&ctx, &cpu) == 0);
     CHECK(last_flags == IOF_QUICK);
+
+    memcpy(mem + COPY, mem + REQ, IOA_SIZE);
+    m68k_write16(&ctx, COPY + IO_COMMAND, ADCMD_FREE);
+    mem[COPY + IO_FLAGS] = 0;
+    cpu.a[1] = COPY;
+    m68k_SendIO(&ctx, &cpu);
+    CHECK(releases == 1 && io_find(&ctx, COPY)->queued && !io_find(&ctx, COPY)->pending);
+    cpu.a[0] = DONE_PORT;
+    CHECK(thunk_exec_GetMsg(&ctx, &cpu) == COPY && releases == 1);
+
+    guest_cmd(&ctx, REQ, ADCMD_PERVOL, ADIOF_PERVOL);
+    cpu.a[1] = REQ;
+    const UWORD periods[][2] = { { 100, 125 }, { 124, 125 }, { 400, 404 }, { 65535, 65535 } };
+    for (unsigned i = 0; i < sizeof(periods) / sizeof(periods[0]); ++i)
+    {
+        gfx_base.DisplayFlags = 0;
+        m68k_write16(&ctx, REQ + IOA_PERIOD, periods[i][0]);
+        CHECK(m68k_DoIO(&ctx, &cpu) == 0);
+        CHECK(((struct IOAudio *)last_begin)->ioa_Period == periods[i][1]);
+        CHECK(m68k_read16(&ctx, REQ + IOA_PERIOD) == periods[i][0]);
+        gfx_base.DisplayFlags = PAL;
+        CHECK(m68k_DoIO(&ctx, &cpu) == 0);
+        CHECK(((struct IOAudio *)last_begin)->ioa_Period == periods[i][0]);
+    }
 
     test_copy_lifecycle(&ctx, &cpu);
 

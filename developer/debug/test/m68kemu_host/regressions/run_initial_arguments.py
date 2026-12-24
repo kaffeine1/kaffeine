@@ -87,6 +87,7 @@ def prepare(source, output):
         'M68K_TC_TRAPALLOC', 'M68K_TC_TRAPABLE',
         'M68K_TC_TRAPDATA', 'M68K_TC_TRAPCODE',
         'M68K_TC_USERDATA', 'M68K_DEFAULT_TRAPALLOC',
+        'M68K_TC_SIGEXCEPT',
     )))
     (output / 'constants.inc').write_text('\n'.join(constants) + '\n')
     (output / 'file-record.inc').write_text(file_record(header))

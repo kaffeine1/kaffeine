@@ -170,12 +170,17 @@ static struct Message *GetMsg(struct MsgPort *port)
     return msg;
 }
 static void ReplyMsg(struct Message *msg) { PutMsg(msg->mn_ReplyPort, msg); }
-static struct Message *WaitPort(struct MsgPort *port) { (void)port; abort(); }
 static void m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG mask)
 {
     (void)ctx; (void)mask;
     check(FALSE, "startup: WaitPort would block with the message already queued");
     exit(EXIT_FAILURE);
+}
+
+static void m68k_wait_native_port(struct M68KEmuContext *ctx, ULONG mp, const struct MsgPort *port)
+{
+    (void)mp;
+    m68k_wait_sigs(ctx, 1UL << port->mp_SigBit);
 }
 
 static ULONG shadow_create(struct M68KEmuContext *ctx, const struct M68KStructLayout *layout, void *native)
@@ -217,6 +222,12 @@ static UWORD m68k_read16(struct M68KEmuContext *ctx, ULONG addr)
 
 #define THUNK_A(n) (((const ULONG *)cpu)[n])
 #define bug(...) ((void)0)
+static ULONG idcmp_head(struct M68KEmuContext *ctx, struct MsgPort *port, BOOL take)
+{ (void)ctx; (void)port; (void)take; return 0; }
+static BOOL idcmp_linked(struct M68KEmuContext *ctx, UWORD slot, BOOL take)
+{ (void)ctx; (void)slot; (void)take; return FALSE; }
+static void idcmp_collected(struct M68KEmuContext *ctx, ULONG mi) { (void)ctx; (void)mi; }
+
 #include "startup.inc"
 #undef bug
 #undef THUNK_A

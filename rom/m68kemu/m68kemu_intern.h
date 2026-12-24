@@ -15,6 +15,7 @@
 #include "m68kemu_engine.h"            /* the interface of the optional engine (m68kemu_engine.c) */
 
 struct TextFont;
+struct Window;
 
 struct M68KEmuLibBase
 {
@@ -60,6 +61,16 @@ struct M68KHeapAlloc
     ULONG blk;                  /* aligned chunk header (0 = empty, 1 = tombstone) */
     ULONG addr;                 /* exact 68k address returned to the caller */
     ULONG size;                 /* exact size requested */
+};
+
+/* A block that native code fills while interrupt handlers of the program can
+   run. Linked under the lock on the native stack of the task that waits. */
+struct M68KHeapPin
+{
+    struct M68KHeapPin *next;
+    ULONG start, end;           /* chunk header and exclusive end of the block */
+    ULONG allocation;           /* address returned to the caller */
+    BOOL  free_pending;         /* the program freed the block meanwhile */
 };
 
 /* a free heap block is an Amiga MemChunk */
@@ -133,6 +144,9 @@ struct M68KTaskState
     void   *run_cpu;                      /* the entry CPU, also visible while the task waits */
     void   *nest_cpu[M68KEMU_MAX_NEST];   /* CPUs for calls from native code into 68k code */
     UWORD   nest_depth;
+    struct WindowClose *window_dispose;  /* current window destructor on this task */
+    struct MsgPort *file_reply;           /* Private to this task until teardown */
+    BOOL    file_packet_out;              /* From SendPkt through exact reply collection */
     struct { ULONG m68k; APTR native; APTR obj; } msgstack[16];   /* methods passed to 68k dispatchers */
     UWORD   msgdepth;
     struct { APTR cl; ULONG obj; UWORD depth; } gnewstack[16];   /* guest NewObjectA requests */
@@ -143,6 +157,7 @@ struct M68KTaskState
     UBYTE   ccr_val;
     ULONG   sv_redirect;                  /* Supervisor() user function, 0 = none */
     LONG    forbid, disable;              /* its nesting while it does not hold the program's lock */
+    ULONG   sig_except;                   /* SetExcept mask of this task of the program */
     BOOL    running;                      /* a process of the program ends when this is cleared (the program itself: ctx->running) */
     BOOL    exec_task;                    /* state of an AddTask runner */
     APTR    stash[16];                    /* tag data translated for an object not made yet */
@@ -158,6 +173,7 @@ struct M68KTaskState
     ULONG   sock_netdb;                   /* guest netdb result block */
     struct timerequest *cia_req, *delay_req;
     ULONG   stk_lower, stk_upper;         /* the stack StackSwap() put it on, as tc_SPLower/tc_SPUpper; 0: its own */
+    UWORD   soft_next;                    /* next device slot to check after a reply */
     ULONG   cause_is[8];                  /* the software interrupts Cause() is running ... */
     UBYTE   cause_depth, cause_again;     /* ... and which were Caused again meanwhile */
     BPTR    home_borrowed;                /* this process's program directory, when SetProgramDir() installed a lock it did not own */
@@ -316,9 +332,12 @@ struct M68KEmuContext
         ULONG m68k;
         struct IORequest *native;
         UBYTE kind;
+        BOOL refused; /* a local refusal has no io_Actual to copy */
         BOOL pending;
-        /* A native operation or its final reply is outstanding. */
+        /* A native operation or a reply (including a local one) is outstanding. */
         BOOL queued;
+        /* Native result collected without copying it to the program. */
+        BOOL result_pending;
         /* Native I/O wait, or the independent copy-out hold. */
         BOOL waiting;
         /* True while the bridge holds this request across a call that can
@@ -327,17 +346,31 @@ struct M68KEmuContext
         /* A close has deferred this binding; a peer cannot submit on it. */
         BOOL close_deferred;
         BOOL lost_process_port; /* DOS can reclaim the reply destination */
-        BOOL retry_reply_port;  /* OpenDevice saw a nonzero port outside program memory */
+        BOOL retry_reply_port;  /* Retry the program port after detach or private queue fallback. */
+        BOOL private_clip;      /* the clip ID is only in the native request */
         struct Task *submitter;
         struct Task *departed;  /* exiting child that left this slot outstanding */
         struct MsgPort *ownport;
         struct M68KIoMap *audio_owner;
+        struct M68KIoMap *copy_owner; /* open that a non-audio copy shares */
+        ULONG soft_port;        /* program port at submission, zero for ordinary replies */
+        BOOL soft_called;       /* notification consumed, reply may still be queued */
+        ULONG open_device, open_unit; /* program values published at open */
+        APTR console_window; /* native Window retained by a console open */
+        ULONG console_window_addr; /* program Window address for cu_Window */
+        struct M68KPaulaGrant *paula_grants; /* keys granted to the original open and not freed */
+        UWORD paula_key[4]; /* of those, the ones that seem to have the channels */
+        struct M68KPaulaGrant *paula_spare; /* record for the allocation that this request asks for */
+        BOOL paula_saved;   /* what this request allocated or freed is recorded there */
+        struct Task *paula_task[4]; /* submitters of their ADCMD_LOCKs */
     } ioreqs[M68KEMU_MAX_IOREQS];
+    UWORD num_console_units;
     struct M68KChild *held_children; /* exited children awaiting their own I/O */
     struct M68KHoldWaiter *hold_exiting; /* children inside m68k_ts_drop() taking holds */
     struct MsgPort *retired_twins;  /* disarmed port twins kept until context teardown */
     UWORD   num_port_twins;         /* port twins in shadow_map[], never fewer than there are */
     struct SignalSemaphore input_control;   /* registration, removal and input.device close */
+    ULONG   input_controls;           /* tasks that hold input_control or wait for it */
     struct M68KInputHandler *input_handlers;
     void *input_cpu;               /* native input task's bounded callback CPU */
     ULONG input_stack;
@@ -470,7 +503,9 @@ struct M68KEmuContext
     UBYTE   handle_lent[M68KEMU_MAX_HANDLES];
     BOOL    lock_refused_said;
     BOOL    lock_read_refused_said;   /* one refusal line for calls that read a lock */
+    BOOL    packet_refused_said, packet_timer_said;
     BOOL    fh_refused_said;          /* one refusal line for a value that is not a live file handle */
+    BOOL    packet_held;              /* a private DOS wait keeps the program lock until its reply */
     BPTR    home_kept;                /* run in the caller's process: the program directory the caller puts back and frees by its value */
     BPTR    curdir_kept;              /* run in the caller's process: the caller's current directory, restored at exit and never owned by the program */
     struct Task *curdir_caller_task;  /* run in the caller's process: the caller's native Task */
@@ -490,6 +525,8 @@ struct M68KEmuContext
     ULONG   heap_alloc_cap;
     ULONG   heap_alloc_live;
     ULONG   heap_alloc_used;    /* live + tombstones */
+    struct M68KHeapPin *heap_pins;
+    ULONG   heap_pin_hint;      /* record of the last pin, always checked again */
 
     struct M68KFakeLibBase libs[M68KEMU_MAX_LIBS];
     UWORD   num_libs;
@@ -520,10 +557,14 @@ struct M68KEmuContext
         UBYTE curdir_valid;
         BPTR  curdir_native;
         UBYTE exec_task;               /* program-owned Task backed by a native Process */
+        UBYTE program_window;         /* opened through an OpenWindow vector */
+        UBYTE idcmp_owed;             /* published, gadget state not copied back yet */
+        ULONG idcmp_port;             /* IntuiMessage linked on this program port */
         ULONG child_stack_lower, child_stack_upper;   /* a 68k child's allocated stack */
     } shadow_map[M68KEMU_MAX_SHADOWS];
     UWORD num_shadows;
 
+    struct IntuiMessage *publishing;   /* protects requester gadgets during conversion */
     struct M68KSysRequestText *sysrequest_texts;
 
     /* Native MsgPorts created by CreateMsgPort() in this context, tracked
@@ -549,7 +590,7 @@ struct M68KEmuContext
     UBYTE   eng_mode;               /* what M68KEMU_CPU asked for, 0 when it is not set */
     BOOL    eng_run;                /* this run uses the engine */
     BOOL    eng_active;             /* an engine call (run or fpu_step) is out */
-    BOOL    eng_yield_needed;       /* engLeave() queued waiters on ctx->gil: yield at next boundary */
+    BOOL    eng_yield_needed;       /* yield after engLeave() or an unacknowledged IRQ */
     struct Task *eng_caller;        /* task inside that engine call, NULL when none */
     struct M68KEngWaiter *eng_waiters; /* tasks that wait for that call to return */
     BOOL    eng_irq_deferred;       /* a chipset request held back during the call */
@@ -623,6 +664,7 @@ void  m68k_image_cache_free(struct M68KEmuContext *ctx);
 BPTR  m68k_bptr_in(struct M68KEmuContext *ctx, ULONG v);
 void  m68k_bptr_drop(struct M68KEmuContext *ctx, ULONG v);
 BPTR  m68k_fh_in(struct M68KEmuContext *ctx, ULONG v, const char *what);
+struct MsgPort *m68k_fh_handler(BPTR native);
 ULONG m68k_fh_project(struct M68KEmuContext *ctx, BPTR native);
 ULONG m68k_fh_stream(struct M68KEmuContext *ctx, BPTR native);
 BOOL  m68k_fh_close(struct M68KEmuContext *ctx, ULONG handle);
@@ -638,6 +680,34 @@ void  m68k_screen_bitmap_flush(struct M68KEmuContext *ctx);
 void  m68k_window_flags_in(struct M68KEmuContext *ctx);
 ULONG m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG sigs);        /* m68kemu_tasks.c */
 BOOL  m68k_wait_timer(struct M68KEmuContext *ctx, const struct M68KIoMap *m);
+void  m68k_wait_native_port(struct M68KEmuContext *ctx, ULONG mp, const struct MsgPort *port);
+BOOL  m68k_service_softints(struct M68KEmuContext *ctx, void *cpu);  /* m68kemu_thunks.c */
+BOOL  m68k_soft_reply_expected(const struct M68KEmuContext *ctx);    /* m68kemu_thunks.c */
+BOOL  m68k_soft_delay_ready(struct M68KEmuContext *ctx);              /* m68kemu_tasks.c */
+enum M68KPacketStatus
+{
+    M68K_PKT_REPLIED,
+    M68K_PKT_BAD_DEST,
+    M68K_PKT_NO_PACKET,
+    M68K_PKT_NO_PORT,
+    M68K_PKT_STOPPED
+};
+
+struct M68KPacketResult
+{
+    SIPTR res1, res2;
+    struct Message *protocol_error;  /* First unexpected message, for diagnosis only. */
+    BOOL no_timer;
+};
+
+/* Send one native file packet for the bound Process with the GIL held once.
+   The lock stays held until the reply is collected, as in a native call:
+   interrupt handlers run on this task, no other task of the program does.
+   Only M68K_PKT_REPLIED means it was sent. The caller handles IoErr. */
+enum M68KPacketStatus m68k_file_packet(struct M68KEmuContext *ctx, struct MsgPort *dest,
+                                       LONG action, SIPTR arg1, SIPTR arg2, SIPTR arg3,
+                                       struct M68KPacketResult *result);
+ULONG m68k_refuse_packet_call(struct M68KEmuContext *ctx, ULONG lvo);
 BOOL  m68k_task_removed(struct M68KEmuContext *ctx);
 const BOOL *m68k_task_stop_flag(struct M68KEmuContext *ctx);
 void  m68k_exec_detach(struct M68KEmuContext *ctx, struct Task *task);
@@ -653,10 +723,17 @@ void  m68k_child_hold_clear(struct M68KEmuContext *ctx, ULONG slot);
 void  m68k_child_holds_cleanup(struct M68KEmuContext *ctx, BOOL free_mem);
 BOOL m68k_devices_busy(const struct M68KEmuContext *ctx);
 void  m68k_devices_cleanup(struct M68KEmuContext *ctx);
+BOOL  m68k_console_close_window(struct M68KEmuContext *ctx, const void *window);
+BOOL  m68k_console_unit_create(struct M68KEmuContext *ctx, struct M68KIoMap *m);
+void  m68k_console_unit_out(struct M68KEmuContext *ctx, const struct M68KIoMap *m);
+void  m68k_console_unit_free(struct M68KEmuContext *ctx, struct M68KIoMap *m);
+void  m68k_console_refresh(struct M68KEmuContext *ctx);
 void  m68k_input_init(struct M68KEmuContext *ctx);
 void  m68k_input_task_end(struct M68KEmuContext *ctx);
 void  m68k_input_cleanup(struct M68KEmuContext *ctx);
-BOOL  m68k_release_audio_copy(struct M68KEmuContext *ctx, struct M68KIoMap *m);
+BOOL  m68k_release_copy(struct M68KEmuContext *ctx, struct M68KIoMap *m);
+BOOL  m68k_devices_detach_port(struct M68KEmuContext *ctx, struct MsgPort *port);
+BOOL  m68k_devices_need_window(const struct M68KEmuContext *ctx, const struct Window *w);
 void  m68k_watchdog_start(struct M68KEmuContext *ctx);
 void  m68k_log(struct M68KEmuContext *ctx, const char *fmt, ...);
 void  m68k_log_info(struct M68KEmuContext *ctx, const char *fmt, ...);
@@ -725,13 +802,18 @@ ULONG m68k_port_wait(struct M68KEmuContext *ctx, ULONG mport);
 void  m68k_deliver(struct M68KEmuContext *ctx, ULONG mport, ULONG mmsg, UBYTE type);
 struct MsgPort *m68k_port_twin(struct M68KEmuContext *ctx, ULONG mport, BOOL *own);
 BOOL  m68k_port_has_twin(struct M68KEmuContext *ctx, ULONG mport);
+BOOL  m68k_port_is_twin(const struct M68KEmuContext *ctx, const struct MsgPort *port);
 void  m68k_port_twin_pin(struct M68KEmuContext *ctx, struct MsgPort *port);
+BOOL  m68k_idcmp_delete(struct M68KEmuContext *ctx, struct MsgPort *port);
+BOOL  m68k_window_detach(struct M68KEmuContext *ctx, struct Window *w, BOOL closing,
+                         struct MsgPort **released, struct MsgPort **kept);
 void  m68k_port_twins_freed(struct M68KEmuContext *ctx, ULONG start, ULONG end);
 void  m68k_port_twins_cleanup(struct M68KEmuContext *ctx);
 ULONG m68k_msg_from_native(struct M68KEmuContext *ctx, struct Message *m);
 void  m68k_reply(struct M68KEmuContext *ctx, ULONG mmsg);
 ULONG m68k_process_of(struct M68KEmuContext *ctx, struct Task *task);
 ULONG m68k_task_shadow(struct M68KEmuContext *ctx, struct Task *task);
+void  m68k_signal_allocated(struct M68KEmuContext *ctx, BYTE signal);
 void  m68k_task_stack(struct M68KEmuContext *ctx, ULONG mtask, struct Task *task);
 ULONG M68KEmu_RunTask(struct M68KEmuContext *ctx, ULONG entry, ULONG stacktop, const ULONG regs[15]);
 void M68KEmu_RunExecTask(struct M68KEmuContext *ctx, ULONG entry, ULONG final, ULONG sp,
@@ -883,6 +965,10 @@ ULONG  M68KEmu_HeapAlloc(struct M68KEmuContext *ctx, ULONG size, ULONG requireme
 void   m68k_heap_track_add(struct M68KEmuContext *ctx, ULONG blk, ULONG addr, ULONG size);
 void   m68k_heap_track_del(struct M68KEmuContext *ctx, ULONG blk);
 BOOL   M68KEmu_HeapIsExact(const struct M68KEmuContext *ctx, ULONG addr, ULONG size);
+/* Keep the block that holds [addr, addr + size) allocated until the unpin.
+   FALSE without a pin when no single live block holds the whole span. */
+BOOL   m68k_heap_pin(struct M68KEmuContext *ctx, struct M68KHeapPin *pin, ULONG addr, ULONG size);
+void   m68k_heap_unpin(struct M68KEmuContext *ctx, struct M68KHeapPin *pin);
 BOOL   M68KEmu_HeapFreeExact(struct M68KEmuContext *ctx, ULONG addr, ULONG size);
 ULONG  m68k_socket_open(struct M68KEmuContext *ctx, const char *name);   /* m68kemu_socket.c */
 BOOL   m68k_socket_task_open(struct M68KEmuContext *ctx);

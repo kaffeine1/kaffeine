@@ -772,6 +772,11 @@ Ownership:
   frees host memory and keeps pointers into guest memory only while the
   domain exists. Whether translations are shared by the CPUs of a domain
   is the engine's choice; the host sees no difference.
+  On AROS, `m68kjit` aligns each code and data allocation to 4 KiB and
+  rounds its size up to a multiple of 4 KiB. This keeps the two apart
+  on machines with 4 KiB pages. Before `FreeMem`, it clears the entire
+  rounded code area to avoid slow stores when QEMU sees those pages
+  reused for data. It leaves data allocations unchanged.
 - The engine has no mutable global state outside its domains, or protects
   it with a semaphore: two programs run two domains on two tasks, and AROS
   preempts them.
@@ -791,6 +796,8 @@ Nesting: a native call that runs 68k code (`M68KEmu_Call68k`, the CIA
 timer and `Cause()` paths, hooks) uses another CPU of the same domain and
 runs it to its sentinel while the outer CPU waits between runs. The engine
 is never reentered; the depth limit stays the host's (`M68KEMU_MAX_NEST`).
+This includes interrupt servers called during a private `WaitForChar()` or
+`Read()` with timer service, before any packet drain.
 
 ## 8. Invalidation
 
@@ -878,7 +885,9 @@ present and imports an all-zero register bank and controls.
   engine.
 - The instruction a run stopped at without executing it is one step of the
   interpreter. An A-line opcode is a library call through the existing
-  dispatcher, with its exception frame and its RTE. An A-line word the
+  dispatcher, with its exception frame and its RTE. During a private file
+  packet wait a refused DOS call sets `ERROR_OBJECT_IN_USE` and returns
+  through the same RTE with the failure result in D0. An A-line word the
   dispatcher does not claim takes vector 10 with the opcode PC stacked; an
   empty slot or the startup RTE leads to the fault stub. Except for the FPU exits
   below, `STOP_EXCEPTION`, `STOP_UNSUPPORTED` and `STOP_PC_OUTSIDE` are
@@ -945,7 +954,9 @@ present and imports an all-zero register bank and controls.
   backend exit text for an unexpected stop when the backend supplies it.
 - Both `run()` and `fpu_step()` are marked active on the context while a call
   is out (`eng_active`, `eng_caller`). A host MMIO write to Paula audio
-  registers may release the program lock while waiting on native audio I/O;
+  registers or `DMACON` may release the program lock while waiting on native
+  audio I/O. So may an `INTENA` write that enables an audio source while a
+  locked channel plays without passes and has not queued a repeat;
   other tasks stay on the interpreter during that window, and any peer that
   needs an engine call (`cpu_create`, `fpu_get_state`, `fpu_set_state`,
   `fpu_step`) or enters or restores `Forbid()`/`Disable()` waits on the
@@ -1052,6 +1063,10 @@ Limits of this host side:
 
 - The interpreter stays linked and needed.
 - The instruction ring of `M68KEMU_TRACE` has one entry per engine slice.
+- Device reply interrupts run through the nested `Cause()` path at outer
+  CPU clock polls and in the bridge wait loop, private DOS waits included.
+  After waiting for a peer's engine call, the submitter looks for its reply
+  again.
 - An asynchronous interrupt can be late by one slice, or until a peer's
   engine call returns if it released the program lock; when an instruction
   whose store overlaps the CIA or custom chip ranges completes without

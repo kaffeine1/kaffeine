@@ -119,6 +119,8 @@ are served by `m68kemu_chipset.c`:
   reads `$602C` (INTEN, EXTER, VERTB, PORTS and SOFTINT). VERTB and SOFTINT
   are readback only until the program adds a server or writes the corresponding
   `INTENA` bit. Clearing VERTB masks delivery while frames still set `INTREQ`.
+  A `SetIntVector()` handler reads its pending bit in `INTREQR` and clears
+  it by writing `INTREQ`. Exec acknowledges server chains at the end.
 - **Vertical blank** follows a 50 Hz schedule from the native E clock.
   Late polls preserve the next boundary, including fractional E ticks.
   A parked program uses the same schedule when waiting for VERTB.
@@ -130,11 +132,32 @@ are served by `m68kemu_chipset.c`:
   completion.
 - **Paula audio**: **AUD0..3 LCH/LCL/LEN/PER/VOL** (`$DFF0A0-$DFF0D8`),
   forwarded to native `audio.device` (either the program's allocated channels or
-  a private allocation for register-only players); on the private allocation,
+  a private allocation for register-only players). Each channel keeps its own
+  allocation key, so independent opens can play together. Freeing or losing
+  one channel leaves the others playing. If two opens wait for one channel and a
+  native program takes it between their grants, the bridge can take the wrong
+  open for the last, and the channel stays silent. On the private allocation,
   single-buffer completion latches `INTF_AUD0..3` in `INTREQ`. `AUDxDAT` (PIO
-  audio) is ignored. A failed write clears the channel bit in `DMACONR`
+  audio) is ignored. A failed private write clears the channel bit in `DMACONR`
   without changing `INTREQR`. To restart, the program sets that bit again
-  in `DMACON`. On the native mixer, the interrupt marks logical
+  in `DMACON`. Clearing a playing channel or the DMA master stops sound.
+  Each subsequent word end requests the channel interrupt until a word
+  ends with the request still pending or DMA resumes.
+  With a pending `ADCMD_LOCK` and an audio interrupt enabled at DMA start,
+  or later but before a new length is written,
+  each accepted pass takes the current pointer and length before requesting
+  a level 4 interrupt. If the write finishes during service of that channel,
+  the next pass waits for the handler to return and uses the updated
+  registers. With the interrupts masked, a new length makes the buffer
+  repeat without a gap. `INTREQR` then shows the request of the start and of
+  each later pass, timed from the length and period. The program collects
+  the lock reply and frees the channel.
+  Without a lock, an enabled audio `SetIntVector()` handler can serve the
+  channels of one allocation started by the same `DMACON` write. They latch
+  their pointers and lengths before requesting interrupts and reload
+  together after the last write completes and interrupt service permits.
+  A handler can poll `INTREQR` as independent allocations finish their passes.
+  On the native mixer, the interrupt marks logical
   sample consumption. The nominal delay over direct AHI playback is 65 ms,
   and a late handover can cause a gap.
   The mixer requires `ahi.device` V6 or later for 32-bit stereo output.
@@ -161,10 +184,11 @@ the library base address. In the emulator, each library's jump table contains
 raises a Line-A exception. The exception handler:
 
 1. Determines which library and function (LVO) was called based on the PC
-2. Pops the JSR return address from the m68k stack
+2. Checks `dos.library` calls during a private wait and returns on refusal
 3. Looks up the thunk: manual thunks first, then auto-generated (manual override)
-4. Executes the corresponding native thunk function
-5. Returns control to the m68k code via an RTE instruction
+4. Pops the JSR return address from the m68k stack
+5. Executes the corresponding native thunk function
+6. Returns control to the m68k code via an RTE instruction
 
 After the call the program finds the result in D0 and the condition codes
 of `TST.L D0`, as it would after a 68k library function that ends by loading
@@ -172,7 +196,44 @@ its result. A thunk that computes its own codes (the math libraries) supplies
 them instead. X is preserved. Calls answered by 68k code keep that code's
 flags.
 
-Unimplemented LVOs return 0 with a debug log message.
+Unimplemented LVOs that reach lookup return 0 with a debug log message.
+
+A direct `WaitForChar()` on an interactive stream can run the program's
+interrupt handlers while waiting. The bridge sends one packet using a
+private reply port per task. The caller must be a Process with a normal
+DOS port, outside nested calls and interrupt service.
+Only interrupt handlers gain from this. The other tasks of the program stand
+still until the call returns, as with the native call.
+Streams that do not report interactive keep the native call.
+A `Read()` from a file, a console or a pipe uses the same private port while
+the program has a chipset interrupt handler that can be delivered at the
+caller's current interrupt level, or while the interrupt for a device reply
+to the caller is still to run.
+AROS `PIPE:` reports interactive, so eligible pipe waits use the private
+port. The pipe handler does not implement `ACTION_WAIT_CHAR`. On either
+path the program gets zero and `IoErr()` returns `ERROR_ACTION_NOT_KNOWN`.
+
+A `Read()` buffer must lie in one allocated block of the program's memory or
+in its root stack. If an interrupt handler frees that block during the read,
+the free takes effect when the read ends. This covers the block as
+a whole: parts that the program manages in it with its own `Allocate()` and
+`Deallocate()` are not tracked. Other buffers keep the native call.
+
+If the bridge cannot allocate the private port it calls native DOS.
+After submission, a fault, removal, missing timer or unexpected message
+leaves the task collecting the reply without running handlers.
+A handler that never replies stops the program and can prevent exit.
+
+During a private wait, a server can call local DOS functions such as
+`IoErr()` and `DateStamp()`. The dispatcher refuses restricted `dos.library`
+vectors on that task with `ERROR_OBJECT_IN_USE`. A void call has no return
+value to tell the program it was refused. The outer reply sets its own
+error last. Program packets retain their existing checks.
+
+The guard only checks `dos.library`. Calls such as `OpenLibrary()` and
+`OpenDiskFont()` can still do DOS I/O in native code and delay the server.
+A file packet sent with `PutMsg()` or `SendPkt()` to a projected file port
+is answered with `ERROR_OBJECT_IN_USE` without any I/O.
 
 An A-line word the dispatcher does not claim takes vector 10 in the
 program's vector table, with the stacked PC pointing at the word. If the
@@ -185,7 +246,7 @@ calls working through the same dispatcher.
 Thunks bridge the gap between the m68k calling convention (registers D0-D7/A0-A6)
 and native AROS C functions. There are two kinds:
 
-- **Auto-generated thunks** (810 across 17 libraries): Created by
+- **Auto-generated thunks** (808 across 17 libraries): Created by
   `m68kemu_thunkgen.py` from Amiga FD files and NDK clib prototype headers.
   The generator parses C prototypes for full type information, automatically
   emitting correct pointer translation code: `m68k_to_host_or_shadow` for
@@ -194,7 +255,7 @@ and native AROS C functions. There are two kinds:
   RastPort resolution (63 uses), and `shadow_create_by_name` for return values
   that need shadow wrapping (34 uses).
 
-- **Manual thunks** (~100) for functions needing special handling:
+- **Manual thunks** (~104) for functions needing special handling:
   - **exec**: `OpenLibrary` (fake base creation + m68k library fallback),
     `AllocMem`/`FreeMem`/`AllocVec`/`FreeVec` (containment heap),
     `CreatePool`/`AllocPooled`/`FreePooled` (fake pool handle),
@@ -204,6 +265,8 @@ and native AROS C functions. There are two kinds:
     `Supervisor` (68020 exception frame trampoline),
     `Forbid`/`Permit`/semaphores (no-ops — single-threaded)
   - **dos**: `Open`/`Close`/`Read`/`Write`/`Seek` (BPTR pass-through),
+    `WaitForChar` (private wait on interactive streams), `Read` (private wait
+    on files while an interrupt handler can be delivered at the caller's level),
     `ReadArgs`/`FreeArgs` (host-side array translation),
     `Lock`/`UnLock`/`CurrentDir`, `AllocDosObject`/`FreeDosObject`,
     `Execute`/`SystemTagList`/`RunCommand`, `VPrintf`/`VFPrintf`,
@@ -226,6 +289,8 @@ Device I/O is supported through the exec thunks. The full chain works:
 3. `OpenDevice` → resolves IORequest shadow, calls native OpenDevice
 4. `DoIO`/`SendIO`/`WaitIO`/`CheckIO`/`AbortIO` operate on native requests.
    Timer `DoIO()` calls `BeginIO()` once and returns directly on quick completion.
+   The E clock units and `ReadEClock()` count PAL ticks (709379 Hz) on every
+   native clock. The program's `GfxBase` reports PAL to match.
    Pending `timer.device` `WaitIO()` and `DoIO()` serve interrupts between sleeps
    using the task's private timer. A missing CPU or private timer, a missing
    reply port or a recursive lock hold leaves the native wait in use.
@@ -240,8 +305,36 @@ Device I/O is supported through the exec thunks. The full chain works:
    skips result copy-out on return.
 5. `CloseDevice`/`DeleteIORequest`/`DeleteMsgPort` → cleanup
 
-Shadow layouts exist for IORequest, IOStdReq, IOExtSer, IOExtTD, IOAudio,
+An asynchronous reply on a `PA_SOFTINT` port the program built itself runs
+the port's interrupt on the submitting task, also during `Wait()` and a
+private `WaitForChar()` or `Read()`. The handler can collect the request with
+`GetMsg()` and submit it again. If it leaves the reply queued, `WaitPort()`
+returns that request without removing it.
+
+Shadow layouts exist for IORequest, IOStdReq, IOClipReq, IOExtSer, IOExtTD, IOAudio,
 IODRPReq, IODRPTagsReq, and several printer IO structs.
+
+A copy of an open non-audio request gets its own native request when
+`io_Device` and `io_Unit` match an open in the same program.
+
+For `clipboard.device`, use a 52-byte `IOClipReq` and set `mn_Length` to
+52. If 52 bytes fit in program memory, a length of at least 52 enables
+`io_ClipID` at byte 48. Keep the returned ID and
+offset between `CMD_WRITE` calls and finish with `CMD_UPDATE`. Reset both
+fields to zero before a new transaction. Repeat `CMD_READ` until
+`io_Actual` is zero.
+
+For a shorter or unset length or when 52 bytes do not fit, the ID stays in
+the native request. Use the same request through update or the final
+read and reset the offset for the next transaction. Both current-ID
+queries return `IOERR_BADLENGTH` locally. Never declare more bytes than
+the request has: the bridge writes the ID into them.
+
+The bridge sets `io_Error` to `IOERR_NOCMD` for
+[unsupported commands](INTERNALS.md#known-bugs-and-limitations)
+that use clipboard hooks (`CBD_CHANGEHOOK`) or deferred posting (`CBD_POST`),
+disk change interrupts, extended `trackdisk.device` requests, keyboard
+reset handlers or `IND_ADDEVENT`.
 
 When the program holds the lock and waits for input.device in
 `DoSyncAction()`, its 68k input handlers pass the chain on when they detect the wait,
@@ -293,6 +386,18 @@ The `OpenScreen` and `OpenWindow` thunks create shadows with properly wired
 embedded structs: the Screen shadow includes registered ViewPort (offset 44) and
 RastPort (offset 84) sub-shadows, and the Window shadow includes RPort, UserPort
 (for IDCMP WaitPort/GetMsg), and WScreen back-pointer.
+
+After graphics `WaitTOF` or DOS `Delay`, a program can see the first
+pending IntuiMessage in `UserPort->mp_MsgList` on a window it opened
+through `OpenWindow`, `OpenWindowTagList` or `OpenWindowTags`. This also
+works with a program port shared between such windows. `WaitPort` returns
+the copy and leaves it in place. `GetMsg` and `GT_GetIMsg` take it before later input.
+Closing that window or disabling its IDCMP retires its published copy.
+
+System requesters and native classes keep their input on the native
+queue. A verify request or an earlier device reply must be collected
+before later input can appear. A loop without `WaitTOF` or `Delay` sees
+no new copies. See [IDCMP Message Flow](INTERNALS.md#idcmp-message-flow).
 
 The shadow registry is a flat array (max 64 entries) with linear scan lookup.
 Type tags distinguish shadow kinds: 1=Window, 3=RastPort, 4=MsgPort, 5=Screen,
@@ -364,8 +469,8 @@ The following 17 libraries are natively thunked (m68k calls → native AROS):
 
 | Library | Auto | Manual | Total | Key Coverage |
 |---------|------|--------|-------|-------------|
-| exec.library | 77 | 37 | 114 | Memory, tasks, signals, semaphores, messages, devices, libraries |
-| dos.library | 111 | 48 | 159 | File I/O, locks, CLI, pattern matching, ReadArgs, packets |
+| exec.library | 75 | 39 | 114 | Memory, tasks, signals, semaphores, messages, devices, libraries |
+| dos.library | 111 | 50 | 159 | File I/O, locks, CLI, pattern matching, ReadArgs, packets |
 | intuition.library | 130 | 8 | 138 | Windows, screens, gadgets, menus, IDCMP, requesters |
 | graphics.library | 172 | 12 | 184 | Rendering, text, blitting, layers, fonts, colors |
 | layers.library | 40 | — | 40 | Layer management |
@@ -381,7 +486,7 @@ The following 17 libraries are natively thunked (m68k calls → native AROS):
 | iffparse.library | 40 | — | 40 | IFF file parsing |
 | keymap.library | 4 | — | 4 | Keyboard mapping |
 | locale.library | 34 | — | 34 | Localization |
-| **Total** | **810** | **~100** | **~910** | |
+| **Total** | **808** | **~104** | **~910** | |
 
 Libraries not in this list are loaded as m68k code and executed
 within the emulator.
@@ -405,7 +510,21 @@ within the emulator.
 
 - The 68040 MMU registers support supervisor MOVEC readback with translation disabled.
   PTEST leaves MMUSR intact.
-- No interrupt delivery to m68k code (INTREQR/INTENA return 0)
+- The program's interrupt handlers can run between instructions and during
+  signal waits (including signal-based `WaitPort()`), timer-backed `Delay()`
+  (also used by `WaitTOF()` and blitter waits), serviced timer device
+  `WaitIO()` and `DoIO()` calls, sliced socket `WaitSelect()` calls and
+  private `WaitForChar()` and `Read()` waits with timer service before a
+  drain.
+  Blocking native DOS transfers can delay delivery.
+- Audio periods are PAL ones. On a native NTSC audio clock they are
+  rounded to its nearest period, which can shift the pitch slightly.
+- The CPU samples timed chipset requests on clock polls. A program can
+  also observe an audio word end after DMA stops by reading `INTREQR`.
+  At short periods this delay can leave a stopped channel idle after a
+  single request.
+- If a vector handler leaves a request set, delivery retries at a later
+  clock poll or wait service pass.
 - Several missed vertical blanks produce only one interrupt request.
 - Single-threaded: one m68k instruction at a time, no cycle counting
 
@@ -456,8 +575,11 @@ within the emulator.
 ### Device I/O
 
 - Endianness issues for structured (non-byte) io_Data buffers
+- Use one submitting task per `PA_SOFTINT` reply port. Ordinary messages and
+  separate audio start messages do not run the port's interrupt.
 - A stalled native `audio.device` worker can block its caller indefinitely,
-  including during the last `CloseDevice()`.
+  including during the last `CloseDevice()` and at the exit of a task that
+  locked playing channels.
 - `CloseDevice()`, task exit and context teardown poll eligible in-flight
   requests for a bounded time before closing or deferring; a close that
   defers stays deferred until a later `CloseDevice()` retry or context
@@ -485,6 +607,20 @@ within the emulator.
   audio modulation, disk, or UART
 - Non-blitter/non-audio `DMACON` bits (copper, bitplane, sprite, disk, `BLTPRI`)
   are stored and read back in `DMACONR` with no hardware effect
+- A locked audio channel started with the interrupts of its key masked sets
+  its requests by the clock, also if the interrupt is enabled after a first
+  length was written. If a request comes before the real end of a buffer, a
+  new length can replace the buffer that still waits, which is then not heard
+- After the theft of a locked audio channel, or if the device refuses its
+  first write at once, `INTREQR` does not show the request of the DMA start. A
+  program that polls for it can wait forever
+- An unlocked audio channel that the program allocated shows no request in
+  `INTREQR` while it plays from its registers, unless it belongs to a group
+  served by a vector as above
+- Installing or enabling an audio vector after DMA starts does not change
+  ordinary unlocked playback. Each allocation needs an enabled vector
+  on a newly started channel to form a group. Otherwise a later `LEN` write
+  can queue an indefinite repeat.
 - Reopening a lost private Paula allocation interrupts other voices and
   requires all four audio channels to be available together.
 - Blitter executes synchronously when `DMAEN | BLTEN` are set; beam advances
@@ -520,8 +656,8 @@ within the emulator.
 | File | Description |
 |------|-------------|
 | `m68kemu_thunks.h` | THUNK_D/A/PTR/DPTR/SET_D/SET_A macros, thunk entry/table structs |
-| `m68kemu_thunks.c` | ~100 manual thunks, shadow registration, OpenLibrary with auto-registration |
-| `m68kemu_thunks_gen.c` | 810 auto-generated type-aware thunks across 17 libraries |
+| `m68kemu_thunks.c` | ~104 manual thunks, shadow registration, OpenLibrary with auto-registration |
+| `m68kemu_thunks_gen.c` | 808 auto-generated type-aware thunks across 17 libraries |
 | `m68kemu_thunkgen.py` | Generator: reads FD files + NDK clib protos → emits C thunks with correct pointer translation |
 
 ### Shadow Struct System
@@ -530,7 +666,7 @@ within the emulator.
 |------|-------------|
 | `m68kemu_shadow.h` | Field type enums (SF_BYTE/WORD/LONG/PTR), M68KFieldMap, M68KStructLayout |
 | `m68kemu_shadow.c` | Generic shadow engine: create/sync/destroy with recursive sub-layouts |
-| `m68kemu_shadow_layouts.h` | **Generated**: 297 struct layouts, 3,163 field mappings; native offsets by `offsetof()` |
+| `m68kemu_shadow_layouts.h` | **Generated**: 297 struct layouts, 3,161 field mappings; native offsets by `offsetof()` |
 
 ### Shadow Layout Toolchain
 

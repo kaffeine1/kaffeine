@@ -119,6 +119,14 @@ and `AllocPooled`, and calls `Allocate` on a private `MemHeader` built
 inside an `AllocMem(0x4000)` block after a four-byte allocation. It checks
 that `AllocAbs` returns the requested address, preserves a leading
 eight-byte chunk, and restores the free list and `AvailMem` counts on free.
+
+It also pins blocks as a call does while native code fills them. A free
+from `FreeMem`, `FreeVec`, `FreePooled` or `DeletePool` must wait for the
+last pin, happen once and leave the neighbours alone. An address inside
+the pinned block must be ignored even if the data there looks like a block
+header. The lookup is checked from the start and the inside of a block,
+after frees, after the allocation table has grown, and with spans that
+leave their block.
 `HEAP_ALIGNMENT_ARGS` accepts runner options such as `--source-root` for a
 baseline or `--prepare-only --build-dir /tmp/heap-alignment` for extraction.
 
@@ -571,6 +579,28 @@ unfinished `ObtainSemaphoreList()`.
 The core `test_moira_exec` binary also runs real 68k entry and final routines
 over a supplied stack in the interpreter.
 
+## Exec SetExcept
+
+From the source root, run
+
+```sh
+make -C developer/debug/test/m68kemu_host test-setexcept
+make -C developer/debug/test/m68kemu_host test-setexcept-sanitize
+```
+
+`make test` includes the ordinary target. Select Python and the C compiler
+with `PYTHON` and `CC`. Pass `--source-root PATH` or `--build-dir PATH`
+through `SETEXCEPT_ARGS`.
+
+`run_setexcept.py` selects exec vectors -312, -330 and -666 in dispatch order and
+builds `test_setexcept.c` with those thunks, the task shadow lookup and the
+memory accessors. The fixture checks the old mask, partial updates, queries and
+clears across independent program tasks. It checks that Task and Process
+refreshes preserve `tc_SigExcept` and that the native `SetExcept()` double
+is never called. A signal that is freed and allocated again must lose its
+bit in that task's mask only, also when `CreateMsgPort()` allocates it. On a tree with only the generated thunk, the call reaches
+that double and fails the regression.
+
 ## Semaphore routing
 
 Run from the repository root:
@@ -604,8 +634,10 @@ The runner verifies that `SEM_SHADOW_BOBJ` and `SEM_SHADOW_BCLASS` in
 constants and helpers (`sem_count`, `sem_me`, `sem_handover`, `sem_withdraw`, `sem_wait`,
 `sem_at_boopsi`, `sem_native`, `m68k_sem_init`, `m68k_sem_obtain`,
 `m68k_sem_release`, `m68k_sem_list`, `list_addtail`, `list_remhead`) from
-`m68kemu_tasks.c`. The fixture supplies the minimal context fields, memory
-arena, handle table, shadow table, and recorded native Exec stubs.
+`m68kemu_tasks.c`. It also extracts `THUNK_D` and `THUNK_A` from
+`m68kemu_thunks.h` and the manual semaphore thunks from `m68kemu_thunks.c`.
+The fixture supplies the minimal context fields, registers, memory arena,
+handle table, shadow table, and recorded native Exec stubs.
 
 The cases cover a plain semaphore in the program's memory,
 a semaphore at a `SEM_SHADOW_BOBJ` address (init, obtain, nested attempt,
@@ -617,12 +649,17 @@ addresses. The wait cases simulate withdrawal at the head, middle or tail
 of a queue and check the surviving handovers. Simulated grant rollback also
 covers a shared grant with a surviving reader.
 
+The fixture sets D0 to `0x00ba6f68` before each thunk call and writes the
+result back to D0 as the dispatcher does. `InitSemaphore`, `ObtainSemaphore`,
+`ObtainSemaphoreShared`, `ReleaseSemaphore`, `ObtainSemaphoreList`,
+`ReleaseSemaphoreList`, `AddSemaphore` and `RemSemaphore` must preserve the value.
+`AttemptSemaphore` and `AttemptSemaphoreShared` must replace it with TRUE
+on success and FALSE when another task holds the exclusive lock.
+
 The fixture exits 1 on the first failed check with a `FAIL line <n>: ...`
-message and prints a summary when the checks pass. On a tree with the other
-required functions but without `sem_at_boopsi`, the runner omits the optional
-definitions, passes `-DNO_SEM_AT_BOOPSI`, and the fixture fails when a
-BOOPSI-object semaphore is routed to native Exec. Extraction requires
-`sem_withdraw`. Sanitized runs disable leak
+message and prints a summary when the checks pass. Extraction requires
+`sem_withdraw` and all other listed definitions, including `sem_at_boopsi`
+and both BOOPSI type constants. Sanitized runs disable leak
 detection by default; `ASAN_OPTIONS` can override it.
 
 These focused checks do not run the CPU or guest code, take a real Exec lock,
@@ -1297,7 +1334,7 @@ The capacity cases check cancellation when the replacement's embedded port
 cannot register, and the return of the first Process when a native seglist
 launch lacks registry or heap space for a fresh Process and port.
 
-The 18 creation checks follow
+The 20 creation checks follow
 one child with an exit code from the call to its end: the guest Process
 returned and registered with its port, one native process with the
 module's entry and the child's record, the name copied, the count, the
@@ -1306,7 +1343,8 @@ while the parent keeps the lock, then the entry run once by the child
 itself with the lock, on its stack, finding the same guest Process, the
 exit code run with the entry's result, and afterwards the stack, the
 count, the hold, the record and the lock given back once; no exit code
-after a fault; the two stack size rules. The 9 refusal checks are the
+after a fault; the two stack size rules; the exit code and data read from
+the child's Process at entry, with and without an exit code. The 9 refusal checks are the
 cases in which no native process exists: no entry, an entry outside the
 program's memory, no memory for the guest stack, and a native
 `CreateNewProc` that refuses, each leaving nothing behind and nothing of
@@ -1744,11 +1782,9 @@ the native masks and the guest-visible result of `Signal()` and `SetSignal()`.
 The fixture prints a `FAIL:` line for a failed check, the `layout`, `nesting`,
 `lookup` and `GIL signals` group lines and a final `execbase private` summary
 line. Its exit status is 1 when any check failed, which make reports as an
-error. On a tree that maps the five lists to the native ExecBase, the runner
-prepares the functions that exist, the fixture stands in for the missing ones
-the way that tree behaves (the lists registered as shadows, nothing written,
-no count kept). Sanitized runs disable leak
-detection by default; `ASAN_OPTIONS` can override it.
+error. The runner requires every function it extracts to exist in the
+selected tree. Sanitized runs disable leak detection by default;
+`ASAN_OPTIONS` can override it.
 
 `--prepare-only --build-dir /tmp/execbase-private` emits the actual
 production includes without compiling or executing a test. These focused
@@ -1842,6 +1878,28 @@ Use `PROCESS_PORT_ARGS="--source-root /path/to/AROS"` with either target to
 select the production source. The runner accepts `--prepare-only --build-dir`
 with a fresh directory to emit the extracted code without compiling.
 
+## Polled IDCMP and IntuiMessage replies
+
+`test-intuimessage-reply-port` and `test-intuimessage-reply-port-sanitize`
+exercise publication on return from `WaitTOF` and `Delay`, and collection
+through Exec and GadTools. They inspect the program list on a copied port,
+a shared twin and an owned port. The requester case uses Intuition's
+`sysreqhandler_getmsg`. The class case models the native `GetMsg` in
+`WM_HANDLEINPUT`. The fixture covers verify requests, signal and task
+guards, message order, program removal, device refusal and teardown.
+A published gadget message must have its state copied back once, when
+the program takes or replies it, and `GT_GetIMsg` must filter it before
+its requester ends. A nearly full table publishes nothing and leaves
+`GetMsg` the last entry. A program port survives a window whose
+`UserPort` was overwritten.
+Input and notification copies give their own length.
+The program clears the second window's `UserPort` while its input is
+still on the native queue, then closes it with or without first calling
+`ModifyIDCMP(window, 0)`. Only the first window's input remains on the
+shared port for GadTools to deliver.
+Native calls, heap and layout conversion use doubles. The fixture does
+not model real input timing, SMP scheduling or execution of 68k code.
+
 ## Font bridge
 
 Run from the repository root:
@@ -1915,7 +1973,7 @@ sanitizer target is optional. `PYTHON` and `CC` select the tools and
 `LOCALE_FORMATSTRING_ARGS` passes runner options such as `--build-dir`.
 
 The runner takes `thunk_locale_FormatString_m` with the template reader in
-front of it, the character-hook block it shares with `FormatDate()`, the
+front of it, the character-hook code it shares with `FormatDate()`, the
 `FormatDate()` thunk as a control, and the generated `FormatString()` thunk,
 all from the source, and dispatches the call as the bridge does: the manual
 table of locale.library first, then the generated one. The fixture's native
@@ -1934,12 +1992,18 @@ explicit and implicit positions mixed, a gap, an unknown type, a `%` at the
 end, a length on `%s`, one position with two sizes); and that every native
 block is given back.
 
+The fixture models a hook that calls `FormatDate()` during `FormatString()`
+and interleaves calls by different tasks of the same program. It reads
+each call's hook, object, characters and result from its own block.
+It checks the size and every word of the emitted routine, and checks
+that allocation failure skips the hook and keeps the result, also when a
+damaged heap gives a span that runs past the end of program memory.
+
 The fixture prints `FAIL line <n>` for a failed check and a final
 `m68kemu locale FormatString: <checks> checks, <n> failed` line, with stdout
 unbuffered so that a thunk that crashes still shows how far it got. Its exit
-status is 1 when any check failed. On a tree without the manual thunk the
-generated one runs and hands the program's 68k hook to native code, and the
-fixture fails. No CPU, no native locale.library and no 68k program run.
+status is 1 when any check failed. The runner requires both manual thunks.
+No CPU, no native locale.library and no 68k program run.
 
 ## DeleteMsgPort shadow lifecycle
 
@@ -2186,7 +2250,172 @@ operations. The fixture copies an open request, changes its reply port and
 checks distinct native storage, Exec flag replacement, message priority
 and final reply identity. It exercises port changes, reclamation under
 table pressure, preservation of an unread reply, and a fresh open at an
-address previously occupied by a copy.
+address previously occupied by a copy. The period cases run with native
+NTSC and PAL displays, at the shortest and longest periods too, and check
+that the program's word is kept.
+
+## io-copied-requests
+
+Run `make test-io-copied-requests` or `make test-io-copied-requests-sanitize`
+from `developer/debug/test/m68kemu_host`. The runner accepts `--source-root`
+for running the same fixture against a separate baseline tree.
+
+The runner takes the whole device bridge from `m68kemu_devices.c`, except
+input handler installation, which the fixture replaces with recording stubs.
+The fixture models native Exec `DoIO`, `SendIO`, `WaitIO`, `CheckIO` and
+`AbortIO`. A device completes quickly or keeps the request until
+the test completes it or aborts it, and every native allocation is recorded.
+The program opens a device, copies the request byte for byte and submits the
+copy: `TR_GETSYSTIME` through `DoIO`, `TR_ADDREQUEST` through `SendIO` with
+`CheckIO`, `WaitIO` and `AbortIO`, and keyboard, console and input commands.
+It checks refusal of a copy on a unit or device the program did not open and
+of a copy submitted after its open closed, `CloseDevice()` on a copy, the
+open's close with a copy in flight that finishes on abort and one that does
+not, a full table, an open and a different copy at a copy's address, and
+teardown. The fixture requires the copied-request and command preparation
+paths in the selected tree.
+
+The E clock cases run `ReadEClock()` and both E clock units on native
+clocks of several rates, slower and faster than the PAL one. They compare
+each deadline with the program's clock at that native tick and at the one
+before, and each delay with the time the program's clock counts, also around
+the carry into the high word and for waits of many years. The largest count
+that fits in the native clock is converted exactly and the next one is passed
+as the largest native count. A count with all bits set is passed as that count
+too, or as the exact smaller one if the native rate is below 709379 Hz, and an
+abort ends that wait. Two tasks abort
+one wait, and a stopped task waits for the native reply without an abort.
+Requests in seconds and microseconds and other commands are not scaled.
+
+The runner takes `IOClipReq` and the command numbers from the public
+headers. A model clipboard receives two writes and an update on one
+request. The program resets the ID and offset, reads the bytes in two
+pieces and reads again for zero bytes. Checks cover the advancing offset,
+the separate read and write IDs, both current-ID queries and the -1 ID
+at update and end of read. A second read continues on a copy with its
+own port. The fixture checks quick completion, `CheckIO()`, `WaitIO()`,
+`GetMsg()` and abort after the device has replied. It resets the ID and
+offset after polling and verifies that collection preserves both resets.
+Other cases cover stale reads and writes, a wrong update ID, a failed
+write, a read that skips bytes with null data, a result saved at task
+exit and an unread reply collected on close.
+
+The full conversation uses a 52-byte request with the length set to 52.
+Both current-ID queries overwrite `io_ClipID` with the
+unit's write ID. The program resets it to zero before starting a write.
+With no transaction open, reusing the current nonzero ID for `CMD_WRITE`
+or `CMD_UPDATE` makes the native device release a lock it does not hold.
+The model tracks the task that owns the unit lock and its nesting depth.
+Closing the device during a write leaves the lock held.
+
+A 48-byte request, with its length declared or left unset, precedes a
+live heap block. The fixture checks
+the private ID across writes, updates and reads through the zero-byte
+read, including a new write after both current-ID queries were refused
+with `IOERR_BADLENGTH`. It compares the next block's header and contents,
+checks partial declarations and the end of program memory, and verifies
+that refused queries never reach the device. A full request without a
+length gets the same treatment until it declares one. A copy with an open write
+survives slot pressure and commits. A short request built where a full
+one was starts with ID zero. Refusing `CBD_CHANGEHOOK`
+and `CBD_POST` leaves the offset and ID alone.
+
+A second task writes through `DoIO()`, `SendIO()` and a quick `BeginIO()`
+while the first holds the unit. The model device checks that it waits
+without the program lock, and that a console read is queued under it.
+
+The runner also takes the request creation, deletion and Remove thunks
+and the native port ownership and destruction functions. Cases cover a
+busy delete followed by completion and deletion, an idle private queue,
+equal timer opens after the original fields were overwritten, and closing
+over an old stack frame. A peer closes the first timer while the second
+close sleeps. The surviving close must drain the inherited copy once.
+Reuse changes the port in both directions, retries
+a failed allocation, replaces a polled copy with another device's copy
+and opens a device at the same address.
+
+Copies of trackdisk, clipboard, keyboard and input requests exercise local
+refusals through `SendIO()`, both forms of `BeginIO()` and `DoIO()`.
+The fixture checks the owner's binding, the copy's separate reply,
+collection by `WaitIO()` and `GetMsg()`, idle waits, abort, ordinary
+reuse and owner close. A refusal supersedes a saved native count.
+Deferred owner close blocks reuse before reply collection.
+The fixture changes ports and then owners with a refusal
+still queued, and checks that task exit leaves the published error alone.
+It deletes a shared port with unread refusals, recreates the port at the
+same address and checks reuse and close across a rebuilt list.
+A copy drained at task exit keeps its unpublished timer result even when
+other copies fill the table.
+
+A copy that timed out on the close of its open works again on an equal
+open made later. A reply that moves to an equal open while the first one
+closes stays queued. An open whose unit gets no handle fails. A copy of a
+timer open can also replace an audio copy that has done no I/O at the
+same address. An input command does not return an earlier error, and the
+key repeat intervals reach the device as times, also from a copy with
+only the 40 bytes of a `timerequest` left in program memory. The program
+sees the quick flag cleared as soon as the device keeps a request.
+
+A peer opens an equal timer and closes the original while another
+close waits on a copy. The copy must accept a fresh command on the
+surviving open as soon as the waiter collects the abort.
+
+For `console.device` the runner extracts the typed Window lookup. The
+fixture passes a mapped Window to units 0, 1 and 3,
+writes while a copied read waits, and collects the input byte. It checks
+missing and wrong-type entries, a Window known only to another context,
+the DOS sentinel, native rejection of unit 2 with a valid Window and
+the ignored payload on unit -1.
+
+The production `CloseWindow` thunk drains units on the selected Window.
+Cases cover an original or copied read, another window, a stall after
+one unit has closed, explicit retry and late `CloseDevice`. The delay hook
+models a peer finishing a synchronous write or collecting the abort with
+`WaitIO` and closing the device or the same window. Reopening on another
+window reuses the slot and both request addresses, and in one case the
+copy's slot and native allocation too. The second read must
+remain pending. When a keyboard read still uses the Window's UserPort,
+closure must defer after draining the console. Retry detaches the
+completed keyboard reply and preserves its result.
+
+`FreeSysRequest` keeps a busy requester mapped and drains its console
+before a successful retry frees the window. If a peer frees it during
+the drain, the first caller must skip the native free. The requester
+fixture also checks that the text list survives refusal and that
+teardown keeps the texts and Window while a live unit still names it or
+a request replies to its port, the start message of an audio write
+included. A keyboard read on that port defers
+`FreeSysRequest` as it does `CloseWindow`.
+
+The fixture drives the `window.class` close, iconify and disposal arms of
+`do_method` and the `DisposeObject` thunk against recording native methods.
+It models subclasses that return zero or refuse the attribute query,
+a busy drain, and a peer sending `WM_CLOSE` during disposal with and
+without a subsequent reopen. It checks both Window mappings inside the
+destructor. A simulated dispatcher opens a console after the first
+drain. The forwarding arms of `thunk_boopsi_dispatch` must drain it
+or refuse the superclass call, including disposal with a fresh message.
+When the superclass returns, the closed Window must have no mapping left,
+and one opened at the same address keeps its own. A keyboard read on the
+class window's own `UserPort` refuses the close; one on a port the
+program made or another window uses does not, and native close must not
+find that port on the Window. The fixture does not run 68k code.
+
+The `Wait`, `WaitPort` and `GetMsg` thunks show how the closing task
+can consume the read reply. `RawKeyConvert` runs with and without a
+separate unit -1 open across window closure.
+
+The key map query and installation cases exercise local
+`IOERR_BADLENGTH` on a window unit, unit -1 and their copies
+through `DoIO`, `SendIO` and quick and non-quick `BeginIO`. They check
+the reply, the untouched buffer and count, and absence of native dispatch.
+
+The runner takes the public `ConUnit` declaration and the production
+one-way copy. The fixture checks the 68k offsets, array contents, hidden
+pointers, shared and independent units, allocation failure, storage reuse
+and teardown. It checks cursor updates before reply collection, idle,
+incomplete and complete `CheckIO` polls, collection through `WaitIO` and `GetMsg`,
+an empty `GetMsg` and a resize during `Wait`.
 
 ## audio-write-start-reply
 
@@ -2196,8 +2425,8 @@ for running the same fixture against a separate baseline tree.
 
 The fixture exercises the real audio submission, WaitPort and GetMsg
 thunks. A recording native device posts the embedded start Message and
-later the final reply. It checks both guest addresses, the still-pending
-write after start, ignored stale SendIO flags, the unported message type,
+later the final reply. It checks both guest addresses, the native period
+of the write on an NTSC display, the still-pending write after start, ignored stale SendIO flags, the unported message type,
 and cleanup of a copy's uncollected start on owner close.
 
 ## audio-paula-attach-mark
@@ -2209,9 +2438,15 @@ The fixture extracts the device bridge and deletion thunk. With a
 full request table, simulated Paula calls let a
 peer submit or close during quick `DoIO()` and `BeginIO()` completion.
 The fixture also exercises mark clearance and refusal, marked open,
+a peer closing the original during its first attachment,
 an abort delivered to a marked `DoIO()` waiter, eviction and rebinding,
 `WaitIO()` after a refused submission, and refusal followed by deletion
-after the reply port gains a native twin. The lock and port doubles model
+after the reply port gains a native twin. An allocation without memory for
+its record must not reach the device, and must show as failed in `io_Error`,
+`DoIO()`, `WaitIO()`, `CheckIO()` and `GetMsg()`, also to a second task after
+the first was stopped in its wait. A grant to a stopped `DoIO()` or `WaitIO()`
+must be recorded. The
+lock and port doubles model
 recursive depth, a queued native abort reply and a signal to the waiter.
 The fixture cannot establish native task ownership, scheduling, late
 replies or real allocator reuse. Holding freed blocks until case end
@@ -2250,12 +2485,10 @@ Run `make test-audio-paula-dma-enable` or `make test-audio-paula-dma-enable-sani
 `developer/debug/test/m68kemu_host`. The runner accepts `--source-root`
 for running the same fixture against a separate baseline tree.
 
-On the chipset series, the fixture drives the same scenarios through
-the chipset bus callbacks with recording native I/O. It checks playback
-when only the channel bit is set, explicit master clear and re-enable,
-and initial and repeat sample spans at the chip RAM boundary, including
-the zero-length register encoding. The older bridge runs through its
-original standalone C fixture.
+The fixture drives the chipset bus callbacks with recording native I/O.
+It checks playback when only the channel bit is set, explicit master
+clear and re-enable, and initial and repeat sample spans at the chip RAM
+boundary, including the zero-length register encoding.
 
 ## audio-native-waitcycle
 
@@ -2547,8 +2780,57 @@ ErrorReport() gets the native file handle for REPORT_STREAM, the native lock
 for REPORT_LOCK, the native DosList of a copy for REPORT_VOLUME and the name in
 program memory for REPORT_INSERT, or zero; REPORT_TASK passes unchanged.
 
-Pass `--source-root /path/to/AROS` to select the source tree. With master the
-first new assertion is the Open result's guest FileHandle address. Use
+Direct `WaitForChar()` calls check the signed timeout, D0 and `IoErr()`
+against a recording DOS call for null, NIL, borrowed and projected handles.
+`test-filehandle-stale` also checks the results after a handle is closed.
+
+The private packet sender cases check port allocation, reuse and cleanup,
+a port of its own for a second task, a stale signal, foreign messages and
+an old carrier. The program lock must stay held through every sleep. They check the Process queue and program signals across
+immediate and delayed replies, faults, removal and missing timer service.
+CTRL-C arrives during sleep and stays pending after collection. A foreign
+message wakes a timed wait before the real reply arrives in the drain.
+`CheckSignal()` with every bit set must neither return nor clear the private
+wait signal.
+In the `SendPkt()` fixture a handler sends read, write, seek and resize
+packets to a projected file during the private wait, with `PutMsg()` and with
+`SendPkt()`. Each must come back with `ERROR_OBJECT_IN_USE` and without a
+native DOS call. A message to the program's own port is still queued. After
+the wait a seek with `SendPkt()` works again.
+
+The manual `WaitForChar()` cases check interactive streams, signed D2,
+both reply results, native fallback before submission, retry on a later
+call and the warning for missing timer service. A second task tries to use
+DOS during the wait: it writes to the same console and ends, closes it,
+waits on it too, or blocks in a native `Read()` on another console when the
+reply is already there. Each call must run only after the wait, and CTRL-C
+must not find a task that is gone. The stale handle fixture has no bound Process and must
+stay on the native path.
+Streams that do not report interactive keep the native call. AROS `PIPE:`
+reports interactive, so an eligible call uses the private port. The
+fixture models the pipe handler's unknown `ACTION_WAIT_CHAR` reply and
+checks both paths for zero in D0 and `ERROR_ACTION_NOT_KNOWN` in `IoErr()`.
+
+The `Read()` cases use a file while an interrupt handler of the program is
+armed. They check the packet arguments, the bytes and nothing else in
+program memory, both reply results and CTRL-C staying pending. A second task
+that wants to write to the same file, read from it, close it or block in a
+native `Read()` on a console gets its turn only after the read. The heap
+block of the buffer must be pinned from before the packet is sent until its
+reply is collected, also after a fault or a removal. Streams without an armed
+handler, streams without a DOS handler, nested callers, negative lengths, a
+missing private port and buffers outside one heap block or the root stack must
+reach native `Read()`.
+
+The console `Read()` cases let the console note the task behind the reply port
+and send CTRL-C there. The reader must get it, also when another task used the
+console before or wants to write during the read, and the read must still
+return the line. A line typed while the interrupt handler runs must arrive
+once and end the wait without another sleep. The buffer is on the root stack or
+in a pinned heap block.
+
+Pass `--source-root /path/to/AROS` to select the source tree. The runners
+require the current file projections and port helpers. Use
 `--prepare-only --build-dir /tmp/filehandle-packets` to extract sources
 without compiling.
 
@@ -2603,23 +2885,34 @@ The fixture includes observations derived from master at `9a0c82c1` and
 regressions for later chipset changes. The sequence covers custom and CIA byte
 and word accesses, beam rollover, IRQ priority and cadence, CIA masks and
 timer deadlines, Paula DMA requests and isolation between contexts.
+A native NTSC display checks the period of a DMA start and of each live
+change, from below the shortest one to zero, while the register keeps
+the program's value.
 The scripted E clock checks late VBlank polls, coalescing after a gap,
 low-word rollover and the remaining wait at 1 MHz and 709379 Hz.
 Forced PORTS, EXTER and AUD0 requests exercise server priority, masking,
 Z flag claims and vector precedence. For each of AUD0-AUD3, the wait path
 checks that a program's request is due immediately and dispatched once
-without a private audio allocation.
+without a private audio allocation. The query for a wait source must accept
+pending or playing audio with a handler and refuse a masked level, audio that
+only needs polling and a CIA line that no handler takes.
+The `SetIntVector()` cases read `INTREQR` on entry, acknowledge through
+`INTREQ` and check that clearing two bits skips the second vector. Leaving
+AUD0 set exercises retry on a clock poll and across calls to
+`M68KEmu_ServiceWaitIRQs()`. Pending VERTB, PORTS, EXTER and BLIT vectors
+must allow a positive wait while a fresh AUD0 remains immediately
+deliverable. Server chains retain end-of-chain acknowledgement.
 Startup reads match the running PAL A1200 for INTENAR, DMACONR, ADKCONR
 and POTGOR. The program checks VERTB before adding a server, masks and
 resumes frame delivery, removes the server, reads INTENAR and adds it
 again, and checks SOFTINT before calling the real `Cause`
 thunk. A recording callback distinguishes that call from the separate
 acknowledgement of an explicit SOFTINT request.
-The runner uses the chipset module when present. For master it extracts the
-equivalent clock, CIA and Paula code from their original files. Both paths
-use the selected tree's CPU callbacks and interrupt polling code with a
-fake CPU state, deterministic E clock and recording audio I/O. The
-fixture needs neither a native SDK nor a Moira checkout.
+The runner requires the chipset module, the interrupt callbacks and the
+CIA resource thunks of the selected tree. It uses that tree's CPU callbacks
+and interrupt polling code with a fake CPU state, deterministic E clock
+and recording audio I/O. The fixture needs neither a native SDK nor a Moira
+checkout.
 
 The runner also accepts `--source-root` directly. Use
 `--prepare-only --build-dir /tmp/chipset-bus` to retain the selected
@@ -2637,7 +2930,9 @@ make -C developer/debug/test/m68kemu_host test-paula-beginio \
 These targets select the Paula cases from the chipset bus fixture. The
 audio.device stub records flags, period and volume at BeginIO entry.
 The SendIO and DoIO stubs overwrite flags as Exec does. DMA writes must
-arrive with ADIOF_PERVOL and controls must carry ADIOF_PERVOL | IOF_QUICK.
+arrive with ADIOF_PERVOL, except a loop that waits behind another write, and
+controls must carry ADIOF_PERVOL | IOF_QUICK, or ADIOF_SYNCCYCLE | IOF_QUICK
+for ADCMD_FINISH.
 The checks cover the initial write, later writes and changes to period
 and volume while DMA is active. A quick period or volume update must
 skip WaitIO. The delayed flush exercises the shared control path after
@@ -2646,8 +2941,121 @@ After a private write fails, the fixture checks that the channel bit clears
 without an audio request or automatic retry. Setting the bit again, with or
 without a prior clear, must submit one write and latch the request on success.
 The stub distinguishes a plain abort from losing the channel to another program.
+On an allocated channel the loop is written on every tick, during the first
+pass and while it plays. The same pointer and length must send it once and
+never abort it. A new loop must wait for the end of the pass that plays,
+without cutting it, and can be replaced until then. A loop outside memory, a
+loop that failed and a stop with a new loop waiting are checked as well. If
+the control request could not be allocated, a new loop must start at once.
+The scripted E clock checks audio requests after channel and master DMA
+stops, including late reads, repeated clears, restart and level 4 delivery
+both while running and while waiting. It also checks `INTREQR` during a
+delayed flush and after a full wrap of the low clock word. An allocation
+change or a failed write alone must leave the corresponding request clear.
+A failed repeat on an attached channel still allows a request when the
+program stops DMA after a successful initial write. A word that ends after
+the program has removed its vector must acknowledge the request and mask
+that source alone. Periods below 124 must be timed as 124.
+Allocation results also go through `m68k_ioreq_out()`. The cases cover
+separate keys, a single-channel takeover, a free through an original or a
+copy, an aborted repeat with a lost key and close after a request was
+reused for a second allocation. Two attachments that cross while a third
+task has the Paula port must leave the channel to the last allocation, and
+a free during the wait or the flush of an attachment must win. If two opens
+collect their replies in the opposite order, the later allocation must keep
+its key and holder, and its close must free it, also when a copy made it or
+an open did.
+If one free grants a waiting allocation and a second one takes the channel by
+its higher precedence, the second must keep it. If a native program came
+between the two grants, so that the lower precedence is the last, closing the
+two opens in either order must leave the channel free, and each close must
+leave the other open's channel alone. The same must hold when a new allocation
+gets the key that a free has just ended, and when two opens were granted the
+same key. An allocation freed by its key before its reply is collected must
+not be attached. Without memory for the record of a grant, the command or the
+open must fail with `ADIOERR_ALLOCFAILED`, no unit and the submitted key before
+the device sees it, also when the submitting task ends before it collects the
+reply. The record must be freed once when the allocation fails or is aborted,
+and when its task ends or its open closes first. A grant to a wait that is
+stopped must be recorded once. An open without a length allocates nothing: it
+gets no record, whatever its `io_Unit` says. Deleting the copy that allocated
+a channel must leave it playing. A free must wait for the port unsent, and
+return an error if its task is stopped there. It must also collect a loop that
+plays and the one that waits behind it, as must the loss of the key. Freeing a
+stopped channel, or losing it to another open, must withdraw the request of
+its last word. An allocation whose reply is dropped with its request must be
+freed when the open closes.
+The locked cases check that each pass takes the registers the level 4
+handler left, including a completion between its pointer and length
+writes. They end with a free, a lock reply that reports theft or a lost
+key. One enabled source must put every channel of the same lock on passes,
+also one that starts later, and none of another key. With all of them masked
+the buffer must repeat in the device, and `INTREQR` must show the request of
+the start and of the end of each timed pass, also after a change of period or
+length. A first buffer outside memory must set none. If the registers name no
+memory during a pass, that pass must still set its request at the end, and so
+must each pass of a loop that was sent before. None may follow a write that
+fails, also when the poll that collects it comes late. The next valid one must
+play and set them again. A cleared request must stay clear until the next end, and a lost
+channel must not set one while its flush releases the program lock. The same
+length written again must send nothing and keep the timing, in passes as well,
+and another one must wait for the end of the pass. A source enabled after a
+new length must get an interrupt at the timed end. A source enabled before a
+new length is written must change the channels to passes and deliver the start
+request only if the program has not cleared it. That holds too when the source
+belongs to a channel already in passes. While another task has the Paula port,
+the enable must wait, and change nothing if the source is masked again by
+then. Without a lock it must not wait. The task that opened the device can
+exit while another task's locked channels go on playing. Tasks that locked
+channels of a shared open also exit in both orders, one of them while another
+task has the Paula port, and with a refused free. The open must survive them.
 At `cbfa7f45`, the device sees zero flags on writes and only IOF_QUICK on
 controls. No Moira checkout or native audio device is required.
+
+## Unlocked audio interrupts
+
+```sh
+make -C developer/debug/test/m68kemu_host test-audio-vector
+make -C developer/debug/test/m68kemu_host test-audio-vector-sanitize
+```
+
+These targets select the vector cases from the chipset bus fixture.
+`PYTHON` and `CXX` select the tools. The ordinary cases also run in
+`test` through `test-chipset-bus`.
+
+The unlocked mixer enables only AUD0 and starts all four channels on
+one key. It observes `INTREQ` during each write and checks that the handler
+finds AUD0 and all masked voices still pending on entry.
+It checks the `Wait()` deadline, changes the pointers and lengths and
+verifies that staggered completions reload the group together without
+an indefinite repeat, also for a length written during a pass. A channel
+outside the group must keep its repeat until its loop changes, and then until
+the end of the pass. Related cases cover stop, separate starts, holder
+teardown, key replacement, key loss and a pending lock on the only enabled
+vector. An older masked AUD2 must allow AUD1 to reload during AUD0 service.
+DMA started with `INTEN` off must deliver its first request when
+the program turns `INTEN` on.
+A peer taking level 3 during a native audio read must keep its dispatch.
+
+A separate case calls `m68k_OpenDevice()` for each unit. A recording
+device returns distinct keys. The case checks indefinite repeats with
+audio interrupts masked and single-cycle reloads with vectors enabled.
+The level 4 handler polls `INTREQR` with a bounded loop, including when
+peer completions arrive after entry. A second completion during a pointer
+and length update must wait for return. The case also checks a register
+stop through abort and flush, a mapped write through `audio_begin()` and
+`m68k_AbortIO()`, and isolation of surviving channels after close, abort,
+restart and key loss.
+
+The free case passes native `ADCMD_FREE` results through `m68k_ioreq_out()`
+for a copy and the holder. A voice stopped just before its free must leave
+no request for the handler. The case checks pending vector cancellation before
+polling, partial release and continued playback of the remaining channels.
+The command log must show no extra flush. With the Paula port bound,
+`audio_begin()` must wait before sending the free. Removing the waiter must
+leave the allocation intact. A subsequent free must cancel AUD0 while its
+own reply is still queued and AUD1 is playing. Native writes and replies
+are simulated.
 
 ## Chipset register histogram
 
@@ -2679,7 +3087,7 @@ compiling. The fixture needs no Moira checkout.
 make -C developer/debug/test/m68kemu_host test-chipset-blitter
 make -C developer/debug/test/m68kemu_host test-chipset-blitter-sanitize
 make -C developer/debug/test/m68kemu_host test-chipset-blitter \
-    CHIPSET_BLITTER_ARGS='--source-root /path/to/aros-at-a946d89f'
+    CHIPSET_BLITTER_ARGS='--source-root /path/to/AROS'
 ```
 
 The fixture exercises the production custom register callbacks against
@@ -2689,7 +3097,12 @@ chip and mapping boundaries, OCS/ECS size fields, DMA enable, BBUSY, BZERO
 and level-3 interrupt dispatch. The graphics tests select the guest LVOs from
 the production tables. A controlled nested callback stand-in checks
 ownership, queue order, guest callback registers, continuation through Z,
-cleanup and waiting. Both revisions run the same assertions.
+cleanup and waiting. During a private DOS wait `QBlit()`, `QBSBlit()` and
+`DisownBlitter()` must return while a blit has no DMA. After the wait their
+nodes must run once, or after the `DisownBlitter()` of the task that owns
+the blitter by then. After a fault or a removal the nodes stay queued for the
+teardown, and no cleanup call is expected. The source tree must have
+`m68k_blitter_resume()`.
 
 The ordinary target is part of `test`. It uses Python 3 and a C++20 compiler.
 Use `--prepare-only --build-dir /tmp/blitter` to prepare the fixture without
@@ -2703,7 +3116,7 @@ Run from the repository root.
 make -C developer/debug/test/m68kemu_host test-child-irq
 make -C developer/debug/test/m68kemu_host test-child-irq-sanitize
 make -C developer/debug/test/m68kemu_host test-child-irq \
-    CHILD_IRQ_ARGS='--suite child-irq --source-root /path/to/aros-at-a5e0f148 --moira-root /path/to/Moira'
+    CHILD_IRQ_ARGS='--suite child-irq --source-root /path/to/AROS --moira-root /path/to/Moira'
 ```
 
 The ordinary target is part of `test`. It uses Python 3, a C++20 compiler
@@ -2718,14 +3131,35 @@ two timed VBlank deliveries during an Exec `Wait()`, and a one-shot CIA-A
 interrupt on a runnable child. The fixture checks the supervisor IPL,
 the guest lock owner, and the callback's CPU context. A deterministic host
 clock and timer replace the native timer device. The runner reports each
-case and exits 1 if any case fails. All three are expected to fail on
-`a5e0f148`.
+case and exits 1 if any case fails. Both suites require a source tree
+with the predicate wait helper and the manual `WaitForChar()` entry.
+
+With all user signals allocated, the fixture holds a predicate false across
+two VBlank periods. It checks that a CIA-A timer armed during sleep and
+both VBlanks run on the waiting task before completion. It checks the
+timestamps, saved registers, pending program signal and empty waiter list.
+
+The child calls the installed manual `WaitForChar()` entry and, in cases of
+their own, the `Read()` entry with a heap buffer on a file and on a console. A
+simulated handler replies after two VBlank interrupts. The fixture checks both
+deliveries on the waiting child, the return value, the data read, the handler
+error and release of the private port at teardown.
+
+The runner checks the named DOS offsets against `dos.conf`. On each
+interrupt the server calls local DOS functions, a saved original
+`WaitForChar()` entry and generated `FGetC()`. The server also releases a
+DOS list lock and attempts to free a CLI. The fixture checks the release,
+the refused free in the call ring, the error seen through `Cause()`,
+the diagnostic limit and the outer reply's error. It also checks a nested
+`Delay()`, which keeps the lock, and the skipped requester window update on
+the waiting child. After the wait the parent calls the same `FGetC()` and
+gets a byte.
 
 The timer `WaitIO()` and `DoIO()` cases run with all user signals allocated.
 They check `DoIO()` submission through `BeginIO()` and quick return,
 VBlank deadlines inside the call, outer registers, quick and completed
-requests, stale and shared signals, ignored and foreign ports, reuse from a server
-and `AbortIO()`.
+requests, stale and shared signals, a port that loses its shadow after the
+reply, ignored and foreign ports, reuse from a server and `AbortIO()`.
 
 ## Chipset sources armed during Wait
 
@@ -2733,17 +3167,16 @@ and `AbortIO()`.
 make -C developer/debug/test/m68kemu_host test-chipset-wait-arm
 make -C developer/debug/test/m68kemu_host test-chipset-wait-arm-sanitize
 make -C developer/debug/test/m68kemu_host test-chipset-wait-arm \
-    CHILD_IRQ_ARGS='--source-root /path/to/aros-at-a946d89f --moira-root /path/to/Moira'
+    CHILD_IRQ_ARGS='--source-root /path/to/AROS --moira-root /path/to/Moira'
 ```
 
 The child IRQ fixture also runs four cross-task cases in `test`. When task A
 enters its native Wait, the simulated scheduler runs task B under the GIL.
 Task B installs a VBlank server, enables VBlank in INTENA, or starts a CIA-A
 timer. In the fourth case a VBlank timer is already scheduled, and task B
-starts a CIA-A timer with an earlier deadline. The same cases run against
-either source tree. They check the first guest IRQ's level and simulated
-delivery time, one private wake per arming sequence, and the guest Wait
-return mask. All four are expected to fail on `a946d89f`.
+starts a CIA-A timer with an earlier deadline. The cases check the first
+program IRQ's level and simulated delivery time, one private wake per
+arming sequence, and the program's Wait return mask.
 
 ## input.device handlers
 
@@ -2777,8 +3210,7 @@ and allocation, posting, freeing and context teardown with a live allocation.
 
 `make test-input-handlers-sanitize` runs the focused fixture with AddressSanitizer
 and UndefinedBehaviorSanitizer. Use `run_input_handlers.py --source-root PATH`
-to test another checkout. The master stub completes DoIO successfully and
-fails the check for an installed native handler.
+to test another checkout with the same input bridge.
 
 ## Engine calls while another one is out
 
@@ -2792,7 +3224,8 @@ make -C developer/debug/test/m68kemu_host test-engine-busy-sanitize
 The ordinary target is part of `test`. It uses Python 3, a C11/C++20 compiler
 with pthreads and Moira from `rom/m68kemu/Moira` (or `--moira-root`).
 `ENGINE_BUSY_ARGS` passes runner options such as `--source-root PATH` or
-`--build-dir PATH`.
+`--build-dir PATH`. The selected tree must include `wait_until()` and
+`packet_reply_port()`.
 
 The runner compiles the production `m68kemu_moira.cpp` and `m68kemu_chipset.c`
 with the lock, engine and chipset waits, and task and timer cleanup extracted
@@ -2803,6 +3236,13 @@ answers `M68KENG_ERR_STATE` to any call made while another is out, as a real
 domain does. The busy cases park a task's engine call in a Paula register
 write with the program's lock released.
 
+Dropping a task without a timer must free its private DOS port and clear
+the wake bit before reuse.
+A second task that asks for the lock during a private DOS wait must stay out
+while the waiter sleeps, after a stray wake and until the waiter has its
+result, with and without timer service. This runs on the real lock.
+A task that is out in an input handler command, or waits for the semaphore
+of these commands, must be seen before such a wait begins.
 The first-task reuse case uses the real drop and forget steps before placing
 the replacement task in a child slot. It checks engine eligibility and a
 nested interpreter callback. The same calls run with a NULL-task orphan when
@@ -2838,7 +3278,9 @@ target unwinds. Separate instructions witness the inner and outer callback
 frames and the skipped finalPC. The check observes no loop increment after
 removal. Empty 68k ports and native ports signalling their
 own runner exercise both bridge `WaitPort()` paths with post-wait and finalPC
-markers. Two removers can pin one runner, and removing a waiting remover
+markers. A peer also deletes or replaces the port during the wait, also one
+that signals another task. The call must return zero although the old
+native queue holds a message. Two removers can pin one runner, and removing a waiting remover
 drops its pin while leaving the first stop pending. A held native Paula call
 lets the caller continue at the deadline, including on the orphan state
 and during a held `CMD_FLUSH` after the previous reclaim returns. The
@@ -3212,6 +3654,58 @@ The ExecBase refresh also checks that a native sync preserves `AttnFlags`.
 `test_engine.cpp` checks the word and the 68k startup test of `AFF_68881`
 after root CPU selection.
 
+## Rejected device commands
+
+`test-device-ioreqs-cleanup` reuses a standard request for
+`NSCMD_DEVICEQUERY` and another unknown command. The device double
+rejects each without touching the count or the short buffer. The cases
+check zero and nonzero program counts, buffer guards and an asynchronous
+completion that supplies its own count on error.
+
+## Device reply interrupts
+
+```sh
+make -C developer/debug/test/m68kemu_host test-device-softint
+make -C developer/debug/test/m68kemu_host test-device-softint-sanitize
+```
+
+These targets select the `PA_SOFTINT` cases from the device cleanup
+fixture. `PYTHON` and `CC` select the tools. The ordinary cases also run
+in `test` through `test-device-ioreqs-cleanup`.
+
+The fixture opens a timer with a zero reply port, names a `PA_SOFTINT`
+port before `SendIO()` and supplies a native completion inside `Wait()`.
+Its doubles supply no chipset deadline, so the private reply must reach a
+task that sleeps without a timer. A stand-in for the nested CPU checks the
+`Cause()` registers, takes the 68k request with `GetMsg()` and submits it
+again through `BeginIO()`. An immediately due reply must wait for another
+round. The cases also cover abort and collection, quick completion, a
+switch to `PA_SIGNAL`, port reuse, close, a console reply across
+`Disable()`, a handler that leaves the reply queued and task exit. A failed
+port replacement must keep the old twin ready. `WaitPort()` must see a
+reply left there after a private wake. A peer serves its own port during
+the first handler's `DoIO()` and changes its port flags before exit.
+A refused command and a copied request run the interrupt of the port they
+name, and a deleted port runs none. After the submitter of an audio original
+ends and the program makes the port ordinary, the next submission must
+signal the program's own bit. `Delay()` and `WaitTOF()` must run the
+interrupts of replies that arrive meanwhile. If the timer of the bridge cannot
+be opened, `WaitTOF()` must stay native.
+A private `ACTION_READ` packet stays out while an audio request comes back and
+is written again by its interrupt. The wait and the handler must keep the
+program lock all the time. `test-filehandle-packets` runs the installed
+`Read()` for a file and a console with such a reply expected and no chipset
+interrupt armed.
+
+With several replies on one port, the interrupt must run for the queue head
+first. If the handler leaves that one there, the others follow in the order of
+their request slots, which can differ from that of completion. A second port
+whose request is submitted again after each interrupt must not hold them up. A copied audio request goes
+through `audio_begin()`, delivers its own address to the
+handler, is submitted again there and notifies again on the second
+completion. The native devices, the signal scheduler and 68k execution are
+simulated.
+
 ## Device requests at task exit
 
 Both targets below are part of `test` and have `-sanitize` variants.
@@ -3232,11 +3726,48 @@ exit; a unitless request skipping `AbortIO()` and closing if it completes
 within the bound or deferring otherwise; a departing Process exiting during
 the close drain lock drop without calling `WaitIO()` on the lost port; and
 a peer collecting a request before Process exit sets `lost_process_port`).
+The timer predicate ignores a peer's signal bit and stops when the peer's
+Process port is lost, even if the request is still pending.
 A nested timer `WaitIO()` cannot take the outer waiter's slot. A peer
 `GetMsg()` during collection leaves no reply for a second removal.
-A stopped timer `DoIO()` clears its waiting mark without copying out the result.
-`test-input-handlers` covers `CloseDevice()` on `input.device`, including
-handler removal and linked handler replies. Cleanup leaves the binding and
+The idle request cases cover unmapped and open requests, `WaitIO()` after
+`CheckIO()`, and another wait after collection with `WaitIO()` or `GetMsg()`.
+They reopen `input.device` with `IND_ADDHANDLER` or `IND_REMHANDLER` still
+set, then submit that command to check that a posted reply remains
+collectible. The fixture uses `input_handler_complete()` to post the reply.
+It submits again after `CheckIO()` and collects just the new handler reply.
+The fixture removes a middle reply, skips poisoned links on a removed
+node and stops on a cycle. It submits two audio writes with only `CheckIO()`
+between them and repeats the pair without polling. Each write leaves one
+reply. The fixture checks for one log entry when a pending `ADCMD_ALLOCATE`
+or `ADCMD_FREE` result prevents reuse, then polls and submits again.
+It calls `m68k_msgport_destroy()` with active and idle bindings, checks the
+diagnostic and both audio destinations, then uses a private queue until
+a new program port is available. The menu lifecycle fixture checks that a
+busy UserPort blocks disabling events and closing the window. Retrying
+the close drops the port shadow. The port lifecycle fixture checks signal
+ownership across refusal and successful deletion.
+A release hook checks the quick flag and node type visible to a peer
+between a quick console write and native `DoIO()`.
+A peer calls `WaitIO()` after a child exit drain, a stopped `WaitIO()`
+and a stopped timer `DoIO()`. Each case checks that the program receives
+the native result without a second removal. If the child already polled
+the result, its exit leaves fields the peer prepared alone.
+On an original audio request, a peer receives the native error after a
+stopped wait while the program fields stay unchanged.
+An original audio request opens without channels when the reply field
+names a shadow that is not a port. The private queue must survive a failed
+refresh and give way to a valid port on the first command. A copied audio
+request with such a field is not submitted, and a console request keeps
+the port it was opened with.
+
+`test-input-handlers` covers quick completion, collection with `WaitIO()`
+and `GetMsg()`, and `CloseDevice()` with an uncollected error reply
+followed by an unrelated message. A peer tries to poll and wait during
+registration.
+A pre-bound copy posts its own reply and installs a handler on the open.
+An equal open inherits both. The last close collects the reply and removes
+the handler. Automatic cleanup leaves the binding and
 links of a possible input handler reply untouched, including a linked reply,
 a reopened request with an old command and a reply already taken by a native
 consumer. As before, a handler reply still queued on a 68k child's Process
@@ -3246,7 +3777,7 @@ reply for the DOS packet. The explicit `WaitIO()` case completes after the
 cleanup poll budget.
 
 `test-input-close-drain-race` models a drain during handler removal and
-replaces a request during a close delay. Non-audio close polls for an
+replaces a request during a close delay. The extracted `io_close_ready()` polls for an
 existing mark, rechecks after handler removal and each delay, and leaves a
 changed binding alone. Reuse of the same native address and program address
 in the same slot can pass the check. A deferred close stays deferred until
@@ -3258,7 +3789,7 @@ The completion poll is bounded per request. Native Paula, abort,
 synchronous I/O, close, input handler removal and program lock
 reacquisition can outlast it. Synchronous audio `DoIO()` can block
 when its existing port cannot wake the caller. Audio `WaitIO()` retains
-its native waiting behavior. An eligible non-quick refusal writes
+its native waiting behavior. An eligible non-quick audio busy refusal writes
 `IOERR_UNITBUSY` and posts no reply. The program must serialize
 collection through `WaitIO()` and `GetMsg()`.
 
@@ -3285,6 +3816,17 @@ through completion. The fixture models replies and lock drops with
 doubles and quarantines freed allocations.
 
 `DEVICE_IOREQS_CLEANUP_ARGS` and `INPUT_CLOSE_DRAIN_RACE_ARGS` pass runner
-options such as `--source-root PATH`. Pointed at master, which has no
-task-end drain, the runners leave out the functions this change adds and
-the fixtures fail on their checks: that is the negative control.
+options such as `--source-root PATH`. Both runners require the drain,
+copy and command preparation helpers. The request cleanup runner also
+requires the task-end, handler completion and timer predicate
+definitions in that tree.
+
+`test-device-ioreqs-cleanup` also checks the clipboard change hook and post port,
+trackdisk change interrupts and keyboard reset controls through `DoIO()`,
+`SendIO()` and quick and non-quick `BeginIO()`. A recording device accepts
+the open and records the data pointer without following it. The fixture
+checks the program's memory, reply collection, close with an unread reply,
+null `TD_REMOVE` and ordinary commands through the same entry points.
+It reuses the trackdisk request for removal and ordinary I/O without
+collecting the add reply, with both a program port and a null reply port.
+`TD_MOTOR` shares its number with `CBD_POST` and must still reach trackdisk.

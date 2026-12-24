@@ -23,11 +23,7 @@ struct Node { UBYTE ln_Type; };
 struct Task { struct Node tc_Node; };
 struct MsgPort { int unused; };
 struct Process { struct Task pr_Task; IPTR pr_CLI; struct MsgPort pr_MsgPort; };
-#ifdef FIXTURE_GIL_QUEUE
 #include "gil_type.inc"
-#else
-struct SignalSemaphore { struct Task *ss_Owner; WORD ss_QueueCount; };
-#endif
 struct M68KStructLayout { UWORD shadow_type; };
 struct M68KEngWaiter;
 struct M68KTaskState
@@ -49,11 +45,7 @@ struct M68KEmuContext
     struct Task *emu_task, *this_task, *eng_caller;
     BOOL main_task_reused;
     struct M68KEngWaiter *eng_waiters;
-#ifdef FIXTURE_GIL_QUEUE
     struct M68KGil gil;
-#else
-    struct SignalSemaphore gil;
-#endif
     struct M68KTaskState tasks[M68KEMU_MAX_TASKS];
     char program_name[32];
     UWORD num_shadows;
@@ -95,24 +87,14 @@ static void record_write32(struct M68KEmuContext *ctx, ULONG addr, ULONG value)
 
 static struct Task *FindTask(CONST_STRPTR name) { assert(!name); return current; }
 #define THUNK_PTR(n) (cpu)
-#ifdef FIXTURE_GIL_QUEUE
 /* This fixture switches native tasks after release. The contended path is
    exercised by test_execbase_private. */
 static ULONG Wait(ULONG mask) { (void)mask; abort(); }
 static void Signal(struct Task *task, ULONG mask) { (void)task; (void)mask; abort(); }
 static void Forbid(void) {}
 static void Permit(void) {}
-#else
-static void Forbid(void) { abort(); }
-static void Permit(void) { abort(); }
-static void InitSemaphore(struct SignalSemaphore *sem) { sem->ss_Owner = NULL; }
-static void ObtainSemaphore(struct SignalSemaphore *sem)
-{ assert(!sem->ss_Owner); sem->ss_Owner = current; }
-static void ReleaseSemaphore(struct SignalSemaphore *sem)
-{ assert(sem->ss_Owner == current); sem->ss_Owner = NULL; }
-#endif
 
-static unsigned task_slot(const struct M68KEmuContext *ctx, struct Task *task)
+static unsigned task_slot(const struct M68KEmuContext *ctx, const struct Task *task)
 {
     if (task == &worker.pr_Task)
         return 1;
@@ -139,30 +121,23 @@ static struct M68KTaskState *m68k_ts(struct M68KEmuContext *ctx)
     return ts;
 }
 
-#ifdef FIXTURE_BLITTER
 static void m68k_blitter_task_drop(struct M68KEmuContext *ctx, struct Task *task)
 {
     assert(task == current);
     (void)ctx;
 }
-#endif
 
-#ifdef FIXTURE_IRQ_DROP
 static void m68k_chipset_irq_task_drop(struct M68KEmuContext *ctx, struct Task *task)
 {
     assert(task == current);
     (void)ctx;
 }
-#endif
 
 static void m68k_ts_timers_free(struct M68KTaskState *ts) { (void)ts; }
 static void M68KEmu_FreeNestCpus(struct M68KEmuContext *ctx, struct M68KTaskState *ts)
 { (void)ctx; (void)ts; }
 static void m68k_socket_task_end(struct M68KEmuContext *ctx, struct M68KTaskState *ts)
 { (void)ctx; (void)ts; }
-#ifndef SIGF_M68KEMU
-static void FreeSignal(BYTE signal) { (void)signal; abort(); }
-#endif
 static void FreeVec(APTR ptr) { (void)ptr; abort(); }
 static void Remove(struct Node *node) { (void)node; abort(); }
 static void FreeMem(APTR ptr, ULONG bytes) { (void)ptr; (void)bytes; abort(); }
@@ -337,7 +312,6 @@ int main(void)
     current = &worker.pr_Task;
     m68k_gil_obtain(ctx);
     guest_check_task(ctx, worker_shadow, "worker exit callback still reads the worker shadow");
-#ifdef HAVE_GIL_HOLD
     ctx->forbid = 3;
     ctx->disable = 1;
     m68k_nest_counts(ctx);
@@ -352,12 +326,10 @@ int main(void)
           "nested exit hold preserves guest nesting");
     check(guest_this_task(ctx) == worker_shadow && this_task_writes == writes,
           "nested exit hold preserves the worker's ThisTask");
-#endif
     m68k_ts_drop(ctx);
     check(guest_this_task(ctx) == 0, "retiring owner clears ThisTask before release");
     m68k_gil_release(ctx);
 
-#ifdef HAVE_GIL_HOLD
     /* A native exit helper can take the GIL after dropping its task state. */
     writes = this_task_writes;
     m68k_gil_hold(ctx);
@@ -370,7 +342,6 @@ int main(void)
           ctx->mem[SYSBASE + M68K_EXECBASE_TDNESTCNT] == 1 &&
           ctx->mem[SYSBASE + M68K_EXECBASE_IDNESTCNT] == 0,
           "lock-only exit leaves the guest ExecBase counts alone");
-#endif
 
     current = &main_process.pr_Task;
     m68k_gil_obtain(ctx);
