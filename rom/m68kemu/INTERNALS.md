@@ -1312,7 +1312,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 |-------|---------|---------|------|
 | `m68kemu_thunks_exec` | exec.library | 96 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_dos` | dos.library | 83 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_intuition_manual` | intuition.library | 52 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_intuition_manual` | intuition.library | 54 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_graphics_manual` | graphics.library | 47 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_gadtools_manual` | gadtools.library | 15 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_utility_manual` | utility.library | 20 | `m68kemu_thunks.c`, `m68kemu_tags.c` |
@@ -1331,7 +1331,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `boopsi_tab` | "boopsi" pseudo-library | 1 | `m68kemu_boopsi.c` |
 | `clib_plain`, `clib_layout`, `clib_nodes`, `clib_listbrowser` | class libraries | 1, 3, 5, 6 | `m68kemu_boopsi.c` |
 
-The library tables together hold 482 entries.
+The library tables together hold 484 entries.
 The manual DOS entry at -204 takes precedence over the generated
 `WaitForChar()` entry.
 
@@ -1725,14 +1725,16 @@ refuses a borrowed address.
 `m68k_layer_shadow()` seeds the drawing state once. `layer_fields()`
 refreshes the bounds, flags and scroll offsets, for a layer that the
 caller has from the same call. The port's BitMap is the one in the copy
-of the window's screen, set once. That link leads out of the pair, as
-before. `Layer.Window`, LayerInfo, SuperBitMap and the layers in front
-and behind read zero, as their copies can go while the pair stays. The
-bridge leaves DamageList, ClipRect, ClipRegion, SuperClipRect, Lock and
-BackFill clear. Scroll offsets and the port's Layer and BitMap are
-one-way snapshots. Normal pen and text edits use the RastPort bridge.
-The bridge reuses drawing history slots from released pairs before
-evicting a live entry. A full table can still lose an edit on eviction.
+of the window's screen, or of the screen whose title bar it is, set with
+the pair. These two links lead out of a pair. `Layer.Window`, LayerInfo,
+SuperBitMap and the layers in front and behind read zero, as their
+copies can go while the pair stays. `Screen.BarLayer` has an owner of
+its own, below. The bridge leaves DamageList, ClipRect, ClipRegion,
+SuperClipRect, Lock and BackFill clear. Scroll offsets and the port's
+Layer and BitMap are one-way snapshots. Normal pen and text edits use
+the RastPort bridge. The bridge reuses drawing history slots from
+released pairs before evicting a live entry. A full table can still lose
+an edit on eviction.
 
 The layer copy of a child window, one with a parent, is left as the open
 made it: `rp`, the bounds, and zero in all other fields. The child's
@@ -1778,9 +1780,11 @@ own layer is gone, and `layer_retire()` marks both of its records
 `saved_addr_only`: the program's addresses still resolve, but no lookup
 by native address gives them, and no refresh writes into the kept block.
 `m68k_layer_disown()` marks them at once at a class close, and
-`layer_supersede()` when a new pair is made for the layer. The window
-record has no such mark, so that lookup still finds the old window copy
-first, and an object's answer gives that copy.
+`layer_supersede()` when a new pair is made for the layer. The pair of a
+title bar has a screen as its owner and is not held to that rule: it is
+released with the screen's hold on it. The window record has no such
+mark, so that lookup still finds the old window copy first, and an
+object's answer gives that copy.
 
 Limit: `native_to_m68k()` with type 0, for a pointer that an attribute
 or a method returns, has a bare address and cannot tell that it is a
@@ -1791,6 +1795,29 @@ lookup with the new layer in hand, or a new pair for that layer, retires
 the kept one. If only the address of the port is used again nothing
 retires the pair: `m68k_method_rp()` makes a port of its own, but a
 lookup without a type goes on giving the old port.
+
+**Screen bars** (`m68kemu_shadow.c`, `m68kemu_thunks.c`)
+
+`m68k_screen_bar()` publishes one borrowed pair through every mapped
+alias of the same screen. The program's own screen holds the pair until
+close or replacement. For a foreign screen, `screen_bar_ref()` counts the
+visitors, including the locks taken for a public screen list. Balance each
+lock with its unlock. The final release clears BarLayer and retires the
+pair before the native visitor lock goes away. A snapshot alone gets a
+zero BarLayer, and so does one that the program reached through a window
+on the screen: the window can close where nothing tells the bridge, and
+the pair would then outlive the screen. `m68k_same_screen()` matches the
+owner of a pair among the copies of a screen, and never a window that was
+once at the screen's address.
+
+`CloseScreen` preserves mappings on refusal. On success,
+`screen_forget()` splices each alias out of the published NextScreen
+chain, makes the successor of a removed head the new `FirstScreen` and
+drops the bar, the aliases and their embedded Layer_Info, ViewPort and
+RastPort entries. `CloseWorkBench` requires the public Workbench node to
+match the ColorMap and BarLayer from `GetScreenData`. A missing or
+mismatched node returns FALSE. The bridge drops the list lock before
+native close and retires the identified screen on success.
 
 **graphics.library** (`m68kemu_thunks.c`)
 
@@ -2189,6 +2216,7 @@ struct {
     UBYTE child_window;         /* a Window with a parent, or a Layer copy of one */
     ULONG layer_owner;          /* owner address of a borrowed Layer */
     ULONG window_layer;         /* the Layer copy made for this Window */
+    ULONG bar_refs;             /* visitors of a foreign Screen */
     BPTR  stream_native[3];     /* the native pr_CIS, pr_COS, pr_CES last written ... */
     ULONG stream_handle[3];     /* ... and the handles they had */
     UBYTE exec_task;            /* a Task the program started with AddTask() */
@@ -2300,7 +2328,7 @@ recursively, but every generated layout sets `sub_layout = NULL`, so an SF_PTR
 field is either an already registered shadow or 0. The embedded structures a
 program needs are wired by hand: `setup_window_shadow()` (RPort, WLayer,
 UserPort, WScreen), `open_screen()` and `m68k_screen_extras()` (ViewPort,
-RastPort, ColorMap, BitMap), `m68k_drawinfo_extras()` (pens, font),
+RastPort, Layer_Info, BarLayer, ColorMap, BitMap), `m68k_drawinfo_extras()` (pens, font),
 `m68k_textfont_extras()` (glyph data for programs that render text themselves),
 `m68k_process_of()` (`pr_MsgPort`, CLI).
 

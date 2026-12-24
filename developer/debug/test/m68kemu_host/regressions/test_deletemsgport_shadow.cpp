@@ -229,6 +229,7 @@ static int g_log_calls = 0;
 static void m68k_log(struct M68KEmuContext *, const char *, ...) { g_log_calls++; }
 #define D(x) do { (void)0; } while (0)
 
+static void m68k_rp_remove(const struct M68KEmuContext *, ULONG) { std::abort(); }
 static void m68k_layer_release(const struct M68KEmuContext *, ULONG) { std::abort(); }
 static void m68k_layer_disown(const struct M68KEmuContext *, ULONG) { std::abort(); }
 static void m68k_screen_extras(struct M68KEmuContext *, ULONG, struct Screen *) {}

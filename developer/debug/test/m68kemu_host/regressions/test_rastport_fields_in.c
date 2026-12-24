@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 typedef uint8_t UBYTE;
 typedef int8_t BYTE;
@@ -79,6 +80,7 @@ struct Screen
     struct ViewPort ViewPort;
     struct RastPort RastPort;
     struct Layer_Info LayerInfo;
+    struct Layer *BarLayer;
     struct TextAttr *Font;
     WORD MouseY, MouseX;
     UBYTE BarHeight, BarVBorder, BarHBorder, MenuVBorder, MenuHBorder;
@@ -125,6 +127,7 @@ struct M68KEmuContext
         UBYTE child_window;
         ULONG layer_owner;
         ULONG window_layer;
+        ULONG bar_refs;
     } shadow_map[M68KEMU_MAX_SHADOWS];
     UWORD num_own_rps;
     struct { ULONG mrp; APTR rp; UBYTE seen[M68KEMU_RP_SEEN_SIZE]; } rp_seen[M68KEMU_RP_SEEN_MAX];
@@ -132,7 +135,7 @@ struct M68KEmuContext
     struct M68KSysRequestText *sysrequest_texts;
     BOOL trace_calls;
     ULONG plane_base, plane_size, plane_bpr, plane_rows, plane_depth;
-    struct Screen *plane_screen;
+    struct Screen *plane_screen, *cbm_screen;
     ULONG cbm_bpr, cbm_depth;
 };
 
@@ -298,8 +301,20 @@ static ULONG M68KEmu_HeapAlloc(struct M68KEmuContext *ctx, ULONG size, ULONG fla
     return addr;
 }
 
-static struct Screen *LockPubScreen(CONST_STRPTR name) { (void)name; return NULL; }
-static void UnlockPubScreen(CONST_STRPTR name, struct Screen *s) { (void)name; (void)s; }
+static struct Screen *public_screen;
+static unsigned visitors;
+static struct Screen *LockPubScreen(CONST_STRPTR name)
+{
+    (void)name;
+    if (public_screen) visitors++;
+    return public_screen;
+}
+static void UnlockPubScreen(const UBYTE *name, const struct Screen *s)
+{
+    (void)name;
+    if (s != public_screen || !visitors) abort();
+    visitors--;
+}
 /* the font a program asks for is not under test here */
 static BOOL textattr_in(struct M68KEmuContext *ctx, ULONG m68k_ta, struct TextAttr *ta)
 {
@@ -320,7 +335,51 @@ static ULONG screen_mode_pick(const struct screen_req *r, ULONG mode, ULONG dept
 static ULONG GetVPModeID(struct ViewPort *vp) { (void)vp; return INVALID_ID; }
 static ULONG GetBitMapAttr(struct BitMap *bm, ULONG attr) { (void)bm; (void)attr; return 8; }
 
-static BOOL CloseScreen(struct Screen *s) { (void)s; return TRUE; }
+struct Node { CONST_STRPTR ln_Name; };
+struct PubScreenNode { struct Node node; struct Screen *psn_Screen; };
+struct List { struct PubScreenNode wb; };
+static struct List public_screens = { { { "Workbench" }, &screen } };
+#define ForeachNode(list, n) for ((n) = &(list)->wb.node; (n); (n) = NULL)
+static BOOL list_locked;
+static unsigned list_lookups;
+static unsigned wb_closes;
+static BOOL allow_close;
+static BOOL CloseScreen(const struct Screen *s)
+{
+    if (s != &screen) abort();
+    return allow_close;
+}
+static struct List *LockPubScreenList(void)
+{
+    if (list_locked) abort();
+    list_locked = TRUE;
+    return &public_screens;
+}
+static struct PubScreenNode *FindName(struct List *list, CONST_STRPTR name)
+{
+    if (!list_locked || list != &public_screens || strcmp(name, "Workbench")) abort();
+    list_lookups++;
+    return list->wb.psn_Screen ? &list->wb : NULL;
+}
+static void UnlockPubScreenList(void)
+{
+    if (!list_locked) abort();
+    list_locked = FALSE;
+}
+static BOOL GetScreenData(struct Screen *wb, ULONG size, ULONG type, const struct Screen *s)
+{
+    if (!list_locked || size != sizeof(screen) || type != WBENCHSCREEN || s) abort();
+    *wb = screen;
+    return TRUE;
+}
+static LONG CloseWorkBench(void)
+{
+    if (list_locked) abort();
+    wb_closes++;
+    return allow_close;
+}
+#define pens_forget(ctx, cm) ((void)(cm))
+#define screen_bitmap_drop(ctx) abort()
 static void SetRast(struct RastPort *rp, ULONG pen) { (void)rp; (void)pen; }
 static void m68k_aga_palette(const struct M68KEmuContext *ctx, const struct Screen *s)
 {
@@ -426,6 +485,8 @@ static LONG DeleteLayer(LONG dummy, const struct Layer *l)
     (void)l;
     return TRUE;
 }
+
+static void SetAPen(struct RastPort *rp, ULONG pen) { rp->FgPen = (BYTE)pen; }
 
 #include "thunks.inc"
 
@@ -915,7 +976,7 @@ static void check_native_reused(struct M68KEmuContext *ctx, BOOL seen, BOOL same
     ULONG mrp = m68k_method_rp(ctx, b.rp, &owned);
     check(mrp && mrp == owned && mrp != old.mrp && !m68k_read32(ctx, mrp + M68K_RP_LAYER) &&
           pair_kept(ctx, old, &saved), "a method gets a port of its own, not that of the older pair");
-    if (owned) shadow_remove(ctx, owned);
+    if (owned) m68k_rp_remove(ctx, owned);
     /* The calls above met the older layer's address only if it is used again.
        With the port's alone nothing retires the older pair: a known limit. */
     BOOL retired = seen || same_layer;
@@ -1094,13 +1155,13 @@ static void check_no_links(struct M68KEmuContext *ctx, BOOL child, ULONG event)
     if (event) class_method(ctx, &a, event, FALSE);
     check(shadow_lookup(ctx, ca.mw) == (event ? NULL : a.w) && pair_works(ctx, ca, &a),
           "a window closed by its class or unseen leaves the pair");
-    shadow_destroy(ctx, shadow_find_layout("Screen"), ms);
+    screen_forget(ctx, old);
     check(!shadow_lookup(ctx, ms) && links_zero(ctx, ca.ml),
           "with the window and its screen closed the pair leads to neither");
     shadow_remove(ctx, bm);
     drop_copy(ctx, ca);
     drop_copy(ctx, co);
-    ctx->num_shadows = count;
+    check(ctx->num_shadows == count, "no record of either is left");
     heap_next = start;
     native_close(&p);
     native_close(&a);
@@ -1131,6 +1192,152 @@ static void check_screen_gone(struct M68KEmuContext *ctx, ULONG ms)
     shadow_destroy(ctx, shadow_find_layout("Screen"), mold);
     native_close(&a);
     free(old);
+}
+
+static void check_bar_layer(struct M68KEmuContext *ctx, ULONG ms)
+{
+    ULONG bar = m68k_read32(ctx, ms + M68K_SCR_BARLAYER);
+    ULONG mrp = (bar && m68k_in_mem(ctx, bar, M68K_SIZEOF_LAYER_SHADOW))
+        ? m68k_read32(ctx, bar + M68K_LAYER_RP) : 0;
+    struct FakeCPU cpu = { .a = { 0, mrp }, .d = { 6 } };
+
+    check(mrp && resolve_rp(ctx, mrp) == screen.BarLayer->rp &&
+          m68k_read32(ctx, mrp + M68K_RP_BITMAP) == ms + M68K_SCR_BITMAP &&
+          links_zero(ctx, bar),
+          "BarLayer has a native RastPort and the screen's bitmap, and no other link");
+    if (mrp && shadow_lookup(ctx, mrp))
+        thunk_gfx_SetAPen(ctx, &cpu);
+    check(screen.BarLayer->rp->FgPen == 6, "SetAPen reaches the title bar");
+    unsigned before = deletions;
+    cpu.a[1] = bar;
+    check(bar && !thunk_layers_DeleteLayer_m(ctx, &cpu) && deletions == before,
+          "DeleteLayer refuses a borrowed bar");
+    cpu = (struct FakeCPU){ .a = { 0x1600, ms }, .d = { M68K_SIZEOF_SCREEN, CUSTOMSCREEN } };
+    check(thunk_intuition_GetScreenData_m(ctx, &cpu), "copy the open screen through GetScreenData");
+    ULONG alias = native_to_m68k(ctx, &screen, shadow_find_layout("Screen")->shadow_type);
+    check(alias && alias != ms && m68k_read32(ctx, alias + M68K_SCR_BARLAYER) == bar &&
+          shadow_lookup(ctx, alias + M68K_SCR_LAYERINFO) == &screen.LayerInfo,
+          "the generated screen copy shares the bar and registers its own LayerInfo");
+    cpu.a[0] = ms;
+    allow_close = FALSE;
+    check(!thunk_intuition_CloseScreen(ctx, &cpu) && shadow_lookup(ctx, alias) == &screen &&
+          shadow_lookup(ctx, mrp) == screen.BarLayer->rp, "refusal keeps the aliases drawable");
+    allow_close = TRUE;
+    check(thunk_intuition_CloseScreen(ctx, &cpu) && !shadow_lookup(ctx, ms) &&
+          !shadow_lookup(ctx, alias) && !shadow_lookup(ctx, alias + M68K_SCR_LAYERINFO) &&
+          !shadow_lookup(ctx, alias + M68K_SCR_VIEWPORT) &&
+          !shadow_lookup(ctx, alias + M68K_SCR_RASTPORT), "successful close retires both aliases");
+    check(bar && mrp && !shadow_lookup(ctx, bar) && !shadow_lookup(ctx, mrp) &&
+          !shadow_lookup(ctx, ms + M68K_SCR_LAYERINFO) &&
+          !shadow_lookup(ctx, ms + M68K_SCR_VIEWPORT) &&
+          !shadow_lookup(ctx, ms + M68K_SCR_RASTPORT),
+          "screen cleanup releases the title bar and embedded mappings");
+
+    ms = shadow_create_by_name(ctx, "Screen", &screen);
+    check(ms && !m68k_read32(ctx, ms + M68K_SCR_BARLAYER),
+          "a foreign screen snapshot alone has no bar");
+    public_screen = &screen;
+    cpu = (struct FakeCPU){ 0 };
+    ULONG saved_heap = heap_next;
+    heap_next = HEAP_END;
+    check(thunk_intuition_LockPubScreen_m(ctx, &cpu) == ms && visitors == 1 &&
+          !m68k_read32(ctx, ms + M68K_SCR_BARLAYER), "a visitor can outlive a failed bar allocation");
+    cpu.a[1] = ms;
+    thunk_intuition_UnlockPubScreen_m(ctx, &cpu);
+    heap_next = saved_heap;
+
+    /* Each lock gets a different pair address from this heap. */
+    ctx->mem[WIN_RP + 25] = 12;
+    for (unsigned i = 0; i <= M68KEMU_RP_SEEN_MAX; i++)
+    {
+        check(thunk_intuition_LockPubScreen_m(ctx, &cpu) == ms &&
+              m68k_read32(ctx, ms + M68K_SCR_BARLAYER), "short lock has a bar");
+        thunk_intuition_UnlockPubScreen_m(ctx, &cpu);
+    }
+    check(!visitors && !m68k_read32(ctx, ms + M68K_SCR_BARLAYER) &&
+          resolve_rp(ctx, WIN_RP)->FgPen == 12, "short locks preserve a pending pen edit");
+
+    struct Window owned = { .WScreen = &screen };
+    ULONG held = attr_out(ctx, 1, WINDOW_Window, (IPTR)&owned);
+    check(held && m68k_read32(ctx, held + M68K_WIN_WSCREEN) == ms && !m68k_read32(ctx, ms + M68K_SCR_BARLAYER),
+          "a window alone does not hold the bar of a foreign screen");
+    /* A pair of a window that was once at the screen's address. */
+    struct RastPort old_port = { 0 };
+    struct Layer old_layer = { .rp = &old_port };
+    ULONG old_window = shadow_register(ctx, 0x1700, &screen, M68K_SHADOW_WINDOW);
+    ULONG old_pair = m68k_layer_shadow(ctx, &old_layer, old_window);
+    check(thunk_intuition_LockPubScreen_m(ctx, &cpu) == ms && visitors == 1, "lock a foreign screen");
+    bar = m68k_read32(ctx, ms + M68K_SCR_BARLAYER);
+    mrp = m68k_read32(ctx, bar + M68K_LAYER_RP);
+    check(bar && mrp && thunk_intuition_LockPubScreen_m(ctx, &cpu) == ms && visitors == 2,
+          "nested visitors share the bar");
+    cpu.a[1] = ms;
+    thunk_intuition_UnlockPubScreen_m(ctx, &cpu);
+    check(visitors == 1 && shadow_lookup(ctx, mrp) == screen.BarLayer->rp, "one visitor still holds the bar");
+    check(old_pair && shadow_lookup(ctx, old_pair) == &old_layer,
+          "the screen's bar leaves a pair of a window once at its address alone");
+    shadow_remove(ctx, old_window);
+    m68k_layer_release(ctx, old_window);
+    struct Layer *saved = screen.BarLayer;
+    struct RastPort replacement = { .BitMap = screen.RastPort.BitMap };
+    struct Layer new_bar = { .rp = &replacement, .LayerInfo = &screen.LayerInfo };
+    replacement.Layer = screen.BarLayer = &new_bar;
+    shadow_create_by_name(ctx, "Screen", &screen);
+    check(!shadow_lookup(ctx, bar) && !shadow_lookup(ctx, mrp), "replacing a bar retires the old pair");
+    ULONG recycled = m68k_read32(ctx, ms + M68K_SCR_BARLAYER);
+    ULONG port = m68k_read32(ctx, recycled + M68K_LAYER_RP);
+    memcpy(ctx->mem + 0x1600, "workbench", 10);
+    cpu.a[0] = 0x1600;
+    cpu.a[1] = 0;
+    thunk_intuition_UnlockPubScreen_m(ctx, &cpu);
+    check(!visitors && !m68k_read32(ctx, ms + M68K_SCR_BARLAYER) && recycled &&
+          !shadow_lookup(ctx, recycled) && !shadow_lookup(ctx, port) && shadow_lookup(ctx, held) == &owned,
+          "a named unlock by the last visitor drops the bar while a window is still mapped");
+    m68k_layer_release(ctx, held);
+    shadow_destroy(ctx, shadow_find_layout("Window"), held);
+    screen.BarLayer = saved;
+    cpu = (struct FakeCPU){ 0 };
+    check(thunk_intuition_LockPubScreen_m(ctx, &cpu) == ms, "acquire the new bar");
+    bar = m68k_read32(ctx, ms + M68K_SCR_BARLAYER);
+    mrp = m68k_read32(ctx, bar + M68K_LAYER_RP);
+    check(bar && m68k_layer_pair(ctx, screen.BarLayer) == bar, "the title bar answers for its layer, which names no window");
+    unsigned lookups = list_lookups;
+    public_screens.wb.psn_Screen = NULL;
+    check(!thunk_intuition_CloseWorkBench_m(ctx, &cpu) && !wb_closes && !list_locked &&
+          shadow_lookup(ctx, mrp) == screen.BarLayer->rp,
+          "a missing public node leaves Workbench and the live bar alone");
+    struct Screen other = { 0 };
+    public_screens.wb.psn_Screen = &other;
+    check(!thunk_intuition_CloseWorkBench_m(ctx, &cpu) && !wb_closes && !list_locked &&
+          list_lookups == lookups + 2 && shadow_lookup(ctx, ms) == &screen,
+          "an inconsistent public screen lookup leaves Workbench alone");
+    public_screens.wb.psn_Screen = &screen;
+    allow_close = FALSE;
+    check(ms && bar && mrp && !thunk_intuition_CloseWorkBench_m(ctx, &cpu) &&
+          shadow_lookup(ctx, mrp) == screen.BarLayer->rp, "refused Workbench close keeps the bar");
+    cpu.a[1] = ms;
+    thunk_intuition_UnlockPubScreen_m(ctx, &cpu);
+    check(!visitors && !shadow_lookup(ctx, bar) && !shadow_lookup(ctx, mrp),
+          "final explicit unlock releases the pair");
+    public_screen = NULL;
+    ULONG front = shadow_create_by_name(ctx, "Screen", &other);
+    m68k_write32(ctx, front, ms);
+    ULONG embedded = ms + M68K_SCR_RASTPORT;
+    check(resolve_rp(ctx, embedded) == &screen.RastPort, "use the embedded Workbench port");
+    UWORD slot = 0;
+    while (slot < M68KEMU_RP_SEEN_MAX && ctx->rp_seen[slot].mrp != embedded)
+        slot++;
+    check(slot < M68KEMU_RP_SEEN_MAX, "the embedded port has drawing history");
+    allow_close = TRUE;
+    check(thunk_intuition_CloseWorkBench_m(ctx, &cpu) && wb_closes == 2 &&
+          !shadow_lookup(ctx, ms) && !shadow_lookup(ctx, ms + M68K_SCR_LAYERINFO) &&
+          !shadow_lookup(ctx, bar) && !shadow_lookup(ctx, mrp), "Workbench close retires the bar");
+    check(front && !m68k_read32(ctx, front), "Workbench close clears the last NextScreen link");
+    check(slot < M68KEMU_RP_SEEN_MAX && !ctx->rp_seen[slot].mrp && !ctx->rp_seen[slot].rp,
+          "Workbench close forgets the embedded port");
+    cpu.a[1] = ms;
+    thunk_intuition_UnlockPubScreen_m(ctx, &cpu); /* A stale address must not reach native code. */
+    shadow_destroy(ctx, shadow_find_layout("Screen"), front);
 }
 
 int main(void)
@@ -1231,6 +1438,10 @@ int main(void)
         const struct screen_req req = { .width = 16, .height = 4, .depth = 1 };
         ULONG ms, copy = COPY_RP + 0x100;
 
+        struct RastPort title = { .BitMap = &own_bitmap };
+        struct Layer bar = { .rp = &title, .LayerInfo = &screen.LayerInfo };
+        title.Layer = &bar;
+        screen.BarLayer = &bar;
         InitRastPort(&screen.RastPort);
         screen.RastPort.BitMap = &own_bitmap;
         screen.RastPort.FgPen = 1;
@@ -1278,6 +1489,7 @@ int main(void)
                 check_no_links(&ctx, i & 1, (i & 2) ? WM_ICONIFY : 0);
             for (int i = 0; i < 4; i++)
                 check_address_reused(&ctx, i & 1, i & 2);
+            check_bar_layer(&ctx, ms);
         }
     }
 

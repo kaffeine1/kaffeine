@@ -255,7 +255,7 @@ and native AROS C functions. There are two kinds:
   RastPort resolution (62 uses), and `shadow_create_by_name` for return values
   that need shadow wrapping (30 uses).
 
-- **Manual thunks** (~129) for functions needing special handling:
+- **Manual thunks** (~131) for functions needing special handling:
   - **exec**: `OpenLibrary` (fake base creation + m68k library fallback),
     `AllocMem`/`FreeMem`/`AllocVec`/`FreeVec` (containment heap),
     `CreatePool`/`AllocPooled`/`FreePooled` (fake pool handle),
@@ -404,6 +404,11 @@ closes it, both stay until the program ends. The Window and LayerInfo
 fields of the Layer read zero. `DeleteLayer` refuses to delete a
 borrowed layer.
 
+`Screen.BarLayer` supplies the title bar's drawing port through its
+`rp` field. On another program's screen the pair lasts while the program
+has the screen locked, and BarLayer is zero otherwise. Successful `CloseScreen`
+and `CloseWorkBench` retire the identified screen's copies.
+
 The shadow registry is a flat array (max 64 entries) with linear scan lookup.
 Type tags distinguish shadow kinds: 1=Window, 3=RastPort, 4=MsgPort, 5=Screen,
 6=ViewPort, 17=List, 20+=auto-generated layouts, 401=borrowed Layer pair.
@@ -476,7 +481,7 @@ The following 17 libraries are natively thunked (m68k calls → native AROS):
 |---------|------|--------|-------|-------------|
 | exec.library | 72 | 43 | 115 | Memory, tasks, signals, semaphores, messages, devices, libraries |
 | dos.library | 110 | 51 | 159 | File I/O, locks, CLI, pattern matching, ReadArgs, packets |
-| intuition.library | 127 | 11 | 138 | Windows, screens, gadgets, menus, IDCMP, requesters |
+| intuition.library | 127 | 13 | 138 | Windows, screens, gadgets, menus, IDCMP, requesters |
 | graphics.library | 169 | 15 | 184 | Rendering, text, blitting, layers, fonts, colors |
 | layers.library | 29 | 12 | 40 | Layer management |
 | utility.library | 42 | — | 42 | TagItem processing, hooks, date functions |
@@ -491,7 +496,7 @@ The following 17 libraries are natively thunked (m68k calls → native AROS):
 | iffparse.library | 40 | — | 40 | IFF file parsing |
 | keymap.library | 4 | — | 4 | Keyboard mapping |
 | locale.library | 33 | 1 | 34 | Localization |
-| **Total** | **785** | **~129** | **~911** | |
+| **Total** | **785** | **~131** | **~911** | |
 
 Libraries not in this list are loaded as m68k code and executed
 within the emulator.
@@ -659,7 +664,7 @@ within the emulator.
 | File | Description |
 |------|-------------|
 | `m68kemu_thunks.h` | THUNK_D/A/PTR/DPTR/SET_D/SET_A macros, thunk entry/table structs |
-| `m68kemu_thunks.c` | ~129 manual thunks, shadow registration, OpenLibrary with auto-registration |
+| `m68kemu_thunks.c` | ~131 manual thunks, shadow registration, OpenLibrary with auto-registration |
 | `m68kemu_thunks_gen.c` | 785 auto-generated type-aware thunks across 17 libraries |
 | `m68kemu_thunkgen.py` | Generator: reads FD files + NDK clib protos → emits C thunks with correct pointer translation |
 

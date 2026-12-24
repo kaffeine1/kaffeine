@@ -553,8 +553,9 @@ struct M68KEmuContext
         UBYTE streams_valid;
         UBYTE saved_addr_only;
         UBYTE child_window;         /* a Window with a parent, or a Layer copy of one */
-        ULONG layer_owner;          /* Window that owns the borrowed Layer */
+        ULONG layer_owner;          /* Window or Screen that owns the borrowed Layer */
         ULONG window_layer;         /* the Layer copy made for this Window */
+        ULONG bar_refs;             /* visitors of a foreign Screen */
         BPTR  stream_native[3];
         ULONG stream_handle[3];
         UBYTE curdir_valid;

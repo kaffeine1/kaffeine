@@ -239,6 +239,7 @@
 #define M68K_SCR_TITLE              22
 #define M68K_SCR_VIEWPORT           44
 #define M68K_SCR_RASTPORT           84
+#define M68K_SCR_BARLAYER           334
 #define M68K_SCR_LAYERINFO          224
 #define M68K_SCR_BITMAP            184
 

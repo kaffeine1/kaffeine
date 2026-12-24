@@ -70,6 +70,8 @@ ULONG m68k_layer_shadow(struct M68KEmuContext *ctx, struct Layer *layer, ULONG o
 void m68k_layer_release(struct M68KEmuContext *ctx, ULONG addr);
 void m68k_layer_disown(struct M68KEmuContext *ctx, ULONG addr);
 ULONG m68k_layer_pair(struct M68KEmuContext *ctx, const struct Layer *l);
+void m68k_rp_remove(struct M68KEmuContext *ctx, ULONG mrp);
+BOOL m68k_same_screen(const struct M68KEmuContext *ctx, ULONG a, ULONG b);
 
 /* Track a CreateMsgPort() native port as owned and return its guest shadow */
 ULONG m68k_msgport_own(struct M68KEmuContext *ctx, struct MsgPort *native);
@@ -121,6 +123,7 @@ void m68k_process_stream_selected(struct M68KEmuContext *ctx, ULONG mproc, struc
 void m68k_process_curdir(struct M68KEmuContext *ctx, ULONG mproc, struct Task *task);
 void m68k_process_curdir_selected(struct M68KEmuContext *ctx, struct Task *task, BPTR lock);
 void m68k_screen_extras(struct M68KEmuContext *ctx, ULONG ms, struct Screen *scr);
+void m68k_screen_bar(struct M68KEmuContext *ctx, struct Screen *scr);
 /* Repack a m68k RawDoFmt datastream into a native one - FreeMem() the result */
 APTR m68k_to_native_fmt_stream(struct M68KEmuContext *ctx, const char *fmt,
                                ULONG m68k_args, ULONG *out_size);

@@ -35,13 +35,12 @@ def extract_function(path, name):
     return f'#line {line} "{path.name}"\n' + source[match.start():end] + '\n'
 
 
-# In source order. The helpers a tree without screens on the program's own
-# BitMap lacks are optional: such a tree still builds and fails the checks.
+# In source order.
 REQUIRED = ('m68k_window_flags_in', 'newscreen_in', 'thunk_intuition_OpenScreen',
             'thunk_intuition_OpenScreenTagList', 'open_screen',
-            'thunk_intuition_CloseScreen', 'm68k_bitmap_in',
-            'thunk_gfx_GetBitMapAttr_m', 'm68k_planar_touch')
-OPTIONAL = ('screen_bitmap_drop', 'screen_bitmap_in', 'm68k_screen_bitmap_flush')
+            'screen_forget', 'thunk_intuition_CloseScreen', 'm68k_bitmap_in',
+            'thunk_gfx_GetBitMapAttr_m', 'm68k_planar_touch',
+            'screen_bitmap_drop', 'screen_bitmap_in', 'm68k_screen_bitmap_flush')
 
 
 def prepare(source, output):
@@ -62,11 +61,9 @@ def prepare(source, output):
         ''.join(f'#define {n} {v}\n' for n, v in constants) + flags[0] + '\n')
 
     found = []
-    for name in REQUIRED + OPTIONAL:
+    for name in REQUIRED:
         body = extract_function(thunks, name)
-        if body is None:
-            assert name in OPTIONAL, f'{thunks}: definition of {name} not found'
-            continue
+        assert body is not None, f'{thunks}: definition of {name} not found'
         found.append((text.index(body.split('\n', 1)[1]), name, body))
     found.sort()
     prototypes = ['static ULONG open_screen(struct M68KEmuContext *ctx, '

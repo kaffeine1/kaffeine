@@ -89,12 +89,7 @@ typedef const char *CONST_STRPTR;
 #define AROS_ATOMIC_OR(a, b) ((a) |= (b))
 #define AROS_ATOMIC_AND(a, b) ((a) &= (b))
 #include "constants.inc"
-#ifndef M68K_NS_CUSTOMBITMAP
-#define M68K_NS_CUSTOMBITMAP 28
-#endif
-#ifndef M68K_SHADOW_SCREEN
 #define M68K_SHADOW_SCREEN 5
-#endif
 
 struct TagItem { IPTR ti_Tag; IPTR ti_Data; };
 struct ColorSpec { WORD ColorIndex; UWORD Red, Green, Blue; };
@@ -118,7 +113,7 @@ struct M68KEmuContext {
     ULONG plane_base, plane_size, plane_bpr, plane_rows, plane_depth; APTR plane_screen;
     APTR cbm_screen; ULONG cbm_planes[8]; ULONG cbm_bpr, cbm_depth, cbm_width, cbm_height; ULONG cbm_copy;
     UWORD num_shadows;
-    struct { ULONG m68k_addr; void *native_ptr; UWORD type; } shadow_map[MAX_SHADOWS];
+    struct { ULONG m68k_addr; void *native_ptr; UWORD type; BOOL saved_addr_only; } shadow_map[MAX_SHADOWS];
 };
 
 static int failures;

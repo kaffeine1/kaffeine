@@ -43,6 +43,7 @@ struct Screen {
 
 struct M68KStructLayout {
     const char *name;
+    UWORD shadow_type;
 };
 
 struct M68KEmuContext {
@@ -57,9 +58,11 @@ struct M68KEmuContext {
     APTR  plane_screen;
     APTR  cbm_screen;
     struct {
-        ULONG addr;
-        APTR  native;
-    } shadows[8];
+        ULONG m68k_addr;
+        APTR native_ptr;
+        UWORD type;
+        BOOL saved_addr_only;
+    } shadow_map[8];
     unsigned num_shadows;
     ULONG intuition_base;
     ULONG gfx_base;
@@ -83,7 +86,7 @@ static ULONG g_last_freed_size = 0;
 static unsigned g_shadow_destroys = 0;
 static ULONG g_last_destroyed_addr = 0;
 static ULONG g_next_alloc = 0x5000;
-static struct M68KStructLayout g_screen_layout = { "Screen" };
+static struct M68KStructLayout g_screen_layout = { "Screen", M68K_SHADOW_SCREEN };
 
 static void check(int ok, const char *what)
 {
@@ -142,16 +145,17 @@ static const struct M68KStructLayout *shadow_find_layout(const char *name)
 
 static void shadow_add(struct M68KEmuContext *ctx, ULONG addr, APTR native)
 {
-    ctx->shadows[ctx->num_shadows].addr = addr;
-    ctx->shadows[ctx->num_shadows].native = native;
+    ctx->shadow_map[ctx->num_shadows].m68k_addr = addr;
+    ctx->shadow_map[ctx->num_shadows].native_ptr = native;
+    ctx->shadow_map[ctx->num_shadows].type = M68K_SHADOW_SCREEN;
     ctx->num_shadows++;
 }
 
 static APTR shadow_lookup(struct M68KEmuContext *ctx, ULONG addr)
 {
     for (unsigned i = 0; i < ctx->num_shadows; i++)
-        if (ctx->shadows[i].addr == addr)
-            return ctx->shadows[i].native;
+        if (ctx->shadow_map[i].m68k_addr == addr)
+            return ctx->shadow_map[i].native_ptr;
     return NULL;
 }
 
@@ -161,9 +165,9 @@ static void shadow_destroy(struct M68KEmuContext *ctx, const struct M68KStructLa
     g_shadow_destroys++;
     g_last_destroyed_addr = addr;
     for (unsigned i = 0; i < ctx->num_shadows; i++)
-        if (ctx->shadows[i].addr == addr)
+        if (ctx->shadow_map[i].m68k_addr == addr)
         {
-            ctx->shadows[i] = ctx->shadows[--ctx->num_shadows];
+            ctx->shadow_map[i] = ctx->shadow_map[--ctx->num_shadows];
             return;
         }
 }
@@ -295,8 +299,9 @@ static void test_second_screen_leaves_plane_screen_intact(void)
 {
     static UBYTE mem[32768];
     struct M68KEmuContext ctx;
-    struct Screen scr1 = { 1, 0, 0, { NULL } };
-    struct Screen scr2 = { 2, 0, 0, { NULL } };
+    struct Screen scr1 = { .id = 1 };
+    struct Screen scr2 = { .id = 2 };
+    struct Screen scr3 = { .id = 3 };
     struct FakeCpu cpu;
     ULONG ms1 = 0x2000, ms2 = 0x2400;
     ULONG plane_base = 0x3000;
@@ -304,6 +309,10 @@ static void test_second_screen_leaves_plane_screen_intact(void)
     reset_env(&ctx, mem, sizeof(mem));
     shadow_add(&ctx, ms1, &scr1);
     shadow_add(&ctx, ms2, &scr2);
+    ULONG ms3 = 0x2800;
+    shadow_add(&ctx, ms3, &scr3);
+    m68k_write32(&ctx, ms1, ms2);
+    m68k_write32(&ctx, ms2, ms3);
     ctx.plane_base = plane_base;
     ctx.plane_size = 4000;
     ctx.plane_depth = 2;
@@ -318,11 +327,19 @@ static void test_second_screen_leaves_plane_screen_intact(void)
           "closing second screen returns TRUE and reaches native with scr2");
     check(shadow_lookup(&ctx, ms2) == NULL && shadow_lookup(&ctx, ms1) == &scr1,
           "only second screen shadow destroyed");
+    check(m68k_read32(&ctx, ms1) == ms3 && shadow_lookup(&ctx, ms3) == &scr3,
+          "NextScreen skips the closed screen and preserves its successor");
     check(ctx.plane_screen == &scr1 && ctx.plane_base == plane_base && g_heap_frees == 0,
           "first screen plane_base and plane_screen untouched");
     check(m68k_read32(&ctx, ctx.intuition_base + M68K_IB_ACTIVESCREEN) == ms1 &&
           m68k_read32(&ctx, view) == ms1 + M68K_SCR_VIEWPORT,
           "first screen base notes untouched");
+
+    cpu.a[0] = ms1;
+    check(thunk_intuition_CloseScreen(&ctx, &cpu) == TRUE &&
+          m68k_read32(&ctx, ctx.intuition_base + M68K_IB_FIRSTSCREEN) == ms3 &&
+          !m68k_read32(&ctx, ctx.intuition_base + M68K_IB_ACTIVESCREEN),
+          "closing the first screen makes its successor the first");
 }
 
 int main(void)

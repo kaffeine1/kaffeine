@@ -2213,11 +2213,18 @@ does not find, which is master's defect. The old blocks stay allocated
 in every case.
 
 No pair gives a link to its window, its Layer_Info, a SuperBitMap or
-another layer. The port of a pair still leads to the BitMap of its
-screen, as before. The fixture reads those fields when a pair is made,
-after each call that writes one, and after the window closed unseen and
-its screen closed as well. It does so for a plain and for a child
-window.
+another layer. The port of a window's pair and that of a title bar still
+lead to the BitMap of the screen. The fixture reads those fields when a
+pair is made, after each call that writes one, and after the window
+closed unseen and its screen closed as well. It does so for a plain and
+for a child window.
+
+For screen bars it draws through the title port and follows the pair
+across a second Screen address, nested visitors, a named unlock and bar
+replacement. A window alone holds no bar. It checks refusal and successful
+cleanup for `CloseScreen` and `CloseWorkBench`, NextScreen repair,
+allocation failure and a pending pen edit across short locks. The public
+list fixture also checks the bar holds released at list teardown.
 
 ## LoadSeg() and NewLoadSeg() for 68k programs
 
@@ -3462,7 +3469,7 @@ make -C developer/debug/test/m68kemu_host test-screen-custom-bitmap-sanitize
 Both targets are part of `test`; `SCREEN_CUSTOM_BITMAP_ARGS` passes runner
 options such as `--source-root PATH`. The runner extracts `m68k_window_flags_in`,
 `newscreen_in`, `thunk_intuition_OpenScreen`, `thunk_intuition_OpenScreenTagList`,
-`open_screen`, `thunk_intuition_CloseScreen`, `m68k_bitmap_in`,
+`open_screen`, `screen_forget`, `thunk_intuition_CloseScreen`, `m68k_bitmap_in`,
 `thunk_gfx_GetBitMapAttr_m`, `m68k_planar_touch`, and (when present)
 `screen_bitmap_drop`, `screen_bitmap_in`, and `m68k_screen_bitmap_flush` from
 `rom/m68kemu/m68kemu_thunks.c` over a recording chunky native screen and

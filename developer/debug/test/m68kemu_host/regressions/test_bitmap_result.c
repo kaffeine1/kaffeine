@@ -146,6 +146,7 @@ static void m68k_screen_extras(struct M68KEmuContext *ctx,ULONG p,struct Screen 
 static void m68k_drawinfo_extras(struct M68KEmuContext *ctx,ULONG p,struct DrawInfo *s) {(void)ctx;(void)p;(void)s;assert(0);}
 static void m68k_textfont_extras(struct M68KEmuContext *ctx,ULONG p,struct TextFont *s) {(void)ctx;(void)p;(void)s;assert(0);}
 static void m68k_iorequest_extras(struct M68KEmuContext *ctx,ULONG p,struct IORequest *s) {(void)ctx;(void)p;(void)s;assert(0);}
+#define m68k_rp_remove(ctx, mrp) abort()
 static void m68k_layer_release(const struct M68KEmuContext *ctx, ULONG addr)
 {
     (void)ctx;
@@ -182,9 +183,6 @@ static void record_free(struct BitMap *b,void *cpu) {
 #define FreeBitMap(b) record_free((b),NULL)
 #define CopyMem(s,d,n) memmove((d),(s),(n))
 #include "owned-planes.inc"
-#if !HAS_BITMAP_PLANES
-static void m68k_bitmap_cleanup(struct M68KEmuContext *ctx) {(void)ctx;}
-#endif
 #include "allocation.inc"
 #include "free-consumer.inc"
 static void *record_dos_alloc(ULONG type,void *tags) {(void)tags;assert(type==DOS_EXALLCONTROL);++dos_allocs;return &exall_native;}

@@ -43,7 +43,7 @@ def prepare(source, output):
     constants.append(re.search(r'(?m)^#\s+define MKBADDR\b.*', fast)[0])
     for path, names in (
         (native / 'utility/tagitem.h', r'TAG_(DONE|IGNORE|MORE|USER)'),
-        (native / 'intuition/screens.h', r'SA_\w+|CUSTOMBITMAP'),
+        (native / 'intuition/screens.h', r'SA_\w+|CUSTOMBITMAP|CUSTOMSCREEN|WBENCHSCREEN'),
         (native / 'reaction/reaction.h', r'REACTION_Dummy'),
         (native / 'classes/window.h', r'WINDOW_(Dummy|Window)|WM_(CLOSE|ICONIFY)'),
         (native / 'intuition/classusr.h', r'OM_(Dummy|DISPOSE|GET)'),
@@ -83,6 +83,8 @@ def prepare(source, output):
     runtime = m68k / 'm68kemu_runtime.c'
     parts.append(extract_function(runtime, 'm68k_bptr_in'))
     parts.append(re.search(r'(?m)^struct M68KOwnRP\b[^\n]*', thunk_text)[0])
+    for name in ('m68k_layer_release', 'm68k_layer_disown', 'm68k_screen_bar', 'm68k_same_screen'):
+        parts.append(re.search(r'(?m)^(?:void|BOOL) ' + name + r'\([^;]+;', types)[0])
     parts.extend(extract_function(thunks, name) for name in (
         'shadow_register', 'shadow_lookup', 'shadow_remove',
         'bitmap_view', 'bitmap_native', 'm68k_bitmap_in', 'own_rp_layer'))
@@ -92,17 +94,19 @@ def prepare(source, output):
         'own_rp_free', 'm68k_own_rps_freed',
         'layer_retire', 'm68k_layer_pair',
         'm68k_layer_borrowed', 'child_window_copy', 'layer_bounds_out', 'layer_links_out', 'layer_fields',
+        'screen_bar_ref', 'm68k_rp_remove',
         'm68k_layer_release', 'm68k_layer_disown', 'm68k_method_rp', 'm68k_layer_refresh', 'layer_owned',
         'layer_supersede', 'm68k_layer_shadow',
         'window_layer_box_out', 'setup_window_shadow', 'window_close_native', 'm68k_window_shadow',
         'sync_window_box',
-        'thunk_intuition_MoveWindow_w', 'thunk_intuition_SizeWindow_w'))
+        'thunk_intuition_MoveWindow_w', 'thunk_intuition_SizeWindow_w', 'thunk_gfx_SetAPen'))
     boopsi = m68k / 'm68kemu_boopsi.c'
     parts.append(extract_function(boopsi, 'native_to_m68k'))
     attr = extract_function(boopsi, 'attr_out')
     parts.append(attr[:attr.index('    case STRINGA_TextVal:')] + '    }\n    (void)b;\n    return 0;\n}')
     parts.extend(extract_function(shadow, name) for name in (
         'sync_fields', 'screen_layerinfo_register',
+        'm68k_same_screen', 'm68k_screen_bar',
         'm68k_screen_extras', 'shadow_destroy',
         'shadow_create', 'shadow_create_by_name'))
     parts.append(extract_function(boopsi, 'forget_object'))
@@ -118,8 +122,11 @@ def prepare(source, output):
     intuition = thunk_text.split('m68kemu_thunks_intuition_manual[] = {', 1)[1].split('};', 1)[0]
     entries = dict(re.findall(r'\{\s*(\d+),\s*(\w+)\s*\}', intuition))
     parts.append(extract_function(thunks, 'sysrequest_window'))
-    for slot in ('72', '372'):
+    for slot in ('72', '372', '510', '516'):
         parts.append(extract_function(thunks, entries[slot]))
+    parts.extend(extract_function(thunks, name) for name in (
+        'screen_forget', 'workbench_screen', 'thunk_intuition_CloseScreen',
+        'thunk_intuition_CloseWorkBench_m', 'thunk_intuition_GetScreenData_m'))
     layers = thunk_text.split('m68kemu_thunks_layers_manual[] = {', 1)[1].split('};', 1)[0]
     vectors = dict(re.findall(r'\{\s*(\d+),\s*(\w+)\s*\}', layers))
     parts.append(extract_function(thunks, vectors['90']))

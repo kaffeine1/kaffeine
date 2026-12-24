@@ -50,10 +50,13 @@ def prepare(root, output):
         ),
     )
     defs += definitions(offsets_text, ('M68K_SCR_VIEWPORT',))
+    defs += definitions((bridge / 'm68kemu_shadow.h').read_text(), ('M68K_SHADOW_SCREEN',))
     (output / 'constants.inc').write_text(defs)
 
     prod = (
         extract_function(thunks, 'note_screen_in_bases')
+        + '\n'
+        + extract_function(thunks, 'screen_forget')
         + '\n'
         + extract_function(thunks, 'thunk_intuition_CloseScreen')
     )

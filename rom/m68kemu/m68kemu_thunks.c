@@ -110,6 +110,7 @@ void shadow_remove(struct M68KEmuContext *ctx, ULONG m68k_addr);
 ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w);
 static void m68k_layer_refresh(struct M68KEmuContext *ctx, const struct Layer *layer);
 static BOOL m68k_layer_borrowed(const struct M68KEmuContext *ctx, ULONG ml);
+static void screen_bar_ref(struct M68KEmuContext *ctx, struct Screen *scr, BOOL hold);
 static ULONG m68k_window_shadow(struct M68KEmuContext *ctx, struct Window *w);
 static void rp_state_out(struct M68KEmuContext *ctx, ULONG mrp, struct RastPort *rp, BOOL font);
 IPTR m68k_NewObjectA(struct M68KEmuContext *ctx, void *cpu);
@@ -6292,7 +6293,12 @@ static void note_screen_in_bases(struct M68KEmuContext *ctx, ULONG ms, BOOL open
         else
         {
             if (m68k_read32(ctx, ib + M68K_IB_ACTIVESCREEN) == ms) m68k_write32(ctx, ib + M68K_IB_ACTIVESCREEN, 0);
-            if (m68k_read32(ctx, ib + M68K_IB_FIRSTSCREEN) == ms)  m68k_write32(ctx, ib + M68K_IB_FIRSTSCREEN, 0);
+            /* NextScreen, the first field, leads to the rest of the list. */
+            if (m68k_read32(ctx, ib + M68K_IB_FIRSTSCREEN) == ms)
+            {
+                ULONG next = m68k_read32(ctx, ms);
+                m68k_write32(ctx, ib + M68K_IB_FIRSTSCREEN, next == ms ? 0 : next);
+            }
         }
     }
     if (gb)
@@ -6796,6 +6802,37 @@ static void pens_forget(struct M68KEmuContext *ctx, const struct ColorMap *cm)
     }
 }
 
+/* OpenScreen and the layout factory use different tags for the same screen.
+   Removal can move another alias into a slot already visited. */
+static void screen_forget(struct M68KEmuContext *ctx, const struct Screen *scr)
+{
+    const struct M68KStructLayout *layout = shadow_find_layout("Screen");
+    for (UWORD i = 0; i < ctx->num_shadows; )
+    {
+        UWORD type = ctx->shadow_map[i].type;
+        if ((type == M68K_SHADOW_SCREEN || type == layout->shadow_type) &&
+            ctx->shadow_map[i].native_ptr == scr && !ctx->shadow_map[i].saved_addr_only)
+        {
+            ULONG ms = ctx->shadow_map[i].m68k_addr;
+            /* NextScreen is the first field in the published screen list. */
+            ULONG next = m68k_read32(ctx, ms);
+            for (UWORD j = 0; j < ctx->num_shadows; j++)
+            {
+                UWORD tag = ctx->shadow_map[j].type;
+                ULONG other = ctx->shadow_map[j].m68k_addr;
+                if ((tag == M68K_SHADOW_SCREEN || tag == layout->shadow_type) &&
+                    !ctx->shadow_map[j].saved_addr_only && m68k_read32(ctx, other) == ms)
+                    m68k_write32(ctx, other, next == ms ? 0 : next);
+            }
+            note_screen_in_bases(ctx, ms, FALSE);
+            shadow_destroy(ctx, layout, ms);
+            i = 0;
+        }
+        else
+            i++;
+    }
+}
+
 /* intuition -66: CloseScreen(A0=screen) -> BOOL (V36+; 1.x ignores D0) */
 static IPTR thunk_intuition_CloseScreen(struct M68KEmuContext *ctx, void *cpu)
 {
@@ -6819,23 +6856,43 @@ static IPTR thunk_intuition_CloseScreen(struct M68KEmuContext *ctx, void *cpu)
                 M68KEmu_HeapFree(ctx, ctx->plane_base, ctx->plane_size * ctx->plane_depth);
             ctx->plane_base = 0; ctx->plane_screen = NULL;
         }
-        note_screen_in_bases(ctx, ms, FALSE);
-        shadow_destroy(ctx, shadow_find_layout("Screen"), ms);
+        screen_forget(ctx, scr);
         return (IPTR)ok;
     }
     return FALSE;
 }
 
+/* OpenWorkBench publishes the screen under the public list lock. Release
+   it before CloseWorkBench asks the desktop to close its windows. */
+static struct Screen *workbench_screen(struct ColorMap **cm)
+{
+    struct List *list = LockPubScreenList();
+    struct PubScreenNode *node = (struct PubScreenNode *)FindName(list, (CONST_STRPTR)"Workbench");
+    struct Screen *scr = node ? node->psn_Screen : NULL;
+    struct Screen wb;
+    if (scr && (!GetScreenData(&wb, sizeof(wb), WBENCHSCREEN, NULL) ||
+                scr->ViewPort.ColorMap != wb.ViewPort.ColorMap || scr->BarLayer != wb.BarLayer))
+        scr = NULL;
+    if (scr)
+        *cm = scr->ViewPort.ColorMap;
+    UnlockPubScreenList();
+    return scr;
+}
+
 /* intuition -78: CloseWorkBench() */
 static IPTR thunk_intuition_CloseWorkBench_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    /* a copy of the Workbench screen, so that one that is not open is not
-       opened (as LockPubScreen() would) just to be closed */
-    struct Screen wb;
-    struct ColorMap *cm = GetScreenData(&wb, sizeof(wb), WBENCHSCREEN, NULL) ? wb.ViewPort.ColorMap : NULL;
+    (void)cpu;
+    struct ColorMap *cm = NULL;
+    struct Screen *scr = workbench_screen(&cm);
+    if (!scr)
+        return FALSE;
     LONG closed = CloseWorkBench();
-    if (closed && cm)
+    if (closed)
+    {
         pens_forget(ctx, cm);
+        screen_forget(ctx, scr);
+    }
     return (IPTR)closed;
 }
 
@@ -7506,7 +7563,8 @@ static void layer_retire(struct M68KEmuContext *ctx, ULONG ml)
 /* The pair that answers for this layer, which the caller has from this very
    call. Its address can be that of a closed window's layer. A layer names
    its window from the open to the close, so a pair whose owner maps another
-   window, or none, is of a layer that is gone. */
+   window, or none, is of a layer that is gone. The pair of a title bar
+   goes with the screen's hold on it. */
 ULONG m68k_layer_pair(struct M68KEmuContext *ctx, const struct Layer *l)
 {
     for (UWORD i = 0; l && i < ctx->num_shadows; i++)
@@ -7517,7 +7575,7 @@ ULONG m68k_layer_pair(struct M68KEmuContext *ctx, const struct Layer *l)
         ULONG ml = ctx->shadow_map[i].m68k_addr;
         for (UWORD j = 0; j < ctx->num_shadows; j++)
             if (ctx->shadow_map[j].m68k_addr == ctx->shadow_map[i].layer_owner &&
-                ctx->shadow_map[j].type == M68K_SHADOW_WINDOW && ctx->shadow_map[j].native_ptr == l->Window)
+                (ctx->shadow_map[j].type != M68K_SHADOW_WINDOW || ctx->shadow_map[j].native_ptr == l->Window))
                 return ml;
         layer_retire(ctx, ml);
     }
@@ -7571,7 +7629,9 @@ static ULONG layer_owned(const struct M68KEmuContext *ctx, const struct Layer *l
 {
     for (UWORD i = 0; i < ctx->num_shadows; i++)
         if (ctx->shadow_map[i].type == M68K_SHADOW_LAYER && !ctx->shadow_map[i].saved_addr_only &&
-            ctx->shadow_map[i].native_ptr == layer && ctx->shadow_map[i].layer_owner == owner)
+            ctx->shadow_map[i].native_ptr == layer &&
+            (ctx->shadow_map[i].layer_owner == owner ||
+             m68k_same_screen(ctx, ctx->shadow_map[i].layer_owner, owner)))
             return ctx->shadow_map[i].m68k_addr;
     return 0;
 }
@@ -7626,6 +7686,42 @@ ULONG m68k_layer_shadow(struct M68KEmuContext *ctx, struct Layer *layer, ULONG o
     return ml;
 }
 
+/* Count the visitors of a foreign screen. The last one to go takes the bar
+   along. A screen the program opened keeps its bar until it closes. */
+static void screen_bar_ref(struct M68KEmuContext *ctx, struct Screen *scr, BOOL hold)
+{
+    UWORD type = shadow_find_layout("Screen")->shadow_type;
+    ULONG ms = 0;
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+    {
+        if (ctx->shadow_map[i].saved_addr_only || ctx->shadow_map[i].native_ptr != scr) continue;
+        if (ctx->shadow_map[i].type == M68K_SHADOW_SCREEN) return;
+        if (ctx->shadow_map[i].type == type) ms = ctx->shadow_map[i].m68k_addr;
+    }
+    if (!ms) return;
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+    {
+        if (ctx->shadow_map[i].m68k_addr != ms) continue;
+        if (hold)
+            ctx->shadow_map[i].bar_refs++;
+        else if (ctx->shadow_map[i].bar_refs && !--ctx->shadow_map[i].bar_refs)
+        {
+            m68k_write32(ctx, ms + M68K_SCR_BARLAYER, 0);
+            m68k_layer_release(ctx, ms);
+            return;
+        }
+    }
+    if (hold) m68k_screen_bar(ctx, scr);
+}
+
+void m68k_rp_remove(struct M68KEmuContext *ctx, ULONG mrp)
+{
+    for (UWORD i = 0; i < M68KEMU_RP_SEEN_MAX; i++)
+        if (ctx->rp_seen[i].mrp == mrp)
+            memset(&ctx->rp_seen[i], 0, sizeof(ctx->rp_seen[i]));
+    shadow_remove(ctx, mrp);
+}
+
 /* The copy of a window goes and its pair stays: after a close by the class a
    dispatcher of the program can still hold the pair's addresses. The
    address of the copy can be given out again, so what comes there must
@@ -7641,20 +7737,19 @@ void m68k_layer_disown(struct M68KEmuContext *ctx, ULONG addr)
 }
 
 /* Match the recorded owner without reading the closed window or
-   following the program's writable pointers. Only CloseWindow() and
-   FreeSysRequest() end a window's pair. */
+   following the program's writable pointers. Of a window only
+   CloseWindow() and FreeSysRequest() end the pair. */
 void m68k_layer_release(struct M68KEmuContext *ctx, ULONG addr)
 {
     for (UWORD i = 0; i < ctx->num_shadows; )
     {
         UWORD slot = i++;
-        if (ctx->shadow_map[slot].type != M68K_SHADOW_LAYER || ctx->shadow_map[slot].layer_owner != addr)
+        if (ctx->shadow_map[slot].type != M68K_SHADOW_LAYER ||
+            (ctx->shadow_map[slot].layer_owner != addr &&
+             !m68k_same_screen(ctx, ctx->shadow_map[slot].layer_owner, addr)))
             continue;
-        ULONG ml = ctx->shadow_map[slot].m68k_addr, mrp = ml + M68K_SIZEOF_LAYER_SHADOW;
-        for (UWORD j = 0; j < M68KEMU_RP_SEEN_MAX; j++)
-            if (ctx->rp_seen[j].mrp == mrp)
-                memset(&ctx->rp_seen[j], 0, sizeof(ctx->rp_seen[j]));
-        shadow_remove(ctx, mrp);
+        ULONG ml = ctx->shadow_map[slot].m68k_addr;
+        m68k_rp_remove(ctx, ml + M68K_SIZEOF_LAYER_SHADOW);
         shadow_remove(ctx, ml);
         M68KEmu_HeapFree(ctx, ml, M68K_SIZEOF_LAYER_SHADOW + M68K_SIZEOF_RASTPORT);
         i = 0;
@@ -11202,6 +11297,44 @@ static IPTR thunk_intuition_SetPrefs_m(struct M68KEmuContext *ctx, void *cpu)
 
 #undef M68K_PREFS_SIZE
 
+static IPTR thunk_intuition_LockPubScreen_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Screen *scr = LockPubScreen((CONST_STRPTR)m68k_to_host(ctx, THUNK_A(0)));
+    if (!scr) return 0;
+    ULONG ms = shadow_create_by_name(ctx, "Screen", scr);
+    if (ms)
+        screen_bar_ref(ctx, scr, TRUE);
+    else
+        UnlockPubScreen(NULL, scr);
+    return ms;
+}
+
+static IPTR thunk_intuition_UnlockPubScreen_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    UBYTE *name = (UBYTE *)m68k_to_host(ctx, THUNK_A(0));
+    struct Screen *scr = NULL;
+    if (name)
+    {
+        /* Native UnlockPubScreen ignores A1 for a named unlock. The
+           visitor still protects the screen after releasing the list. */
+        struct List *list = LockPubScreenList();
+        struct Node *node;
+        ForeachNode(list, node)
+            if (node->ln_Name && !strcasecmp((const char *)node->ln_Name, (const char *)name))
+            {
+                scr = ((struct PubScreenNode *)node)->psn_Screen;
+                break;
+            }
+        UnlockPubScreenList();
+    }
+    else
+        scr = shadow_lookup(ctx, THUNK_A(1));
+    if (!name && !scr) return 0;
+    if (scr) screen_bar_ref(ctx, scr, FALSE);
+    UnlockPubScreen(name, scr);
+    return 0;
+}
+
 /* intuition -522: LockPubScreenList() -> D0=list. A program walks the list
    and reads the names, so it gets a copy in its own memory: a 68k List,
    for each screen a 68k PubScreenNode of 30 bytes, then the names. The
@@ -11310,6 +11443,7 @@ static IPTR thunk_intuition_LockPubScreenList_m(struct M68KEmuContext *ctx, void
             UnlockPubScreen(NULL, scr);
             continue;
         }
+        screen_bar_ref(ctx, scr, TRUE);
         ctx->pubscreen_locked[ctx->num_pubscreen_locked++] = scr;
         m68k_write32(ctx, wanted[w].node + 14, ms);
     }
@@ -11322,7 +11456,11 @@ static IPTR thunk_intuition_LockPubScreenList_m(struct M68KEmuContext *ctx, void
 void m68k_pubscreen_list_release(struct M68KEmuContext *ctx)
 {
     while (ctx->num_pubscreen_locked)
-        UnlockPubScreen(NULL, (struct Screen *)ctx->pubscreen_locked[--ctx->num_pubscreen_locked]);
+    {
+        struct Screen *scr = ctx->pubscreen_locked[--ctx->num_pubscreen_locked];
+        screen_bar_ref(ctx, scr, FALSE);
+        UnlockPubScreen(NULL, scr);
+    }
 }
 
 /* intuition -528: UnlockPubScreenList(): the last unlock frees the copy */
@@ -11464,6 +11602,8 @@ const struct M68KThunkEntry m68kemu_thunks_intuition_manual[] = {
     { 270, thunk_intuition_SetPointer_m },
     { 276, thunk_intuition_SetWindowTitles_m },
     { 288, thunk_intuition_SizeWindow_w },
+    { 510, thunk_intuition_LockPubScreen_m },
+    { 516, thunk_intuition_UnlockPubScreen_m },
     { 522, thunk_intuition_LockPubScreenList_m },
     { 528, thunk_intuition_UnlockPubScreenList_m },
     { 0, NULL }

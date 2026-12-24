@@ -13,7 +13,6 @@ struct ColorMap { int fixture_id; };
 struct Screen { struct Screen *NextScreen; struct { struct ColorMap *ColorMap; } ViewPort; };
 typedef int BOOL;
 #define FALSE 0
-#define WBENCHSCREEN 1
 struct IntuitionBase { struct Screen *FirstScreen; };
 struct TagItem { ULONG fixture_tag; };
 struct M68KTaskState { int fixture_dummy; };
@@ -152,11 +151,10 @@ static void FreeColorMap(struct ColorMap *fixture_map)
 }
 
 /* the Workbench screen is the back one */
-static BOOL GetScreenData(void *fixture_buffer, ULONG fixture_size, ULONG fixture_type, struct Screen *fixture_screen)
+static struct Screen *workbench_screen(struct ColorMap **cm)
 {
-    CHECK(fixture_size == sizeof(struct Screen) && fixture_type == WBENCHSCREEN && !fixture_screen);
-    *(struct Screen *)fixture_buffer = fixture_back;
-    return 1;
+    *cm = fixture_back.ViewPort.ColorMap;
+    return &fixture_back;
 }
 
 static LONG CloseWorkBench(void)
@@ -168,9 +166,7 @@ static LONG CloseWorkBench(void)
 
 #define bug(...) ((void)0)
 #define M68KEmu_HeapFree(fixture_context, fixture_addr, fixture_size) ((void)(fixture_addr))
-#define note_screen_in_bases(fixture_context, fixture_addr, fixture_add) ((void)(fixture_addr))
-#define shadow_find_layout(fixture_name) (fixture_name)
-#define shadow_destroy(fixture_context, fixture_layout, fixture_addr) ((void)(fixture_layout), (void)(fixture_addr))
+#define screen_forget(fixture_context, scr) ((void)(scr))
 #define m68k_sysrequest_cleanup(fixture_context) ((void)(fixture_context))
 #define m68k_port_twins_cleanup(fixture_context) ((void)(fixture_context))
 #define m68k_own_rps_cleanup(fixture_context) ((void)(fixture_context))
