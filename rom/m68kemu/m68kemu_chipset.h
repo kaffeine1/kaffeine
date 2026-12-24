@@ -201,6 +201,7 @@ void  m68k_blitter_resume(struct M68KEmuContext *ctx, void *cpu);
 BOOL  m68k_vbl_due(struct M68KEmuContext *ctx);
 void  m68k_vbl_close(struct M68KEmuContext *ctx);
 ULONG m68k_eclock_now(struct M68KEmuContext *ctx, ULONG *freq);
+UWORD m68k_audio_period(UWORD period);
 ULONG m68k_cia_vector(struct M68KEmuContext *ctx, int chip, ULONG bit, ULONG server, BOOL add);
 UBYTE m68k_cia_able(struct M68KEmuContext *ctx, int chip, ULONG mask);
 UBYTE m68k_cia_set(struct M68KEmuContext *ctx, int chip, ULONG mask);

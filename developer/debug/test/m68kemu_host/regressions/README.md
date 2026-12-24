@@ -2516,7 +2516,9 @@ operations. The fixture copies an open request, changes its reply port and
 checks distinct native storage, Exec flag replacement, message priority
 and final reply identity. It exercises port changes, reclamation under
 table pressure, preservation of an unread reply, and a fresh open at an
-address previously occupied by a copy.
+address previously occupied by a copy. The period cases run with native
+NTSC and PAL displays, at the shortest and longest periods too, and check
+that the program's word is kept.
 
 ## io-copied-requests
 
@@ -2692,8 +2694,8 @@ for running the same fixture against a separate baseline tree.
 
 The fixture exercises the real audio submission, WaitPort and GetMsg
 thunks. A recording native device posts the embedded start Message and
-later the final reply. It checks both guest addresses, the still-pending
-write after start, ignored stale SendIO flags, the unported message type,
+later the final reply. It checks both guest addresses, the native period
+of the write on an NTSC display, the still-pending write after start, ignored stale SendIO flags, the unported message type,
 and cleanup of a copy's uncollected start on owner close.
 
 ## audio-paula-attach-mark
@@ -3152,6 +3154,9 @@ The fixture includes observations derived from master at `9a0c82c1` and
 regressions for later chipset changes. The sequence covers custom and CIA byte
 and word accesses, beam rollover, IRQ priority and cadence, CIA masks and
 timer deadlines, Paula DMA requests and isolation between contexts.
+A native NTSC display checks the period of a DMA start and of each live
+change, from below the shortest one to zero, while the register keeps
+the program's value.
 The scripted E clock checks late VBlank polls, coalescing after a gap,
 low-word rollover and the remaining wait at 1 MHz and 709379 Hz.
 Forced PORTS, EXTER and AUD0 requests exercise server priority, masking,

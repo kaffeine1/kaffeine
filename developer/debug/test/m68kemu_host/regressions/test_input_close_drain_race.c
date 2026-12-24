@@ -499,6 +499,8 @@ static const struct M68KStructLayout *shadow_find_layout(const char *name)
     return !strcmp(name, "MsgPort") ? &port : NULL;
 }
 
+/* These cases model a native PAL display. */
+static UWORD m68k_audio_period(UWORD period) { return period; }
 /* No case here submits an E clock wait. */
 static void timer_eclock_in(const struct M68KIoMap *m) { (void)m; }
 #include "production.inc"

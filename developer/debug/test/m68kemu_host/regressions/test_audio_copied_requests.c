@@ -476,6 +476,7 @@ static const struct M68KStructLayout *shadow_find_layout(const char *name)
     return !strcmp(name, "MsgPort") ? &port : NULL;
 }
 
+static struct { UWORD DisplayFlags; } gfx_base, *const GfxBase = &gfx_base;
 #include "audio_bridge.inc"
 
 
@@ -597,9 +598,14 @@ static void test_copy_lifecycle(struct M68KEmuContext *ctx, struct Cpu *cpu)
 {
     ULONG unread = COPY_POOL;
 
+    gfx_base.DisplayFlags = 0;
+    m68k_write16(ctx, REQ + IOA_PERIOD, 400);
     copy_control(ctx, cpu, COPY, START_PORT);
+    CHECK(((struct IOAudio *)last_begin)->ioa_Period == 404);
     cpu->a[0] = START_PORT;
     CHECK(thunk_exec_GetMsg(ctx, cpu) == COPY);
+    CHECK(m68k_read16(ctx, COPY + IOA_PERIOD) == 400);
+    gfx_base.DisplayFlags = PAL;
     copy_control(ctx, cpu, COPY, REUSED_PORT);
     CHECK(thunk_exec_GetMsg(ctx, cpu) == 0);
     cpu->a[0] = REUSED_PORT;
@@ -768,6 +774,21 @@ static void test_copied_requests(void)
     CHECK(releases == 1 && io_find(&ctx, COPY)->queued && !io_find(&ctx, COPY)->pending);
     cpu.a[0] = DONE_PORT;
     CHECK(thunk_exec_GetMsg(&ctx, &cpu) == COPY && releases == 1);
+
+    guest_cmd(&ctx, REQ, ADCMD_PERVOL, ADIOF_PERVOL);
+    cpu.a[1] = REQ;
+    const UWORD periods[][2] = { { 100, 125 }, { 124, 125 }, { 400, 404 }, { 65535, 65535 } };
+    for (unsigned i = 0; i < sizeof(periods) / sizeof(periods[0]); ++i)
+    {
+        gfx_base.DisplayFlags = 0;
+        m68k_write16(&ctx, REQ + IOA_PERIOD, periods[i][0]);
+        CHECK(m68k_DoIO(&ctx, &cpu) == 0);
+        CHECK(((struct IOAudio *)last_begin)->ioa_Period == periods[i][1]);
+        CHECK(m68k_read16(&ctx, REQ + IOA_PERIOD) == periods[i][0]);
+        gfx_base.DisplayFlags = PAL;
+        CHECK(m68k_DoIO(&ctx, &cpu) == 0);
+        CHECK(((struct IOAudio *)last_begin)->ioa_Period == periods[i][0]);
+    }
 
     test_copy_lifecycle(&ctx, &cpu);
 

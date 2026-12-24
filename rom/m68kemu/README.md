@@ -546,6 +546,8 @@ within the emulator.
   private `WaitForChar()` and `Read()` waits with timer service before a
   drain.
   Blocking native DOS transfers can delay delivery.
+- Audio periods are PAL ones. On a native NTSC audio clock they are
+  rounded to its nearest period, which can shift the pitch slightly.
 - The CPU samples timed chipset requests on clock polls. A program can
   also observe an audio word end after DMA stops by reading `INTREQR`.
   At short periods this delay can leave a stopped channel idle after a

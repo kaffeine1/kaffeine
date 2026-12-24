@@ -964,6 +964,8 @@ static void M68KEmu_HeapFree(struct M68KEmuContext *ctx, ULONG addr, ULONG size)
 }
 
 struct Window { APTR UserPort, WScreen; struct Image *CheckMark; ULONG Flags; };
+/* These cases model a native PAL display. */
+static UWORD m68k_audio_period(UWORD period) { return period; }
 #include "io_copy_bridge.inc"
 #include "clock_rate.inc"
 

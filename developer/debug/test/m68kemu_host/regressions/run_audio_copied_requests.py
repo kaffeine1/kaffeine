@@ -37,6 +37,9 @@ def audio_device_bridge(root, source, intern):
     clock = ''.join(re.search(rf'^#define[ \t]+{name}[ \t]+.*$', text, re.M)[0] + '\n' for text, name in (
         (timer, 'TR_ADDREQUEST'), (timer, 'UNIT_ECLOCK'), (timer, 'UNIT_WAITECLOCK'),
         (offsets, 'CIA_ECLOCK')))
+    gfxbase = (root / 'compiler/include/graphics/gfxbase.h').read_text(encoding='latin1')
+    clock += re.search(r'^#define[ \t]+PAL[ \t]+.*$', gfxbase, re.M)[0] + '\n'
+    clock += function((root / 'rom/m68kemu/m68kemu_shadow.c').read_text(), 'm68k_audio_period') + '\n'
     bridge = device_commands(root) + clock + device_prelude(intern) + bridge
     start = bridge.index('/* The m68k InputEvent union')
     end = bridge.index('static struct InputEvent input_events', start)

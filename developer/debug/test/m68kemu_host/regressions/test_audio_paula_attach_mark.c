@@ -689,6 +689,8 @@ static void m68k_exec_detach(struct M68KEmuContext *ctx, struct Task *task)
 }
 
 #include "no_console_window.h"
+/* These cases model a native PAL display. */
+static UWORD m68k_audio_period(UWORD period) { return period; }
 /* No case here submits an E clock wait. */
 static void timer_eclock_in(const struct M68KIoMap *m) { (void)m; }
 #include "production.inc"

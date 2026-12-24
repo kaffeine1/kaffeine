@@ -3636,7 +3636,7 @@ Every read calls `beam_advance(ctx, 2)`: 2 colour clocks per register access.
 | 0x09A | INTENA | set/clear (bit 15) on bits 0-14 (`0x7FFF`); wakes chipset waiters if any bit became newly enabled. If an audio source became enabled while a locked channel plays without passes and has not queued a repeat, the write then waits for Paula port idle, which can release the program lock, and can move locked channels to passes |
 | 0x09C | INTREQ | syncs CIAs and settles due Paula word ends and timed passes before set/clear (bit 15) on bits 0-14 (`0x7FFF`), keeps only still-latched bits in `irq_retry` and `cia_requests`, re-asserts active CIA `/IRQ` lines, wakes chipset waiters for new requests |
 | 0x09E | ADKCON | set/clear (bit 15) on bits 0-14 (`0x7FFF`); stored for `ADKCONR` readback only, no hardware effect yet |
-| 0x0A0-0x0DF | AUD0-3 LCH/LCL/LEN/PER/VOL | per channel `ch = 0..3` at `0x0A0 + ch * 0x10`: `+0` `LCH` (bits 4-0 -> 21-bit chip addr), `+2` `LCL` (`val & 0xFFFE`; reevaluates DMA start if this channel has no program holder, DMA off, and `LEN` written), `+4` `LEN` (settles due word ends and timed passes, stores raw word, marks valid; if this channel has a program holder with DMA on and is played neither in passes nor in a vector group, submits a repeat write for the next pass unless the last one sent has the same pointer and length and still plays or waits, else reevaluates DMA start if DMA off; `0 -> 65536` words), `+6` `PER` (stores raw word, `0 -> 0xFFFF` in native requests), `+8` `VOL` (`val & 0x7F` clamped to 64); `+0xA` (`AUDxDAT`), `+0xC`, `+0xE` ignored |
+| 0x0A0-0x0DF | AUD0-3 LCH/LCL/LEN/PER/VOL | per channel `ch = 0..3` at `0x0A0 + ch * 0x10`: `+0` `LCH` (bits 4-0 -> 21-bit chip addr), `+2` `LCL` (`val & 0xFFFE`; reevaluates DMA start if this channel has no program holder, DMA off, and `LEN` written), `+4` `LEN` (settles due word ends and timed passes, stores raw word, marks valid; if this channel has a program holder with DMA on and is played neither in passes nor in a vector group, submits a repeat write for the next pass unless the last one sent has the same pointer and length and still plays or waits, else reevaluates DMA start if DMA off; `0 -> 65536` words), `+6` `PER` (stores raw word, `0 -> 0xFFFF` in native requests, scaled by `m68k_audio_period()`), `+8` `VOL` (`val & 0x7F` clamped to 64); `+0xA` (`AUDxDAT`), `+0xC`, `+0xE` ignored |
 | other | - | ignored (includes copper `COP*`, disk `DSK*`, serial `SER*`, `POTGO`, display/bitplane `BPL*`/`DIW*`/`DDF*`/`FMODE`, sprites `SPR*`, `COLOR00-31`, and `0x200-0xFFE`) |
 
 `PER` and `VOL` send `ADCMD_PERVOL` only when the effective stored value changes,
@@ -3790,6 +3790,14 @@ DMA is active, and no reload is pending. Custom register tracing
   The worker completes earlier commands
   and cycle ends before it applies a collected AHI error. The error fails
   outstanding writes and later audio commands until the device reopens.
+
+  A program gives periods in PAL colour clocks (3546895 Hz), while
+  `audio.device` divides 3579545 Hz unless the native `GfxBase` has the
+  `PAL` display flag. `m68k_audio_period()` makes the same choice and
+  scales the period for an NTSC clock, to the nearest one and at most
+  65535. Shorter periods count as 124 first. `io_in()`, `paula_send()` and
+  `paula_control()` pass it to the native request. The program's word and
+  `AUDxPER` keep their value, so a request sent again is not scaled twice.
 
   On either allocation, clearing a playing channel or the DMA master in
   `DMACON` stops native output and starts interrupt-driven word timing.
@@ -4225,6 +4233,10 @@ Messages the code prints mark the first group.
 
 Further limitations visible in the code:
 
+- Periods above 64937 play up to 1% too high on a native NTSC audio
+  clock, which cannot count them. `audio.device` reads the `PAL` flag when
+  it starts and the bridge at each request, so a change of the flag in
+  between scales periods for the wrong clock.
 - The program's E clock has the resolution of the native one and jumps with
   it. The PC timer counts its E clock from the system time, so setting that
   time moves the program's clock and its `UNIT_WAITECLOCK` deadlines too.

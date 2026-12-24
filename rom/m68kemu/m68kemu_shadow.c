@@ -789,6 +789,18 @@ ULONG shadow_create(struct M68KEmuContext *ctx,
     return m;
 }
 
+/* A program gives audio periods in PAL colour clocks. audio.device counts
+   NTSC ones unless the native display is PAL, and plays no period below 124. */
+UWORD m68k_audio_period(UWORD period)
+{
+    ULONG scaled = period < 124 ? 124 : period;
+
+    if (GfxBase->DisplayFlags & PAL)
+        return period;
+    scaled = (ULONG)((scaled * 3579545ULL + 3546895 / 2) / 3546895);
+    return scaled > 0xFFFF ? 0xFFFF : (UWORD)scaled;
+}
+
 void shadow_sync(struct M68KEmuContext *ctx,
                  const struct M68KStructLayout *layout,
                  ULONG m68k_addr, void *native)

@@ -565,6 +565,7 @@ struct AROSMoira : MemoryCallbacks
 
 #include "engine.inc"
 #include "irq_stub.inc"
+#include "audio_period.inc"
 
 M68KTaskState *m68k_ts(M68KEmuContext *ctx) { return &ctx->orphan; }
 
@@ -1738,6 +1739,43 @@ static void test_held_loop()
     audio_async = false;
 }
 
+static void test_native_ntsc_periods()
+{
+    constexpr ULONG aud0 = 0xDFF0A0, dmacon = 0xDFF096, sample = 0x2000;
+    constexpr ULONG key = 0x51, quick = ADIOF_PERVOL | IOF_QUICK;
+    const IPTR channel = 1;
+    auto ctx = std::make_unique<M68KEmuContext>();
+    std::vector<UBYTE> memory(0x10000);
+    ctx->mem = audio_memory = memory.data();
+    ctx->mem_size = memory.size();
+    AROSMoira cpu(ctx.get());
+    IOAudio holder = {};
+    holder.ioa_Request.io_Device = &audio_device;
+    holder.ioa_Request.io_Unit = reinterpret_cast<struct Unit *>(channel);
+    holder.ioa_AllocKey = key;
+    gfx_base.DisplayFlags = 0;
+    m68k_paula_attach(ctx.get(), &holder.ioa_Request);
+    cpu.write16(aud0 + 2, sample);
+    cpu.write16(aud0 + 4, 4);
+    cpu.write16(aud0 + 6, 321);
+    cpu.write16(aud0 + 8, 40);
+    audio_events.clear();
+    cpu.write16(dmacon, 0x8201);
+    expect_pcm_write(0, {CMD_WRITE, 1, key, ADIOF_PERVOL, sample, 8, 324, 40, 1});
+    const UWORD periods[][2] = {{400, 404}, {100, 125}, {0, 65535}, {65000, 65535}};
+    for (const auto &period : periods)
+    {
+        audio_events.clear();
+        cpu.write16(aud0 + 6, period[0]);
+        expect("a period control counts native clocks", audio_events.size() == 1 &&
+               audio_events[0] == AudioEvent{ADCMD_PERVOL, 1, key, quick, 0, 0, period[1], 40, 0}, 1);
+        expect("the register keeps the PAL period", ctx->chipset.paula->ch[0].per, period[0]);
+    }
+    m68k_paula_free(ctx.get());
+    gfx_base.DisplayFlags = PAL;
+    audio_events.clear();
+}
+
 static void test_register_pcm()
 {
     constexpr ULONG dmacon = 0xDFF096, intena = 0xDFF09A, intreqr = 0xDFF01E;
@@ -2566,6 +2604,7 @@ int main(int argc, char **argv)
     test_paula(cpu, other_cpu);
     test_register_pcm();
     test_held_loop();
+    test_native_ntsc_periods();
     test_paula_restart(ADIOERR_NOALLOCATION, false, true);
     test_paula_restart(ADIOERR_NOALLOCATION, true, true);
     test_paula_restart(IOERR_ABORTED, false, false);
