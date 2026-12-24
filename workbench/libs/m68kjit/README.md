@@ -202,7 +202,7 @@ check and is a little slower.
 ## Memory
 
 A domain (one for each program) starts with about 1.5 MiB: 1 MiB of code
-memory, a table for 2048 blocks (112 KiB), 256 KiB for the guest bytes of
+memory, a table for 2048 blocks (96 KiB), 256 KiB for the guest bytes of
 the translated blocks, and about 105 KiB of fixed buffers. When the code
 memory, the block table or the guest bytes are full, all three double and
 the translations made so far are dropped (a code reset). They double four
@@ -223,6 +223,23 @@ from an interrupt.
 A domain also uses five bytes per 4 KiB page of program memory.
 A CPU takes about 440 bytes and one byte for each 4 KiB page of program
 memory.
+
+These sizes leave out alignment. On AROS the engine assumes 4 KiB pages.
+On the supported 64-bit targets it rounds each allocation up to whole
+pages and requests one page plus 15 bytes more for alignment and the
+header. The total overhead is about 70 KiB for a domain with one CPU
+and a 32 MiB map of program memory.
+
+At 4 KiB granularity the data written at each block exit occupies pages
+separate from running code. On a kernel with larger pages the allocation
+still fits, but its first and last pages can be shared with other
+allocations, including code.
+
+Before returning memory to Exec, the engine clears the entire rounded
+body of a code allocation and leaves data allocations alone. Under QEMU
+without hardware virtualisation, stores to a stack that reused pages of
+executed code were slow enough to cause gaps in audio playback.
+Overwriting the code before release greatly reduced the time lost to gaps.
 
 ## Checks
 

@@ -772,6 +772,11 @@ Ownership:
   frees host memory and keeps pointers into guest memory only while the
   domain exists. Whether translations are shared by the CPUs of a domain
   is the engine's choice; the host sees no difference.
+  On AROS, `m68kjit` aligns each code and data allocation to 4 KiB and
+  rounds its size up to a multiple of 4 KiB. This keeps the two apart
+  on machines with 4 KiB pages. Before `FreeMem`, it clears the entire
+  rounded code area to avoid slow stores when QEMU sees those pages
+  reused for data. It leaves data allocations unchanged.
 - The engine has no mutable global state outside its domains, or protects
   it with a semaphore: two programs run two domains on two tasks, and AROS
   preempts them.
