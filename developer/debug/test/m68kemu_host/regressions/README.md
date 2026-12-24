@@ -2765,10 +2765,17 @@ program memory, both reply results and CTRL-C staying pending. A second task
 that wants to write to the same file, read from it, close it or block in a
 native `Read()` on a console gets its turn only after the read. The heap
 block of the buffer must be pinned from before the packet is sent until its
-reply is collected, also after a fault or a removal. Interactive streams, files without an armed handler, streams
-without a DOS handler, nested callers, negative lengths, a missing private
-port and buffers outside one heap block or the root stack must reach native
-`Read()`.
+reply is collected, also after a fault or a removal. Streams without an armed
+handler, streams without a DOS handler, nested callers, negative lengths, a
+missing private port and buffers outside one heap block or the root stack must
+reach native `Read()`.
+
+The console `Read()` cases let the console note the task behind the reply port
+and send CTRL-C there. The reader must get it, also when another task used the
+console before or wants to write during the read, and the read must still
+return the line. A line typed while the interrupt handler runs must arrive
+once and end the wait without another sleep. The buffer is on the root stack or
+in a pinned heap block.
 
 Pass `--source-root /path/to/AROS` to select the source tree. The runners
 require the current file projections and port helpers. Use
@@ -2956,10 +2963,11 @@ two VBlank periods. It checks that a CIA-A timer armed during sleep and
 both VBlanks run on the waiting task before completion. It checks the
 timestamps, saved registers, pending program signal and empty waiter list.
 
-The child calls the installed manual `WaitForChar()` entry and, in a case of
-its own, the `Read()` entry with a heap buffer on a file. A simulated handler
-replies after two VBlank interrupts. The fixture checks both deliveries on the waiting child, the return value, the data
-read, the handler error and release of the private port at teardown.
+The child calls the installed manual `WaitForChar()` entry and, in cases of
+their own, the `Read()` entry with a heap buffer on a file and on a console. A
+simulated handler replies after two VBlank interrupts. The fixture checks both
+deliveries on the waiting child, the return value, the data read, the handler
+error and release of the private port at teardown.
 
 The runner checks the named DOS offsets against `dos.conf`. On each
 interrupt the server calls local DOS functions, a saved original

@@ -1383,16 +1383,16 @@ The manual DOS entry at -204 takes precedence over the generated
   that wait for it. An interrupt handler that needs any of them would have to
   give up the lock until that task is done.
 - `IsInteractive()` tests the handle's interactive flag. `WaitForChar()`
-  waits privately only on streams that report interactive, `Read()` only on
-  streams that do not.
+  waits privately only on streams that report interactive. `Read()` does not
+  ask: native DOS sends the same `ACTION_READ` to every handler, so files,
+  consoles, pipes and other streams are treated alike.
 - `Read()` takes the private port while `m68k_chipset_wait_source()` finds
   an armed chipset interrupt with a program handler that a wait could
-  start. Music goes on while a file loads. The choice is made once per call,
-  with the interrupt mask of the reading task. If that task has raised its
-  level above the handler's, the call stays native and no handler runs,
-  even when another task could take the interrupt. A handler armed
-  after a native read has begun waits for its end.
-- `Read()` from a console or a pipe stays native and serves no interrupts.
+  start. Music goes on while a file loads or a console waits for a line.
+  The choice is made once per call, with the interrupt mask of the reading
+  task. If that task has raised its level above the handler's, the call stays
+  native and no handler runs, even when another task could take the
+  interrupt. A handler armed after a native read has begun waits for its end.
 - AROS `PIPE:` sets the flag on open and on open from a lock, so eligible
   pipe waits go through the private port. Its handler takes the default
   case for `ACTION_WAIT_CHAR`. Both paths give the program zero in D0 and
@@ -1420,10 +1420,13 @@ The manual DOS entry at -204 takes precedence over the generated
   calls DOS, on this stream or another, gets the lock after the wait, so
   the program has at most one private DOS wait at a time.
 - The console handler sends CTRL-C to the task whose `Open()`, `Read()` or
-  `Write()` it saw last. `WaitForChar()` does not change that task, on the
-  private or on the native path. If another task of the program wrote last
-  and ended before the wait began, CTRL-C can signal a task that no longer
-  exists.
+  `Write()` it saw last. It takes that task from the reply port of the
+  packet, so a private `Read()` names the waiting task, as a native one does,
+  and no other task of the program can replace it before the reply. CTRL-C
+  does not end the read: the signal stays pending until the line is there.
+  `WaitForChar()` does not change that task, on the private or on the native
+  path. If another task of the program wrote last and ended before such a
+  wait began, CTRL-C can signal a task that no longer exists.
 - A bad port or failed packet allocation returns zero with the old
   `IoErr()`. Failure to create the private port releases the unsent
   packet, restores the old error and makes the native call.
@@ -3624,10 +3627,12 @@ Further limitations visible in the code:
 - `WaitForChar()`, `Read()`, `Write()`, `ReadArgs()` and the buffered calls
   (`FGetC()`, `FGets()`, `FRead()`, `FPutC()` and the like) hold the program
   lock until DOS returns. Until then no input handler and no other task of
-  the program runs, also when the call waits for a console. Interrupt
-  handlers run only during a private wait. A `Read()` from a console or a
-  pipe has none, nor has one from a file while no chipset interrupt can be
-  delivered at the caller's interrupt level.
+  the program runs, also when the call waits for a console. If the tasks of
+  one program read and write the same `PIPE:`, a reader that comes first or a
+  writer that sends more than the pipe holds therefore stops the program for
+  good. Interrupt handlers run only during a private wait. A `Read()` has
+  none while no chipset interrupt can be delivered at the caller's interrupt
+  level.
 - `Cause()` runs the software interrupt before it returns, also under
   `Disable()`: it is not queued behind a pending interrupt of a higher
   level, as exec does.

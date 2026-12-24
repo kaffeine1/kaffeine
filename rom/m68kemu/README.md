@@ -182,10 +182,9 @@ DOS port, outside nested calls and interrupt service.
 Only interrupt handlers gain from this. The other tasks of the program stand
 still until the call returns, as with the native call.
 Streams that do not report interactive keep the native call.
-A `Read()` from such a stream, a file for example, uses the same private
-port while the program has a chipset interrupt handler that can be delivered
-at the caller's current interrupt level. A `Read()` from a console or a pipe
-keeps the native call and runs no interrupt handler until it ends.
+A `Read()` from a file, a console or a pipe uses the same private port while
+the program has a chipset interrupt handler that can be delivered at the
+caller's current interrupt level.
 AROS `PIPE:` reports interactive, so eligible pipe waits use the private
 port. The pipe handler does not implement `ACTION_WAIT_CHAR`. On either
 path the program gets zero and `IoErr()` returns `ERROR_ACTION_NOT_KNOWN`.
