@@ -72,9 +72,7 @@ def installed(emu, library):
     return selected
 
 
-def prepare(root, group, out):
-    emu = root / 'rom/m68kemu'
-    manual = emu / 'm68kemu_thunks.c'
+def prepare_common(root, emu, out):
     common = list(constants(root, emu))
     common += [extract_function(emu / 'm68kemu_intern.h', name) for name in (
         'm68k_to_host', 'm68k_to_host_or_shadow', 'm68k_in_mem', 'm68k_read16',
@@ -84,6 +82,11 @@ def prepare(root, group, out):
     common.append(extract_function(emu / 'm68kemu_runtime.c', 'm68k_native_out'))
     (out / 'callback_common.inc').write_text(''.join(common))
 
+
+def prepare(root, group, out):
+    emu = root / 'rom/m68kemu'
+    manual = emu / 'm68kemu_thunks.c'
+    prepare_common(root, emu, out)
     parts = []
     if group == 'intuition':
         parts.append(extract_function(manual, 'window_tags_from_m68k'))

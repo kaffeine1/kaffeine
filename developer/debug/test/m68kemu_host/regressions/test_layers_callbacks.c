@@ -56,6 +56,11 @@ static void DoHookClipRects(const struct Hook *hook, const void *rp, const void 
     CHECK((IPTR)hook == expected);
 }
 
+static void m68k_layer_refresh(const struct M68KEmuContext *ctx, const struct Layer *l)
+{
+    CHECK(l == (const struct Layer *)(arena + OBJECT));
+}
+
 static APTR ChangeLayerShape(const void *object, const void *shape, const void *hook)
 {
     shapes++;

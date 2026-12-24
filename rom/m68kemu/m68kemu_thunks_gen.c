@@ -5960,76 +5960,13 @@ static IPTR thunk_keymap_MapANSI(struct M68KEmuContext *ctx, void *cpu)
     return (IPTR)MapANSI(arg_string, arg_count, arg_buffer, arg_length, arg_keyMap);
 }
 
-/* ── layers.library (29 thunks) ── */
+/* ── layers.library (16 thunks) ── */
 
 /* -30: InitLayers(li=a0) */
 static IPTR thunk_layers_InitLayers(struct M68KEmuContext *ctx, void *cpu)
 {
     APTR arg_li = THUNK_PTR(0);
     InitLayers(arg_li);
-    return 0;
-}
-
-/* -48: UpfrontLayer(dummy=a0, l=a1) */
-static IPTR thunk_layers_UpfrontLayer(struct M68KEmuContext *ctx, void *cpu)
-{
-    ULONG arg_dummy = THUNK_A(0);
-    struct Layer *arg_l = (struct Layer *)m68k_to_host_or_shadow(ctx, THUNK_A(1));
-    return (IPTR)UpfrontLayer(arg_dummy, arg_l);
-}
-
-/* -54: BehindLayer(dummy=a0, l=a1) */
-static IPTR thunk_layers_BehindLayer(struct M68KEmuContext *ctx, void *cpu)
-{
-    ULONG arg_dummy = THUNK_A(0);
-    struct Layer *arg_l = (struct Layer *)m68k_to_host_or_shadow(ctx, THUNK_A(1));
-    return (IPTR)BehindLayer(arg_dummy, arg_l);
-}
-
-/* -60: MoveLayer(dummy=a0, l=a1, dx=d0, dy=d1) */
-static IPTR thunk_layers_MoveLayer(struct M68KEmuContext *ctx, void *cpu)
-{
-    ULONG arg_dummy = THUNK_A(0);
-    struct Layer *arg_l = (struct Layer *)m68k_to_host_or_shadow(ctx, THUNK_A(1));
-    ULONG arg_dx = THUNK_D(0);
-    ULONG arg_dy = THUNK_D(1);
-    return (IPTR)MoveLayer(arg_dummy, arg_l, arg_dx, arg_dy);
-}
-
-/* -66: SizeLayer(dummy=a0, l=a1, dw=d0, dh=d1) */
-static IPTR thunk_layers_SizeLayer(struct M68KEmuContext *ctx, void *cpu)
-{
-    ULONG arg_dummy = THUNK_A(0);
-    struct Layer *arg_l = (struct Layer *)m68k_to_host_or_shadow(ctx, THUNK_A(1));
-    ULONG arg_dw = THUNK_D(0);
-    ULONG arg_dh = THUNK_D(1);
-    return (IPTR)SizeLayer(arg_dummy, arg_l, arg_dw, arg_dh);
-}
-
-/* -72: ScrollLayer(dummy=a0, l=a1, dx=d0, dy=d1) */
-static IPTR thunk_layers_ScrollLayer(struct M68KEmuContext *ctx, void *cpu)
-{
-    ULONG arg_dummy = THUNK_A(0);
-    struct Layer *arg_l = (struct Layer *)m68k_to_host_or_shadow(ctx, THUNK_A(1));
-    ULONG arg_dx = THUNK_D(0);
-    ULONG arg_dy = THUNK_D(1);
-    ScrollLayer(arg_dummy, arg_l, arg_dx, arg_dy);
-    return 0;
-}
-
-/* -78: BeginUpdate(l=a0) */
-static IPTR thunk_layers_BeginUpdate(struct M68KEmuContext *ctx, void *cpu)
-{
-    struct Layer *arg_l = (struct Layer *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
-    return (IPTR)BeginUpdate(arg_l);
-}
-
-/* -84: EndUpdate(l=a0, flag=d0) */
-static IPTR thunk_layers_EndUpdate(struct M68KEmuContext *ctx, void *cpu)
-{
-    struct Layer *arg_l = (struct Layer *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
-    ULONG arg_flag = THUNK_D(0);
-    EndUpdate(arg_l, arg_flag);
     return 0;
 }
 
@@ -6091,17 +6028,6 @@ static IPTR thunk_layers_SwapBitsRastPortClipRect(struct M68KEmuContext *ctx, vo
     return 0;
 }
 
-/* -132: WhichLayer(li=a0, x=d0, y=d1) */
-static IPTR thunk_layers_WhichLayer(struct M68KEmuContext *ctx, void *cpu)
-{
-    APTR arg_li = THUNK_PTR(0);
-    ULONG arg_x = THUNK_D(0);
-    ULONG arg_y = THUNK_D(1);
-    void *_ret = (void *)WhichLayer(arg_li, arg_x, arg_y);
-    if (!_ret) return 0;
-    return shadow_create_by_name(ctx, "Layer", _ret);
-}
-
 /* -138: UnlockLayerInfo(li=a0) */
 static IPTR thunk_layers_UnlockLayerInfo(struct M68KEmuContext *ctx, void *cpu)
 {
@@ -6139,35 +6065,6 @@ static IPTR thunk_layers_ThinLayerInfo(struct M68KEmuContext *ctx, void *cpu)
     return 0;
 }
 
-/* -168: MoveLayerInFrontOf(layer_to_move=a0, other_layer=a1) */
-static IPTR thunk_layers_MoveLayerInFrontOf(struct M68KEmuContext *ctx, void *cpu)
-{
-    struct Layer *arg_layer_to_move = (struct Layer *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
-    struct Layer *arg_other_layer = (struct Layer *)m68k_to_host_or_shadow(ctx, THUNK_A(1));
-    return (IPTR)MoveLayerInFrontOf(arg_layer_to_move, arg_other_layer);
-}
-
-/* -174: InstallClipRegion(l=a0, region=a1) */
-static IPTR thunk_layers_InstallClipRegion(struct M68KEmuContext *ctx, void *cpu)
-{
-    struct Layer *arg_l = (struct Layer *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
-    struct Region *arg_region = (struct Region *)m68k_to_host_or_shadow(ctx, THUNK_A(1));
-    void *_ret = (void *)InstallClipRegion(arg_l, arg_region);
-    if (!_ret) return 0;
-    return shadow_create_by_name(ctx, "Region", _ret);
-}
-
-/* -180: MoveSizeLayer(l=a0, dx=d0, dy=d1, dw=d2, dh=d3) */
-static IPTR thunk_layers_MoveSizeLayer(struct M68KEmuContext *ctx, void *cpu)
-{
-    struct Layer *arg_l = (struct Layer *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
-    ULONG arg_dx = THUNK_D(0);
-    ULONG arg_dy = THUNK_D(1);
-    ULONG arg_dw = THUNK_D(2);
-    ULONG arg_dh = THUNK_D(3);
-    return (IPTR)MoveSizeLayer(arg_l, arg_dx, arg_dy, arg_dw, arg_dh);
-}
-
 /* -210: SortLayerCR(layer=a0, dx=d0, dy=d1) */
 static IPTR thunk_layers_SortLayerCR(struct M68KEmuContext *ctx, void *cpu)
 {
@@ -6176,24 +6073,6 @@ static IPTR thunk_layers_SortLayerCR(struct M68KEmuContext *ctx, void *cpu)
     ULONG arg_dy = THUNK_D(1);
     SortLayerCR(arg_layer, arg_dx, arg_dy);
     return 0;
-}
-
-/* -228: ScaleLayer(l=a0, taglist=a1) */
-static IPTR thunk_layers_ScaleLayer(struct M68KEmuContext *ctx, void *cpu)
-{
-    APTR arg_l = THUNK_PTR(0);
-    struct TagItem *arg_taglist = m68k_to_native_taglist(ctx, THUNK_A(1));
-    IPTR _ret = (IPTR)ScaleLayer(arg_l, arg_taglist);
-    if (arg_taglist) FreeVec(arg_taglist);
-    return _ret;
-}
-
-/* -246: ChangeLayerVisibility(l=a0, visible=d0) */
-static IPTR thunk_layers_ChangeLayerVisibility(struct M68KEmuContext *ctx, void *cpu)
-{
-    APTR arg_l = THUNK_PTR(0);
-    ULONG arg_visible = THUNK_D(0);
-    return (IPTR)ChangeLayerVisibility(arg_l, arg_visible);
 }
 
 /* -258: IsLayerVisible(l=a0) */
@@ -7538,13 +7417,6 @@ const ULONG m68kemu_thunks_keymap_gen_count = 4;
 
 const struct M68KThunkEntry m68kemu_thunks_layers_gen[] = {
     { 30, thunk_layers_InitLayers },
-    { 48, thunk_layers_UpfrontLayer },
-    { 54, thunk_layers_BehindLayer },
-    { 60, thunk_layers_MoveLayer },
-    { 66, thunk_layers_SizeLayer },
-    { 72, thunk_layers_ScrollLayer },
-    { 78, thunk_layers_BeginUpdate },
-    { 84, thunk_layers_EndUpdate },
     { 90, thunk_layers_DeleteLayer },
     { 96, thunk_layers_LockLayer },
     { 102, thunk_layers_UnlockLayer },
@@ -7552,23 +7424,17 @@ const struct M68KThunkEntry m68kemu_thunks_layers_gen[] = {
     { 114, thunk_layers_UnlockLayers },
     { 120, thunk_layers_LockLayerInfo },
     { 126, thunk_layers_SwapBitsRastPortClipRect },
-    { 132, thunk_layers_WhichLayer },
     { 138, thunk_layers_UnlockLayerInfo },
     { 144, thunk_layers_NewLayerInfo },
     { 150, thunk_layers_DisposeLayerInfo },
     { 156, thunk_layers_FattenLayerInfo },
     { 162, thunk_layers_ThinLayerInfo },
-    { 168, thunk_layers_MoveLayerInFrontOf },
-    { 174, thunk_layers_InstallClipRegion },
-    { 180, thunk_layers_MoveSizeLayer },
     { 210, thunk_layers_SortLayerCR },
-    { 228, thunk_layers_ScaleLayer },
-    { 246, thunk_layers_ChangeLayerVisibility },
     { 258, thunk_layers_IsLayerVisible },
     { 264, thunk_layers_IsLayerHiddenBySibling },
     { 0, NULL }
 };
-const ULONG m68kemu_thunks_layers_gen_count = 29;
+const ULONG m68kemu_thunks_layers_gen_count = 16;
 
 const struct M68KThunkEntry m68kemu_thunks_locale_gen[] = {
     { 36, thunk_locale_CloseCatalog },
@@ -7668,4 +7534,4 @@ const struct M68KLibThunkSet m68kemu_all_gen_libs[] = {
 };
 const ULONG m68kemu_all_gen_libs_count = 17;
 
-/* Total: 760 auto-generated thunks across 17 libraries */
+/* Total: 747 auto-generated thunks across 17 libraries */

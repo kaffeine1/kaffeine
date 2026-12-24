@@ -36,7 +36,7 @@ struct NewWindow;
 struct NewScreen;
 struct Task { int dummy; };
 struct ViewPort { int dummy; };
-struct RastPort { struct BitMap *BitMap; };
+struct RastPort { struct Layer *Layer; struct BitMap *BitMap; };
 struct TextFont { struct { struct { STRPTR ln_Name; } mn_Node; } tf_Message; };
 struct TextAttr { STRPTR ta_Name; UWORD ta_YSize; UBYTE ta_Style, ta_Flags; };
 struct ColorSpec { WORD ColorIndex; UWORD Red, Green, Blue; };
@@ -60,7 +60,7 @@ struct Window {
     int8_t PtrHeight, PtrWidth, XOffset, YOffset;
     UBYTE DetailPen, BlockPen, *Title;
     struct Screen *WScreen;
-    struct RastPort *RPort;
+    struct RastPort *RPort, *BorderRPort;
     struct Layer *WLayer;
     struct MsgPort *UserPort;
     struct Window *parent;
@@ -72,7 +72,10 @@ struct M68KEmuContext {
     APTR *handles;
     ULONG num_handles;
     UWORD num_shadows;
-    struct { ULONG m68k_addr; APTR native_ptr; UWORD type; UBYTE program_window; UBYTE child_window; ULONG window_layer; } shadow_map[M68KEMU_MAX_SHADOWS];
+    struct {
+        ULONG m68k_addr; APTR native_ptr; UWORD type; UBYTE program_window;
+        UBYTE child_window; ULONG window_layer;
+    } shadow_map[M68KEMU_MAX_SHADOWS];
     BOOL shadow_full_logged;
     char program_name[1];
     struct { APTR win; WORD dw, dh; } grown[M68KEMU_MAX_GROWN];

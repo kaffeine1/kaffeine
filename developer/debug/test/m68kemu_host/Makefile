@@ -1692,6 +1692,17 @@ test-layers-callbacks-sanitize:
 
 .PHONY: test-layers-callbacks test-layers-callbacks-sanitize
 
+# Layer updates at the installed vectors.
+test: test-layer-updates
+
+test-layer-updates:
+	CC="$(CC)" $(PYTHON) "$(TEST_DIR)/regressions/run_layer_updates.py"
+
+test-layer-updates-sanitize:
+	CC="$(CC)" $(PYTHON) "$(TEST_DIR)/regressions/run_layer_updates.py" --sanitize
+
+.PHONY: test-layer-updates test-layer-updates-sanitize
+
 # DOS shell exit and scan hooks and locale date input.
 test: test-dos-callbacks
 

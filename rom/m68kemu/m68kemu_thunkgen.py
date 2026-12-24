@@ -32,6 +32,10 @@ SKIP_LIBRARIES = {
 SKIP_FUNCTIONS = {
     # Intuition callbacks and retained decorator classes
     "ChangeWindowShape", "StartScreenNotifyTagList", "ChangeDecoration",
+    # Refresh borrowed Intuition layers after updates and hit testing
+    "UpfrontLayer", "BehindLayer", "MoveLayer", "SizeLayer", "ScrollLayer",
+    "BeginUpdate", "EndUpdate", "WhichLayer", "MoveLayerInFrontOf",
+    "InstallClipRegion", "MoveSizeLayer", "ScaleLayer", "ChangeLayerVisibility",
     # Layers callbacks and literal backfill controls
     "InstallLayerHook", "InstallLayerInfoHook", "DoHookClipRects",
     "CreateUpfrontLayer", "CreateBehindLayer",

@@ -1317,7 +1317,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `m68kemu_thunks_gadtools_manual` | gadtools.library | 15 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_utility_manual` | utility.library | 20 | `m68kemu_thunks.c`, `m68kemu_tags.c` |
 | `m68kemu_thunks_locale_manual` | locale.library | 5 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_layers_manual` | layers.library | 12 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_layers_manual` | layers.library | 25 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_diskfont_manual` | diskfont.library | 4 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_iffparse_manual` | iffparse.library | 38 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_asl_manual` | asl.library | 8 | `m68kemu_thunks.c` |
@@ -1331,7 +1331,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `boopsi_tab` | "boopsi" pseudo-library | 1 | `m68kemu_boopsi.c` |
 | `clib_plain`, `clib_layout`, `clib_nodes`, `clib_listbrowser` | class libraries | 1, 3, 5, 6 | `m68kemu_boopsi.c` |
 
-The library tables together hold 484 entries.
+The library tables together hold 497 entries.
 The manual DOS entry at -204 takes precedence over the generated
 `WaitForChar()` entry.
 
@@ -1819,6 +1819,29 @@ match the ColorMap and BarLayer from `GetScreenData`. A missing or
 mismatched node returns FALSE. The bridge drops the list lock before
 native close and retires the identified screen on success.
 
+**layers.library** (`m68kemu_thunks.c`)
+
+The manual depth, move, size, scroll, clip, shape, scale, visibility
+and BeginUpdate/EndUpdate calls refresh the borrowed copy after the
+native call, unless it belongs to a child window.
+`MoveLayerInFrontOf` refreshes both arguments. A refused
+shape callback still returns zero without a native call. No refresh walks
+the layer stack.
+
+`WhichLayer` returns the existing window or bar pair and refreshes it,
+with the same exception. A hit on a window thus gives the address in its
+`WLayer`. The border of a GimmeZeroZero window and a requester have a
+layer of their own that names the window. A hit on one that names a
+mapped window gives the plain generated copy, whose `rp` is zero, so a
+program gets no port for it to draw through or to copy. The address in
+the layer is only compared with the entries: the window can have closed
+where the bridge did not see it. A hit on an unmapped window, on a bar
+without a live pair or on any other layer the bridge cannot place
+returns zero. Nothing tells the bridge when to retire a plain copy.
+Creation and native deletion of a program's own layers are unchanged.
+Their standalone copies receive no paired writes, and a hit on such a
+layer returns the copy its creator made.
+
 **graphics.library** (`m68kemu_thunks.c`)
 
 - RastPorts: `resolve_rp()` returns the native RastPort behind a shadow, or
@@ -2130,10 +2153,10 @@ are set through `ts->ccr_val`.
 
 ### Auto-Generated Thunk Type Translations
 
-`m68kemu_thunks_gen.c` holds 763 thunks for 17 libraries
+`m68kemu_thunks_gen.c` holds 750 thunks for 17 libraries
 (`m68kemu_all_gen_libs_count`): asl 8, commodities 29, cybergraphics 22,
 datatypes 30, diskfont 3, dos 111, exec 74, expansion 22, gadtools 17, graphics
-164, icon 21, iffparse 40, intuition 124, keymap 4, layers 29, locale 24,
+164, icon 21, iffparse 40, intuition 124, keymap 4, layers 16, locale 24,
 utility 41. The generator (`m68kemu_thunkgen.py`) classifies each parameter from
 the NDK prototype:
 
@@ -2153,7 +2176,7 @@ Return values: the 425 names in `VOID_FUNCTIONS` return 0; the 21 functions in
 `LockPubScreen`, `CreateGadgetA`, `CreateMenusA`, ...) wrap the result with
 `shadow_create_by_name()`; a `BPTR` result goes through `m68k_bptr_out()`;
 anything else is cast to IPTR and translated by the dispatcher. `SKIP_LIBRARIES`
-(78 names) and `SKIP_FUNCTIONS` (179 names, the manually implemented and the
+(78 names) and `SKIP_FUNCTIONS` (192 names, the manually implemented and the
 private ones) are left out.
 
 ## Shadow Struct Engine
@@ -3573,7 +3596,7 @@ stub remaining installed for that level).
   Translations](#auto-generated-thunk-type-translations); without a prototype the
   generator falls back to register class (A registers are pointers, D registers
   scalars unless listed in `DPTR_OVERRIDES`)
-- **Skip lists**: `SKIP_LIBRARIES` (78), `SKIP_FUNCTIONS` (179), `VOID_FUNCTIONS`
+- **Skip lists**: `SKIP_LIBRARIES` (78), `SKIP_FUNCTIONS` (192), `VOID_FUNCTIONS`
   (425)
 
 ### gen_offset_extractor.py and gen_shadow_layouts.py

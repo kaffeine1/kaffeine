@@ -2178,14 +2178,17 @@ plain and of a GimmeZeroZero window follow the window's box while the
 native layer is out of reach, and the links out of the pair read zero.
 The layer copy of a child window, of a plain or a GimmeZeroZero parent,
 keeps the bounds from the open when it moves and when the bridge has its
-layer in hand. All else in it but its port reads zero. A window without
-a parent that gets the slot or the program address of a closed child
-follows its own box. A live Layer_Info at the address of a closed
-screen's does not lead the bridge to that screen. `CloseWindow` and
-`FreeSysRequest` release the pair. A `CloseWindow` refused because a
-device request still names the port keeps it for the next call. A draw after close creates a twin
-before the fixture reissues the same addresses. A copied port accepts
-both Layer tags and rejects an address reused for a BitMap.
+layer in hand. All else in it but its port reads zero, and no call that
+has the layer writes it. A window without a parent that gets the slot or
+the program address of a closed child follows its own box. A window that
+moves away, is hit by `WhichLayer` or moved by `MoveLayer` there and
+comes back shows its box again, a child the one from the open
+throughout. A live Layer_Info at the address of a closed screen's does
+not lead the bridge to that screen. `CloseWindow` and `FreeSysRequest`
+release the pair. A `CloseWindow` refused because a device request still
+names the port keeps it for the next call. A draw after close creates a
+twin before the fixture reissues the same addresses. A copied port
+accepts both Layer tags and rejects an address reused for a BitMap.
 
 The class cases have native windows in memory of their own, for the
 sanitizer. A window that window.class closes in `WM_CLOSE`, `WM_ICONIFY`
@@ -2199,12 +2202,12 @@ window gets copies of its own, also when its copy gets the program
 address of the old one. Closing it, or the release for a screen whose
 record has that address, leaves the older layer and port alone. A new
 window at the native address of the old layer, the old port or both does
-not get them either from a refresh or a method's RastPort, also before
-it has a copy, and their bytes stay. Two known limits are pinned there.
-After a close the bridge did not see, a lookup without a type
-(`native_to_m68k()` with type 0) still gives the old layer or port copy
-for an address that is used again, until a call that has the new layer
-in hand retires the pair. If only the port's address is used again
+not get them either from `WhichLayer`, a refresh or a method's RastPort,
+also before it has a copy, and their bytes stay. Two known limits are
+pinned there. After a close the bridge did not see, a lookup without a
+type (`native_to_m68k()` with type 0) still gives the old layer or port
+copy for an address that is used again, until a call that has the new
+layer in hand retires the pair. If only the port's address is used again
 nothing retires it: a method gets a port of its own, but the lookup
 without a type goes on giving the old port, also after the new window
 has its copy. After a close the bridge did not see, an answer gives the
@@ -2225,6 +2228,24 @@ replacement. A window alone holds no bar. It checks refusal and successful
 cleanup for `CloseScreen` and `CloseWorkBench`, NextScreen repair,
 allocation failure and a pending pen edit across short locks. The public
 list fixture also checks the bar holds released at list teardown.
+
+The layer hit cases distinguish a plain generated copy from a window
+pair at a reused native address. They guard the bytes after the short
+copy. A hit on a window gives the address in `Window.WLayer`. A hit on a
+GimmeZeroZero border or on a requester gives another one, whose `rp` is
+zero, and does not read the window, which can be closed. A relative move
+updates both pairs. A hit on a layer without a known owner creates no
+copy, nor does a bar hit before a visitor arrives or after the last
+unlock.
+
+## Layer updates
+
+`make -C developer/debug/test/m68kemu_host test-layer-updates` exercises
+the installed manual update vectors. The native doubles change a
+revision that the refresh double must observe, including both layers
+in a relative move. The fixture checks the return values and the
+refused shape callback. Use `test-layer-updates-sanitize` for ASan
+and UBSan. The ordinary target also runs under `make test`.
 
 ## LoadSeg() and NewLoadSeg() for 68k programs
 
@@ -3907,6 +3928,8 @@ at the address of an old shadow entry, and a shape
 change without a callback. A `Layer_Info` in program memory starts with
 a hook address in its `BlankHook`. The constructors must find one of the
 two literal values there, and that of a native screen must stay as it is.
+The refresh double checks the layer passed after a successful shape
+change.
 Without the layers overrides the doubles receive program hooks
 and the generated pointer conversion also changes the value one.
 

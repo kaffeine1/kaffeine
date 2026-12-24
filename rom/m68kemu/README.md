@@ -246,16 +246,16 @@ calls working through the same dispatcher.
 Thunks bridge the gap between the m68k calling convention (registers D0-D7/A0-A6)
 and native AROS C functions. There are two kinds:
 
-- **Auto-generated thunks** (785 across 17 libraries): Created by
+- **Auto-generated thunks** (772 across 17 libraries): Created by
   `m68kemu_thunkgen.py` from Amiga FD files and NDK clib prototype headers.
   The generator parses C prototypes for full type information, automatically
   emitting correct pointer translation code: `m68k_to_host_or_shadow` for
-  struct pointers (247 uses), `m68k_to_host` for string pointers (132 uses),
-  `m68k_to_native_taglist` for TagItem arrays (67 uses), `resolve_rp` for
+  struct pointers (235 uses), `m68k_to_host` for string pointers (132 uses),
+  `m68k_to_native_taglist` for TagItem arrays (66 uses), `resolve_rp` for
   RastPort resolution (62 uses), and `shadow_create_by_name` for return values
-  that need shadow wrapping (30 uses).
+  that need shadow wrapping (28 uses).
 
-- **Manual thunks** (~131) for functions needing special handling:
+- **Manual thunks** (~144) for functions needing special handling:
   - **exec**: `OpenLibrary` (fake base creation + m68k library fallback),
     `AllocMem`/`FreeMem`/`AllocVec`/`FreeVec` (containment heap),
     `CreatePool`/`AllocPooled`/`FreePooled` (fake pool handle),
@@ -409,6 +409,13 @@ borrowed layer.
 has the screen locked, and BarLayer is zero otherwise. Successful `CloseScreen`
 and `CloseWorkBench` retire the identified screen's copies.
 
+`WhichLayer` reuses these layers. The border of a mapped GimmeZeroZero
+window and a requester in a mapped window give a separate copy whose
+`rp` is zero. It returns zero for an untracked window, a bar with no
+live pair or any other layer without a known owner. Layer updates
+refresh borrowed copies. The layer copy of a child window stays as at
+the open.
+
 The shadow registry is a flat array (max 64 entries) with linear scan lookup.
 Type tags distinguish shadow kinds: 1=Window, 3=RastPort, 4=MsgPort, 5=Screen,
 6=ViewPort, 17=List, 20+=auto-generated layouts, 401=borrowed Layer pair.
@@ -483,7 +490,7 @@ The following 17 libraries are natively thunked (m68k calls → native AROS):
 | dos.library | 110 | 51 | 159 | File I/O, locks, CLI, pattern matching, ReadArgs, packets |
 | intuition.library | 127 | 13 | 138 | Windows, screens, gadgets, menus, IDCMP, requesters |
 | graphics.library | 169 | 15 | 184 | Rendering, text, blitting, layers, fonts, colors |
-| layers.library | 29 | 12 | 40 | Layer management |
+| layers.library | 16 | 25 | 40 | Layer management |
 | utility.library | 42 | — | 42 | TagItem processing, hooks, date functions |
 | gadtools.library | 18 | — | 18 | GadTools gadget toolkit |
 | asl.library | 8 | 8 | 8 | File/font/screenmode requesters (the manual thunks take over all eight calls) |
@@ -496,7 +503,7 @@ The following 17 libraries are natively thunked (m68k calls → native AROS):
 | iffparse.library | 40 | — | 40 | IFF file parsing |
 | keymap.library | 4 | — | 4 | Keyboard mapping |
 | locale.library | 33 | 1 | 34 | Localization |
-| **Total** | **785** | **~131** | **~911** | |
+| **Total** | **772** | **~144** | **~911** | |
 
 Libraries not in this list are loaded as m68k code and executed
 within the emulator.
@@ -664,8 +671,8 @@ within the emulator.
 | File | Description |
 |------|-------------|
 | `m68kemu_thunks.h` | THUNK_D/A/PTR/DPTR/SET_D/SET_A macros, thunk entry/table structs |
-| `m68kemu_thunks.c` | ~131 manual thunks, shadow registration, OpenLibrary with auto-registration |
-| `m68kemu_thunks_gen.c` | 785 auto-generated type-aware thunks across 17 libraries |
+| `m68kemu_thunks.c` | ~144 manual thunks, shadow registration, OpenLibrary with auto-registration |
+| `m68kemu_thunks_gen.c` | 772 auto-generated type-aware thunks across 17 libraries |
 | `m68kemu_thunkgen.py` | Generator: reads FD files + NDK clib protos → emits C thunks with correct pointer translation |
 
 ### Shadow Struct System

@@ -2479,7 +2479,10 @@ ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
     }
     for (UWORD i = 0; i < ctx->num_shadows; i++)
         if (ctx->shadow_map[i].m68k_addr == mw)
-            { ctx->shadow_map[i].window_layer = ml; break; }
+        {
+            ctx->shadow_map[i].window_layer = ml;
+            break;
+        }
     m68k_write32(ctx, mw + M68K_WIN_WLAYER, ml);
     m68k_write32(ctx, mw + M68K_WIN_RPORT, ml ? m68k_read32(ctx, ml + M68K_LAYER_RP) : 0);
 
@@ -13718,13 +13721,72 @@ static IPTR thunk_layers_ChangeLayerShape_m(struct M68KEmuContext *ctx, void *cp
 {
     if (THUNK_A(2))
         return 0;
-    return m68k_native_out(ctx, ChangeLayerShape(THUNK_PTR(0), THUNK_PTR(1), NULL));
+    struct Layer *l = THUNK_PTR(0);
+    APTR previous = ChangeLayerShape(l, THUNK_PTR(1), NULL);
+    m68k_layer_refresh(ctx, l);
+    return m68k_native_out(ctx, previous);
 }
 
 static IPTR thunk_layers_CollectPixelsLayer_m(struct M68KEmuContext *ctx, void *cpu)
 {
     (void)ctx;
     (void)cpu;
+    return 0;
+}
+
+static IPTR thunk_layers_UpfrontLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(1);
+    IPTR result = UpfrontLayer(THUNK_A(0), l);
+    m68k_layer_refresh(ctx, l);
+    return result;
+}
+
+static IPTR thunk_layers_BehindLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(1);
+    IPTR result = BehindLayer(THUNK_A(0), l);
+    m68k_layer_refresh(ctx, l);
+    return result;
+}
+
+static IPTR thunk_layers_MoveLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(1);
+    IPTR result = MoveLayer(THUNK_A(0), l, THUNK_D(0), THUNK_D(1));
+    m68k_layer_refresh(ctx, l);
+    return result;
+}
+
+static IPTR thunk_layers_SizeLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(1);
+    IPTR result = SizeLayer(THUNK_A(0), l, THUNK_D(0), THUNK_D(1));
+    m68k_layer_refresh(ctx, l);
+    return result;
+}
+
+static IPTR thunk_layers_ScrollLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(1);
+    ScrollLayer(THUNK_A(0), l, THUNK_D(0), THUNK_D(1));
+    m68k_layer_refresh(ctx, l);
+    return 0;
+}
+
+static IPTR thunk_layers_BeginUpdate_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(0);
+    IPTR result = BeginUpdate(l);
+    m68k_layer_refresh(ctx, l);
+    return result;
+}
+
+static IPTR thunk_layers_EndUpdate_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(0);
+    EndUpdate(l, THUNK_D(0));
+    m68k_layer_refresh(ctx, l);
     return 0;
 }
 
@@ -13735,18 +13797,102 @@ static IPTR thunk_layers_DeleteLayer_m(struct M68KEmuContext *ctx, void *cpu)
     return (IPTR)DeleteLayer(THUNK_A(0), THUNK_PTR(1));
 }
 
+static IPTR thunk_layers_WhichLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer_Info *li = THUNK_PTR(0);
+    struct Layer *l = WhichLayer(li, THUNK_D(0), THUNK_D(1));
+    ULONG ml = m68k_layer_pair(ctx, l);
+    /* A GimmeZeroZero border or a requester names its window. That one can
+       have closed unseen, so its address is only compared. They get the plain
+       copy, which has no port, and a program's own layer keeps the plain copy
+       its creator made. */
+    if (l && !ml)
+    {
+        UWORD type = shadow_find_layout("Layer")->shadow_type;
+        for (UWORD i = 0; i < ctx->num_shadows; i++)
+            if (ctx->shadow_map[i].type == M68K_SHADOW_WINDOW
+                    ? l->Window && ctx->shadow_map[i].native_ptr == l->Window
+                    : ctx->shadow_map[i].type == type && !ctx->shadow_map[i].saved_addr_only &&
+                      ctx->shadow_map[i].native_ptr == l)
+                return shadow_create_by_name(ctx, "Layer", l);
+    }
+    /* Nothing tells the bridge when a layer it cannot place goes away,
+       such as a menu's or an unmapped title bar. Give it no address. */
+    if (!ml)
+        return 0;
+    layer_fields(ctx, ml, l);
+    return ml;
+}
+
+static IPTR thunk_layers_MoveLayerInFrontOf_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(0);
+    struct Layer *other = THUNK_PTR(1);
+    IPTR result = MoveLayerInFrontOf(l, other);
+    m68k_layer_refresh(ctx, l);
+    m68k_layer_refresh(ctx, other);
+    return result;
+}
+
+static IPTR thunk_layers_InstallClipRegion_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(0);
+    struct Region *previous = InstallClipRegion(l, THUNK_PTR(1));
+    m68k_layer_refresh(ctx, l);
+    return previous ? shadow_create_by_name(ctx, "Region", previous) : 0;
+}
+
+static IPTR thunk_layers_MoveSizeLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(0);
+    IPTR result = MoveSizeLayer(l, THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3));
+    m68k_layer_refresh(ctx, l);
+    return result;
+}
+
+static IPTR thunk_layers_ScaleLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(0);
+    struct TagItem *tags = m68k_to_native_taglist(ctx, THUNK_A(1));
+    IPTR result = ScaleLayer(l, tags);
+    if (tags) FreeVec(tags);
+    m68k_layer_refresh(ctx, l);
+    return result;
+}
+
+static IPTR thunk_layers_ChangeLayerVisibility_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(0);
+    IPTR result = ChangeLayerVisibility(l, THUNK_D(0));
+    m68k_layer_refresh(ctx, l);
+    return result;
+}
+
 const struct M68KThunkEntry m68kemu_thunks_layers_manual[] = {
     { 36, thunk_layers_CreateUpfrontLayer_m },
     { 42, thunk_layers_CreateBehindLayer_m },
+    { 48, thunk_layers_UpfrontLayer_m },
+    { 54, thunk_layers_BehindLayer_m },
+    { 60, thunk_layers_MoveLayer_m },
+    { 66, thunk_layers_SizeLayer_m },
+    { 72, thunk_layers_ScrollLayer_m },
+    { 78, thunk_layers_BeginUpdate_m },
+    { 84, thunk_layers_EndUpdate_m },
     { 90, thunk_layers_DeleteLayer_m },
+    { 132, thunk_layers_WhichLayer_m },
+    { 168, thunk_layers_MoveLayerInFrontOf_m },
+    { 174, thunk_layers_InstallClipRegion_m },
+    { 180, thunk_layers_MoveSizeLayer_m },
     { 186, thunk_layers_CreateUpfrontHookLayer_m },
     { 192, thunk_layers_CreateBehindHookLayer_m },
     { 198, thunk_layers_InstallLayerHook_m },
     { 204, thunk_layers_InstallLayerInfoHook_m },
     { 216, thunk_layers_DoHookClipRects_m },
     { 222, thunk_layers_ChangeLayerShape_m },
+    { 228, thunk_layers_ScaleLayer_m },
     { 234, thunk_layers_CreateUpfrontLayerTagList_m },
     { 240, thunk_layers_CreateBehindLayerTagList_m },
+    { 246, thunk_layers_ChangeLayerVisibility_m },
     { 270, thunk_layers_CollectPixelsLayer_m },
 };
 const ULONG m68kemu_thunks_layers_manual_count = sizeof(m68kemu_thunks_layers_manual) / sizeof(m68kemu_thunks_layers_manual[0]);

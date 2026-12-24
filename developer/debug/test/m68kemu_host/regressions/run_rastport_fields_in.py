@@ -70,11 +70,16 @@ def prepare(source, output):
     for text, name in ((gfx, 'BitMap'), (header.read_text(), 'M68KFileHandle'),
                        (thunk_text, 'M68KBitMapView')):
         constants.append(re.search(r'(?m)^struct ' + name + r'\s*\{[^}]*\};', text)[0])
-    parts = ['static const struct M68KFieldMap empty_fields[] = {{.type = SF_END}};',
+    # Use the generated rp field and its real pointer conversion on the small copy.
+    fields = layouts[layouts.index('#define SHADOW_FIELD_TYPE'):].split('\n\n', 1)[0]
+    rp = re.search(r'(?m)^ +SHADOW_FIELD\(\s*\d+, 4, Layer, rp\),$', layouts)[0]
+    parts = [fields, 'static const struct M68KFieldMap shadow_fields_Layer[] = {',
+             rp, '    {.type = SF_END}', '};',
+             'static const struct M68KFieldMap empty_fields[] = {{.type = SF_END}};',
              'static const struct M68KStructLayout shadow_gen_layouts[] = {']
     for name in ('Layer', 'Layer_Info', 'BitMap', 'Screen', 'Window', 'ColorMap', 'MsgPort'):
         row = re.search(rf'(?m)^ +\{{ "{name}",.*\}},$', layouts)[0]
-        parts.append(row.replace('shadow_fields_' + name, 'empty_fields'))
+        parts.append(row if name == 'Layer' else row.replace('shadow_fields_' + name, 'empty_fields'))
     parts.extend(['    { NULL, 0, 0, NULL }', '};', extract_function(shadow, 'shadow_find_layout')])
     parts += [extract_function(header, name) for name in (
         'm68k_to_host', 'm68k_to_host_or_shadow', 'host_to_m68k',
@@ -129,7 +134,9 @@ def prepare(source, output):
         'thunk_intuition_CloseWorkBench_m', 'thunk_intuition_GetScreenData_m'))
     layers = thunk_text.split('m68kemu_thunks_layers_manual[] = {', 1)[1].split('};', 1)[0]
     vectors = dict(re.findall(r'\{\s*(\d+),\s*(\w+)\s*\}', layers))
-    parts.append(extract_function(thunks, vectors['90']))
+    parts.append(extract_function(thunks, 'layer_info'))
+    for slot in ('36', '60', '90', '132', '168'):
+        parts.append(extract_function(thunks, vectors[slot]))
     parts.append(re.search(r'(?m)^struct screen_req\b[^}]*\};', thunk_text)[0])
     parts.append(extract_function(thunks, 'open_screen'))
 
