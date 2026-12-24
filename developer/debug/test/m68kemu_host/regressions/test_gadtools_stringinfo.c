@@ -384,6 +384,14 @@ static void gt_disp_drop(struct M68KEmuContext *ctx, const struct Gadget *g)
     (void)g;
 }
 
+static void window_refresh_flags(struct M68KEmuContext *ctx, ULONG mw, const struct Window *w, ULONG class)
+{
+    (void)ctx;
+    (void)mw;
+    (void)w;
+    (void)class;
+}
+
 #include "definitions.inc"
 
 static int g_checks = 0;

@@ -246,16 +246,16 @@ calls working through the same dispatcher.
 Thunks bridge the gap between the m68k calling convention (registers D0-D7/A0-A6)
 and native AROS C functions. There are two kinds:
 
-- **Auto-generated thunks** (772 across 17 libraries): Created by
+- **Auto-generated thunks** (767 across 17 libraries): Created by
   `m68kemu_thunkgen.py` from Amiga FD files and NDK clib prototype headers.
   The generator parses C prototypes for full type information, automatically
   emitting correct pointer translation code: `m68k_to_host_or_shadow` for
-  struct pointers (235 uses), `m68k_to_host` for string pointers (132 uses),
+  struct pointers (231 uses), `m68k_to_host` for string pointers (132 uses),
   `m68k_to_native_taglist` for TagItem arrays (66 uses), `resolve_rp` for
-  RastPort resolution (62 uses), and `shadow_create_by_name` for return values
+  RastPort resolution (61 uses), and `shadow_create_by_name` for return values
   that need shadow wrapping (28 uses).
 
-- **Manual thunks** (~144) for functions needing special handling:
+- **Manual thunks** (~149) for functions needing special handling:
   - **exec**: `OpenLibrary` (fake base creation + m68k library fallback),
     `AllocMem`/`FreeMem`/`AllocVec`/`FreeVec` (containment heap),
     `CreatePool`/`AllocPooled`/`FreePooled` (fake pool handle),
@@ -488,11 +488,11 @@ The following 17 libraries are natively thunked (m68k calls → native AROS):
 |---------|------|--------|-------|-------------|
 | exec.library | 72 | 43 | 115 | Memory, tasks, signals, semaphores, messages, devices, libraries |
 | dos.library | 110 | 51 | 159 | File I/O, locks, CLI, pattern matching, ReadArgs, packets |
-| intuition.library | 127 | 13 | 138 | Windows, screens, gadgets, menus, IDCMP, requesters |
+| intuition.library | 125 | 15 | 138 | Windows, screens, gadgets, menus, IDCMP, requesters |
 | graphics.library | 169 | 15 | 184 | Rendering, text, blitting, layers, fonts, colors |
-| layers.library | 16 | 25 | 40 | Layer management |
+| layers.library | 15 | 26 | 40 | Layer management |
 | utility.library | 42 | — | 42 | TagItem processing, hooks, date functions |
-| gadtools.library | 18 | — | 18 | GadTools gadget toolkit |
+| gadtools.library | 16 | 2 | 18 | GadTools gadget toolkit |
 | asl.library | 8 | 8 | 8 | File/font/screenmode requesters (the manual thunks take over all eight calls) |
 | commodities.library | 29 | — | 29 | Input event handling |
 | cybergraphics.library | 22 | 16 | 24 | RTG (retargetable graphics) |
@@ -503,7 +503,7 @@ The following 17 libraries are natively thunked (m68k calls → native AROS):
 | iffparse.library | 40 | — | 40 | IFF file parsing |
 | keymap.library | 4 | — | 4 | Keyboard mapping |
 | locale.library | 33 | 1 | 34 | Localization |
-| **Total** | **772** | **~144** | **~911** | |
+| **Total** | **767** | **~149** | **~911** | |
 
 Libraries not in this list are loaded as m68k code and executed
 within the emulator.
@@ -671,8 +671,8 @@ within the emulator.
 | File | Description |
 |------|-------------|
 | `m68kemu_thunks.h` | THUNK_D/A/PTR/DPTR/SET_D/SET_A macros, thunk entry/table structs |
-| `m68kemu_thunks.c` | ~144 manual thunks, shadow registration, OpenLibrary with auto-registration |
-| `m68kemu_thunks_gen.c` | 772 auto-generated type-aware thunks across 17 libraries |
+| `m68kemu_thunks.c` | ~149 manual thunks, shadow registration, OpenLibrary with auto-registration |
+| `m68kemu_thunks_gen.c` | 767 auto-generated type-aware thunks across 17 libraries |
 | `m68kemu_thunkgen.py` | Generator: reads FD files + NDK clib protos → emits C thunks with correct pointer translation |
 
 ### Shadow Struct System

@@ -23,7 +23,7 @@ def main():
         out = Path(tmp)
         prepare_common(root, emu, out)
         parts = []
-        for slot in (48, 54, 60, 66, 72, 78, 84, 168, 174, 180, 222, 228, 246):
+        for slot in (48, 54, 60, 66, 72, 78, 84, 126, 168, 174, 180, 222, 228, 246):
             path, name = table[slot]
             parts.append(extract_function(path, name))
             parts.append(f'#define layers_{slot} {name}\n')

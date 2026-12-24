@@ -204,6 +204,7 @@
 #define M68K_RP_TMPRAS              12
 #define M68K_RP_AREAINFO            16
 #define M68K_RP_AREAPTSZ            29
+#define M68K_LAYER_CLIPRECT         8
 #define M68K_LAYER_RP               12
 #define M68K_LAYER_BOUNDS           16
 #define M68K_LAYER_FLAGS            30
@@ -213,6 +214,17 @@
 #define M68K_LAYER_SCROLL_Y         46
 #define M68K_LAYER_INFO             68
 #define M68K_SIZEOF_LAYER_SHADOW    160
+
+/* ClipRect in m68k_offsets.txt. The two longwords before bounds
+   are the obscured marker (lobs) and BitMap in graphics/clip.h. */
+#define M68K_SIZEOF_CLIPRECT        36
+#define M68K_CR_NEXT                0
+#define M68K_CR_LOBS                8
+#define M68K_CR_BITMAP              12
+#define M68K_CR_MINX                16
+#define M68K_CR_MINY                18
+#define M68K_CR_MAXX                20
+#define M68K_CR_MAXY                22
 
 /* ── NewScreen struct offsets (m68k) ─────────────────────────────── */
 

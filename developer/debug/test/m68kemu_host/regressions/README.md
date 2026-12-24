@@ -2179,16 +2179,17 @@ native layer is out of reach, and the links out of the pair read zero.
 The layer copy of a child window, of a plain or a GimmeZeroZero parent,
 keeps the bounds from the open when it moves and when the bridge has its
 layer in hand. All else in it but its port reads zero, and no call that
-has the layer writes it. A window without a parent that gets the slot or
-the program address of a closed child follows its own box. A window that
-moves away, is hit by `WhichLayer` or moved by `MoveLayer` there and
-comes back shows its box again, a child the one from the open
-throughout. A live Layer_Info at the address of a closed screen's does
-not lead the bridge to that screen. `CloseWindow` and `FreeSysRequest`
-release the pair. A `CloseWindow` refused because a device request still
-names the port keeps it for the next call. A draw after close creates a
-twin before the fixture reissues the same addresses. A copied port
-accepts both Layer tags and rejects an address reused for a BitMap.
+has the layer, message or refresh writes it. A window without a parent
+that gets the slot or the program address of a closed child follows its
+own box. A window that moves away, is hit by `WhichLayer` or moved by
+`MoveLayer` there and comes back shows its box again, a child the one
+from the open throughout. A live Layer_Info at the address of a closed
+screen's does not lead the bridge to that screen. `CloseWindow` and
+`FreeSysRequest` release the pair. A `CloseWindow` refused because a
+device request still names the port keeps it for the next call. A draw
+after close creates a twin before the fixture reissues the same
+addresses. A copied port accepts both Layer tags and rejects an address
+reused for a BitMap.
 
 The class cases have native windows in memory of their own, for the
 sanitizer. A window that window.class closes in `WM_CLOSE`, `WM_ICONIFY`
@@ -2242,10 +2243,11 @@ unlock.
 
 `make -C developer/debug/test/m68kemu_host test-layer-updates` exercises
 the installed manual update vectors. The native doubles change a
-revision that the refresh double must observe, including both layers
-in a relative move. The fixture checks the return values and the
-refused shape callback. Use `test-layer-updates-sanitize` for ASan
-and UBSan. The ordinary target also runs under `make test`.
+revision that the refresh double must observe, including both layers in
+a relative move. The fixture checks the return values, the refused shape
+callback, an `EndUpdate` without an update under way and a `ClipRect`
+from program memory. Use `test-layer-updates-sanitize` for ASan and
+UBSan. The ordinary target also runs under `make test`.
 
 ## LoadSeg() and NewLoadSeg() for 68k programs
 

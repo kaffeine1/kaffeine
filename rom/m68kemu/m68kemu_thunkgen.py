@@ -30,12 +30,16 @@ SKIP_LIBRARIES = {
 
 # ── Functions to SKIP (manual impl, dangerous, or internal) ──
 SKIP_FUNCTIONS = {
+    # Window refresh also projects the locked damage rectangles
+    "BeginRefresh", "EndRefresh", "GT_BeginRefresh", "GT_EndRefresh",
     # Intuition callbacks and retained decorator classes
     "ChangeWindowShape", "StartScreenNotifyTagList", "ChangeDecoration",
     # Refresh borrowed Intuition layers after updates and hit testing
     "UpfrontLayer", "BehindLayer", "MoveLayer", "SizeLayer", "ScrollLayer",
     "BeginUpdate", "EndUpdate", "WhichLayer", "MoveLayerInFrontOf",
     "InstallClipRegion", "MoveSizeLayer", "ScaleLayer", "ChangeLayerVisibility",
+    # A ClipRect in program memory has another layout than the native one
+    "SwapBitsRastPortClipRect",
     # Layers callbacks and literal backfill controls
     "InstallLayerHook", "InstallLayerInfoHook", "DoHookClipRects",
     "CreateUpfrontLayer", "CreateBehindLayer",

@@ -2608,7 +2608,7 @@ static IPTR thunk_expansion_WriteExpansionWord(struct M68KEmuContext *ctx, void 
     return 0;
 }
 
-/* ── gadtools.library (18 thunks) ── */
+/* ── gadtools.library (16 thunks) ── */
 
 /* -36: FreeGadgets(glist=a0) */
 static IPTR thunk_gadtools_FreeGadgets(struct M68KEmuContext *ctx, void *cpu)
@@ -2694,23 +2694,6 @@ static IPTR thunk_gadtools_GT_RefreshWindow(struct M68KEmuContext *ctx, void *cp
     struct Window *arg_win = (struct Window *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
     struct Requester *arg_req = (struct Requester *)m68k_to_host_or_shadow(ctx, THUNK_A(1));
     GT_RefreshWindow(arg_win, arg_req);
-    return 0;
-}
-
-/* -90: GT_BeginRefresh(win=a0) */
-static IPTR thunk_gadtools_GT_BeginRefresh(struct M68KEmuContext *ctx, void *cpu)
-{
-    struct Window *arg_win = (struct Window *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
-    GT_BeginRefresh(arg_win);
-    return 0;
-}
-
-/* -96: GT_EndRefresh(win=a0, complete=d0) */
-static IPTR thunk_gadtools_GT_EndRefresh(struct M68KEmuContext *ctx, void *cpu)
-{
-    struct Window *arg_win = (struct Window *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
-    ULONG arg_complete = THUNK_D(0);
-    GT_EndRefresh(arg_win, arg_complete);
     return 0;
 }
 
@@ -4806,7 +4789,7 @@ static IPTR thunk_iffparse_IDtoStr(struct M68KEmuContext *ctx, void *cpu)
     return (IPTR)IDtoStr(arg_id, arg_buf);
 }
 
-/* ── intuition.library (127 thunks) ── */
+/* ── intuition.library (125 thunks) ── */
 
 /* -42: AddGadget(window=a0, gadget=a1, position=d0) */
 static IPTR thunk_intuition_AddGadget(struct M68KEmuContext *ctx, void *cpu)
@@ -5197,23 +5180,6 @@ static IPTR thunk_intuition_WBenchToBack(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_intuition_WBenchToFront(struct M68KEmuContext *ctx, void *cpu)
 {
     return (IPTR)WBenchToFront();
-}
-
-/* -354: BeginRefresh(window=a0) */
-static IPTR thunk_intuition_BeginRefresh(struct M68KEmuContext *ctx, void *cpu)
-{
-    struct Window *arg_window = (struct Window *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
-    BeginRefresh(arg_window);
-    return 0;
-}
-
-/* -366: EndRefresh(window=a0, complete=d0) */
-static IPTR thunk_intuition_EndRefresh(struct M68KEmuContext *ctx, void *cpu)
-{
-    struct Window *arg_window = (struct Window *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
-    ULONG arg_complete = THUNK_D(0);
-    EndRefresh(arg_window, arg_complete);
-    return 0;
 }
 
 /* -372: FreeSysRequest(window=a0) */
@@ -5960,7 +5926,7 @@ static IPTR thunk_keymap_MapANSI(struct M68KEmuContext *ctx, void *cpu)
     return (IPTR)MapANSI(arg_string, arg_count, arg_buffer, arg_length, arg_keyMap);
 }
 
-/* ── layers.library (16 thunks) ── */
+/* ── layers.library (15 thunks) ── */
 
 /* -30: InitLayers(li=a0) */
 static IPTR thunk_layers_InitLayers(struct M68KEmuContext *ctx, void *cpu)
@@ -6016,15 +5982,6 @@ static IPTR thunk_layers_LockLayerInfo(struct M68KEmuContext *ctx, void *cpu)
 {
     APTR arg_li = THUNK_PTR(0);
     LockLayerInfo(arg_li);
-    return 0;
-}
-
-/* -126: SwapBitsRastPortClipRect(rp=a0, cr=a1) */
-static IPTR thunk_layers_SwapBitsRastPortClipRect(struct M68KEmuContext *ctx, void *cpu)
-{
-    struct RastPort *arg_rp = resolve_rp(ctx, THUNK_A(0));
-    APTR arg_cr = THUNK_PTR(1);
-    SwapBitsRastPortClipRect(arg_rp, arg_cr);
     return 0;
 }
 
@@ -7030,8 +6987,6 @@ const struct M68KThunkEntry m68kemu_thunks_gadtools_gen[] = {
     { 72, thunk_gadtools_GT_GetIMsg },
     { 78, thunk_gadtools_GT_ReplyIMsg },
     { 84, thunk_gadtools_GT_RefreshWindow },
-    { 90, thunk_gadtools_GT_BeginRefresh },
-    { 96, thunk_gadtools_GT_EndRefresh },
     { 102, thunk_gadtools_GT_FilterIMsg },
     { 108, thunk_gadtools_GT_PostFilterIMsg },
     { 120, thunk_gadtools_DrawBevelBoxA },
@@ -7040,7 +6995,7 @@ const struct M68KThunkEntry m68kemu_thunks_gadtools_gen[] = {
     { 174, thunk_gadtools_GT_GetGadgetAttrsA },
     { 0, NULL }
 };
-const ULONG m68kemu_thunks_gadtools_gen_count = 17;
+const ULONG m68kemu_thunks_gadtools_gen_count = 15;
 
 const struct M68KThunkEntry m68kemu_thunks_graphics_gen[] = {
     { 30, thunk_graphics_BltBitMap },
@@ -7322,8 +7277,6 @@ const struct M68KThunkEntry m68kemu_thunks_intuition_gen[] = {
     { 324, thunk_intuition_SetPrefs },
     { 336, thunk_intuition_WBenchToBack },
     { 342, thunk_intuition_WBenchToFront },
-    { 354, thunk_intuition_BeginRefresh },
-    { 366, thunk_intuition_EndRefresh },
     { 372, thunk_intuition_FreeSysRequest },
     { 378, thunk_intuition_MakeScreen },
     { 384, thunk_intuition_RemakeDisplay },
@@ -7404,7 +7357,7 @@ const struct M68KThunkEntry m68kemu_thunks_intuition_gen[] = {
     { 966, thunk_intuition_GetMonitorList },
     { 0, NULL }
 };
-const ULONG m68kemu_thunks_intuition_gen_count = 124;
+const ULONG m68kemu_thunks_intuition_gen_count = 122;
 
 const struct M68KThunkEntry m68kemu_thunks_keymap_gen[] = {
     { 30, thunk_keymap_SetKeyMapDefault },
@@ -7423,7 +7376,6 @@ const struct M68KThunkEntry m68kemu_thunks_layers_gen[] = {
     { 108, thunk_layers_LockLayers },
     { 114, thunk_layers_UnlockLayers },
     { 120, thunk_layers_LockLayerInfo },
-    { 126, thunk_layers_SwapBitsRastPortClipRect },
     { 138, thunk_layers_UnlockLayerInfo },
     { 144, thunk_layers_NewLayerInfo },
     { 150, thunk_layers_DisposeLayerInfo },
@@ -7434,7 +7386,7 @@ const struct M68KThunkEntry m68kemu_thunks_layers_gen[] = {
     { 264, thunk_layers_IsLayerHiddenBySibling },
     { 0, NULL }
 };
-const ULONG m68kemu_thunks_layers_gen_count = 16;
+const ULONG m68kemu_thunks_layers_gen_count = 15;
 
 const struct M68KThunkEntry m68kemu_thunks_locale_gen[] = {
     { 36, thunk_locale_CloseCatalog },
@@ -7534,4 +7486,4 @@ const struct M68KLibThunkSet m68kemu_all_gen_libs[] = {
 };
 const ULONG m68kemu_all_gen_libs_count = 17;
 
-/* Total: 747 auto-generated thunks across 17 libraries */
+/* Total: 742 auto-generated thunks across 17 libraries */

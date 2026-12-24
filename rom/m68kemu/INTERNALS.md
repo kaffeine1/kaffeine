@@ -1312,12 +1312,12 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 |-------|---------|---------|------|
 | `m68kemu_thunks_exec` | exec.library | 96 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_dos` | dos.library | 83 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_intuition_manual` | intuition.library | 54 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_intuition_manual` | intuition.library | 56 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_graphics_manual` | graphics.library | 47 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_gadtools_manual` | gadtools.library | 15 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_gadtools_manual` | gadtools.library | 17 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_utility_manual` | utility.library | 20 | `m68kemu_thunks.c`, `m68kemu_tags.c` |
 | `m68kemu_thunks_locale_manual` | locale.library | 5 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_layers_manual` | layers.library | 25 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_layers_manual` | layers.library | 26 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_diskfont_manual` | diskfont.library | 4 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_iffparse_manual` | iffparse.library | 38 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_asl_manual` | asl.library | 8 | `m68kemu_thunks.c` |
@@ -1331,7 +1331,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `boopsi_tab` | "boopsi" pseudo-library | 1 | `m68kemu_boopsi.c` |
 | `clib_plain`, `clib_layout`, `clib_nodes`, `clib_listbrowser` | class libraries | 1, 3, 5, 6 | `m68kemu_boopsi.c` |
 
-The library tables together hold 497 entries.
+The library tables together hold 502 entries.
 The manual DOS entry at -204 takes precedence over the generated
 `WaitForChar()` entry.
 
@@ -1728,13 +1728,13 @@ caller has from the same call. The port's BitMap is the one in the copy
 of the window's screen, or of the screen whose title bar it is, set with
 the pair. These two links lead out of a pair. `Layer.Window`, LayerInfo,
 SuperBitMap and the layers in front and behind read zero, as their
-copies can go while the pair stays. `Screen.BarLayer` has an owner of
-its own, below. The bridge leaves DamageList, ClipRect, ClipRegion,
-SuperClipRect, Lock and BackFill clear. Scroll offsets and the port's
-Layer and BitMap are one-way snapshots. Normal pen and text edits use
-the RastPort bridge. The bridge reuses drawing history slots from
-released pairs before evicting a live entry. A full table can still lose
-an edit on eviction.
+copies can go while the pair stays. `Screen.BarLayer` and the clip
+rectangles of a refresh have owners of their own, below. The bridge
+leaves DamageList, ClipRegion, SuperClipRect, Lock and BackFill clear.
+Scroll offsets and the port's Layer and BitMap are one-way snapshots.
+Normal pen and text edits use the RastPort bridge. The bridge reuses
+drawing history slots from released pairs before evicting a live entry.
+A full table can still lose an edit on eviction.
 
 The layer copy of a child window, one with a parent, is left as the open
 made it: `rp`, the bounds, and zero in all other fields. The child's
@@ -1742,12 +1742,55 @@ layer is placed in its parent's layer, which the child's fields do not
 give, so nothing could keep its bounds current without a layer call, and
 newer values in other fields would not match them. The native origin of
 a layer that was scrolled and moved is its new bounds less its new
-scroll offsets, for one. Setup tests `Window.parent`, which Intuition
-sets at open only, and notes the answer as `child_window` in the record
-of the window. `m68k_layer_shadow()` copies it to the records of the
-pairs made for that window. `shadow_register()` clears a slot before it
-fills it, and a record that moves to a vacated slot takes its own value
-along, so a later window at the same address does not inherit it.
+scroll offsets, for one. The refresh calls and `IDCMP_REFRESHWINDOW` do
+not show their flags and rectangles in it: a program that redraws its
+whole window is clipped by the native layer. Setup tests
+`Window.parent`, which Intuition sets at open only, and notes the answer
+as `child_window` in the record of the window. `m68k_layer_shadow()`
+copies it to the records of the pairs made for that window.
+`shadow_register()` clears a slot before it fills it, and a record that
+moves to a vacated slot takes its own value along, so a later window at
+the same address does not inherit it.
+
+The Intuition and GadTools refresh calls copy the native Layer flags on
+return and publish or hide the clip rectangles. They do not copy the
+bounds, and leave the layer copy of a child window alone. An
+`IDCMP_REFRESHWINDOW` message sets `LAYERREFRESH` in the copy,
+so that a program can test it before it draws. The message proves that the
+layer had damage when Intuition sent it, not that it still has: a program
+that has repaired it since sees the flag until `BeginRefresh`, which writes
+the flags of the layer and publishes no rectangles if nothing is left. The
+bridge does not read the layer on delivery, nor while it polls the window
+flags: a window's entry can outlive the window. The other layer flags can
+be old until the next refresh or layer call. Only `WFLG_WINDOWREFRESH` changes in the window
+flags and their saved copy during these calls and message delivery.
+Pending edits to `RMBTRAP` and `REPORTMOUSE` survive.
+
+A successful `BeginRefresh` or `BeginUpdate` exposes the locked damage
+ClipRects in native list order, with screen coordinates. `InstallClipRegion`
+can replace the list during an update. The bridge holds the layer lock
+while copying the replacement. A nonzero `lobs` marks an obscured rectangle.
+Its value is the borrowed layer address and gives no information about
+which layer covers it. Composited surfaces can draw their whole damage
+and report zero. BitMap stays zero.
+
+EndRefresh and EndUpdate clear the list pointer. The program heap block
+is reused until it needs to grow or the layer copy is released. An empty
+list, a failed begin or insufficient memory leaves the pointer zero.
+If allocation fails, the program can see `LAYERREFRESH` with no rectangles.
+Calling `EndRefresh(TRUE)` then clears damage the program never drew.
+The bridge skips native `EndUpdate` unless the layer is updating, so a
+failed begin or a failed restart in `InstallClipRegion` keeps the regular
+ClipRects. `SwapBitsRastPortClipRect` only logs, because the published
+ClipRects have the program's layout and no BitMap.
+LockLayer and LockLayerRom alone expose no list. DamageList stays zero.
+
+Intuition holds LayerInfo and the layer across a refresh. The emulator
+can yield the program lock between calls. A second task drawing into
+the same window can wait for the layer while holding the program lock,
+preventing the refreshing task from reaching EndRefresh. Copying the
+list adds work under the existing lock and more programs can now enter
+this path. The lock order and yield rules are unchanged.
 
 `MoveWindow` and `SizeWindow` refresh the bounds when
 `sync_window_box()` finishes polling. `window_layer_box_out()` works
@@ -2153,10 +2196,10 @@ are set through `ts->ccr_val`.
 
 ### Auto-Generated Thunk Type Translations
 
-`m68kemu_thunks_gen.c` holds 750 thunks for 17 libraries
+`m68kemu_thunks_gen.c` holds 745 thunks for 17 libraries
 (`m68kemu_all_gen_libs_count`): asl 8, commodities 29, cybergraphics 22,
-datatypes 30, diskfont 3, dos 111, exec 74, expansion 22, gadtools 17, graphics
-164, icon 21, iffparse 40, intuition 124, keymap 4, layers 16, locale 24,
+datatypes 30, diskfont 3, dos 111, exec 74, expansion 22, gadtools 15, graphics
+164, icon 21, iffparse 40, intuition 122, keymap 4, layers 15, locale 24,
 utility 41. The generator (`m68kemu_thunkgen.py`) classifies each parameter from
 the NDK prototype:
 
@@ -2176,7 +2219,7 @@ Return values: the 425 names in `VOID_FUNCTIONS` return 0; the 21 functions in
 `LockPubScreen`, `CreateGadgetA`, `CreateMenusA`, ...) wrap the result with
 `shadow_create_by_name()`; a `BPTR` result goes through `m68k_bptr_out()`;
 anything else is cast to IPTR and translated by the dispatcher. `SKIP_LIBRARIES`
-(78 names) and `SKIP_FUNCTIONS` (192 names, the manually implemented and the
+(78 names) and `SKIP_FUNCTIONS` (197 names, the manually implemented and the
 private ones) are left out.
 
 ## Shadow Struct Engine
@@ -2239,6 +2282,7 @@ struct {
     UBYTE child_window;         /* a Window with a parent, or a Layer copy of one */
     ULONG layer_owner;          /* owner address of a borrowed Layer */
     ULONG window_layer;         /* the Layer copy made for this Window */
+    ULONG clip_addr, clip_bytes; /* program heap block for refresh rectangles */
     ULONG bar_refs;             /* visitors of a foreign Screen */
     BPTR  stream_native[3];     /* the native pr_CIS, pr_COS, pr_CES last written ... */
     ULONG stream_handle[3];     /* ... and the handles they had */
@@ -3596,7 +3640,7 @@ stub remaining installed for that level).
   Translations](#auto-generated-thunk-type-translations); without a prototype the
   generator falls back to register class (A registers are pointers, D registers
   scalars unless listed in `DPTR_OVERRIDES`)
-- **Skip lists**: `SKIP_LIBRARIES` (78), `SKIP_FUNCTIONS` (192), `VOID_FUNCTIONS`
+- **Skip lists**: `SKIP_LIBRARIES` (78), `SKIP_FUNCTIONS` (197), `VOID_FUNCTIONS`
   (425)
 
 ### gen_offset_extractor.py and gen_shadow_layouts.py

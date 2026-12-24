@@ -4,13 +4,33 @@
 
 #include "callback_fixture.h"
 
-struct Layer { unsigned revision; };
+struct ClipRect { int unused; };
+struct Layer { unsigned revision; UWORD Flags; struct ClipRect *ClipRect; };
 struct Region { int unused; };
 static struct Layer first = { 0 }, second = { 0 };
 static struct Region clip = { 0 };
 static unsigned seen, other_seen;
+static unsigned logs, swaps;
 
-static void m68k_layer_refresh(const struct M68KEmuContext *ctx, const struct Layer *l)
+#define m68k_log(...) (logs++)
+#define resolve_rp(ctx, addr) NULL
+#define SwapBitsRastPortClipRect(rp, cr) ((void)(rp), (void)(cr), swaps++)
+
+static struct ClipRect damage;
+static const struct ClipRect *published;
+static BOOL locked;
+
+static void LockLayer(LONG dummy, struct Layer *l) { CHECK(l == &first); locked = TRUE; }
+static void UnlockLayer(struct Layer *l) { CHECK(l == &first && locked); locked = FALSE; }
+
+static void layer_clips_out(struct M68KEmuContext *ctx, const struct Layer *l,
+                            const struct ClipRect *head)
+{
+    CHECK(l == &first);
+    published = head;
+}
+
+static void m68k_layer_refresh(struct M68KEmuContext *ctx, const struct Layer *l)
 {
     CHECK(l == &first || l == &second);
     if (l == &first)
@@ -45,6 +65,7 @@ static IPTR MoveLayerInFrontOf(struct Layer *l, const struct Layer *other)
 
 static struct Region *InstallClipRegion(struct Layer *l, const struct Region *region)
 {
+    CHECK(locked);
     change(l);
     return &clip;
 }
@@ -90,12 +111,34 @@ int main(void)
     UPDATE(72, 0);
     regs.a[0] = M68KEMU_HANDLE_BASE;
     regs.a[1] = M68KEMU_HANDLE_BASE + 4;
+    first.ClipRect = &damage;
     UPDATE(78, 17);
+    CHECK(published == &damage);
+    first.Flags = LAYERUPDATING;
+    published = NULL;
+    regs.a[1] = 0;
+    UPDATE(174, OBJECT);
+    CHECK(!locked && published == &damage);
+    published = &damage;
     UPDATE(84, 0);
+    CHECK(!published);
+
+    /* No update is under way after a failed begin or restart. */
+    first.Flags = 0;
+    published = &damage;
+    unsigned ended = first.revision;
+    CHECK(!CALL(layers_84) && first.revision == ended && !published);
+
+    /* The program's ClipRect never reaches the native call. */
+    regs.a[1] = LIST;
+    CHECK(!CALL(layers_126) && !swaps && logs == 1);
+    regs.a[1] = M68KEMU_HANDLE_BASE + 4;
     UPDATE(168, 17);
     CHECK(other_seen == 1);
     regs.a[1] = 0;
+    published = &damage;
     UPDATE(174, OBJECT);
+    CHECK(!locked && !published);
     UPDATE(180, 17);
     unsigned prior = first.revision;
     regs.a[2] = OBJECT;

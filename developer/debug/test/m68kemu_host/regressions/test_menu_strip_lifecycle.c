@@ -643,6 +643,14 @@ static BOOL m68k_console_close_window(const struct M68KEmuContext *ctx, const vo
     (void)window;
     return TRUE;
 }
+static void window_refresh_flags(struct M68KEmuContext *ctx, ULONG mw, const struct Window *w, ULONG class)
+{
+    (void)ctx;
+    (void)mw;
+    (void)w;
+    (void)class;
+}
+
 #include "production.inc"
 
 static int g_checks = 0;

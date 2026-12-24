@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include "imsg_constants.inc"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef uint8_t UBYTE; typedef int8_t BYTE; typedef uint16_t UWORD; typedef int16_t WORD; typedef uint32_t ULONG;
@@ -48,8 +49,11 @@ struct Image;
 struct Border;
 struct Screen;
 struct DrawInfo { struct Image *dri_CheckMark; };
+struct Layer { UWORD Flags; };
 struct Window {
     WORD MouseY, MouseX;
+    struct Layer *WLayer;
+    ULONG Flags;
     struct MsgPort *UserPort, *WindowPort;
     ULONG IDCMPFlags;
     struct Image *CheckMark;
@@ -96,6 +100,7 @@ struct M68KEmuContext
     struct {
         ULONG m68k_addr; void *native_ptr; UWORD type;
         UBYTE saved_addr_only, streams_valid, program_window, idcmp_owed; ULONG idcmp_port;
+        UBYTE child_window; ULONG window_layer;
     } shadow_map[M68KEMU_MAX_SHADOWS];
     UWORD num_shadows;
     BOOL shadow_full_logged, trace_calls, trace_end, trace_after_msg;
@@ -410,7 +415,6 @@ static void m68k_wait_native_port(struct M68KEmuContext *ctx, ULONG mp, const st
 static BOOL m68k_soft_delay_ready(const struct M68KEmuContext *ctx) { return FALSE; }
 static void m68k_gil_release(const struct M68KEmuContext *ctx) {}
 static void m68k_gil_obtain(const struct M68KEmuContext *ctx) {}
-static void m68k_window_flags_in(const struct M68KEmuContext *ctx) {}
 static BOOL m68k_port_is_68k(const struct M68KEmuContext *ctx, ULONG mp) { return FALSE; }
 static ULONG m68k_port_wait(const struct M68KEmuContext *ctx, ULONG mp) { return 0; }
 static ULONG m68k_port_getmsg(const struct M68KEmuContext *ctx, ULONG mp) { return 0; }
@@ -439,6 +443,9 @@ static ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
     window_userport_sync(ctx, mw, w);
     return mw;
 }
+#define AROS_ATOMIC_OR(a, b) ((a) |= (b))
+#define AROS_ATOMIC_AND(a, b) ((a) &= (b))
+static void m68k_screen_bitmap_flush(struct M68KEmuContext *c) { (void)c; }
 
 #include "imsg_reply_port.inc"
 
@@ -458,6 +465,47 @@ static void native_msg(struct IntuiMessage *m, struct MsgPort *reply)
     m->Class = IDCMP_MOUSEBUTTONS;
 }
 static void reply_msg(ULONG m) { regs_a[1] = m; thunk_exec_ReplyMsg(&ctx, NULL); }
+
+static void check_refresh_message(void)
+{
+    struct Layer layer = { 0 };
+    struct Window win = { 0 };              /* a read of its layer is a fault */
+    struct IntuiMessage msg;
+    ULONG mw = 0x400, ml = 0x600, decoy = 0x800;
+    shadow_register(&ctx, mw, &win, M68K_SHADOW_WINDOW);
+    ctx.shadow_map[ctx.num_shadows - 1].window_layer = ml;
+    shadow_register(&ctx, ml, &layer, M68K_SHADOW_LAYER);
+    m68k_write16(&ctx, ml + M68K_LAYER_FLAGS, LAYERSIMPLE);
+    m68k_write32(&ctx, mw + M68K_WIN_WLAYER, decoy);
+    m68k_write32(&ctx, mw + M68K_WIN_FLAGS, WFLG_RMBTRAP);
+    native_msg(&msg, NULL);
+    msg.IDCMPWindow = &win;
+    msg.Class = IDCMP_REFRESHWINDOW;
+    ULONG mi = imsg_to_m68k(&ctx, &msg);
+    CHECK(mi && m68k_read32(&ctx, mi + M68K_IMSG_IDCMPWINDOW) == mw &&
+          m68k_read16(&ctx, ml + M68K_LAYER_FLAGS) == (LAYERSIMPLE | LAYERREFRESH) &&
+          !m68k_read16(&ctx, decoy + M68K_LAYER_FLAGS),
+          "REFRESHWINDOW reaches the registered layer despite an edited WLayer");
+    reply_msg(mi);
+    m68k_write16(&ctx, ml + M68K_LAYER_FLAGS, LAYERSIMPLE);
+    msg.Class = IDCMP_MOUSEBUTTONS;
+    mi = imsg_to_m68k(&ctx, &msg);
+    m68k_window_flags_in(&ctx);
+    CHECK(mi && m68k_read16(&ctx, ml + M68K_LAYER_FLAGS) == LAYERSIMPLE && (win.Flags & WFLG_RMBTRAP),
+          "polling submits the pending window edit; it and other messages leave the layer alone");
+    reply_msg(mi);
+    shadow_remove(&ctx, ml);
+    shadow_remove(&ctx, mw);
+
+    /* The message was taken before its window closed and WM_CLOSE unmapped it */
+    struct Window *gone = calloc(1, sizeof(*gone));
+    msg.IDCMPWindow = gone;
+    msg.Class = IDCMP_REFRESHWINDOW;
+    free(gone);
+    mi = imsg_to_m68k(&ctx, &msg);
+    CHECK(mi && !m68k_read32(&ctx, mi + M68K_IMSG_IDCMPWINDOW), "a message of an unmapped window shows no window and reads none");
+    reply_msg(mi);
+}
 
 static void check_cut_gadget_chain(void)
 {
@@ -1412,6 +1460,7 @@ int main(void)
     CHECK(replies_of(&msg_b) == 1 && replies_of(&msg_c) == 0 && replies_of(&msg_d) == 0, "no message was replied twice or by mistake");
 
     check_cut_gadget_chain();
+    check_refresh_message();
     CHECK(bad_frees == 0, "no block was freed that the heap did not hand out");
     /* Stand in for publication of a new process port at the old native address. */
     for (UWORD i = 0; i < ctx.num_shadows; i++)

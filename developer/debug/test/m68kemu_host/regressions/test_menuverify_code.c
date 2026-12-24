@@ -123,6 +123,13 @@ static void bug(const char *format, ...) {}
 static BOOL idcmp_linked(struct M68KEmuContext *ctx, UWORD slot, BOOL take)
 { (void)ctx; (void)slot; (void)take; return FALSE; }
 static void idcmp_collected(struct M68KEmuContext *ctx, ULONG mi) { (void)ctx; (void)mi; }
+static void window_refresh_flags(struct M68KEmuContext *ctx, ULONG mw, const struct Window *w, ULONG class)
+{
+    (void)ctx;
+    (void)mw;
+    (void)w;
+    (void)class;
+}
 
 #include "menuverify_code.inc"
 

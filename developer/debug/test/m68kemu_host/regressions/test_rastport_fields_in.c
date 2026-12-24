@@ -41,8 +41,17 @@ typedef const char *CONST_STRPTR;
 
 struct Layer_Info { int unused; };
 
+struct ClipRect
+{
+    struct ClipRect *Next;
+    struct Layer *lobs;
+    struct BitMap *BitMap;
+    struct { WORD MinX, MinY, MaxX, MaxY; } bounds;
+};
+
 struct Layer
 {
+    struct ClipRect *ClipRect;
     struct Layer *front, *back;
     struct RastPort *rp;
     struct { WORD MinX, MinY, MaxX, MaxY; } bounds;
@@ -128,6 +137,7 @@ struct M68KEmuContext
         UBYTE child_window;
         ULONG layer_owner;
         ULONG window_layer;
+        ULONG clip_addr, clip_bytes;
         ULONG bar_refs;
     } shadow_map[M68KEMU_MAX_SHADOWS];
     UWORD num_own_rps;
@@ -162,8 +172,7 @@ static void FreeVec(void *p) { free(p); }
 
 static void m68k_log(const struct M68KEmuContext *ctx, const char *format, ...)
 {
-    (void)format;
-    if (!ctx->shadow_full_logged) abort();
+    if (!ctx->shadow_full_logged && !strstr(format, "ClipRects")) abort();
 }
 
 ULONG shadow_create_by_name(struct M68KEmuContext *ctx, const char *name, void *native);
@@ -417,11 +426,14 @@ static BOOL screen_bitmap_in(struct M68KEmuContext *ctx, ULONG ms, struct Screen
 
 static ULONG pair_block;
 static unsigned pair_frees;
-static ULONG freed_at, freed_size;
+static ULONG freed_at, freed_size, watched_block, watched_bytes;
+static unsigned watched_frees;
 
 static void M68KEmu_HeapFree(const struct M68KEmuContext *ctx, ULONG addr, ULONG size)
 {
     (void)ctx;
+    if (addr == watched_block && size == watched_bytes)
+        watched_frees++;
     if (addr == pair_block)
         pair_frees++;
     freed_at = addr;
@@ -460,6 +472,30 @@ static void FreeSysRequest(struct Window *w) { freed_request = w; }
 static unsigned window_closes;
 static void CloseWindow(const struct Window *w) { (void)w; window_closes++; }
 static void Delay(ULONG ticks) { (void)ticks; abort(); }
+
+static struct ClipRect *damage;
+static BOOL fail_begin, redamaged;
+static unsigned gt_begins, gt_ends;
+
+static void BeginRefresh(struct Window *w)
+{
+    if (fail_begin) return;
+    w->Flags |= WFLG_WINDOWREFRESH;
+    w->WLayer->Flags |= LAYERUPDATING;
+    w->WLayer->ClipRect = damage;
+}
+
+static void EndRefresh(struct Window *w, BOOL complete)
+{
+    w->Flags &= ~WFLG_WINDOWREFRESH;
+    w->WLayer->Flags &= ~LAYERUPDATING;
+    if (complete && !redamaged) w->WLayer->Flags &= ~LAYERREFRESH;
+    /* A regular list after unlock must never reach the program. */
+    w->WLayer->ClipRect = damage;
+}
+
+static void GT_BeginRefresh(struct Window *w) { gt_begins++; BeginRefresh(w); }
+static void GT_EndRefresh(struct Window *w, BOOL complete) { gt_ends++; EndRefresh(w, complete); }
 
 /* The bounds of the native layer stay behind: the bridge may not read them
    after these calls, as another task can close the window. */
@@ -656,6 +692,120 @@ static void check_layer_reuse(struct M68KEmuContext *ctx, ULONG ms)
     shadow_remove(ctx, small);
 }
 
+static void check_clip(struct M68KEmuContext *ctx, ULONG mc, const struct ClipRect *cr, ULONG lobs)
+{
+    check(m68k_in_mem(ctx, mc, M68K_SIZEOF_CLIPRECT) &&
+          (WORD)m68k_read16(ctx, mc + M68K_CR_MINX) == cr->bounds.MinX &&
+          (WORD)m68k_read16(ctx, mc + M68K_CR_MINY) == cr->bounds.MinY &&
+          (WORD)m68k_read16(ctx, mc + M68K_CR_MAXX) == cr->bounds.MaxX &&
+          (WORD)m68k_read16(ctx, mc + M68K_CR_MAXY) == cr->bounds.MaxY &&
+          m68k_read32(ctx, mc + M68K_CR_LOBS) == lobs &&
+          !m68k_read32(ctx, mc + M68K_CR_BITMAP) &&
+          m68k_read32(ctx, mc + M68K_CR_NEXT) == (cr->Next ? mc + M68K_SIZEOF_CLIPRECT : 0),
+          "the copy keeps screen coordinates and links without native pointers");
+}
+
+static void check_refresh(struct M68KEmuContext *ctx, ULONG mw, ULONG ml, struct Window *w)
+{
+    struct FakeCPU cpu = { .a = { mw } };
+    struct Layer *l = w->WLayer;
+    struct ClipRect last = { .bounds = { 7, 37, 64, 39 } };
+    struct ClipRect covered = { .Next = &last, .lobs = (struct Layer *)(IPTR)1,
+                                .BitMap = l->rp->BitMap, .bounds = { 6, 8, 41, 12 } };
+    struct ClipRect first = { .bounds = { -3, 21, 182, 24 } };
+    ULONG field = ml + M68K_LAYER_CLIPRECT;
+    check(!m68k_read32(ctx, field), "the window starts without a ClipRect copy");
+    l->Flags = LAYERREFRESH;
+    damage = &first;
+    m68k_write32(ctx, mw + M68K_WIN_FLAGS, WFLG_RMBTRAP);
+    m68k_write32(ctx, mw + M68K_WIN_FLAGS_SYNC, WFLG_REPORTMOUSE);
+    CALL_BeginRefresh(ctx, &cpu);
+    ULONG one = m68k_read32(ctx, field);
+    check_clip(ctx, one, &first, 0);
+    check(m68k_read16(ctx, ml + M68K_LAYER_FLAGS) == (LAYERREFRESH | LAYERUPDATING) &&
+          m68k_read32(ctx, mw + M68K_WIN_FLAGS) == (WFLG_WINDOWREFRESH | WFLG_RMBTRAP) &&
+          m68k_read32(ctx, mw + M68K_WIN_FLAGS_SYNC) == (WFLG_WINDOWREFRESH | WFLG_REPORTMOUSE),
+          "BeginRefresh publishes the native flags without accepting pending window edits");
+    CALL_EndRefresh(ctx, &cpu);
+    check(!m68k_read32(ctx, field) && m68k_read16(ctx, ml + M68K_LAYER_FLAGS) == LAYERREFRESH &&
+          m68k_read32(ctx, mw + M68K_WIN_FLAGS) == WFLG_RMBTRAP &&
+          m68k_read32(ctx, mw + M68K_WIN_FLAGS_SYNC) == WFLG_REPORTMOUSE,
+          "EndRefresh(FALSE) hides the list and keeps native damage");
+
+    first.Next = &covered;
+    ULONG saved = heap_next;
+    heap_next = HEAP_END;
+    CALL_BeginRefresh(ctx, &cpu);
+    check(!m68k_read32(ctx, field), "failed growth hides the old list");
+    CALL_EndRefresh(ctx, &cpu);
+    heap_next = saved;
+    first.Next = NULL;
+    first.bounds.MinY++;
+    CALL_BeginRefresh(ctx, &cpu);
+    check(m68k_read32(ctx, field) == one && heap_next == saved, "failed growth kept the old block");
+    check_clip(ctx, one, &first, 0);
+    CALL_EndRefresh(ctx, &cpu);
+
+    first.Next = &covered;
+    CALL_GT_BeginRefresh(ctx, &cpu);
+    ULONG many = m68k_read32(ctx, field);
+    check(gt_begins == 1 && many && many != one && freed_at == one &&
+          freed_size == M68K_SIZEOF_CLIPRECT &&
+          m68k_read16(ctx, ml + M68K_LAYER_FLAGS) == (LAYERREFRESH | LAYERUPDATING),
+          "GT_BeginRefresh publishes flags and replaces a small block");
+    check_clip(ctx, many, &first, 0);
+    check_clip(ctx, many + M68K_SIZEOF_CLIPRECT, &covered, ml);
+    check_clip(ctx, many + 2 * M68K_SIZEOF_CLIPRECT, &last, 0);
+    watched_block = many;
+    watched_bytes = 3 * M68K_SIZEOF_CLIPRECT;
+    cpu.d[0] = TRUE;
+    CALL_GT_EndRefresh(ctx, &cpu);
+    check(gt_ends == 1 && !m68k_read32(ctx, field) && !m68k_read16(ctx, ml + M68K_LAYER_FLAGS),
+          "GT_EndRefresh(TRUE) clears the list and reflects completed damage");
+
+    saved = heap_next;
+    damage = NULL;
+    CALL_BeginRefresh(ctx, &cpu);
+    check(!m68k_read32(ctx, field) && heap_next == saved, "an empty update has no list");
+    CALL_EndRefresh(ctx, &cpu);
+    fail_begin = TRUE;
+    l->ClipRect = damage = &last;
+    CALL_BeginRefresh(ctx, &cpu);
+    check(!m68k_read32(ctx, field), "an aborted BeginRefresh hides the regular list");
+    CALL_EndRefresh(ctx, &cpu);
+    fail_begin = FALSE;
+
+    l->Flags = LAYERREFRESH;
+    redamaged = TRUE;
+    CALL_BeginRefresh(ctx, &cpu);
+    check(m68k_read32(ctx, field) == many && heap_next == saved, "a shorter list reuses capacity");
+    check_clip(ctx, many, &last, 0);
+    CALL_EndRefresh(ctx, &cpu);
+    check(m68k_read16(ctx, ml + M68K_LAYER_FLAGS) == LAYERREFRESH,
+          "damage arriving at unlock survives a complete refresh");
+    redamaged = FALSE;
+    CALL_BeginRefresh(ctx, &cpu);
+    CALL_EndRefresh(ctx, &cpu);
+    check(!m68k_read16(ctx, ml + M68K_LAYER_FLAGS) && !m68k_read32(ctx, field) && !watched_frees,
+          "EndRefresh(TRUE) hides the list and retains the allocation");
+    /* A message sent before that refresh and taken after it. */
+    damage = NULL;
+    window_refresh_flags(ctx, mw, w, IDCMP_REFRESHWINDOW);
+    check(m68k_read16(ctx, ml + M68K_LAYER_FLAGS) == LAYERREFRESH, "a late refresh message sets the flag");
+    CALL_BeginRefresh(ctx, &cpu);
+    check(m68k_read16(ctx, ml + M68K_LAYER_FLAGS) == LAYERUPDATING && !m68k_read32(ctx, field),
+          "BeginRefresh takes the late flag back and shows no damage");
+    CALL_EndRefresh(ctx, &cpu);
+    check(!m68k_read16(ctx, ml + M68K_LAYER_FLAGS), "nothing of the late message is left");
+    damage = &covered;
+    l->Flags = LAYERREFRESH | LAYERCOMPOSITED;
+    CALL_BeginRefresh(ctx, &cpu);
+    check_clip(ctx, m68k_read32(ctx, field), &covered, 0);
+    CALL_EndRefresh(ctx, &cpu);
+    l->ClipRect = damage = NULL;
+    l->Flags = 0;
+}
+
 /* The links out of a pair. Their targets can go while the pair stays. */
 static BOOL links_zero(struct M68KEmuContext *ctx, ULONG ml)
 {
@@ -718,6 +868,7 @@ static void check_window_layer(struct M68KEmuContext *ctx, ULONG ms)
     win.Flags = 0;
     win.WLayer = &layer;
     check(resolve_rp(ctx, mrp)->FgPen == 9, "window box refresh preserves a direct pen edit");
+    check_refresh(ctx, mw, ml, &win);
     cpu.a[1] = ml;
     unsigned before = deletions;
     check(ml && !thunk_layers_DeleteLayer_m(ctx, &cpu) && deletions == before &&
@@ -729,6 +880,7 @@ static void check_window_layer(struct M68KEmuContext *ctx, ULONG ms)
     shadow_destroy(ctx, shadow_find_layout("Window"), mw);
     check(!shadow_lookup(ctx, ml) && !shadow_lookup(ctx, mrp) && ctx->num_shadows == count,
           "the pair goes with its window despite changed program links");
+    check(watched_frees == 1, "window close returns the full ClipRect block exactly once");
     saved = heap_next;
     heap_next = HEAP_END - M68K_SIZEOF_WINDOW_SHADOW;
     struct Image mark = { 0 };
@@ -1068,6 +1220,8 @@ static void check_native_reused(struct M68KEmuContext *ctx, BOOL seen, BOOL same
         check(thunk_layers_MoveLayer_m(ctx, &move) && b.l->bounds.MinX == 41 && pair_kept(ctx, old, &saved),
               "a layer call that reaches the new layer writes nothing into the older pair");
     m68k_layer_refresh(ctx, b.l);
+    const struct ClipRect one = { .bounds = { 1, 2, 3, 4 } };
+    layer_clips_out(ctx, b.l, &one);
     check(!m68k_layer_pair(ctx, b.l) && pair_kept(ctx, old, &saved), "a refresh leaves the older pair alone");
     ULONG mrp = m68k_method_rp(ctx, b.rp, &owned);
     check(mrp && mrp == owned && mrp != old.mrp && !m68k_read32(ctx, mrp + M68K_RP_LAYER) &&
@@ -1169,6 +1323,54 @@ static void check_child_box(struct M68KEmuContext *ctx)
               !m68k_read16(ctx, cc.ml + M68K_LAYER_SCROLL_Y) && links_zero(ctx, cc.ml),
               "the layer copy of a child shows no links, flags or scroll offsets");
         drop_copy(ctx, cc);
+        native_close(&p);
+        native_close(&c);
+    }
+}
+
+/* A window moves, then has damage. The rectangles are in screen coordinates,
+   which the old box of a child does not match: its copy shows none, and no
+   flag that would announce them. */
+static void check_child_refresh(struct M68KEmuContext *ctx)
+{
+    for (unsigned k = 0; k < 4; k++)
+    {
+        struct native p = { 0 }, c = { 0 };
+        ULONG start = heap_next;
+        BOOL child = k & 1, gt = k & 2;
+        native_open(&p);
+        native_open(&c);
+        if (child) c.w->parent = p.w;
+        struct copy cc = copy_of(ctx, m68k_window_shadow(ctx, c.w));
+        struct ClipRect one = { .bounds = { 21, 2, 24, 5 } };
+        struct FakeCPU cpu = { .a = { cc.mw }, .d = { 20, 0 } };
+        thunk_intuition_MoveWindow_w(ctx, &cpu);
+        c.l->bounds.MinX = 20;
+        c.l->bounds.MaxX = 27;
+        c.l->Flags = LAYERREFRESH;
+        damage = &one;
+        window_refresh_flags(ctx, cc.mw, c.w, IDCMP_REFRESHWINDOW);
+        check(m68k_read16(ctx, cc.ml + M68K_LAYER_FLAGS) == (child ? 0 : LAYERREFRESH),
+              "a refresh message sets no flag in the layer copy of a child");
+        if (gt) CALL_GT_BeginRefresh(ctx, &cpu);
+        else CALL_BeginRefresh(ctx, &cpu);
+        ULONG list = m68k_read32(ctx, cc.ml + M68K_LAYER_CLIPRECT);
+        check((m68k_read32(ctx, cc.mw + M68K_WIN_FLAGS) & WFLG_WINDOWREFRESH) &&
+              m68k_read16(ctx, cc.ml + M68K_LAYER_FLAGS) == (child ? 0 : (LAYERREFRESH | LAYERUPDATING)) &&
+              (!list) == child, "a refresh shows rectangles and flags, and none for a child that has moved");
+        if (!child) check_clip(ctx, list, &one, 0);
+        layer_clips_out(ctx, c.l, &one);
+        m68k_layer_refresh(ctx, c.l);
+        check((!m68k_read32(ctx, cc.ml + M68K_LAYER_CLIPRECT)) == child &&
+              (!m68k_read16(ctx, cc.ml + M68K_LAYER_FLAGS)) == child, "BeginUpdate does the same");
+        cpu.d[0] = TRUE;
+        if (gt) CALL_GT_EndRefresh(ctx, &cpu);
+        else CALL_EndRefresh(ctx, &cpu);
+        check(!m68k_read32(ctx, cc.ml + M68K_LAYER_CLIPRECT) && !m68k_read16(ctx, cc.ml + M68K_LAYER_FLAGS) &&
+              !(m68k_read32(ctx, cc.mw + M68K_WIN_FLAGS) & WFLG_WINDOWREFRESH), "the end of a refresh hides it all");
+        damage = NULL;
+        drop_copy(ctx, cc);
+        heap_next = start;
         native_close(&p);
         native_close(&c);
     }
@@ -1342,10 +1544,12 @@ static void check_child_untouched(struct M68KEmuContext *ctx, ULONG ms)
     layer_at(c.l, 30, 31);
     c.l->Flags = 0x91;
     c.l->Scroll_X = c.l->Scroll_Y = 5;
+    struct ClipRect one = { .bounds = { 21, 2, 24, 5 } };
+    c.l->ClipRect = damage = &one;
     struct FakeCPU cpu = { .a = { 0, cc.ml }, .d = { 4, 5 } }, both = { .a = { cc.ml, co.ml } },
                    at = { .a = { ms + M68K_SCR_LAYERINFO } }, win = { .a = { cc.mw }, .d = { 4, 5 } };
     hit = c.l;
-    for (int i = 0; i < 7; i++)
+    for (int i = 0; i < 13; i++)
     {
         switch (i)
         {
@@ -1356,12 +1560,19 @@ static void check_child_untouched(struct M68KEmuContext *ctx, ULONG ms)
         case 4: m68k_layer_shadow(ctx, c.l, cc.mw); break;
         case 5: thunk_intuition_MoveWindow_w(ctx, &win); break;
         case 6: thunk_intuition_SizeWindow_w(ctx, &win); break;
+        case 7: window_refresh_flags(ctx, cc.mw, c.w, IDCMP_REFRESHWINDOW); break;
+        case 8: CALL_BeginRefresh(ctx, &win); break;
+        case 9: layer_clips_out(ctx, c.l, &one); break;
+        case 10: CALL_EndRefresh(ctx, &win); break;
+        case 11: CALL_GT_BeginRefresh(ctx, &win); break;
+        case 12: CALL_GT_EndRefresh(ctx, &win); break;
         }
         BOOL same = !memcmp(ctx->mem + cc.ml, ctx->mem + want, M68K_SIZEOF_LAYER_SHADOW);
         if (!same) fprintf(stderr, "writer %d: ", i);
         check(same, "nothing writes the layer copy of a child after the open");
         memcpy(ctx->mem + cc.ml, ctx->mem + want, M68K_SIZEOF_LAYER_SHADOW);    /* each on its own */
     }
+    damage = NULL;
     hit = NULL;
     c.l->SuperBitMap = NULL;
     drop_copy(ctx, cc);
@@ -1422,9 +1633,11 @@ static void check_no_links(struct M68KEmuContext *ctx, BOOL child, ULONG event)
     ULONG ms = shadow_create_by_name(ctx, "Screen", old);
     struct copy ca = copy_of(ctx, attr_out(ctx, 1, WINDOW_Window, (IPTR)a.w)), co = copy_of(ctx, m68k_window_shadow(ctx, o.w));
     check(ms && co.ml && links_zero(ctx, ca.ml), "a new pair gives no link out");
+    struct ClipRect one = { .bounds = { 1, 2, 3, 4 } };
+    a.l->ClipRect = damage = &one;
     struct Layer *l = a.l;
     ULONG ml = ca.ml;
-    for (int i = 0; i < 7; i++)
+    for (int i = 0; i < 13; i++)
     {
         {
             struct FakeCPU cpu = { .a = { 0, ml }, .d = { 4, 5 } }, both = { .a = { ml, co.ml } },
@@ -1439,6 +1652,12 @@ static void check_no_links(struct M68KEmuContext *ctx, BOOL child, ULONG event)
             case 4: thunk_layers_MoveLayer_m(ctx, &cpu); break;
             case 5: thunk_layers_MoveLayerInFrontOf_m(ctx, &both); break;
             case 6: hit = l; thunk_layers_WhichLayer_m(ctx, &at); break;
+            case 7: window_refresh_flags(ctx, ca.mw, a.w, IDCMP_REFRESHWINDOW); break;
+            case 8: CALL_BeginRefresh(ctx, &win); break;
+            case 9: layer_clips_out(ctx, l, &one); break;
+            case 10: CALL_EndRefresh(ctx, &win); break;
+            case 11: CALL_GT_BeginRefresh(ctx, &win); break;
+            case 12: CALL_GT_EndRefresh(ctx, &win); break;
             }
         }
         BOOL zero = links_zero(ctx, ml);
@@ -1446,6 +1665,7 @@ static void check_no_links(struct M68KEmuContext *ctx, BOOL child, ULONG event)
         check(zero, "no call that writes a pair gives it a link out");
     }
     hit = NULL;
+    a.l->ClipRect = damage = NULL;
     if (event) class_method(ctx, &a, event, FALSE);
     check(shadow_lookup(ctx, ca.mw) == (event ? NULL : a.w) && pair_works(ctx, ca, &a),
           "a window closed by its class or unseen leaves the pair");
@@ -1836,6 +2056,7 @@ int main(void)
                 check_native_reused(&ctx, i & 1, i & 2, i & 4, ms);
             check_child_box(&ctx);
             check_child_record(&ctx);
+            check_child_refresh(&ctx);
             check_screen_gone(&ctx, ms);
             check_class_close(&ctx);
             for (int i = 0; i < 4; i++)

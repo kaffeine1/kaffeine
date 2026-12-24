@@ -34,7 +34,7 @@ def constants(root, emu):
         (inc / 'intuition/gadgetclass.h', r'(GA|PGA|STRINGA)_(Dummy|BackFill|DisplayHook|EditHook)'),
         (inc / 'reaction/reaction.h', r'REACTION_Dummy'),
         (inc / 'classes/window.h', r'WINDOW_(Dummy|IDCMPHook)'),
-        (inc / 'graphics/layers.h', r'LAYERS_(NO)?BACKFILL'),
+        (inc / 'graphics/layers.h', r'LAYERS_(NO)?BACKFILL|LAYERUPDATING'),
         (inc / 'graphics/layersext.h', r'LA_(Dummy|ShapeHook|BackfillHook|Hidden)'),
         (inc / 'graphics/modeid.h', r'BIDTAG_(SourceID|MonitorID|DIPFMustHave|DIPFMustNotHave)'),
         (inc / 'libraries/asl.h', r'ASL_TB|ASLSM_(InitialDisplayID|PropertyFlags|PropertyMask)'),

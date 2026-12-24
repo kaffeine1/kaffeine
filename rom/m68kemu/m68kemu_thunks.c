@@ -2375,6 +2375,19 @@ static void window_userport_sync(struct M68KEmuContext *ctx, ULONG mw, struct Wi
     }
 }
 
+/* The copy of the layer made for this window. The program can change WLayer
+   in its own copy of the window. */
+static ULONG window_layer_copy(struct M68KEmuContext *ctx, ULONG mw)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == mw)
+        {
+            ULONG ml = ctx->shadow_map[i].window_layer;
+            return ml && m68k_in_mem(ctx, ml, M68K_SIZEOF_LAYER_SHADOW) ? ml : 0;
+        }
+    return 0;
+}
+
 /* A window with a parent, or a layer copy of one. Its layer is placed in its
    parent's layer, which nothing tells the bridge about later. The layer copy
    has the bounds from the open and its port, and nothing writes it after
@@ -2698,6 +2711,26 @@ static void gadget_strinfo_sync(struct M68KEmuContext *ctx);
 static ULONG notifymsg_to_m68k(struct M68KEmuContext *ctx, struct NotifyMessage *nm);
 
 
+/* Keep unsubmitted changes to REPORTMOUSE and RMBTRAP distinct from
+   the last values written by the bridge. A message of this class sets
+   LAYERREFRESH in the layer copy: the layer had damage when Intuition sent
+   it. The native layer is not read for that, as the entry of a window can
+   outlive the window, so the damage can be repaired by now. BeginRefresh()
+   writes the flags of the layer over it. */
+static void window_refresh_flags(struct M68KEmuContext *ctx, ULONG mw, const struct Window *w, ULONG class)
+{
+    ULONG bit = w->Flags & WFLG_WINDOWREFRESH;
+    ULONG ml = class == IDCMP_REFRESHWINDOW ? window_layer_copy(ctx, mw) : 0;
+    if (ml && !child_window_copy(ctx, ml))
+        m68k_write16(ctx, ml + M68K_LAYER_FLAGS, m68k_read16(ctx, ml + M68K_LAYER_FLAGS) | LAYERREFRESH);
+    if (!m68k_in_mem(ctx, mw, M68K_SIZEOF_WINDOW_SHADOW))
+        return;
+    ULONG flags = m68k_read32(ctx, mw + M68K_WIN_FLAGS);
+    ULONG sync = m68k_read32(ctx, mw + M68K_WIN_FLAGS_SYNC);
+    m68k_write32(ctx, mw + M68K_WIN_FLAGS, (flags & ~WFLG_WINDOWREFRESH) | bit);
+    m68k_write32(ctx, mw + M68K_WIN_FLAGS_SYNC, (sync & ~WFLG_WINDOWREFRESH) | bit);
+}
+
 /* Programs set and clear WFLG_RMBTRAP and WFLG_REPORTMOUSE in Window->Flags
    themselves. Before the program waits, the bits it changed in the shadow
    since the emulator last wrote it go to the native window, bit by bit, as
@@ -2815,6 +2848,7 @@ static ULONG imsg_to_m68k(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
     /* programs read the pointer position from the window (Blitz WMouseX/Y) */
     if (m68k_win && imsg->IDCMPWindow)
     {
+        window_refresh_flags(ctx, m68k_win, imsg->IDCMPWindow, imsg->Class);
         m68k_write16(ctx, m68k_win + M68K_WIN_MOUSEY, (UWORD)imsg->IDCMPWindow->MouseY);
         m68k_write16(ctx, m68k_win + M68K_WIN_MOUSEX, (UWORD)imsg->IDCMPWindow->MouseX);
     }
@@ -7652,6 +7686,67 @@ static void layer_supersede(struct M68KEmuContext *ctx, const struct Layer *laye
     }
 }
 
+/* Only the holder of the layer lock may pass a live list here.
+   The end paths pass NULL after unlocking, without reading ClipRect. */
+static void layer_clips_out(struct M68KEmuContext *ctx, const struct Layer *l,
+                            const struct ClipRect *head)
+{
+    ULONG ml = m68k_layer_pair(ctx, l);
+    if (!ml) return;
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+    {
+        if (ctx->shadow_map[i].m68k_addr != ml)
+            continue;
+        if (ctx->shadow_map[i].child_window || !m68k_in_mem(ctx, ml, M68K_SIZEOF_LAYER_SHADOW))
+            return;
+        m68k_write32(ctx, ml + M68K_LAYER_CLIPRECT, 0);
+        if (!head) return;
+
+        ULONG bytes = 0;
+        for (const struct ClipRect *cr = head; cr; cr = cr->Next)
+        {
+            if (ctx->mem_size - bytes < M68K_SIZEOF_CLIPRECT)
+                return;
+            bytes += M68K_SIZEOF_CLIPRECT;
+        }
+        ULONG block = ctx->shadow_map[i].clip_addr;
+        ULONG capacity = ctx->shadow_map[i].clip_bytes;
+        if (bytes > capacity)
+        {
+            ULONG fresh = M68KEmu_HeapAlloc(ctx, bytes, 0);
+            if (!fresh)
+            {
+                m68k_log(ctx, "no memory for refresh ClipRects");
+                return;
+            }
+            /* Freeing the old block can move shadow entries. */
+            ctx->shadow_map[i].clip_addr = fresh;
+            ctx->shadow_map[i].clip_bytes = bytes;
+            if (block) M68KEmu_HeapFree(ctx, block, capacity);
+            block = fresh;
+        }
+        if (!m68k_in_mem(ctx, block, bytes) || !m68k_write_allowed(ctx, block))
+            return;
+        memset(ctx->mem + block, 0, bytes);
+        ULONG mc = block;
+        for (const struct ClipRect *cr = head; cr; cr = cr->Next)
+        {
+            /* Hyperlayers has a marker, no covering layer identity.
+               A composited surface can draw all its damaged pixels. */
+            BOOL hidden = cr->lobs && !(l->Flags & LAYERCOMPOSITED);
+            m68k_write32(ctx, mc + M68K_CR_NEXT, cr->Next ? mc + M68K_SIZEOF_CLIPRECT : 0);
+            m68k_write32(ctx, mc + M68K_CR_LOBS, hidden ? ml : 0);
+            m68k_write16(ctx, mc + M68K_CR_MINX, (UWORD)cr->bounds.MinX);
+            m68k_write16(ctx, mc + M68K_CR_MINY, (UWORD)cr->bounds.MinY);
+            m68k_write16(ctx, mc + M68K_CR_MAXX, (UWORD)cr->bounds.MaxX);
+            m68k_write16(ctx, mc + M68K_CR_MAXY, (UWORD)cr->bounds.MaxY);
+            mc += M68K_SIZEOF_CLIPRECT;
+        }
+        m68k_write32(ctx, ml + M68K_LAYER_CLIPRECT, block);
+        return;
+    }
+}
+
 /* Both addresses live in one allocation. Only the native layer owns the
    actual RastPort. Seed the pen state once, preserving later program writes. */
 ULONG m68k_layer_shadow(struct M68KEmuContext *ctx, struct Layer *layer, ULONG owner)
@@ -7752,8 +7847,11 @@ void m68k_layer_release(struct M68KEmuContext *ctx, ULONG addr)
              !m68k_same_screen(ctx, ctx->shadow_map[slot].layer_owner, addr)))
             continue;
         ULONG ml = ctx->shadow_map[slot].m68k_addr;
+        ULONG clips = ctx->shadow_map[slot].clip_addr;
+        ULONG bytes = ctx->shadow_map[slot].clip_bytes;
         m68k_rp_remove(ctx, ml + M68K_SIZEOF_LAYER_SHADOW);
         shadow_remove(ctx, ml);
+        if (clips) M68KEmu_HeapFree(ctx, clips, bytes);
         M68KEmu_HeapFree(ctx, ml, M68K_SIZEOF_LAYER_SHADOW + M68K_SIZEOF_RASTPORT);
         i = 0;
     }
@@ -11038,7 +11136,59 @@ static IPTR thunk_gadtools_FreeVisualInfo_h(struct M68KEmuContext *ctx, void *cp
     return 0;
 }
 
+/* Both libraries use A0 for the window and D0 for complete. Native
+   BeginRefresh keeps the lock even if BeginUpdate failed. Only a
+   successful begin sets WINDOWREFRESH and installs a damage list. */
+static IPTR window_refresh(struct M68KEmuContext *ctx, void *cpu, BOOL begin, BOOL gt)
+{
+    struct Window *w = THUNK_PTR(0);
+    if (!w) return 0;
+    if (begin)
+    {
+        if (gt) GT_BeginRefresh(w);
+        else BeginRefresh(w);
+    }
+    else
+    {
+        if (gt) GT_EndRefresh(w, THUNK_D(0));
+        else EndRefresh(w, THUNK_D(0));
+    }
+
+    struct Layer *l = w->WLayer;
+    layer_clips_out(ctx, l, begin && (w->Flags & WFLG_WINDOWREFRESH) && l ? l->ClipRect : NULL);
+    ULONG ml = m68k_layer_pair(ctx, l);
+    if (ml && !child_window_copy(ctx, ml))
+        m68k_write16(ctx, ml + M68K_LAYER_FLAGS, l->Flags);
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].type == M68K_SHADOW_WINDOW &&
+            !ctx->shadow_map[i].saved_addr_only && ctx->shadow_map[i].native_ptr == w)
+            window_refresh_flags(ctx, ctx->shadow_map[i].m68k_addr, w, 0);
+    return 0;
+}
+
+static IPTR thunk_intuition_BeginRefresh_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    return window_refresh(ctx, cpu, TRUE, FALSE);
+}
+
+static IPTR thunk_intuition_EndRefresh_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    return window_refresh(ctx, cpu, FALSE, FALSE);
+}
+
+static IPTR thunk_gadtools_GT_BeginRefresh_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    return window_refresh(ctx, cpu, TRUE, TRUE);
+}
+
+static IPTR thunk_gadtools_GT_EndRefresh_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    return window_refresh(ctx, cpu, FALSE, TRUE);
+}
+
 const struct M68KThunkEntry m68kemu_thunks_gadtools_manual[] = {
+    { 90, thunk_gadtools_GT_BeginRefresh_m },
+    { 96, thunk_gadtools_GT_EndRefresh_m },
     { 102, thunk_gadtools_GT_FilterIMsg_m },
     { 108, thunk_gadtools_GT_PostFilterIMsg_m },
     { 114, thunk_gadtools_CreateContext_g },
@@ -11532,6 +11682,8 @@ static IPTR thunk_intuition_StartScreenNotifyTagList_m(struct M68KEmuContext *ct
 }
 
 const struct M68KThunkEntry m68kemu_thunks_intuition_manual[] = {
+    { 354, thunk_intuition_BeginRefresh_m },
+    { 366, thunk_intuition_EndRefresh_m },
     { 858, thunk_intuition_ChangeWindowShape_m },
     { 912, thunk_intuition_ChangeDecoration_m },
     { 924, thunk_intuition_StartScreenNotifyTagList_m },
@@ -13778,6 +13930,7 @@ static IPTR thunk_layers_BeginUpdate_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *l = THUNK_PTR(0);
     IPTR result = BeginUpdate(l);
+    layer_clips_out(ctx, l, result ? l->ClipRect : NULL);
     m68k_layer_refresh(ctx, l);
     return result;
 }
@@ -13785,7 +13938,12 @@ static IPTR thunk_layers_BeginUpdate_m(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_layers_EndUpdate_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *l = THUNK_PTR(0);
-    EndUpdate(l, THUNK_D(0));
+    /* A failed BeginUpdate, or a failed restart in InstallClipRegion, has
+       already unlocked the layer and dropped the saved ClipRects. Ending
+       that update would drop the layer's regular ClipRects as well. */
+    if (l && (l->Flags & LAYERUPDATING))
+        EndUpdate(l, THUNK_D(0));
+    layer_clips_out(ctx, l, NULL);
     m68k_layer_refresh(ctx, l);
     return 0;
 }
@@ -13834,10 +13992,24 @@ static IPTR thunk_layers_MoveLayerInFrontOf_m(struct M68KEmuContext *ctx, void *
     return result;
 }
 
+/* layers -126: SwapBitsRastPortClipRect(A0=rp, A1=cr). A program can only
+   name a ClipRect in its own memory, such as a published refresh rectangle.
+   Its BitMap and its layout mean nothing to the native call. */
+static IPTR thunk_layers_SwapBitsRastPortClipRect_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    m68k_log(ctx, "SwapBitsRastPortClipRect of ClipRect %08lx ignored", (unsigned long)THUNK_A(1));
+    return 0;
+}
+
 static IPTR thunk_layers_InstallClipRegion_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *l = THUNK_PTR(0);
+    /* InstallClipRegion can end and restart an update. Hold a lock
+       across the call and snapshot, even if the restart fails. */
+    LockLayer(0, l);
     struct Region *previous = InstallClipRegion(l, THUNK_PTR(1));
+    layer_clips_out(ctx, l, (l->Flags & LAYERUPDATING) ? l->ClipRect : NULL);
+    UnlockLayer(l);
     m68k_layer_refresh(ctx, l);
     return previous ? shadow_create_by_name(ctx, "Region", previous) : 0;
 }
@@ -13879,6 +14051,7 @@ const struct M68KThunkEntry m68kemu_thunks_layers_manual[] = {
     { 78, thunk_layers_BeginUpdate_m },
     { 84, thunk_layers_EndUpdate_m },
     { 90, thunk_layers_DeleteLayer_m },
+    { 126, thunk_layers_SwapBitsRastPortClipRect_m },
     { 132, thunk_layers_WhichLayer_m },
     { 168, thunk_layers_MoveLayerInFrontOf_m },
     { 174, thunk_layers_InstallClipRegion_m },

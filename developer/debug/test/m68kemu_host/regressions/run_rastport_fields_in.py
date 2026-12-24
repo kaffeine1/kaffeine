@@ -48,7 +48,10 @@ def prepare(source, output):
         (native / 'classes/window.h', r'WINDOW_(Dummy|Window)|WM_(CLOSE|ICONIFY)'),
         (native / 'intuition/classusr.h', r'OM_(Dummy|DISPOSE|GET)'),
         (native / 'graphics/gfx.h', r'BMA_DEPTH'),
-        (native / 'intuition/intuition.h', r'WFLG_GIMMEZEROZERO'),
+        (native / 'graphics/clip.h', r'LAYERCOMPOSITED'),
+        (native / 'graphics/layers.h', r'LAYER(REFRESH|UPDATING)'),
+        (native / 'intuition/intuition.h', r'IDCMP_REFRESHWINDOW|WFLG_(GIMMEZEROZERO|WINDOWREFRESH|RMBTRAP|REPORTMOUSE)'),
+        (m68k / 'm68kemu_offsets.h', r'M68K_CR_\w+|M68K_SIZEOF_CLIPRECT'),
         (native / 'graphics/modeid.h', r'INVALID_ID'),
         (native / 'graphics/text.h', r'FS_NORMAL|FP[BF]_(ROMFONT|DESIGNED)'),
         (m68k / 'm68kemu_offsets.h', r'M68K_SCR_\w+|M68K_SIZEOF_SCREEN'),
@@ -102,7 +105,9 @@ def prepare(source, output):
         'screen_bar_ref', 'm68k_rp_remove',
         'm68k_layer_release', 'm68k_layer_disown', 'm68k_method_rp', 'm68k_layer_refresh', 'layer_owned',
         'layer_supersede', 'm68k_layer_shadow',
-        'window_layer_box_out', 'setup_window_shadow', 'window_close_native', 'm68k_window_shadow',
+        'window_layer_copy', 'window_refresh_flags', 'layer_clips_out', 'window_refresh',
+        'window_layer_box_out', 'setup_window_shadow', 'window_close_native',
+        'm68k_window_shadow',
         'sync_window_box',
         'thunk_intuition_MoveWindow_w', 'thunk_intuition_SizeWindow_w', 'thunk_gfx_SetAPen'))
     boopsi = m68k / 'm68kemu_boopsi.c'
@@ -126,6 +131,12 @@ def prepare(source, output):
                   '{', '    IPTR r = 0;', '    switch (id)', '    {', cases, '    }', '    return r;', '}'])
     intuition = thunk_text.split('m68kemu_thunks_intuition_manual[] = {', 1)[1].split('};', 1)[0]
     entries = dict(re.findall(r'\{\s*(\d+),\s*(\w+)\s*\}', intuition))
+    gadtools = thunk_text.split('m68kemu_thunks_gadtools_manual[] = {', 1)[1].split('};', 1)[0]
+    gt = dict(re.findall(r'\{\s*(\d+),\s*(\w+)\s*\}', gadtools))
+    for api, table, slot in (('BeginRefresh', entries, '354'), ('EndRefresh', entries, '366'),
+                             ('GT_BeginRefresh', gt, '90'), ('GT_EndRefresh', gt, '96')):
+        parts.append(extract_function(thunks, table[slot]))
+        parts.append(f'#define CALL_{api} {table[slot]}')
     parts.append(extract_function(thunks, 'sysrequest_window'))
     for slot in ('72', '372', '510', '516'):
         parts.append(extract_function(thunks, entries[slot]))

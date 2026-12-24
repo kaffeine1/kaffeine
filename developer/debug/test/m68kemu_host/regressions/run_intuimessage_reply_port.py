@@ -13,13 +13,16 @@ import subprocess  # nosec B404 - the developer explicitly selects a compiler
 import tempfile
 
 TABLE = ('shadow_register', 'shadow_lookup', 'shadow_remove')
-REQUIRED = ('imsg_to_m68k',
+REQUIRED = ('window_layer_copy', 'child_window_copy', 'window_refresh_flags', 'm68k_window_flags_in',
+            'imsg_to_m68k',
             'thunk_exec_ReplyMsg', 'thunk_exec_PutMsg_m', 'thunk_exec_FreeVec', 'thunk_exec_FreeMem')
 GADGETS = ('gt_gadget_native', 'gadget_m68k', 'gadget_index', 'gadget_first', 'gadgets_sync_back',
            'gt_generic_free', 'thunk_gadtools_FreeGadgets_g')
-OPTIONAL = ('imsg_copy_freed', 'gt_strinfo_stride')
+HELPERS = ('imsg_copy_freed', 'gt_strinfo_stride')
 OFFSETS = ('M68K_IMSG_IDCMPWINDOW', 'M68K_WIN_MOUSEY', 'M68K_WIN_MOUSEX', 'M68K_WIN_USERPORT',
-           'M68K_WIN_MENUSTRIP', 'M68K_WIN_IDCMPFLAGS', 'M68K_SIZEOF_MSGPORT', 'M68K_SIZEOF_WINDOW_SHADOW')
+           'M68K_WIN_MENUSTRIP', 'M68K_WIN_IDCMPFLAGS', 'M68K_SIZEOF_MSGPORT',
+           'M68K_WIN_FLAGS', 'M68K_WIN_FLAGS_SYNC', 'M68K_WIN_WLAYER',
+           'M68K_SIZEOF_WINDOW_SHADOW', 'M68K_SIZEOF_LAYER_SHADOW', 'M68K_LAYER_FLAGS')
 CONSTANTS = (('m68kemu_shadow.h', ('M68K_SHADOW_WINDOW',)),
              ('m68kemu_intern.h', ('SIGB_M68KEMU', 'SIGF_M68KEMU')),
              ('m68kemu_devices.c', ('SHADOW_PORT_TWIN',)),
@@ -61,7 +64,17 @@ def run(args, output):
     source = (bridge / 'm68kemu_thunks.c').read_text()
     offsets = (bridge / 'm68kemu_offsets.h').read_text()
     output.mkdir(parents=True, exist_ok=True)
+    native = args.source_root / 'compiler/include'
     text = ''
+    for path, names in (
+        (bridge / 'm68kemu_shadow.h', r'M68K_SHADOW_(WINDOW|LAYER)'),
+        (native / 'intuition/intuition.h', r'IDCMP_REFRESHWINDOW|WFLG_(WINDOWREFRESH|REPORTMOUSE|RMBTRAP)'),
+        (native / 'graphics/layers.h', r'LAYER(REFRESH|SIMPLE)'),
+        (bridge / 'm68kemu_thunks.c', r'M68K_WIN_PROGRAM_FLAGS'),
+    ):
+        for line in path.read_text(encoding='latin-1').splitlines():
+            if re.match(r'^#define\s+(?:' + names + r')\b', line):
+                text += line.split('/*', 1)[0].strip() + '\n'
     for name in OFFSETS:
         match = re.search(r'^#define[ \t]+' + name + r'[ \t]+([^\n]+)', offsets, re.M)
         if not match:
@@ -73,14 +86,13 @@ def run(args, output):
         for name in names:
             constants += re.search(r'^#define[ \t]+' + name + r'\b[^\n]*', header, re.M)[0] + '\n'
     (output / 'imsg_constants.inc').write_text(constants)
+    text += helper.extract_function((bridge / 'm68kemu_intern.h').read_text(),
+                                    'm68k_in_mem', 'm68kemu_intern.h')
     text += definition(helper, source, 'imsg_reply_port')
-    # a helper the tree under test may not have yet is left out, not stubbed
-    for name in OPTIONAL:
-        if re.search(r'^static [A-Za-z ]+\*?\s*' + name + r'\s*\(', source, re.M):
-            text += helper.extract_function(source, name)
+    text += ''.join(definition(helper, source, name) for name in HELPERS)
     text += ''.join(definition(helper, source, name) for name in TABLE)
     text += ''.join(definition(helper, source, name) for name in GADGETS)
-    text += ''.join(helper.extract_function(source, name) for name in REQUIRED)
+    text += ''.join(definition(helper, source, name) for name in REQUIRED)
     for filename, names in BRIDGE:
         extra = (bridge / filename).read_text()
         text += ''.join(definition(helper, extra, name, filename) for name in names)
