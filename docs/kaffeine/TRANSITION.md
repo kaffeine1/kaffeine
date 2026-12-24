@@ -13,9 +13,10 @@ This tree integrates AROS master
 [`8ccf1f68`](https://github.com/aros-development-team/AROS/commit/8ccf1f68268d68287c432f438a67c98fde200d74),
 through three further synchronizations after the one described below
 (#129, #130 and #131). As before, each is a merge that keeps both
-histories, and the tree differs from AROS master only by Kaffeine's own
-added files and five overrides (`.github/FUNDING.yml`, two workflow files,
-`.gitmodules` and `README.md`).
+histories. Up to #131 the tree differed from AROS master only by
+Kaffeine's own added files and five overrides (`.github/FUNDING.yml`, two
+workflow files, `.gitmodules` and `README.md`). Since then it also carries
+the work listed under "Ahead of AROS master" below.
 
 The list below names what was merged into AROS between `83004d5c` and
 `8ccf1f68` and is therefore part of this tree. It is a list of merged
@@ -64,8 +65,43 @@ dates and environments, and none of them was repeated on this baseline.
   GCC on Linux (#2662), which is what the host workflow of this repository
   runs.
 
-Work that is still under review in AROS, or not yet submitted, is not in
-this tree.
+### Ahead of AROS master
+
+Seven areas of work prepared for AROS, and not yet submitted there, are
+merged into this tree with their commits unchanged. Each is to go to AROS
+as its own pull request, and may change in review. When AROS merges one,
+the next synchronization takes the AROS form of those files.
+
+- **Devices.** Device commands and requests of a 68k program checked and
+  completed at the boundary: replies and reused requests, clipboard and
+  console commands, key repeat intervals, window input that arrives
+  through linked messages, and the commands refused because they would
+  hand program code or ports to a native device.
+- **DOS packet waits.** Blocking DOS calls of a program can be interrupted
+  by its own interrupts and signals while it waits for a packet.
+- **Audio and interrupts.** Paula's sample loop, audio interrupts and
+  their timing while the program waits in DOS, and requests replied
+  through the program's own ports.
+- **Small fixes.** Registers kept across semaphore and locale hook calls,
+  exit data of a child process, the exception mask inside the bridge, and
+  PAL timing: the E clock a program reads, audio periods and the PAL flag
+  in the graphics base.
+- **JIT dispatch.** Execution continues at once after a whole block, a
+  block is compared with its saved bytes cheaply, and the engine keeps
+  whole pages of its own for code.
+- **`graphics.library`.** `ClipBlit()` onto the same RastPort honours its
+  minterm.
+- **`gadtools.library`.** The formatted number text of slider and number
+  gadgets: its arguments, its buffer and the slider position.
+
+These areas pass the `m68kemu_host` and `m68kjit_host` suites in this
+tree. Their runs on AROS targets were made on the branches they come
+from, before this merge, and were not repeated on this tree.
+
+Not in this tree: the pull request open in AROS for GadTools sliders
+(#2882), and the queued work on native call-backs, layers and window
+refresh, and gadget lists, which does not yet merge cleanly with the
+areas above.
 
 ## Earlier baseline, 29 November 2026
 
