@@ -18,7 +18,10 @@ struct M68KEmuContext {
     UBYTE *mem;
     UWORD num_libs, num_shadows;
     struct M68KFakeLibBase libs[M68KEMU_MAX_LIBS];
-    struct { void *native_ptr; UWORD type; ULONG m68k_addr; } shadow_map[1];
+    struct {
+        void *native_ptr; UWORD type;
+        UBYTE saved_addr_only; ULONG m68k_addr;
+    } shadow_map[1];
 };
 struct Library { UWORD lib_Version, lib_Revision; };
 struct GfxBase { struct Library lib; UBYTE ChipRevBits0, MemType; };
@@ -33,6 +36,7 @@ static void CloseLibrary(struct Library *lib) {}
 static void m68k_engine_invalidate(struct M68KEmuContext *ctx) {}
 static void m68k_publish_base(struct M68KEmuContext *ctx, ULONG addr, const char *name) {}
 static void m68k_publish_screens(struct M68KEmuContext *ctx, ULONG addr, void *lib) {}
+static void m68k_publish_gfxbase(struct M68KEmuContext *ctx, ULONG addr, void *lib) {}
 static ULONG M68KEmu_HeapAlloc(struct M68KEmuContext *ctx, ULONG size, ULONG flags) { return 0; }
 static ULONG shadow_register(struct M68KEmuContext *ctx, ULONG addr, void *ptr, UWORD type) { return addr; }
 static void m68k_write32(struct M68KEmuContext *ctx, ULONG addr, ULONG value) {}

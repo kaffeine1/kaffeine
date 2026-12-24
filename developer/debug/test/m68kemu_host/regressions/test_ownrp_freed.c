@@ -292,9 +292,12 @@ static void M68KEmu_GuestObjectsFreed(struct M68KEmuContext *ctx, ULONG s, ULONG
 { (void)ctx; (void)s; (void)e; }
 static void heap_publish(struct M68KEmuContext *ctx, struct M68KHeapRegion *r)
 { (void)ctx; (void)r; }
+static BOOL m68k_devices_busy(const struct M68KEmuContext *ctx) { (void)ctx; return FALSE; }
+static void m68k_devices_cleanup(struct M68KEmuContext *ctx) { (void)ctx; }
 static void imsg_copy_freed(struct M68KEmuContext *ctx, ULONG addr) { (void)ctx; (void)addr; }
 static void m68k_input_cleanup(struct M68KEmuContext *ctx) { (void)ctx; }
 static void m68k_audio_cleanup(struct M68KEmuContext *ctx) { (void)ctx; }
+static void m68k_asl_cleanup(struct M68KEmuContext *ctx) { (void)ctx; }
 static void m68k_chipset_close(struct M68KEmuContext *ctx) { (void)ctx; }
 static void M68KEmu_FreeNestCpus(struct M68KEmuContext *ctx, struct M68KTaskState *ts)
 { (void)ctx; (void)ts; }
@@ -304,15 +307,21 @@ static void FreeDosObject(ULONG type, APTR p) { (void)type; (void)p; }
 static void MatchEnd(APTR ap) { (void)ap; }
 static void m68k_boopsi_cleanup(struct M68KEmuContext *ctx) { (void)ctx; }
 static void m68k_bitmap_cleanup(struct M68KEmuContext *ctx) { (void)ctx; }
+static void m68k_gfxbase_cleanup(struct M68KEmuContext *ctx) { (void)ctx; }
 static void m68k_sysrequest_cleanup(struct M68KEmuContext *ctx) { (void)ctx; }
 static void m68k_pens_cleanup(struct M68KEmuContext *ctx) { (void)ctx; }
 static void m68k_pubscreen_list_release(struct M68KEmuContext *ctx) { (void)ctx; }
+static void m68k_iffparse_cleanup(struct M68KEmuContext *ctx) { (void)ctx; }
 static void M68KEmu_SegListsDone(struct M68KEmuContext *ctx) { (void)ctx; }
 static void m68k_library_table_done(struct M68KEmuContext *ctx) { (void)ctx; }
 /* Port twins are not under test here. */
 static inline void m68k_port_twins_freed(struct M68KEmuContext *ctx, ULONG s, ULONG e)
 { (void)ctx; (void)s; (void)e; }
 static inline void m68k_port_twins_cleanup(struct M68KEmuContext *ctx) { (void)ctx; }
+static void m68k_heap_track_add(struct M68KEmuContext *ctx, ULONG blk, ULONG addr, ULONG size)
+{ (void)ctx; (void)blk; (void)addr; (void)size; }
+static void m68k_heap_track_del(struct M68KEmuContext *ctx, ULONG blk) { (void)ctx; (void)blk; }
+static void m68k_heap_track_done(struct M68KEmuContext *ctx) { (void)ctx; }
 
 #include "production.inc"
 

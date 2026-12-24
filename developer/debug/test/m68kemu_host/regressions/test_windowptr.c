@@ -42,11 +42,15 @@ struct M68KEmuContext {
     APTR windowptr_native;
     BOOL windowptr_set, low_guard, trace_calls, trace_end, shadow_full_logged;
     struct Task *emu_task;
+    BOOL main_task_reused;
+    struct { struct Task *task; } tasks[1];
     struct Process *native_procs[8];
     unsigned num_children;
     char program_name[32];
     UWORD num_shadows;
-    struct { ULONG m68k_addr; APTR native_ptr; UWORD type; } shadow_map[M68KEMU_MAX_SHADOWS];
+    struct {
+        ULONG m68k_addr; APTR native_ptr; UWORD type; UBYTE saved_addr_only, exec_task;
+    } shadow_map[M68KEMU_MAX_SHADOWS];
 };
 struct M68KChild {
     struct M68KEmuContext *ctx;
@@ -135,6 +139,9 @@ static void m68k_gil_publish_task(struct M68KEmuContext *ctx, struct Task *task,
 /* The guest pr_MsgPort bytes are checked by the process port regression. */
 static void m68k_process_port(struct M68KEmuContext *ctx, ULONG mproc, struct Task *task)
 { (void)ctx; (void)mproc; (void)task; }
+static void m68k_set_child_stack(struct M68KEmuContext *ctx, ULONG mproc, struct Task *task,
+                                 ULONG lower, ULONG upper)
+{ (void)ctx; (void)mproc; (void)task; (void)lower; (void)upper; }
 
 #include "windowptr.inc"
 #include "initial.inc"

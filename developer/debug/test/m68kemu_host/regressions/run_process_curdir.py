@@ -56,7 +56,8 @@ def prepare(root, output):
     constants = (
         definitions(header_text, (
             'M68KEMU_MAX_SHADOWS', 'M68KEMU_MAX_HANDLES', 'M68KEMU_HANDLE_BASE',
-            'M68KEMU_LOCK_OWNED', 'M68KEMU_LOCK_BORROWED',
+            'M68KEMU_MAX_TASKS',
+            'M68KEMU_LOCK_OWNED', 'M68KEMU_LOCK_BORROWED', 'M68KEMU_FAULT_STUB',
         )) +
         definitions(offsets_text, (
             'M68K_SIZEOF_PROCESS', 'M68K_SIZEOF_CLI',
@@ -64,6 +65,7 @@ def prepare(root, output):
             'M68K_PR_CIS', 'M68K_PR_COS', 'M68K_PR_CES',
             'M68K_PR_CLI', 'M68K_PR_ARGUMENTS',
             'M68K_CLI_DEFAULTSTACK', 'M68K_CLI_MODULE', 'M68K_CLI_COMMANDNAME',
+            'M68K_TC_TRAPCODE', 'M68K_TC_TRAPALLOC', 'M68K_DEFAULT_TRAPALLOC',
         ))
     )
     (output / 'constants.inc').write_text(constants)
@@ -71,10 +73,11 @@ def prepare(root, output):
     runtime_text = runtime.read_text()
     tasks_text = tasks.read_text()
 
-    prod = ''
+    prod = function(tasks, 'm68k_ts_find') + function(tasks, 'm68k_ts')
     for fn in ('m68k_bptr_out', 'm68k_bptr_in', 'm68k_lock_out', 'm68k_lock_taken',
                'lock_current_out', 'm68k_lock_current', 'm68k_lock_current_unchanged',
-               'm68k_lock_borrowed', 'lock_slot_end', 'lock_hold_end', 'm68k_lock_retire',
+               'm68k_lock_borrowed', 'handle_slot_release', 'lock_slot_end', 'lock_hold_end',
+               'm68k_lock_retire',
                'm68k_lock_native_freed', 'm68k_bptr_drop_native',
                'm68k_lock_take_owned',
                'm68k_lock_in', 'm68k_lock_release', 'm68k_lock_owned_last',
@@ -121,6 +124,7 @@ def prepare(root, output):
         prod += function(tasks, 'm68k_lock_in_use')
     for fn in ('m68k_ts_main', 'm68k_home_done', 'm68k_home_caller_set',
                'm68k_home_caller_done', 'child_entry', 'proc_name',
+               'm68k_forget_entry', 'm68k_process_forget', 'm68k_native_process_forget',
                'create_proc', 'm68k_dos_CreateNewProc', 'm68k_dos_CreateProc'):
         prod += function(tasks, fn)
 

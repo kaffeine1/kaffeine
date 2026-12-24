@@ -50,8 +50,6 @@ struct HJStats
     unsigned long enters;        /* calls from C into translated code */
     unsigned long exits[HJ_EXIT_COUNT];
     unsigned long slow_accesses; /* guest accesses through the C slow path */
-    unsigned long flushes;       /* local and shared-arena cache invalidations */
-    unsigned long revalidated;   /* blocks kept after a flush, code unchanged */
     unsigned long resets;        /* code memory emptied */
     unsigned long max_depth;     /* deepest nesting of execute() */
 };
@@ -72,10 +70,11 @@ struct HJBackend
     unsigned nblocks, max_blocks;
     UBYTE *guest_bytes;
     size_t guest_used, guest_cap;
-    uint32_t epoch;
     uint8_t *scratch;
     void *trans;                /* the code generator's, hjb_trans_bytes() */
     struct HJStats stats;
+    struct HJCpu *cpus;
+    uint32_t marks[];           /* see mark_code() */
 };
 
 /* The translator state of a CPU: its registers and page flags, which
@@ -86,7 +85,7 @@ struct HJCpu
     size_t st_bytes;
     struct M68KEngCPU *owner;
     struct HJBackend *b;
-    uint32_t pages_generation;
+    struct HJCpu *next;
     int declined;               /* a divisor probe found a host read */
 };
 
@@ -753,13 +752,27 @@ static void decode_backend(const struct M68KEngDomain *dom, uint32_t pc,
 
 
 /* Which flags each instruction must compute: those a later instruction of
-   the block reads before another sets them. Everything is live at the end. */
+   the block reads before another sets them. Architectural CCR must be
+   complete at every exit, including a store to code or MMIO. For stores
+   covered by insn_stub_flags(), the stub supplies deferred flags on
+   yield, so need only carries flags read later in the block and only flags
+   the store preserves or reads stay live before it. */
 static void flag_liveness(struct HJInsn *in, unsigned n)
 {
     uint8_t live = HJF_ALL;
 
     while (n--)
     {
+        if (insn_writes_mem(&in[n]))
+        {
+            if (insn_stub_flags(&in[n]) != HJ_YF_NONE)
+            {
+                in[n].need = in[n].def & live;
+                live = (uint8_t)(((live | HJF_ALL) & ~in[n].def) | in[n].use);
+                continue;
+            }
+            live = HJF_ALL;
+        }
         in[n].need = in[n].def & live;
         live = (uint8_t)((live & ~in[n].def) | in[n].use);
     }
@@ -845,9 +858,76 @@ static void code_free(void *code, size_t bytes)
     m68kjit_plat_code_free(code, bytes);
 }
 
+/* Zero is reserved for stale stamps. Even on wrap a store may be in
+   the middle of a block, so do not recycle any code here. */
+void mj_tr_invalidate(struct M68KEngDomain *dom)
+{
+    if (++dom->epoch == 0)
+    {
+        struct HJBackend *b = dom->code;
+        unsigned i;
+
+        for (i = 0; i < b->nblocks; i++)
+            b->blocks[i].epoch = 0;
+        dom->epoch = 1;
+    }
+}
+
+/* One bit per aligned program word. Reserve space in the same store as
+   the saved bytes, after the first block so offset zero is never used.
+   Only positive signed offsets allow a store in the stub. A page with
+   any host writes needs exact routing in C, which still uses its bitmap.
+   Pad for a two-byte probe at the last byte and keep the next block aligned.
+   Marks of unlinked blocks can only cause extra checks until reset. */
+#define HJ_MARK_HOST 0x80000000u
+#define HJ_MARK_BYTES (1u << (M68KJIT_PAGE_SHIFT - 4))
+#define HJ_MARK_SPACE (HJ_MARK_BYTES + 4u)
+_Static_assert((HJ_GUEST_BYTES_START << HJ_GROW_STEPS) < HJ_MARK_HOST, "bitmap offset");
+
+static void mark_code(struct HJBackend *b, uint32_t pc, uint32_t end)
+{
+    uint32_t word;
+
+    for (word = pc >> 1; word <= ((end - 1) >> 1); word++)
+    {
+        uint32_t page = word >> (M68KJIT_PAGE_SHIFT - 1);
+        uint32_t offset = b->marks[page] & ~HJ_MARK_HOST;
+
+        if (!offset)
+        {
+            struct HJCpu *c;
+
+            b->marks[page] = offset = (uint32_t)b->guest_used;
+            if (b->dom->pages[page] & M68KJIT_PAGE_WRITE_HOST)
+                b->marks[page] |= HJ_MARK_HOST;
+            memset(b->guest_bytes + offset, 0, HJ_MARK_SPACE);
+            b->guest_used += HJ_MARK_SPACE;
+            for (c = b->cpus; c; c = c->next)
+                c->st->pages[page] |= M68KJIT_PAGE_WRITE_HOST;
+        }
+        b->guest_bytes[offset + ((word >> 3) & (HJ_MARK_BYTES - 1))] |= 1u << (word & 7);
+    }
+}
+
+static int code_at(const struct HJBackend *b, uint32_t addr)
+{
+    uint32_t offset = b->marks[addr >> M68KJIT_PAGE_SHIFT] & ~HJ_MARK_HOST;
+
+    return offset && (b->guest_bytes[offset + ((addr >> 4) & (HJ_MARK_BYTES - 1))] &
+                      (1u << ((addr >> 1) & 7)));
+}
+
 /* Empties the code memory of the domain. */
 static void reset_code(struct HJBackend *b)
 {
+    struct HJCpu *c;
+
+    memset(b->marks, 0, b->dom->npages * sizeof(*b->marks));
+    for (c = b->cpus; c; c = c->next)
+    {
+        c->st->saved = b->guest_bytes;  /* grow_code() may have replaced it */
+        memcpy(c->st->pages, b->dom->pages, b->dom->npages);
+    }
     b->code_used = b->glue_bytes;
     memset(b->buckets, 0, sizeof(b->buckets));
     b->nblocks = 0;
@@ -961,6 +1041,8 @@ static uint32_t mj_read(struct HJCpu *c, uint32_t addr, uint32_t width, uint32_t
         return 0;
     if (mj_direct(dom, addr, width, M68KENG_RANGE_READ_HOST))
         return width == 1 ? dom->base[addr] : (uint32_t)(dom->base[addr] << 8 | dom->base[addr + 1]);
+    /* Either host callback can also change unrelated program memory. */
+    mj_tr_invalidate(c->owner->domain);
     if (dom->host->read(dom->host_domain, c->owner->host_cpu, addr, width, pc, &value))
     {
         c->st->abort = 1;
@@ -969,13 +1051,44 @@ static uint32_t mj_read(struct HJCpu *c, uint32_t addr, uint32_t width, uint32_t
     return width == 1 ? (value & 0xFFu) : (value & 0xFFFFu);
 }
 
+/* A range that sends both reads and writes to the host is device MMIO
+   (custom chips, CIA). A write there can raise or unmask an interrupt, so
+   the run ends at the instruction's boundary for the host to poll it. */
+static int mj_mmio_write(const struct M68KEngDomain *dom, uint32_t addr, uint32_t width)
+{
+    const ULONG mmio = M68KENG_RANGE_READ_HOST | M68KENG_RANGE_WRITE_HOST;
+    ULONG i;
+
+    for (i = 0; i < dom->num_ranges; i++)
+        if ((dom->ranges[i].flags & mmio) == mmio &&
+            addr < dom->ranges[i].hi && dom->ranges[i].lo < (uint64_t)addr + width)
+            return 1;
+    return 0;
+}
+
+/* Upper exclusive bound for the inline fast path (dom->size >= 0x1000):
+   addr >= limit routes to the slow path, matching addr > dom->size - 4.
+   With limit 0 even an access at address 0 goes through its slow stub.
+   Thus after a hit the final store always sees the pending yield. */
+static uint32_t mj_fast_limit(const struct M68KEngDomain *dom)
+{
+    return dom->size - 3u;
+}
+
+/* The stubs test for any yield. Only MMIO ends the run. One instruction
+   can write both code and MMIO, in either order. */
+#define MJ_YIELD_MMIO 1u
+#define MJ_YIELD_CODE 2u
+
 static void mj_write(struct HJCpu *c, uint32_t addr, uint32_t width, uint32_t value, uint32_t pc)
 {
-    const struct M68KEngDomain *dom = c->owner->domain;
+    struct M68KEngDomain *dom = c->owner->domain;
+    int direct;
 
     if (c->st->abort)
         return;
-    if (mj_direct(dom, addr, width, M68KENG_RANGE_WRITE_HOST))
+    direct = mj_direct(dom, addr, width, M68KENG_RANGE_WRITE_HOST);
+    if (direct)
     {
         if (width == 1)
             dom->base[addr] = (UBYTE)value;
@@ -984,14 +1097,37 @@ static void mj_write(struct HJCpu *c, uint32_t addr, uint32_t width, uint32_t va
             dom->base[addr] = (UBYTE)(value >> 8);
             dom->base[addr + 1] = (UBYTE)value;
         }
-        return;
     }
-    if (dom->host->write(dom->host_domain, c->owner->host_cpu, addr, width, value, pc))
-        c->st->abort = 1;
+    else
+    {
+        mj_tr_invalidate(dom);
+        if (dom->host->write(dom->host_domain, c->owner->host_cpu, addr, width, value, pc))
+        {
+            c->st->abort = 1;
+            return;
+        }
+        if (mj_mmio_write(dom, addr, width))
+        {
+            c->st->yield |= MJ_YIELD_MMIO;
+            c->st->limit = 0;
+        }
+    }
+    /* A write-only host range can hold code too. An odd word can touch
+       two aligned words, even on different pages. */
+    if ((addr < dom->size && code_at(c->b, addr)) ||
+        (width == 2 && (addr & 1) && addr + 1 < dom->size && code_at(c->b, addr + 1)))
+    {
+        if (direct)
+            mj_tr_invalidate(dom);
+        c->st->yield |= MJ_YIELD_CODE;
+        c->st->limit = 0;
+    }
 }
 
 /* Called from translated code. A longword is two word accesses, the word
-   at addr first, each routed by itself. */
+   at addr first, each routed by itself. Stores return the written value so
+   the out-of-line stub can compute deferred flags (NZVC, and X for
+   arithmetic stores) on yield. */
 static uint32_t slow_access(struct HJState *st, uint32_t addr, uint32_t value, uint32_t kind, uint32_t pc)
 {
     struct HJCpu *c = st->backend;
@@ -1014,12 +1150,12 @@ static uint32_t slow_access(struct HJState *st, uint32_t addr, uint32_t value, u
     case SLOW_R32:
         hi = mj_read(c, addr, 2, pc);
         return hi << 16 | mj_read(c, addr + 2, 2, pc);
-    case SLOW_W8: mj_write(c, addr, 1, value & 0xFFu, pc); return 0;
-    case SLOW_W16: mj_write(c, addr, 2, value & 0xFFFFu, pc); return 0;
+    case SLOW_W8: mj_write(c, addr, 1, value & 0xFFu, pc); return value;
+    case SLOW_W16: mj_write(c, addr, 2, value & 0xFFFFu, pc); return value;
     default:
         mj_write(c, addr, 2, value >> 16, pc);
         mj_write(c, addr + 2, 2, value & 0xFFFFu, pc);
-        return 0;
+        return value;
     }
 }
 
@@ -1038,8 +1174,9 @@ static struct HJBlock *translate(struct HJBackend *b, uint32_t pc)
 
     for (attempt = 0; attempt < 2; attempt++)
     {
+        /* Even at 40 bytes per instruction a block spans at most two pages. */
         if (b->code_bytes - b->code_used < HJ_SCRATCH_BYTES || b->nblocks >= b->max_blocks ||
-            b->guest_cap - b->guest_used < 4u * HJ_MAX_INSNS * 10u)
+            b->guest_cap - b->guest_used < 4u * HJ_MAX_INSNS * 10u + 2u * HJ_MARK_SPACE)
         {
             grow_code(b);
             reset_code(b);
@@ -1066,7 +1203,7 @@ static struct HJBlock *translate(struct HJBackend *b, uint32_t pc)
     blk = &b->blocks[b->nblocks++];
     blk->pc = pc;
     blk->end = end;
-    blk->epoch = b->epoch;
+    blk->epoch = b->dom->epoch;
     blk->bytes = (uint32_t)bytes;
     blk->code = b->code + b->code_used;
     /* the next block starts aligned for every code generator */
@@ -1080,6 +1217,7 @@ static struct HJBlock *translate(struct HJBackend *b, uint32_t pc)
     blk->starts = (const uint16_t *)(const void *)(b->guest_bytes + b->guest_used);
     blk->ninsns = (uint16_t)n;
     b->guest_used += (n * sizeof(starts[0]) + 3u) & ~3u;
+    mark_code(b, pc, end);
     blk->next = b->buckets[bucket_of(pc)];
     b->buckets[bucket_of(pc)] = blk;
 
@@ -1091,32 +1229,30 @@ static struct HJBlock *translate(struct HJBackend *b, uint32_t pc)
     return blk;
 }
 
-/* A block for pc that matches the guest code, translated if needed. A
-   block from before a flush is kept when its guest bytes are unchanged. */
+/* Compare the whole saved interval once after a possible change. */
 static struct HJBlock *get_block(struct HJCpu *c, uint32_t pc)
 {
     struct HJBackend *b = c->b;
     struct HJBlock **link = &b->buckets[bucket_of(pc)], *blk;
 
     for (blk = *link; blk; link = &blk->next, blk = blk->next)
-        if (blk->pc == pc)
-            break;
-    if (blk && blk->epoch != b->epoch)
     {
-        if (memcmp(b->dom->base + blk->pc, blk->guest, blk->end - blk->pc) == 0)
+        if (blk->pc != pc)
+            continue;
+        if (blk->epoch == b->dom->epoch)
+            return blk;
+#ifdef M68KJIT_TEST_SEAMS
+        b->dom->comparisons++;
+#endif
+        if (memcmp(b->dom->base + pc, blk->guest, blk->end - pc) == 0)
         {
-            blk->epoch = b->epoch;
-            b->stats.revalidated++;
+            blk->epoch = b->dom->epoch;
+            return blk;
         }
-        else
-        {
-            *link = blk->next;
-            blk = NULL;
-        }
+        *link = blk->next;
+        break;
     }
-    if (!blk)
-        blk = translate(b, pc);
-    return blk;
+    return translate(b, pc);
 }
 
 int mj_tr_runs(void)
@@ -1125,6 +1261,11 @@ int mj_tr_runs(void)
 }
 
 #ifdef M68KJIT_TEST_SEAMS
+unsigned long m68kjit_test_slow_accesses(const struct M68KEngDomain *dom)
+{
+    return dom->code->stats.slow_accesses;
+}
+
 const char *mj_tr_exec_memory_kind(void)
 {
     return hjb_runs() ? m68kjit_plat_code_method() : "none";
@@ -1143,7 +1284,7 @@ static void hj_free_code(struct HJBackend *b)
     mj_free(b->guest_bytes, b->guest_cap);
     mj_free(b->scratch, HJ_SCRATCH_BYTES);
     mj_free(b->trans, hjb_trans_bytes());
-    mj_free(b, sizeof(*b));
+    mj_free(b, sizeof(*b) + b->dom->npages * sizeof(*b->marks));
 }
 
 /* The code memory, block table, guest-byte store and the glue of a domain,
@@ -1155,7 +1296,7 @@ LONG mj_tr_domain_create(struct M68KEngDomain *dom)
 
     if (!hjb_runs())
         return M68KENG_ERR_NOHOST;
-    b = mj_alloc(sizeof(*b));
+    b = mj_alloc(sizeof(*b) + dom->npages * sizeof(*b->marks));
     if (!b)
         return M68KENG_ERR_NOMEM;
     b->dom = dom;
@@ -1217,13 +1358,19 @@ LONG mj_tr_cpu_create(struct M68KEngCPU *owner)
     c->owner = owner;
     c->b = dom->code;
     st->mem = dom->base;
-    st->limit = dom->size - 4;
+    st->limit = mj_fast_limit(dom);
     st->slow = (void *)(uintptr_t)slow_access;
     st->backend = c;
+    st->marks = c->b->marks;
+    st->saved = c->b->guest_bytes;
     st->slice_budget = 1;      /* one block per entry: the run loop counts */
     st->sr_high = (M68KENG_SR_AT_CREATE >> 8) & 0x27u;
     memcpy(st->pages, dom->pages, dom->npages);
-    c->pages_generation = dom->pages_generation;
+    for (ULONG p = 0; p < dom->npages; p++)
+        if (c->b->marks[p])
+            st->pages[p] |= M68KJIT_PAGE_WRITE_HOST;
+    c->next = c->b->cpus;
+    c->b->cpus = c;
     owner->tr = c;
     return M68KENG_OK;
 }
@@ -1231,9 +1378,14 @@ LONG mj_tr_cpu_create(struct M68KEngCPU *owner)
 void mj_tr_cpu_destroy(struct M68KEngCPU *owner)
 {
     struct HJCpu *c = owner->tr;
+    struct HJCpu **link;
 
     if (!c)
         return;
+    link = &c->b->cpus;
+    while (*link != c)
+        link = &(*link)->next;
+    *link = c->next;
     mj_free(c->st, c->st_bytes);
     mj_free(c, sizeof(*c));
     owner->tr = NULL;
@@ -1271,17 +1423,6 @@ LONG mj_tr_set_reg(struct M68KEngCPU *owner, ULONG reg, ULONG value)
         st->flags = swap_cv(value & 0x1Fu);
     }
     return M68KENG_OK;
-}
-
-/* A new epoch makes every block compare its guest bytes before it runs
-   again. */
-void mj_tr_invalidate(struct M68KEngDomain *dom)
-{
-    struct HJBackend *b = dom->code;
-
-    if (++b->epoch == 0)
-        reset_code(b);
-    b->stats.flushes++;
 }
 
 /* A new map generation. Every block was decoded under the old fetch rules:
@@ -1331,11 +1472,16 @@ enum
 enum
 {
     FP_MOVE = 0, FP_INT = 0x01, FP_INTRZ = 0x03, FP_SQRT = 0x04,
-    FP_TWOTOX = 0x11, FP_LOG2 = 0x16,
-    FP_ABS = 0x18, FP_NEG = 0x1A, FP_GETEXP = 0x1E, FP_GETMAN = 0x1F,
+    FP_SINH = 0x02, FP_LOGNP1 = 0x06, FP_ETOXM1 = 0x08,
+    FP_TANH = 0x09, FP_ATAN = 0x0A, FP_ASIN = 0x0C, FP_ATANH = 0x0D,
+    FP_SIN = 0x0E, FP_TAN = 0x0F,
+    FP_ETOX = 0x10, FP_TWOTOX = 0x11, FP_TENTOX = 0x12,
+    FP_LOGN = 0x14, FP_LOG10 = 0x15, FP_LOG2 = 0x16,
+    FP_ABS = 0x18, FP_COSH = 0x19, FP_NEG = 0x1A, FP_ACOS = 0x1C, FP_COS = 0x1D,
+    FP_GETEXP = 0x1E, FP_GETMAN = 0x1F,
     FP_DIV = 0x20, FP_MOD = 0x21, FP_ADD = 0x22, FP_MUL = 0x23,
     FP_SGLDIV = 0x24, FP_REM = 0x25, FP_SCALE = 0x26, FP_SGLMUL = 0x27,
-    FP_SUB = 0x28, FP_CMP = 0x38, FP_TST = 0x3A
+    FP_SUB = 0x28, FP_SINCOS = 0x30, FP_CMP = 0x38, FP_TST = 0x3A
 };
 enum { FP_NEAREST, FP_TO_ZERO, FP_DOWN, FP_UP };
 enum
@@ -1622,6 +1768,8 @@ struct HJFixed
     uint32_t word[FP_FIXED_WORDS];
 };
 
+#include "m68kjit_fpu_trig_table.h"
+
 static const struct HJFixed fpu_fixed_one = {{[FP_FIXED_FRAC] = 1}};
 /* Floors of ln(2) and 1/ln(2) times 2^256. */
 static const struct HJFixed fpu_fixed_ln2 =
@@ -1633,6 +1781,22 @@ static const struct HJFixed fpu_fixed_log2e =
 {{
     0xA342648Fu, 0x164A2CD9u, 0xBAD2B4B1u, 0xD6AEF551u,
     0xD23A7D11u, 0x7D0FFDA0u, 0xB82FE177u, 0x71547652u, 1
+}};
+
+/* Floors at 256 fraction bits. Sum 2*atanh(t) through t^299/299,
+   with the omitted part bounded by 2*t^301/(301*(1-t*t)).
+   Use t=1/3 for ln(2) and t=1/9 for ln(5/4). With
+   ln(10) = 3*ln(2) + ln(5/4), divide the rational bounds to obtain
+   ln(10)/ln(2), 1/ln(10) and the existing 1/ln(2) above. */
+static const struct HJFixed fpu_fixed_log2ten =
+{{
+    0x0B9E1674u, 0x46DAB202u, 0xDECEB53Au, 0x65B157F8u,
+    0x36BF6D33u, 0x24AFDBFDu, 0x346E2BF9u, 0x5269E12Fu, 3
+}};
+static const struct HJFixed fpu_fixed_log10e =
+{{
+    0x7BC7529Eu, 0x1D1F96A2u, 0x22E4D101u, 0x1F71A301u,
+    0xD699EE19u, 0x9AADD557u, 0x9B9438CAu, 0x6F2DEC54u
 }};
 
 static struct HJFixed fpu_fixed_add(struct HJFixed a, struct HJFixed b)
@@ -1693,12 +1857,25 @@ static struct HJFixed fpu_fixed_div_small(struct HJFixed a, unsigned divisor)
     return a;
 }
 
+static struct HJFixed fpu_fixed_log_series(struct HJFixed y)
+{
+    struct HJFixed square = fpu_fixed_mul(y, y);
+    struct HJFixed sum = y, term = y;
+
+    for (unsigned odd = 3; odd <= 167; odd += 2)
+    {
+        term = fpu_fixed_mul(term, square);
+        sum = fpu_fixed_add(sum, fpu_fixed_div_small(term, odd));
+    }
+    return fpu_fixed_add(sum, sum);
+}
+
 static struct HJFixed fpu_fixed_log_fraction(uint64_t sig)
 {
     /* For m = sig / 2^63, ln(m) = 2 * atanh((m - 1) / (m + 1)). */
     __uint128_t denominator = (__uint128_t)sig + FP_INTEGER_BIT;
     __uint128_t remainder = sig - FP_INTEGER_BIT;
-    struct HJFixed y = {{0}}, term, square, sum;
+    struct HJFixed y = {{0}};
 
     for (unsigned i = 32 * FP_FIXED_FRAC; i-- > 0;)
     {
@@ -1709,14 +1886,7 @@ static struct HJFixed fpu_fixed_log_fraction(uint64_t sig)
             y.word[i / 32] |= UINT32_C(1) << (i % 32);
         }
     }
-    square = fpu_fixed_mul(y, y);
-    sum = term = y;
-    for (unsigned odd = 3; odd <= 167; odd += 2)
-    {
-        term = fpu_fixed_mul(term, square);
-        sum = fpu_fixed_add(sum, fpu_fixed_div_small(term, odd));
-    }
-    return fpu_fixed_mul(fpu_fixed_add(sum, sum), fpu_fixed_log2e);
+    return fpu_fixed_mul(fpu_fixed_log_series(y), fpu_fixed_log2e);
 }
 
 static struct HJFixed fpu_fixed_exp_fraction(struct HJFixed fraction)
@@ -1732,12 +1902,11 @@ static struct HJFixed fpu_fixed_exp_fraction(struct HJFixed fraction)
     return sum;
 }
 
-/* The magnitudes here are in [2^-65, 2^15]. Noninteger logarithms and
-   exponentials are irrational for these dyadic inputs, so their true
-   bits beyond any fixed-point endpoint include a sticky bit. */
-static struct HJFloat fpu_fixed_round(struct HJFixed magnitude, int scale, unsigned sign,
-                                    const struct HJFloatFormat *fmt, unsigned mode,
-                                    unsigned *status, struct HJFloatIntermediate *intermediate)
+/* All of these scaled magnitudes have at least three words below the
+   word containing the leading bit. */
+static struct HJFloat fpu_fixed_round(struct HJFixed magnitude, int sticky, int scale,
+                                     unsigned sign, const struct HJFloatFormat *fmt, unsigned mode,
+                                     unsigned *status, struct HJFloatIntermediate *intermediate)
 {
     unsigned i = FP_FIXED_FRAC;
     unsigned lead;
@@ -1751,8 +1920,62 @@ static struct HJFloat fpu_fixed_round(struct HJFixed magnitude, int scale, unsig
     bits = (__uint128_t)magnitude.word[i] << 96 | (__uint128_t)magnitude.word[i - 1] << 64 |
            (__uint128_t)magnitude.word[i - 2] << 32 | magnitude.word[i - 3];
     bits <<= lead;
-    return fpu_round_finite((uint64_t)(bits >> 64), 1u | (unsigned)((bits >> 61) & 6),
+    if (!sticky)
+    {
+        sticky = ((uint64_t)bits << 2) != 0;
+        for (unsigned j = 0; j < i - 3; j++)
+            sticky |= magnitude.word[j] != 0;
+    }
+    return fpu_round_finite((uint64_t)(bits >> 64), (unsigned)sticky | (unsigned)((bits >> 61) & 6),
                             exponent, sign, fmt, mode, status, intermediate);
+}
+
+static struct HJFixed fpu_fixed_shift(struct HJFixed a, int shift)
+{
+    struct HJFixed result = {{0}};
+    unsigned bits = (unsigned)shift & 31;
+    int words = (shift - (int)bits) / 32;
+
+    for (int i = 0; i < FP_FIXED_WORDS; i++)
+    {
+        int src = i - words;
+
+        if (src >= 0 && src < FP_FIXED_WORDS)
+            result.word[i] = a.word[src] << bits;
+        if (bits && src > 0 && src <= FP_FIXED_WORDS)
+            result.word[i] |= a.word[src - 1] >> (32 - bits);
+    }
+    return result;
+}
+
+static struct HJFloat fpu_fixed_enclosure(struct HJFixed low, struct HJFixed width, int open,
+                                         int scale, unsigned sign, const struct HJFloatFormat *fmt,
+                                         unsigned mode, unsigned *status,
+                                         struct HJFloatIntermediate *intermediate)
+{
+    struct HJFixed high = fpu_fixed_add(low, width);
+    unsigned low_status = 0, high_status = 0;
+    struct HJFloatIntermediate high_intermediate;
+    struct HJFloat a = fpu_fixed_round(low, 1, scale, sign, fmt, mode, &low_status, intermediate);
+    struct HJFloat b;
+
+    /* A set sticky bit rounds from above its argument. For a strict
+       upper bound, approach from inside the last fixed-point cell.
+       The magnitudes are >= 2^-100 before scaling, so every reachable
+       rounding or tininess boundary is on the fixed-point grid. */
+    if (open)
+        high = fpu_fixed_sub(high, (struct HJFixed){{1}});
+    b = fpu_fixed_round(high, 1, scale, sign, fmt, mode, &high_status, &high_intermediate);
+
+    if (a.sig == b.sig && a.se == b.se && low_status == high_status)
+    {
+        *status |= low_status;
+        return a;
+    }
+    /* If the enclosure straddles a rounding boundary its width is
+       still less than one destination step. Round its midpoint. */
+    return fpu_fixed_round(fpu_fixed_add(low, fpu_fixed_shift(width, -1)), !open,
+                           scale, sign, fmt, mode, status, intermediate);
 }
 
 static struct HJFloat fpu_fixed_interval(struct HJFixed low, int scale, unsigned sign,
@@ -1765,22 +1988,8 @@ static struct HJFloat fpu_fixed_interval(struct HJFixed low, int scale, unsigned
        Doubling the series and multiplying by log2(e) costs fewer
        than 800 units in all. For exp, z < 0.7 has error < 2 units,
        each of 56 terms has error < 4 units, and the tail is < 1 unit. */
-    const struct HJFixed error = {{FP_FIXED_ERROR}};
-    unsigned low_status = 0, high_status = 0;
-    struct HJFloatIntermediate high_intermediate;
-    struct HJFloat a = fpu_fixed_round(low, scale, sign, fmt, mode, &low_status, intermediate);
-    struct HJFloat b = fpu_fixed_round(fpu_fixed_add(low, error), scale, sign, fmt, mode,
-                                      &high_status, &high_intermediate);
-
-    if (a.sig == b.sig && a.se == b.se && low_status == high_status)
-    {
-        *status |= low_status;
-        return a;
-    }
-    /* If the enclosure straddles a rounding boundary its width is
-       still less than one destination step. Round its midpoint. */
-    return fpu_fixed_round(fpu_fixed_add(low, (struct HJFixed){{FP_FIXED_ERROR / 2}}),
-                           scale, sign, fmt, mode, status, intermediate);
+    return fpu_fixed_enclosure(low, (struct HJFixed){{FP_FIXED_ERROR}}, 0, scale, sign,
+                               fmt, mode, status, intermediate);
 }
 
 static struct HJFloat fpu_log2(struct HJFloat src, const struct HJFloatFormat *fmt,
@@ -1801,7 +2010,7 @@ static struct HJFloat fpu_log2(struct HJFloat src, const struct HJFloatFormat *f
     if (sign)
         return fpu_invalid(status);
     if (fpu_special(src))
-        return src;
+        return (struct HJFloat){0, 0x7FFF};
 
     exponent = fpu_magnitude_exp(&src);
     if (src.sig == FP_INTEGER_BIT)
@@ -1834,7 +2043,7 @@ static struct HJFloat fpu_twotox(struct HJFloat src, const struct HJFloatFormat 
     if (fpu_is_nan(src))
         return fpu_quiet(src, status);
     if (fpu_special(src))
-        return negative ? (struct HJFloat){0} : src;
+        return negative ? (struct HJFloat){0} : (struct HJFloat){0, 0x7FFF};
     if (!src.sig)
         return (struct HJFloat){FP_INTEGER_BIT, FP_BIAS};
 
@@ -1870,6 +2079,868 @@ static struct HJFloat fpu_twotox(struct HJFloat src, const struct HJFloatFormat 
     }
     return fpu_fixed_interval(fpu_fixed_exp_fraction(fraction), integer, 0,
                               fmt, mode, status, intermediate);
+}
+
+static struct HJFixed fpu_fixed_significand(uint64_t sig)
+{
+    return (struct HJFixed){{
+        [FP_FIXED_FRAC - 2] = (uint32_t)(sig << 1),
+        [FP_FIXED_FRAC - 1] = (uint32_t)(sig >> 31),
+        [FP_FIXED_FRAC] = (uint32_t)(sig >> 63)
+    }};
+}
+
+static int fpu_fixed_cmp(struct HJFixed a, struct HJFixed b)
+{
+    for (unsigned i = FP_FIXED_WORDS; i-- > 0;)
+        if (a.word[i] != b.word[i])
+            return a.word[i] > b.word[i] ? 1 : -1;
+    return 0;
+}
+
+static int fpu_fixed_exponent(struct HJFixed a)
+{
+    unsigned i = FP_FIXED_FRAC;
+
+    while (!a.word[i])
+        i--;
+    return ((int)i - FP_FIXED_FRAC) * 32 + 31 - __builtin_clz(a.word[i]);
+}
+
+/* For 0 <= numerator < denominator <= 3, successive binary digits
+   give the floor of their quotient in units of 2^-256. */
+static struct HJFixed fpu_fixed_ratio(struct HJFixed numerator, struct HJFixed denominator)
+{
+    struct HJFixed ratio = {{0}};
+
+    for (unsigned i = 32 * FP_FIXED_FRAC; i-- > 0;)
+    {
+        numerator = fpu_fixed_add(numerator, numerator);
+        if (fpu_fixed_cmp(numerator, denominator) >= 0)
+        {
+            numerator = fpu_fixed_sub(numerator, denominator);
+            ratio.word[i / 32] |= UINT32_C(1) << (i % 32);
+        }
+    }
+    return ratio;
+}
+
+static struct HJFloat fpu_fixed_center(struct HJFixed center, unsigned radius, int scale,
+                                      unsigned sign, const struct HJFloatFormat *fmt,
+                                      unsigned mode, unsigned *status,
+                                      struct HJFloatIntermediate *intermediate)
+{
+    struct HJFixed low = fpu_fixed_sub(center, (struct HJFixed){{radius}});
+
+    *status |= FP_INEX2;
+    return fpu_fixed_enclosure(low, (struct HJFixed){{2 * radius}}, 1, scale, sign,
+                               fmt, mode, status, intermediate);
+}
+
+static struct HJFloat fpu_fixed_adjacent(struct HJFixed anchor, int width_exp, int above,
+                                        int scale, unsigned sign, const struct HJFloatFormat *fmt,
+                                        unsigned mode, unsigned *status,
+                                        struct HJFloatIntermediate *intermediate)
+{
+    struct HJFixed width = fpu_fixed_shift(fpu_fixed_one, width_exp);
+    struct HJFixed low = above ? anchor : fpu_fixed_sub(anchor, width);
+
+    *status |= FP_INEX2;
+    return fpu_fixed_enclosure(low, width, 1, scale, sign, fmt, mode, status, intermediate);
+}
+
+static struct HJFloat fpu_small_trans(struct HJFloat src, int exponent, int exponential,
+                                     const struct HJFloatFormat *fmt, unsigned mode,
+                                     unsigned *status, struct HJFloatIntermediate *intermediate)
+{
+    unsigned sign = src.se & 0x8000;
+    int alternating = exponential ? sign != 0 : sign == 0;
+    struct HJFixed m = fpu_fixed_significand(src.sig);
+    struct HJFixed a, term = fpu_fixed_one, sum = term;
+
+    /* With a = |x| < 2^-128, the scaled correction has known sign
+       and magnitude < m*a/(2*(1-a)) < 2^-127. */
+    if (exponent < -128)
+        return fpu_fixed_adjacent(m, -127, !alternating, exponent, sign, fmt, mode,
+                                  status, intermediate);
+
+    /* Factor |x| out of expm1 or log1p and leave its exponent for the
+       final rounding. Here a < 1/4 is represented exactly. In units
+       of 2^-256, the ln series powers lose < 4/3 per term, and the
+       extra division costs < 1. In the exp recurrence the previous
+       error is multiplied by a/(k+1), plus < 1/(k+1) + 1 in new
+       error, giving < 2 per term. The tail after k=128 is < 1 for
+       either series by the geometric bound. Summation is exact.
+       Multiplying by m < 2 and truncating costs < 1024 in total. */
+    a = fpu_fixed_shift(m, exponent);
+    for (unsigned k = 1; k <= 128; k++)
+    {
+        struct HJFixed coeff;
+
+        term = fpu_fixed_mul(term, a);
+        coeff = fpu_fixed_div_small(term, k + 1);
+        if (exponential)
+            term = coeff;
+        if (alternating && (k & 1))
+            sum = fpu_fixed_sub(sum, coeff);
+        else
+            sum = fpu_fixed_add(sum, coeff);
+    }
+    return fpu_fixed_center(fpu_fixed_mul(m, sum), 1024, exponent, sign,
+                            fmt, mode, status, intermediate);
+}
+
+/* 10^n = 5^n * 2^n. Through n=27 the odd factor fits in 64 bits.
+   The next odd factor takes 66 bits, and the bit length only grows. */
+static struct HJFloat fpu_ten_power(unsigned n, uint64_t five)
+{
+    unsigned shift = __builtin_clzll(five);
+
+    return (struct HJFloat){five << shift, (uint16_t)(FP_BIAS + n + 63 - shift)};
+}
+
+static int fpu_ten_exponent(struct HJFloat src, int exponent)
+{
+    uint64_t five = 1;
+
+    for (unsigned n = 1; n <= 27; n++)
+    {
+        five *= 5;
+        struct HJFloat power = fpu_ten_power(n, five);
+        int power_exp = (int)power.se - FP_BIAS;
+
+        if (power_exp > exponent)
+            break;
+        if (power_exp == exponent && power.sig == src.sig)
+            return (int)n;
+    }
+    return 0;
+}
+
+static int fpu_exact_tentox(struct HJFloat *src, int exponent)
+{
+    uint64_t five = 1;
+    unsigned n;
+
+    if ((src->se & 0x8000) || exponent < 0 || exponent > 4 ||
+        (src->sig & (UINT64_MAX >> (exponent + 1))))
+        return 0;
+    n = (unsigned)(src->sig >> (63 - exponent));
+    if (n > 27)
+        return 0;
+    for (unsigned i = 0; i < n; i++)
+        five *= 5;
+    *src = fpu_ten_power(n, five);
+    return 1;
+}
+
+static struct HJFloat fpu_exp_limit(const struct HJFloatFormat *fmt, unsigned mode, int tiny,
+                                   unsigned *status, struct HJFloatIntermediate *intermediate)
+{
+    int exponent = tiny ? fmt->min_exp - (int)fmt->fraction - 2 : fmt->max_exp + 1;
+
+    return fpu_round_finite(FP_INTEGER_BIT, 1, exponent, 0, fmt, mode, status, intermediate);
+}
+
+static struct HJFloat fpu_exp_reduced(struct HJFixed x, unsigned operation, int negative,
+                                     const struct HJFloatFormat *fmt, unsigned mode,
+                                     unsigned *status, struct HJFloatIntermediate *intermediate)
+{
+    struct HJFixed y = fpu_fixed_mul(x, operation == FP_TENTOX ? fpu_fixed_log2ten :
+                                    fpu_fixed_log2e);
+    int minus_one = operation == FP_ETOXM1;
+    int n = (int)y.word[FP_FIXED_FRAC];
+    int scale = negative ? -n - 1 : n;
+    struct HJFixed fraction = y, result;
+
+    /* The floor of |x|*log2(e) here is a strict lower bound on
+       the exact reduced argument, so e^x < 2^-66 in this case. */
+    if (minus_one && negative && n >= 66)
+        return fpu_fixed_adjacent(fpu_fixed_one, -66, 0, 0, 0x8000, fmt, mode,
+                                  status, intermediate);
+    if (!minus_one && negative && n >= -fmt->min_exp + (int)fmt->fraction + 2)
+        return fpu_exp_limit(fmt, mode, 1, status, intermediate);
+    if (!negative && n > fmt->max_exp + minus_one)
+        return fpu_exp_limit(fmt, mode, 0, status, intermediate);
+
+    /* The reduction uses the integer part of the computed y. The
+       identity holds with this n even if the exact y crosses n+1.
+       In units of 2^-256 the error in y is < |x|+1 <= 16385.
+       The derivative of the scaled power of two is < 2 throughout
+       that interval. Multiplying the fraction by ln(2) loses < 2
+       units, then the exp series to degree 56 costs < 225 by the bound
+       above. The subtraction for expm1 adds at most one unit from
+       a binary shift, and for negative x it reduces the prior error
+       by 2^scale. The total is < 65536 units in all cases. */
+    fraction.word[FP_FIXED_FRAC] = 0;
+    if (negative)
+        fraction = fpu_fixed_sub(fpu_fixed_one, fraction);
+    result = fpu_fixed_exp_fraction(fraction);
+    if (minus_one && negative)
+    {
+        result = fpu_fixed_sub(fpu_fixed_one, fpu_fixed_shift(result, scale));
+        scale = 0;
+    }
+    else if (minus_one)
+        result = fpu_fixed_sub(result, fpu_fixed_shift(fpu_fixed_one, -scale));
+    return fpu_fixed_center(result, 65536, scale, minus_one && negative ? 0x8000 : 0,
+                            fmt, mode, status, intermediate);
+}
+
+static struct HJFloat fpu_exponential(struct HJFloat src, unsigned operation,
+                                     const struct HJFloatFormat *fmt, unsigned mode,
+                                     unsigned *status, struct HJFloatIntermediate *intermediate)
+{
+    int negative = src.se >> 15;
+    int minus_one = operation == FP_ETOXM1;
+    int exponent;
+
+    if (fpu_is_nan(src))
+        return fpu_quiet(src, status);
+    if (fpu_special(src))
+    {
+        if (negative)
+            return minus_one ? (struct HJFloat){FP_INTEGER_BIT, 0xBFFF} : (struct HJFloat){0};
+        return (struct HJFloat){0, 0x7FFF};
+    }
+    if (!src.sig)
+        return minus_one ? (struct HJFloat){0, (uint16_t)(src.se & 0x8000)} :
+                           (struct HJFloat){FP_INTEGER_BIT, FP_BIAS};
+
+    exponent = fpu_magnitude_exp(&src);
+    if (minus_one && exponent < -2)
+        return fpu_small_trans(src, exponent, 1, fmt, mode, status, intermediate);
+    /* Both log2(e) and log2(10) exceed 4/3. At |x| >= 2^14 this
+       puts the binary exponent outside the extended range and,
+       for negative x, below -16448 (a quarter of its least quantum).
+       For expm1 the latter gives -1 + e^x. */
+    if (exponent >= 14)
+    {
+        if (minus_one && negative)
+            return fpu_fixed_adjacent(fpu_fixed_one, -66, 0, 0, 0x8000, fmt, mode,
+                                      status, intermediate);
+        return fpu_exp_limit(fmt, mode, negative, status, intermediate);
+    }
+    /* At |x| < 2^-68 the derivative of either exponential is
+       bounded by ln(10)*10^(2^-68) < 4. The difference from one
+       has the sign of x and is less than 2^-66 in magnitude. */
+    if (exponent < -68)
+        return fpu_fixed_adjacent(fpu_fixed_one, -66, !negative, 0, 0, fmt, mode,
+                                  status, intermediate);
+    if (operation == FP_TENTOX && fpu_exact_tentox(&src, exponent))
+        return fpu_round_float(src, fmt, mode, status, intermediate);
+    return fpu_exp_reduced(fpu_fixed_shift(fpu_fixed_significand(src.sig), exponent),
+                           operation, negative, fmt, mode, status, intermediate);
+}
+
+/* Form 1+x at scale 2^k, then normalize. For negative x or k=0 the
+   addition/subtraction is exact, including x next to -1. Otherwise
+   forming 2^-k and a possible right shift each lose < one unit of
+   2^-256 in the normalized significand. */
+static struct HJFixed fpu_fixed_log1p_arg(struct HJFixed m, int *exponent, int negative)
+{
+    int k = *exponent > 0 ? *exponent : 0;
+    struct HJFixed one = fpu_fixed_shift(fpu_fixed_one, -k);
+    struct HJFixed x = fpu_fixed_shift(m, *exponent - k);
+    struct HJFixed sum = negative ? fpu_fixed_sub(one, x) : fpu_fixed_add(one, x);
+    int adjustment = fpu_fixed_exponent(sum);
+
+    *exponent = k + adjustment;
+    return fpu_fixed_shift(sum, -adjustment);
+}
+
+static struct HJFixed fpu_fixed_ln(struct HJFixed m, int exponent)
+{
+    struct HJFixed one = fpu_fixed_one, delta, fraction, integer = {{0}};
+
+    /* In [1/2,2), use |x-1| directly. In particular ln(x) for
+       x just below one never subtracts two approximations to ln(2).
+       Elsewhere use |exponent*ln(2) + ln(m)| with m in [1,2). */
+    if (exponent == -1)
+    {
+        m = fpu_fixed_shift(m, -1);
+        delta = fpu_fixed_sub(one, m);
+    }
+    else
+        delta = fpu_fixed_sub(m, one);
+    fraction = fpu_fixed_log_series(fpu_fixed_ratio(delta, fpu_fixed_add(m, one)));
+    if (exponent == -1 || exponent == 0)
+        return fraction;
+    integer.word[FP_FIXED_FRAC] = (unsigned)(exponent < 0 ? -exponent : exponent);
+    integer = fpu_fixed_mul(integer, fpu_fixed_ln2);
+    return exponent < 0 ? fpu_fixed_sub(integer, fraction) : fpu_fixed_add(integer, fraction);
+}
+
+static struct HJFloat fpu_logarithm(struct HJFloat src, unsigned operation,
+                                   const struct HJFloatFormat *fmt, unsigned mode,
+                                   unsigned *status, struct HJFloatIntermediate *intermediate)
+{
+    int plus_one = operation == FP_LOGNP1;
+    int negative = src.se >> 15;
+    struct HJFixed magnitude;
+    int exponent;
+
+    if (fpu_is_nan(src))
+        return fpu_quiet(src, status);
+    if (fpu_special(src))
+        return negative ? fpu_invalid(status) : (struct HJFloat){0, 0x7FFF};
+    if (!src.sig && plus_one)
+        return (struct HJFloat){0, (uint16_t)(src.se & 0x8000)};
+    if (negative && !plus_one && src.sig)
+        return fpu_invalid(status);
+    exponent = fpu_magnitude_exp(&src);
+    if (plus_one && negative && (exponent > 0 || (exponent == 0 && src.sig > FP_INTEGER_BIT)))
+        return fpu_invalid(status);
+    if (!src.sig || (plus_one && negative && exponent == 0))
+    {
+        *status |= FP_DZ;
+        return (struct HJFloat){0, 0xFFFF};
+    }
+    if (plus_one && exponent < -2)
+        return fpu_small_trans(src, exponent, 0, fmt, mode, status, intermediate);
+    if (!plus_one && exponent == 0 && src.sig == FP_INTEGER_BIT)
+        return (struct HJFloat){0};
+    if (operation == FP_LOG10)
+    {
+        int n = fpu_ten_exponent(src, exponent);
+
+        if (n)
+            return fpu_decode_scalar(FP_LONG, (uint32_t)n, 4);
+    }
+
+    magnitude = fpu_fixed_significand(src.sig);
+    if (plus_one)
+        magnitude = fpu_fixed_log1p_arg(magnitude, &exponent, negative);
+    magnitude = fpu_fixed_ln(magnitude, exponent);
+    if (operation == FP_LOG10)
+        magnitude = fpu_fixed_mul(magnitude, fpu_fixed_log10e);
+    /* In units of 2^-256 the atanh series costs < 512 (the
+       division, odd powers and tail as in fpu_fixed_interval).
+       The log1p input reduction costs < 2 since d ln(m)/dm <= 1
+       for the normalized m. The floor of ln(2) costs < |exponent|,
+       at most 16446, and the add/subtract is exact. Thus ln has
+       error < 17000. For log10 the extra multiplication costs
+       < 17000/2 + 2^14 + 1 since log10(e) < 1/2 and |ln(x)| < 2^14.
+       All three errors are strictly below 32768 units. */
+    return fpu_fixed_center(magnitude, 32768, 0, exponent < 0 ? 0x8000 : 0,
+                            fmt, mode, status, intermediate);
+}
+
+static struct HJFloat fpu_trig_center(struct HJFixed center, int error, int scale,
+                                      unsigned sign, const struct HJFloatFormat *fmt, unsigned mode,
+                                      unsigned *status, struct HJFloatIntermediate *intermediate)
+{
+    struct HJFixed radius = fpu_fixed_shift(fpu_fixed_one, error);
+
+    *status |= FP_INEX2;
+    return fpu_fixed_enclosure(fpu_fixed_sub(center, radius), fpu_fixed_add(radius, radius), 1,
+                               scale, sign, fmt, mode, status, intermediate);
+}
+
+static uint32_t fpu_reduce_word(const uint32_t *product, unsigned bit)
+{
+    unsigned limb = bit / 32, shift = bit % 32;
+
+    return (uint32_t)(((uint64_t)product[limb + 1] << 32 | product[limb]) >> shift);
+}
+
+/* For |x| >= 1/2, let D = table bits + 63 - exponent. The product sig*C
+   at scale 2^-D approximates |x|*2/pi within 2^-448. No integer part
+   above bit D+1 is needed. The chosen n need only be within 1/2 + 2^-448
+   of |x|*2/pi, since the quadrant identities hold for either n at a tie.
+
+   The table generator certifies cancellation with integer arithmetic.
+   For each D it takes the 192-bit prefix A/2^192 of frac(C/2^D).
+   If |q*A/2^192 - p| <= 2^-96 for q < 2^64, then p/q after reduction
+   is within 1/(2*q_reduced^2) of A/2^192 and must be a continued fraction
+   convergent. Its distance multiplied by q_reduced can only decrease.
+   The Euclidean remainders for all such convergents exceed 2^(192-96).
+   The omitted prefix bits contribute < 2^-128 after multiplication by
+   sig. Thus |x*2/pi - n| > 2^-97, even after the table error, and has
+   the same sign as the computed difference. The table retains more
+   than 350 relative bits after cancellation. Taking a 256-bit window
+   and multiplying by floor(pi/2 * 2^256) costs < 4*2^-256 in radians.
+   The reduced angle therefore keeps over 157 relative bits. */
+static struct HJFixed fpu_trig_reduce(uint64_t sig, int exponent, unsigned *quadrant,
+                                      unsigned *sign)
+{
+    uint32_t product[FP_REDUCE_WORDS + 4] = {0};
+    struct HJFixed fraction = {{0}};
+    unsigned point = FP_REDUCE_BITS + 63 - exponent;
+
+    for (unsigned i = 0; i < 2; i++)
+    {
+        uint32_t digit = (uint32_t)(sig >> (32 * i));
+        uint64_t acc = 0;
+
+        for (unsigned j = 0; j < FP_REDUCE_WORDS; j++)
+        {
+            acc = (acc >> 32) + (uint64_t)digit * fpu_fixed_two_over_pi[j] + product[i + j];
+            product[i + j] = (uint32_t)acc;
+        }
+        product[i + FP_REDUCE_WORDS] = (uint32_t)(acc >> 32);
+    }
+    for (unsigned i = 0; i < FP_FIXED_FRAC; i++)
+        fraction.word[i] = fpu_reduce_word(product, point - (FP_FIXED_FRAC - i) * 32);
+    *sign = fraction.word[FP_FIXED_FRAC - 1] >> 31;
+    *quadrant = (fpu_reduce_word(product, point) + *sign) & 3;
+    if (*sign)
+        fraction = fpu_fixed_sub(fpu_fixed_one, fraction);
+    return fpu_fixed_mul(fraction, fpu_fixed_pi_half);
+}
+
+struct HJTrigSeries
+{
+    struct HJFixed factor, cosine;
+};
+
+static struct HJFixed fpu_trig_term(struct HJFixed term, struct HJFixed square, unsigned divisor)
+{
+    return fpu_fixed_div_small(fpu_fixed_mul(term, square), divisor);
+}
+
+/* Compute sin(a)/a and cos(a), or sinh(a)/a and cosh(a), for an angle
+   below 0.786. The input a has error < 4 U, where U = 2^-256, and
+   the computed square has error < 8 U.
+   The term error obeys E' <= 0.31 E + 9/2 + 1 < 8 when E < 8.
+   Summation is exact and the tail after term 36 is below U (bound the
+   remaining factorial terms by a geometric series). Both errors are
+   < 289 U. Multiplication by a to recover the sine costs < 1024 U total. */
+static struct HJTrigSeries fpu_trig_series(struct HJFixed a, int hyperbolic)
+{
+    struct HJFixed square = fpu_fixed_mul(a, a), s = fpu_fixed_one, c = s;
+    struct HJTrigSeries sum = {s, c};
+
+    for (unsigned k = 2; k <= 72; k += 2)
+    {
+        s = fpu_trig_term(s, square, k * (k + 1));
+        c = fpu_trig_term(c, square, (k - 1) * k);
+        if (hyperbolic || !(k & 2))
+        {
+            sum.factor = fpu_fixed_add(sum.factor, s);
+            sum.cosine = fpu_fixed_add(sum.cosine, c);
+        }
+        else
+        {
+            sum.factor = fpu_fixed_sub(sum.factor, s);
+            sum.cosine = fpu_fixed_sub(sum.cosine, c);
+        }
+    }
+    return sum;
+}
+
+/* The reduction gives |sin(a)| > 2^-97 by sin(a) >= 2*a/pi, and
+   cos(a) > 1/2. For the unreduced path a >= 2^-36. The computed
+   exponents are therefore >= -98, in either quadrant ordering.
+   Let s be the larger shift, including halving the numerator, and
+   E = 1024 U * 2^s with U = 2^-256. The computed denominator before
+   shifting is below 2, so its shift is nonnegative and
+   1024 U <= E <= 2^-148. The shifted numerator N in [1/2, 1)
+   has error <= E + U, allowing for truncation when halving.
+   The shifted denominator D in [1, 2) has error <= E.
+   Since N/D < 1 and the exact scaled denominator is >= 1 - E,
+   the quotient error including division truncation is less than
+   (2*E + U)/(1 - E) + U < 4*E = 2^(-244 + s).
+   The width is 2^(-243 + s), at most 2^-241 for |a| >= pi/8
+   and 2^-145 at the certified shift limit of 98. The truncated
+   quotient is >= 1/4, so even the largest radius, 2^-146,
+   leaves the lower endpoint above 1/8, well above the 2^-100
+   minimum in fpu_fixed_enclosure(). */
+static struct HJFloat fpu_trig_tangent(struct HJFixed sine, struct HJFixed cosine,
+                                       unsigned sign, const struct HJFloatFormat *fmt,
+                                       unsigned mode, unsigned *status,
+                                       struct HJFloatIntermediate *intermediate)
+{
+    int numerator_shift = -fpu_fixed_exponent(sine) - 1;
+    int denominator_shift = -fpu_fixed_exponent(cosine);
+    int max_shift = numerator_shift > denominator_shift ? numerator_shift : denominator_shift;
+    struct HJFixed ratio = fpu_fixed_ratio(fpu_fixed_shift(sine, numerator_shift),
+                                           fpu_fixed_shift(cosine, denominator_shift));
+
+    return fpu_trig_center(ratio, -244 + max_shift, denominator_shift - numerator_shift,
+                           sign, fmt, mode, status, intermediate);
+}
+
+/* Below 1/2, the factorial series bound the cosine/cosh correction
+   by x*x and the sine/sinh correction divided by |x| by x*x/4.
+   Dividing by cosine/cosh (>= 7/8) bounds |tan(x)/x - 1| and
+   |tanh(x)/x - 1| by 2*x*x. The derivatives of atan, asin and
+   atanh differ from 1 by < 2*x*x on this interval and have a fixed
+   side of 1. The series and derivatives likewise give the signs
+   of the other corrections. With |x| < 2^-36 and m < 2 the error
+   is < 2^-69 at the indicated scale, even for an extended denormal. */
+static struct HJFloat fpu_trig_tiny(struct HJFixed m, int exponent, unsigned operation,
+                                    unsigned sign, const struct HJFloatFormat *fmt, unsigned mode,
+                                    unsigned *status, struct HJFloatIntermediate *intermediate)
+{
+    int even = operation == FP_COS || operation == FP_COSH;
+    int above = operation != FP_SIN && operation != FP_COS &&
+                operation != FP_ATAN && operation != FP_TANH;
+
+    return fpu_fixed_adjacent(even ? fpu_fixed_one : m, -69, above, even ? 0 : exponent,
+                              even ? 0 : sign, fmt, mode, status, intermediate);
+}
+
+static struct HJFloat fpu_trig_circular(uint64_t sig, int exponent, unsigned operation,
+                                       unsigned sign, struct HJFloat *other,
+                                       const struct HJFloatFormat *fmt, unsigned mode,
+                                       unsigned *status, struct HJFloatIntermediate *intermediate)
+{
+    unsigned q = 0, reduced_sign = 0, sin_sign, cos_sign;
+    struct HJFixed a, sine, cosine;
+    struct HJTrigSeries series;
+    struct HJFloatIntermediate cos_intermediate;
+
+    if (exponent < -36)
+    {
+        struct HJFixed m = fpu_fixed_significand(sig);
+
+        if (operation == FP_SINCOS)
+        {
+            *other = fpu_trig_tiny(m, exponent, FP_COS, sign, fmt, mode,
+                                   status, &cos_intermediate);
+            operation = FP_SIN;
+        }
+        return fpu_trig_tiny(m, exponent, operation, sign, fmt, mode, status, intermediate);
+    }
+    a = exponent < -1 ? fpu_fixed_shift(fpu_fixed_significand(sig), exponent) :
+                       fpu_trig_reduce(sig, exponent, &q, &reduced_sign);
+    series = fpu_trig_series(a, 0);
+    sine = fpu_fixed_mul(a, series.factor);
+    cosine = series.cosine;
+    sin_sign = sign ^ (((q >> 1) ^ ((q & 1) ? 0 : reduced_sign)) << 15);
+    cos_sign = ((((q + 1) >> 1) ^ ((q & 1) ? reduced_sign : 0)) & 1) << 15;
+    if (q & 1)
+    {
+        struct HJFixed swap = sine;
+
+        sine = cosine;
+        cosine = swap;
+    }
+    if (operation == FP_TAN)
+        return fpu_trig_tangent(sine, cosine, sin_sign ^ cos_sign, fmt, mode,
+                                status, intermediate);
+    if (operation == FP_COS)
+        return fpu_fixed_center(cosine, 1024, 0, cos_sign, fmt, mode, status, intermediate);
+    if (operation == FP_SINCOS)
+        *other = fpu_fixed_center(cosine, 1024, 0, cos_sign, fmt, mode, status, &cos_intermediate);
+    return fpu_fixed_center(sine, 1024, 0, sin_sign, fmt, mode, status, intermediate);
+}
+
+/* Restoring square root of the fixed-point integer shifted left 256 bits.
+   Consume two input bits per iteration. The root is rounded down by < U. */
+static struct HJFixed fpu_fixed_sqrt(struct HJFixed x)
+{
+    struct HJFixed root = {{0}}, rem = {{0}};
+
+    for (int pair = 256; pair >= 0; pair--)
+    {
+        struct HJFixed trial = fpu_fixed_shift(root, 2);
+
+        trial.word[0] |= 1;
+        rem = fpu_fixed_shift(rem, 2);
+        if (pair >= 128)
+            rem.word[0] |= (x.word[(pair - 128) / 16] >> (2 * (pair % 16))) & 3;
+        root = fpu_fixed_shift(root, 1);
+        if (fpu_fixed_cmp(rem, trial) >= 0)
+        {
+            rem = fpu_fixed_sub(rem, trial);
+            root.word[0] |= 1;
+        }
+    }
+    return root;
+}
+
+/* atan(t) on [0,1] uses atan(t) = pi/4 - atan((1-t)/(1+t)) above 1/2.
+   After reduction the square is <= 1/4. The recurrence costs < 3 U
+   per power (E' <= E/4 + 2), and division < U per term. The first
+   omitted term, <= (1/2)^259/259, is below U. The ratio and pi/4
+   each cost < U, so the total error is < 1024 U. */
+static struct HJFixed fpu_fixed_atan(struct HJFixed t)
+{
+    struct HJFixed one = fpu_fixed_one, half = fpu_fixed_shift(one, -1);
+    int reflect = fpu_fixed_cmp(t, half) > 0;
+    struct HJFixed square, sum, power;
+
+    if (reflect)
+        t = fpu_fixed_ratio(fpu_fixed_sub(one, t), fpu_fixed_add(one, t));
+    square = fpu_fixed_mul(t, t);
+    sum = power = t;
+    for (unsigned odd = 3; odd <= 257; odd += 2)
+    {
+        struct HJFixed term;
+
+        power = fpu_fixed_mul(power, square);
+        term = fpu_fixed_div_small(power, odd);
+        if (odd & 2)
+            sum = fpu_fixed_sub(sum, term);
+        else
+            sum = fpu_fixed_add(sum, term);
+    }
+    return reflect ? fpu_fixed_sub(fpu_fixed_shift(fpu_fixed_pi_half, -1), sum) : sum;
+}
+
+/* For |x| <= 1/2, asin(|x|) = atan(|x|/sqrt(1-x*x)). The square,
+   root and division cost < 8 U together, since the root exceeds 3/4.
+   Otherwise use acos(|x|) = 2*atan(sqrt((1-|x|)/(1+|x|))).
+   Both 1-|x| and 1+|x| are exact before division. For an extended
+   source below one, 1-|x| >= 2^-64, so the exact ratio exceeds
+   2^-65. The root amplifies the ratio error by < 2^33, then
+   truncates by < U. Since |atan'| <= 1,
+   doubling and the pi additions/subtractions leave error < 2^36 U. */
+static struct HJFixed fpu_fixed_asin_acos(struct HJFixed x, unsigned operation, unsigned sign)
+{
+    struct HJFixed one = fpu_fixed_one, angle;
+
+    if (fpu_fixed_cmp(x, fpu_fixed_shift(one, -1)) <= 0)
+    {
+        struct HJFixed root = fpu_fixed_sqrt(fpu_fixed_sub(one, fpu_fixed_mul(x, x)));
+
+        angle = fpu_fixed_atan(fpu_fixed_ratio(x, root));
+        if (operation == FP_ASIN)
+            return angle;
+        return sign ? fpu_fixed_add(fpu_fixed_pi_half, angle) :
+                      fpu_fixed_sub(fpu_fixed_pi_half, angle);
+    }
+    angle = fpu_fixed_ratio(fpu_fixed_sub(one, x), fpu_fixed_add(one, x));
+    angle = fpu_fixed_shift(fpu_fixed_atan(fpu_fixed_sqrt(angle)), 1);
+    if (operation == FP_ASIN)
+        return fpu_fixed_sub(fpu_fixed_pi_half, angle);
+    return sign ? fpu_fixed_sub(fpu_fixed_shift(fpu_fixed_pi_half, 1), angle) : angle;
+}
+
+static struct HJFixed fpu_fixed_atanh(struct HJFixed m, int exponent)
+{
+    int plus = exponent, minus = exponent;
+    struct HJFixed up = fpu_fixed_log1p_arg(m, &plus, 0);
+    struct HJFixed down = fpu_fixed_log1p_arg(m, &minus, 1);
+
+    /* (ln(1+x) - ln(1-x))/2. Both arguments are exact, even next
+       to one. Each log series, including its input division, costs
+       < 512 U. The exponent of 1-x has magnitude at most 64, so
+       multiplication by the stored ln(2) costs < 64 U. */
+    return fpu_fixed_shift(fpu_fixed_add(fpu_fixed_ln(up, plus), fpu_fixed_ln(down, minus)), -1);
+}
+
+static struct HJFloat fpu_trig_inverse(struct HJFixed m, int exponent, unsigned operation,
+                                       unsigned sign, const struct HJFloatFormat *fmt,
+                                       unsigned mode, unsigned *status,
+                                       struct HJFloatIntermediate *intermediate)
+{
+    struct HJFixed angle;
+    int error;
+
+    /* For large atan, pi/2 - atan(x) <= 1/x. For very small x,
+       |acos(x) - pi/2| <= 2|x|. Include the floor error of pi/2. */
+    if ((operation == FP_ATAN && exponent >= 128) || (operation == FP_ACOS && exponent < -128))
+        return fpu_trig_center(fpu_fixed_pi_half, -126, 0, operation == FP_ACOS ? 0 : sign,
+                               fmt, mode, status, intermediate);
+    if (exponent < -36 && operation != FP_ACOS)
+        return fpu_trig_tiny(m, exponent, operation, sign, fmt, mode, status, intermediate);
+    if (operation == FP_ATANH)
+    {
+        angle = fpu_fixed_atanh(m, exponent);
+        error = -246;
+    }
+    else if (operation == FP_ATAN)
+    {
+        /* Above one, atan(x) = pi/2 - atan(1/x). The reciprocal
+           contributes < U and |atan'| <= 1. */
+        if (exponent >= 0 && (exponent || fpu_fixed_cmp(m, fpu_fixed_one) > 0))
+        {
+            angle = fpu_fixed_ratio(fpu_fixed_shift(fpu_fixed_one, -exponent), m);
+            angle = fpu_fixed_sub(fpu_fixed_pi_half, fpu_fixed_atan(angle));
+        }
+        else
+            angle = fpu_fixed_atan(fpu_fixed_shift(m, exponent));
+        error = -245;
+    }
+    else
+    {
+        angle = fpu_fixed_asin_acos(fpu_fixed_shift(m, exponent), operation, sign);
+        error = -220;
+    }
+    return fpu_trig_center(angle, error, 0, operation == FP_ACOS ? 0 : sign, fmt, mode,
+                           status, intermediate);
+}
+
+static struct HJFloat fpu_hyperbolic_small(struct HJFixed m, int exponent, unsigned operation,
+                                           unsigned sign, const struct HJFloatFormat *fmt,
+                                           unsigned mode, unsigned *status,
+                                           struct HJFloatIntermediate *intermediate)
+{
+    struct HJTrigSeries series = fpu_trig_series(fpu_fixed_shift(m, exponent), 1);
+
+    if (operation == FP_COSH)
+        return fpu_fixed_center(series.cosine, 1024, 0, 0, fmt, mode, status, intermediate);
+    /* sinh(x)/x < cosh(x). Since cosh(x) >= 1, the ratio costs
+       < 2*289 U + U. Multiplying by m < 2 costs < 2048 U in all. */
+    if (operation == FP_TANH)
+        series.factor = fpu_fixed_ratio(series.factor, series.cosine);
+    return fpu_fixed_center(fpu_fixed_mul(m, series.factor), 2048, exponent, sign, fmt, mode,
+                            status, intermediate);
+}
+
+static struct HJFloat fpu_hyperbolic(struct HJFixed m, int exponent, unsigned operation,
+                                     unsigned sign, const struct HJFloatFormat *fmt, unsigned mode,
+                                     unsigned *status, struct HJFloatIntermediate *intermediate)
+{
+    struct HJFixed y, plus, minus;
+    int scale;
+
+    if (operation == FP_COSH)
+        sign = 0;
+    if (exponent < -36)
+        return fpu_trig_tiny(m, exponent, operation, sign, fmt, mode, status, intermediate);
+    if (exponent < -1)
+        return fpu_hyperbolic_small(m, exponent, operation, sign, fmt, mode, status, intermediate);
+    /* For x >= 32, 1-tanh(x) < 2*e^(-2x) < 2^-90 since ln(2) < 7/10. */
+    if (operation == FP_TANH && exponent >= 5)
+        return fpu_fixed_adjacent(fpu_fixed_one, -90, 0, 0, sign, fmt, mode, status, intermediate);
+    /* At |x| >= 2^14, even sinh(|x|) exceeds the extended range. */
+    if (exponent >= 14)
+        return fpu_round_finite(FP_INTEGER_BIT, 1, fmt->max_exp + 1, sign, fmt, mode,
+                                status, intermediate);
+
+    /* Let n be the integer part of the computed y, which approximates
+       x*log2(e). The terms approximate exp(x)*2^-n and exp(-x)*2^-n.
+       As in fpu_exp_reduced, each exp costs < 65536 U before shifting.
+       Sum/difference costs < 2^18 U. For tanh, the sum is >= 1,
+       and the numerator is smaller, so division costs < 2^20 U
+       including both input errors. */
+    y = fpu_fixed_mul(fpu_fixed_shift(m, exponent), fpu_fixed_log2e);
+    scale = (int)y.word[FP_FIXED_FRAC];
+    y.word[FP_FIXED_FRAC] = 0;
+    plus = fpu_fixed_exp_fraction(y);
+    minus = fpu_fixed_exp_fraction(fpu_fixed_sub(fpu_fixed_one, y));
+    minus = fpu_fixed_shift(minus, -2 * scale - 1);
+    if (operation == FP_TANH)
+    {
+        y = fpu_fixed_ratio(fpu_fixed_sub(plus, minus), fpu_fixed_add(plus, minus));
+        return fpu_trig_center(y, -236, 0, sign, fmt, mode, status, intermediate);
+    }
+    y = operation == FP_COSH ? fpu_fixed_add(plus, minus) : fpu_fixed_sub(plus, minus);
+    return fpu_trig_center(y, -238, scale - 1, sign, fmt, mode, status, intermediate);
+}
+
+static struct HJFloat fpu_trig_special(struct HJFloat src, unsigned operation,
+                                       const struct HJFloatFormat *fmt, unsigned mode,
+                                       unsigned *status, struct HJFloatIntermediate *intermediate)
+{
+    unsigned sign = src.se & 0x8000;
+    struct HJFloat one = {FP_INTEGER_BIT, FP_BIAS};
+
+    if (fpu_is_nan(src))
+        return fpu_quiet(src, status);
+    if (!fpu_special(src))
+    {
+        if (operation == FP_COS || operation == FP_COSH)
+            return one;
+        if (operation != FP_ACOS)
+            return (struct HJFloat){0, (uint16_t)sign};
+        sign = 0;
+    }
+    else if (operation == FP_TANH)
+    {
+        one.se |= sign;
+        return one;
+    }
+    else if (operation == FP_SINH || operation == FP_COSH)
+        return (struct HJFloat){0, (uint16_t)(0x7FFF | (operation == FP_SINH ? sign : 0))};
+    else if (operation != FP_ATAN)
+        return fpu_invalid(status);
+    return fpu_fixed_center(fpu_fixed_pi_half, 1, 0, sign, fmt, mode, status, intermediate);
+}
+
+static struct HJFloat fpu_trig_unit(unsigned operation, int exponent, uint64_t sig,
+                                    unsigned sign, const struct HJFloatFormat *fmt, unsigned mode,
+                                    unsigned *status, struct HJFloatIntermediate *intermediate)
+{
+    if (exponent > 0 || sig > FP_INTEGER_BIT)
+        return fpu_invalid(status);
+    if (operation == FP_ATANH)
+    {
+        *status |= FP_DZ;
+        return (struct HJFloat){0, (uint16_t)(sign | 0x7FFF)};
+    }
+    if (operation == FP_ASIN)
+        return fpu_fixed_center(fpu_fixed_pi_half, 1, 0, sign, fmt, mode, status, intermediate);
+    if (sign)
+        return fpu_fixed_center(fpu_fixed_shift(fpu_fixed_pi_half, 1), 2, 0, 0, fmt, mode,
+                                status, intermediate);
+    return (struct HJFloat){0};
+}
+
+static struct HJFloat fpu_trigonometric(struct HJFloat src, unsigned operation,
+                                       struct HJFloat *other, const struct HJFloatFormat *fmt,
+                                       unsigned mode, unsigned *status,
+                                       struct HJFloatIntermediate *intermediate)
+{
+    unsigned sign = src.se & 0x8000;
+    int exponent;
+    struct HJFixed m;
+
+    if (fpu_special(src) || !src.sig)
+    {
+        if (operation == FP_SINCOS)
+        {
+            *other = fpu_trig_special(src, FP_COS, fmt, mode, status, intermediate);
+            operation = FP_SIN;
+        }
+        return fpu_trig_special(src, operation, fmt, mode, status, intermediate);
+    }
+    exponent = fpu_magnitude_exp(&src);
+    if ((operation == FP_ASIN || operation == FP_ACOS || operation == FP_ATANH) && exponent >= 0)
+        return fpu_trig_unit(operation, exponent, src.sig, sign, fmt, mode, status, intermediate);
+    if (operation == FP_SIN || operation == FP_COS || operation == FP_TAN || operation == FP_SINCOS)
+        return fpu_trig_circular(src.sig, exponent, operation, sign, other, fmt, mode,
+                                 status, intermediate);
+    m = fpu_fixed_significand(src.sig);
+    if (operation == FP_SINH || operation == FP_COSH || operation == FP_TANH)
+        return fpu_hyperbolic(m, exponent, operation, sign, fmt, mode, status, intermediate);
+    return fpu_trig_inverse(m, exponent, operation, sign, fmt, mode, status, intermediate);
+}
+
+/* Additional possible exceptions beyond SNAN, before reading an EA.
+   The reduction bound puts |cos| above 2^-97 and |tan| below 2^97,
+   within even single's range. The smallest nonzero acos result is
+   above 2^-32 since an extended x below one has 1-x >= 2^-64 and
+   1-cos(a) <= a*a/2. */
+static unsigned fpu_trig_exceptions(unsigned operation)
+{
+    switch (operation)
+    {
+    case FP_SIN: case FP_SINCOS: case FP_TAN: case FP_ASIN:
+        return FP_OPERR | FP_UNFL | FP_INEX2;
+    case FP_ACOS: case FP_COS:
+        return FP_OPERR | FP_INEX2;
+    case FP_ATANH:
+        return FP_OPERR | FP_DZ | FP_UNFL | FP_INEX2;
+    case FP_ATAN: case FP_TANH:
+        return FP_UNFL | FP_INEX2;
+    case FP_SINH:
+        return FP_OVFL | FP_UNFL | FP_INEX2;
+    case FP_COSH:
+        return FP_OVFL | FP_INEX2;
+    default:
+        return 0;
+    }
+}
+
+/* Additional possible exceptions beyond SNAN, before reading an EA. */
+static unsigned fpu_trans_exceptions(unsigned operation)
+{
+    switch (operation)
+    {
+    case FP_LOGN: case FP_LOG10:
+        return FP_OPERR | FP_DZ | FP_INEX2;
+    case FP_LOGNP1:
+        return FP_OPERR | FP_DZ | FP_INEX2 | FP_UNFL;
+    case FP_ETOX: case FP_ETOXM1: case FP_TENTOX:
+        return FP_OVFL | FP_UNFL | FP_INEX2;
+    default:
+        return 0;
+    }
 }
 
 static struct HJFloat fpu_round_integer(struct HJFloat value, unsigned mode, unsigned *status)
@@ -2096,6 +3167,144 @@ static struct HJFloat fpu_div(struct HJFloat dst, struct HJFloat src,
     tail = (unsigned)(quotient & 1) << 2 | (rem != 0);
     return fpu_round_finite((uint64_t)(quotient >> 1), tail, exponent, sign, fmt, mode,
                             status, intermediate);
+}
+
+static struct HJFloat fpu_extract(struct HJFloat src, int mantissa, unsigned *status)
+{
+    int exponent;
+
+    if (fpu_special(src))
+        return fpu_is_nan(src) ? fpu_quiet(src, status) : fpu_invalid(status);
+    if (!src.sig)
+        return (struct HJFloat){0, (uint16_t)(src.se & 0x8000)};
+
+    exponent = fpu_magnitude_exp(&src);
+    if (mantissa)
+        return (struct HJFloat){src.sig, (uint16_t)((src.se & 0x8000) | FP_BIAS)};
+    return fpu_decode_scalar(FP_LONG, (uint32_t)exponent, 4);
+}
+
+/* Normalize single- and double-precision denormals for register writeback.
+   Store infinity with its sign and a zero significand. */
+static struct HJFloat fpu_service_image(struct HJFloat value, const struct HJFloatFormat *fmt)
+{
+    unsigned exponent = value.se & 0x7FFF;
+
+    if (exponent == 0x7FFF)
+    {
+        if (!(value.sig << 1))
+            value.sig = 0;
+        return value;
+    }
+    if (fmt->fraction == 63 || !value.sig)
+        return value;
+    while (exponent && !(value.sig & FP_INTEGER_BIT))
+    {
+        value.sig <<= 1;
+        exponent--;
+    }
+    value.se = (uint16_t)((value.se & 0x8000) | exponent);
+    return value;
+}
+
+static struct HJFloat fpu_scale(struct HJFloat dst, struct HJFloat src,
+                                const struct HJFloatFormat *fmt, unsigned mode, unsigned *status,
+                                struct HJFloatIntermediate *intermediate)
+{
+    int src_exp, exponent;
+
+    if (fpu_is_nan(dst) || fpu_is_nan(src))
+        return fpu_dyadic_nan(dst, src, status);
+    if (fpu_special(src))
+        return fpu_invalid(status);
+    if (fpu_special(dst) || !dst.sig || !src.sig)
+        return fpu_service_image(fpu_round_float(dst, fmt, mode, status, intermediate), fmt);
+
+    src_exp = fpu_magnitude_exp(&src);
+    exponent = fpu_magnitude_exp(&dst);
+    if (src_exp >= 14)
+    {
+        /* Large scale factors force a range exception for a finite nonzero
+           destination. For underflow use an exponent below half a quantum. */
+        exponent = (src.se & 0x8000) ? fmt->min_exp - (int)fmt->fraction - 2
+                                     : fmt->max_exp + 1;
+    }
+    else if (src_exp >= 0)
+    {
+        int scale = (int)(src.sig >> (63 - src_exp));
+
+        exponent += (src.se & 0x8000) ? -scale : scale;
+    }
+    return fpu_service_image(fpu_round_finite(dst.sig, 0, exponent, dst.se & 0x8000, fmt, mode,
+                                              status, intermediate), fmt);
+}
+
+static struct HJFloat fpu_remainder(struct HJFloat dst, struct HJFloat src, int nearest,
+                                    const struct HJFloatFormat *fmt, unsigned mode,
+                                    unsigned *status, struct HJFloatIntermediate *intermediate,
+                                    int *quotient)
+{
+    unsigned sign = dst.se & 0x8000;
+    unsigned q = 0;
+    int exponent, gap;
+    __uint128_t rem;
+
+    *quotient = 0;
+    if (fpu_is_nan(dst) || fpu_is_nan(src))
+        return fpu_dyadic_nan(dst, src, status);
+    if (fpu_special(dst) || (!fpu_special(src) && !src.sig))
+        return fpu_invalid(status);
+
+    *quotient = (dst.se ^ src.se) >> 8 & 0x80;
+    if (fpu_special(src) || !dst.sig)
+        return fpu_service_image(fpu_round_float(dst, fmt, mode, status, intermediate), fmt);
+
+    exponent = fpu_magnitude_exp(&dst);
+    gap = exponent - fpu_magnitude_exp(&src);
+    rem = dst.sig;
+    if (gap >= 0)
+    {
+        /* Divide in units of the divisor's least significant bit. Each
+           step produces one quotient bit and keeps at most a 65-bit remainder. */
+        exponent -= gap;
+        for (int bit = gap; bit >= 0; bit--)
+        {
+            q = (q << 1) & 0x7F;
+            if (rem >= src.sig)
+            {
+                rem -= src.sig;
+                q |= 1;
+            }
+            if (!rem)
+            {
+                q = bit < 7 ? (q << bit) & 0x7F : 0;
+                break;
+            }
+            if (bit)
+                rem <<= 1;
+        }
+        if (nearest && (2 * rem > src.sig || (2 * rem == src.sig && (q & 1))))
+        {
+            q = (q + 1) & 0x7F;
+            rem = src.sig - rem;
+            sign ^= 0x8000;
+        }
+    }
+    else if (nearest && gap == -1 && dst.sig > src.sig)
+    {
+        /* With a one-bit gap the ratio can be above one half. At the
+           exact tie the even quotient is zero. */
+        q = 1;
+        rem = 2 * (__uint128_t)src.sig - rem;
+        sign ^= 0x8000;
+    }
+    *quotient |= q;
+    if (!rem)
+        return (struct HJFloat){0, (uint16_t)sign};
+    dst.sig = (uint64_t)rem;
+    exponent = fpu_normalize(&dst.sig, exponent);
+    return fpu_service_image(fpu_round_finite(dst.sig, 0, exponent, sign, fmt, mode, status,
+                                              intermediate), fmt);
 }
 
 static struct HJFloat fpu_sqrt(struct HJFloat src, const struct HJFloatFormat *fmt,
@@ -2438,6 +3647,9 @@ static LONG fpu_frame_step(struct M68KEngCPU *owner, struct M68KEngFPUStep *step
         step->a[reg] = addr;
     else if (ea.mode == EA_POST)
         step->a[reg] = addr + size;
+    /* Neither takes a held exception. FSAVE saves its frame and clears
+       it; FRESTORE never brings one back. */
+    owner->fpu_pending = 0;
     step->next_pc = d.at;
     return M68KENG_OK;
 }
@@ -2478,17 +3690,29 @@ static int fpu_condition(unsigned predicate, uint32_t fpsr)
     return (truth[predicate & 15] >> cc) & 1;
 }
 
-/* A non-NULL trap selects run(). The ABI 1.1 prefetched step has no
-   exception result and must decline before effects in that case. */
+/* run() passes a trap; the step of the interface passes one marked
+   prefetched. A step has an exception result only with ABI 1.2 delivery
+   (deliver), and only for vectors 49 to 54; otherwise it declines before
+   effects. */
 enum { MJ_FPU_EXCEPTION = -1, MJ_FPU_FPSP = -2 };
 
 struct MJFPUTrap
 {
     uint32_t stacked_pc;
     unsigned vector;
+    unsigned format;    /* of the 68040 frame: 0, 2 or 3 */
+    uint32_t ea;        /* format 3: the address written, 0 for Dn */
     int completed;
-    int arithmetic;     /* enabled vectors 49 to 54 may be reported too */
+    int arithmetic;     /* host tests: enabled vectors 49 to 54 reported at once */
+    int deliver;        /* M68KENG_CAP_FPU_EXC: move outs reported after the
+                           store, register destinations held */
+    int prefetched;     /* the step of the interface, not run() */
 };
+
+static int fpu_run_route(const struct MJFPUTrap *trap)
+{
+    return trap && !trap->prefetched;
+}
 
 static unsigned fpu_enabled_exception(unsigned status, ULONG fpcr)
 {
@@ -2518,6 +3742,8 @@ static LONG fpu_raise(struct M68KEngCPU *owner, const struct M68KEngFPUStep *ste
     trap->vector = vectors[index];
     trap->stacked_pc = exception == FP_BSUN ? step->pc : next;
     trap->completed = completed;
+    trap->format = move_out ? 3 : 0;
+    trap->ea = 0;
 
     /* Motorola 040 FPSP fpsp.h describes these offsets from the end of
        the frame. The fields below are derived from the instruction and
@@ -2555,7 +3781,7 @@ static LONG fpu_raise(struct M68KEngCPU *owner, const struct M68KEngFPUStep *ste
 static LONG fpu_raise_bsun(struct M68KEngCPU *owner, const struct M68KEngFPUStep *step,
                            struct MJFPUTrap *trap)
 {
-    if (!trap)
+    if (!fpu_run_route(trap))
         return M68KENG_ERR_UNSUPPORTED;
     owner->fpu.fpsr |= FP_BSUN | FP_AIOP;
     owner->fpu.fpiar = step->pc;
@@ -2593,7 +3819,7 @@ static LONG fpu_cond_step(struct M68KEngCPU *owner, struct M68KEngFPUStep *step,
         if (bsun)
             return fpu_raise_bsun(owner, step, trap);
         next = take ? step->pc + 2 + disp : d.at;
-        if (!trap && (next & 1u))
+        if (!fpu_run_route(trap) && (next & 1u))
             return M68KENG_ERR_UNSUPPORTED;
     }
     else if (mode == 1) /* FDBcc */
@@ -2612,7 +3838,7 @@ static LONG fpu_cond_step(struct M68KEngCPU *owner, struct M68KEngFPUStep *step,
 
             if (count != 0xFFFFu)
                 next = base + (uint32_t)(int32_t)disp;
-            if (!trap && (next & 1u))
+            if (!fpu_run_route(trap) && (next & 1u))
                 return M68KENG_ERR_UNSUPPORTED;
             step->d[reg] = (step->d[reg] & 0xFFFF0000u) | count;
         }
@@ -2629,10 +3855,12 @@ static LONG fpu_cond_step(struct M68KEngCPU *owner, struct M68KEngFPUStep *step,
             return fpu_raise_bsun(owner, step, trap);
         if (take)
         {
-            if (!trap)
+            if (!fpu_run_route(trap))
                 return M68KENG_ERR_UNSUPPORTED;
             fpu->fpsr |= status;
             trap->vector = 7;
+            trap->format = 2;
+            trap->ea = 0;
             trap->stacked_pc = d.at;
             return MJ_FPU_EXCEPTION;
         }
@@ -2674,6 +3902,23 @@ static LONG fpu_cond_step(struct M68KEngCPU *owner, struct M68KEngFPUStep *step,
 
 static LONG fpu_execute(struct M68KEngCPU *owner, struct M68KEngFPUStep *step, struct MJFPUTrap *trap);
 
+/* An exception held from an earlier instruction, taken at the FP
+   instruction at pc other than FSAVE and FRESTORE, with a format 0 frame
+   for it; it does not run, so nothing of it but its opcode is needed.
+   Only for a host that asked for delivery. */
+static int mj_fpu_take_held(struct M68KEngCPU *owner, struct MJFPUTrap *trap, uint32_t pc)
+{
+    if (!owner->fpu_pending || !trap || !trap->deliver)
+        return 0;
+    trap->vector = owner->fpu_pending;
+    trap->format = 0;
+    trap->ea = 0;
+    trap->stacked_pc = pc;
+    trap->completed = 0;
+    owner->fpu_pending = 0;
+    return 1;
+}
+
 /* Both callers supply the opcode and its command or displacement word.
    Frames have an opcode followed immediately by any EA words. Only the
    external step has already fetched the first of those words. */
@@ -2682,7 +3927,9 @@ LONG mj_tr_fpu_step(struct M68KEngCPU *owner, struct M68KEngFPUStep *step, struc
     LONG result;
 
     if (mj_fpu_frame(step->opcode))
-        return fpu_frame_step(owner, step, !trap);
+        return fpu_frame_step(owner, step, !fpu_run_route(trap));
+    if (owner->fpu_pending)
+        return mj_fpu_take_held(owner, trap, step->pc) ? MJ_FPU_EXCEPTION : M68KENG_ERR_UNSUPPORTED;
     /* An instruction that completed or took its FP exception leaves the
        FPU out of its reset state. A decline has had no effect. */
     result = fpu_execute(owner, step, trap);
@@ -2701,23 +3948,28 @@ static LONG fpu_execute(struct M68KEngCPU *owner, struct M68KEngFPUStep *step, s
     struct HJDec d = { .dom = owner->domain, .at = step->pc + 4 };
     struct HJEA ea;
     struct HJIndirect indirect = {0};
-    struct HJFloat value = {0}, src = {0}, dst = {0};
+    struct HJFloat value = {0}, src = {0}, dst = {0}, cosine = {0};
     struct HJFloatIntermediate intermediate = {0};
     uint16_t words[6] = {0};
     unsigned extension = step->extension, kind = extension >> 13;
     unsigned mode = (step->opcode >> 3) & 7, reg = step->opcode & 7;
     unsigned format = (extension >> 10) & 7, fp = (extension >> 7) & 7;
-    unsigned operation = extension & 0x7F;
+    unsigned operation = extension & 0x7F, trans = fpu_trans_exceptions(operation), trig = 0;
     int movecr = (extension & 0xFC00u) == 0x5C00u;
     unsigned precision = (fpu->fpcr >> 6) & 3;
     unsigned rounding = (fpu->fpcr >> 4) & 3, status = 0;
     unsigned size = sizes[format], allowed, stride, count;
     unsigned possible = FP_SNAN, exception = 0;
-    uint32_t addr = 0, cc = 0;
+    uint32_t addr = 0, cc = 0, written = 0;
     ULONG *writeback = NULL;
-    const LONG fpsp_decline = trap ? MJ_FPU_FPSP : M68KENG_ERR_UNSUPPORTED;
-    const int report = trap && trap->arithmetic;
-    int fpsp = 0, completed = 1;
+    /* The test seam reports exceptions immediately. With delivery,
+       only a move out reports its exception immediately. */
+    const int report = fpu_run_route(trap) && trap->arithmetic;
+    const int report_out = report || (trap && trap->deliver);
+    /* With delivery, an enabled exception of a register destination is
+       held for the next FP instruction instead. */
+    const int hold = !report && trap && trap->deliver;
+    int quotient = -1, completed = 1;
     int control = kind == FP_CONTROL_LOAD || kind == FP_CONTROL_STORE;
     int out = kind == FP_STORE || kind == FP_CONTROL_STORE;
 
@@ -2733,10 +3985,13 @@ static LONG fpu_execute(struct M68KEngCPU *owner, struct M68KEngFPUStep *step, s
             return M68KENG_ERR_UNSUPPORTED;
         if (operation != FP_ROM_ZERO &&
             (operation >= sizeof(fpu_rom) / sizeof(*fpu_rom) || !fpu_rom[operation].sig))
-            return fpsp_decline;
+            return fpu_run_route(trap) ? MJ_FPU_FPSP : M68KENG_ERR_UNSUPPORTED;
     }
     else if (kind == FP_REG || kind == FP_LOAD)
     {
+        if ((operation & 0x78) == FP_SINCOS)
+            operation = FP_SINCOS;
+        trig = fpu_trig_exceptions(operation);
         switch (operation)
         {
         case 0x41: case 0x45:  /* FSSQRT, FDSQRT */
@@ -2756,17 +4011,17 @@ static LONG fpu_execute(struct M68KEngCPU *owner, struct M68KEngFPUStep *step, s
         case FP_MOVE: case FP_SQRT: case FP_ABS: case FP_NEG:
         case FP_DIV: case FP_ADD: case FP_MUL: case FP_SUB:
         case FP_CMP: case FP_TST: case FP_LOG2: case FP_TWOTOX:
+        case FP_LOGNP1: case FP_ETOXM1: case FP_ETOX: case FP_TENTOX: case FP_LOGN: case FP_LOG10:
+        case FP_SIN: case FP_COS: case FP_TAN: case FP_SINCOS:
+        case FP_ATAN: case FP_ASIN: case FP_ACOS: case FP_ATANH:
+        case FP_SINH: case FP_COSH: case FP_TANH:
+        case FP_GETEXP: case FP_GETMAN: case FP_MOD: case FP_REM: case FP_SCALE:
             break;
         case FP_INT: case FP_INTRZ:  /* Experimental FPSP completion. */
             precision = 0;
             break;
         case FP_SGLMUL: case FP_SGLDIV:
             precision = 0;  /* Use fpu_sgl_format below, independent of FPCR. */
-            break;
-        case FP_GETEXP: case FP_GETMAN: case FP_MOD: case FP_REM: case FP_SCALE:
-            fpsp = 1;
-            if (kind == FP_LOAD && format == FP_PACKED)
-                size = 12;
             break;
         default:
             return M68KENG_ERR_UNSUPPORTED;
@@ -2775,17 +4030,24 @@ static LONG fpu_execute(struct M68KEngCPU *owner, struct M68KEngFPUStep *step, s
             return M68KENG_ERR_UNSUPPORTED;
         if (operation == FP_INT || operation == FP_INTRZ)
             possible |= FP_INEX2;
-        else if (!fpsp && operation != FP_CMP && operation != FP_TST)
+        else if (operation != FP_CMP && operation != FP_TST)
         {
             if (precision == 3)
                 return M68KENG_ERR_UNSUPPORTED;
-            possible |= FP_INEX2;
-            if (operation != FP_LOG2)
-                possible |= FP_OVFL | FP_UNFL;
+            if (trans || trig)
+                possible |= trans | trig;
+            else if (operation != FP_GETEXP && operation != FP_GETMAN)
+            {
+                possible |= FP_INEX2;
+                if (operation != FP_LOG2)
+                    possible |= FP_OVFL | FP_UNFL;
+            }
         }
         if (operation == FP_ADD || operation == FP_SUB || operation == FP_MUL ||
             operation == FP_DIV || operation == FP_SQRT ||
-            operation == FP_SGLMUL || operation == FP_SGLDIV || operation == FP_LOG2)
+            operation == FP_SGLMUL || operation == FP_SGLDIV || operation == FP_LOG2 ||
+            operation == FP_GETEXP || operation == FP_GETMAN || operation == FP_SCALE ||
+            operation == FP_MOD || operation == FP_REM)
             possible |= FP_OPERR;
         if (operation == FP_DIV || operation == FP_SGLDIV || operation == FP_LOG2)
             possible |= FP_DZ;
@@ -2794,8 +4056,6 @@ static LONG fpu_execute(struct M68KEngCPU *owner, struct M68KEngFPUStep *step, s
     {
         if (step->opcode & 0x3F)
             return M68KENG_ERR_UNSUPPORTED;
-        if (fpsp)
-            return fpsp_decline;
         value.sig = fpu->fp_significand[format];
         value.se = fpu->fp_sign_exp[format];
     }
@@ -2828,8 +4088,6 @@ static LONG fpu_execute(struct M68KEngCPU *owner, struct M68KEngFPUStep *step, s
             return M68KENG_ERR_UNSUPPORTED;
         if (d.bad)
             return M68KENG_ERR_UNSUPPORTED;
-        if (fpsp)
-            return fpsp_decline;
 
         if (kind == FP_STORE)
         {
@@ -2860,7 +4118,7 @@ static LONG fpu_execute(struct M68KEngCPU *owner, struct M68KEngFPUStep *step, s
                 fpu_words(words, size, bits);
             }
             exception = fpu_enabled_exception(status, fpu->fpcr);
-            if (exception && !report)
+            if (exception && !report_out)
                 return M68KENG_ERR_UNSUPPORTED;
         }
         else if (out)
@@ -2891,7 +4149,7 @@ static LONG fpu_execute(struct M68KEngCPU *owner, struct M68KEngFPUStep *step, s
         }
         else if (ea.mode != EA_IMM)
         {
-            int guarded = !report && kind == FP_LOAD && (fpu->fpcr & possible);
+            int guarded = !report && !hold && kind == FP_LOAD && (fpu->fpcr & possible);
 
             /* The prefetched route may have to decline after looking at
                the operand. Only a run() that reports arithmetic traps
@@ -2903,6 +4161,7 @@ static LONG fpu_execute(struct M68KEngCPU *owner, struct M68KEngFPUStep *step, s
                 return M68KENG_ERR_STATE;
             if (guarded && !mj_direct(owner->domain, addr, size, M68KENG_RANGE_READ_HOST))
                 return M68KENG_ERR_UNSUPPORTED;
+            written = addr;
             fpu_transfer_memory(c, step->pc, addr, size, words, out, control && ea.mode == EA_PRE);
             if (c->st->abort)
                 return M68KENG_ERR_STATE;  /* terminal, possibly partial transfers */
@@ -2941,6 +4200,8 @@ static LONG fpu_execute(struct M68KEngCPU *owner, struct M68KEngFPUStep *step, s
     {
         if (!out)
         {
+            int write_result;
+
             dst = (struct HJFloat){fpu->fp_significand[fp], fpu->fp_sign_exp[fp]};
             src = value;
             if (movecr)
@@ -2972,6 +4233,30 @@ static LONG fpu_execute(struct M68KEngCPU *owner, struct M68KEngFPUStep *step, s
                 value = fpu_log2(value, &fpu_precision[precision], rounding, &status, &intermediate);
             else if (operation == FP_TWOTOX)
                 value = fpu_twotox(value, &fpu_precision[precision], rounding, &status, &intermediate);
+            else if (trig)
+                value = fpu_trigonometric(value, operation, &cosine, &fpu_precision[precision],
+                                           rounding, &status, &intermediate);
+            else if (trans)
+            {
+                const struct HJFloatFormat *fmt = &fpu_precision[precision];
+
+                /* The 68040 FPSP reference left narrow denormals
+                   unnormalized for these operations. It normalized
+                   them for FSCALE, FMOD and FREM. */
+                if (operation == FP_ETOX || operation == FP_ETOXM1 || operation == FP_TENTOX)
+                    value = fpu_exponential(value, operation, fmt, rounding,
+                                             &status, &intermediate);
+                else
+                    value = fpu_logarithm(value, operation, fmt, rounding, &status, &intermediate);
+            }
+            else if (operation == FP_GETEXP || operation == FP_GETMAN)
+                value = fpu_extract(value, operation == FP_GETMAN, &status);
+            else if (operation == FP_SCALE)
+                value = fpu_scale(dst, value, &fpu_precision[precision], rounding,
+                                  &status, &intermediate);
+            else if (operation == FP_MOD || operation == FP_REM)
+                value = fpu_remainder(dst, value, operation == FP_REM, &fpu_precision[precision],
+                                       rounding, &status, &intermediate, &quotient);
             else if (operation == FP_SQRT)
                 value = fpu_sqrt(value, &fpu_precision[precision], rounding,
                                 &status, &intermediate);
@@ -2988,26 +4273,91 @@ static LONG fpu_execute(struct M68KEngCPU *owner, struct M68KEngFPUStep *step, s
                                 &status, &intermediate);
             }
             exception = fpu_enabled_exception(status, fpu->fpcr);
-            if (exception && !report)
+            if (exception && !report && !hold)
                 return M68KENG_ERR_UNSUPPORTED;
-            /* A trapped register operation writes a result only when
-               rounding completed and inexact was selected. */
-            completed = !exception || (exception & (FP_INEX1 | FP_INEX2));
-            if (completed && (movecr || (operation != FP_CMP && operation != FP_TST)))
+            if (hold)
             {
-                fpu->fp_significand[fp] = value.sig;
-                fpu->fp_sign_exp[fp] = value.se;
+                /* As behind the FPSP: SNAN, OPERR and DZ leave the
+                   destination, OVFL and UNFL write the default result,
+                   INEX the rounded one; the condition codes are those
+                   of that result either way. */
+                write_result = !(exception & (FP_SNAN | FP_OPERR | FP_DZ));
+            }
+            else
+            {
+                /* The fpu_traps test seam (without delivery) stops before
+                   the FPSP runs: a trapped register operation writes a
+                   result only when rounding completed and inexact was
+                   selected. */
+                completed = !exception || (exception & (FP_INEX1 | FP_INEX2));
+                write_result = completed;
+            }
+            if ((hold || completed) && (movecr || (operation != FP_CMP && operation != FP_TST)))
+            {
                 cc = fpu_cc(value);
+                if (write_result)
+                {
+                    if (trig && operation == FP_SINCOS)
+                    {
+                        unsigned fpc = extension & 7;
+
+                        fpu->fp_significand[fpc] = cosine.sig;
+                        fpu->fp_sign_exp[fpc] = cosine.se;
+                    }
+                    fpu->fp_significand[fp] = value.sig;
+                    fpu->fp_sign_exp[fp] = value.se;
+                }
             }
         }
+        /* Write the remainder's quotient byte even when an exception
+           preserves FPn. Invalid operands and NaNs leave it zero. */
+        if (quotient >= 0)
+            fpu->fpsr = (fpu->fpsr & ~0x00FF0000u) | (uint32_t)quotient << 16;
         fpu_update_status(fpu, cc, out || !completed, status, step->pc);
     }
     if (writeback)
         *writeback = addr;
     if (exception)
-        return fpu_raise(owner, step, trap, exception, d.at, completed, src, dst, &intermediate);
+    {
+        LONG raised = fpu_raise(owner, step, trap, exception, d.at, completed, src, dst, &intermediate);
+
+        if (trap->format == 3)
+            trap->ea = written;
+        if (!hold || out)
+            return raised;
+        /* the instruction completed; its frame waits for FSAVE */
+        owner->fpu_pending = trap->vector;
+    }
     step->next_pc = d.at;
     return M68KENG_OK;
+}
+
+/* A step with delivery reports a move-out exception after the store or
+   a held exception before executing the instruction. */
+LONG mj_tr_fpu_step_prefetched(struct M68KEngCPU *owner, struct M68KEngFPUStep *step)
+{
+    struct MJFPUTrap trap = {0};
+    const int tail = step->size_of >= M68KENG_FPU_V12_SIZE_STEP;
+    LONG result;
+
+    trap.prefetched = 1;
+    trap.deliver = owner->domain->fpu_exc && tail;
+    result = mj_tr_fpu_step(owner, step, &trap);
+    owner->tr->st->yield = 0;
+    owner->tr->st->limit = mj_fast_limit(owner->domain);
+    if (result == MJ_FPU_EXCEPTION)
+    {
+        step->vector = trap.vector;
+        step->format = trap.format;
+        step->stacked_pc = trap.stacked_pc;
+        step->ea = trap.ea;
+        if (trap.completed)
+            step->next_pc = trap.stacked_pc;
+        return M68KENG_OK;
+    }
+    if (result == M68KENG_OK && tail)
+        step->vector = step->format = step->stacked_pc = step->ea = 0;
+    return result;
 }
 
 static LONG mj_fpu_from_block(struct M68KEngCPU *owner, uint32_t pc, UWORD opcode,
@@ -3087,11 +4437,41 @@ static void mj_classify(const struct M68KEngDomain *dom, struct M68KEngExit *x, 
     }
 }
 
+static int mj_at_aline(const struct M68KEngDomain *dom, uint32_t pc)
+{
+    return !(pc & 1) && mj_fetchable(dom, pc) && (mj_opcode(dom, pc) & 0xF000u) == 0xA000u;
+}
+
+/* A code write alone returns to lookup in this run. Restore the fast
+   path before entering another block. */
+static int mj_end_slice(const struct M68KEngDomain *dom, struct HJState *st,
+                        struct M68KEngExit *x, ULONG retired, ULONG budget)
+{
+    if (retired >= budget)
+        mj_exit(x, M68KENG_STOP_BUDGET, st->pc, retired);
+    else if (!st->yield)
+        return 0;
+    else if (!(st->yield & MJ_YIELD_MMIO))
+    {
+        st->yield = 0;
+        st->limit = mj_fast_limit(dom);
+        return 0;
+    }
+    else if (mj_at_aline(dom, st->pc))
+    {
+        mj_exit(x, M68KENG_STOP_ALINE, st->pc, retired);
+        x->opcode = mj_opcode(dom, st->pc);
+    }
+    else
+        mj_exit(x, M68KENG_STOP_BUDGET, st->pc, retired);
+    return 1;
+}
+
 /* One run: blocks are entered one at a time (slice budget 1), so the count
    of retired instructions is exact: a whole block when it ends through the
    lookup or the budget, the instructions before the exit PC otherwise. No
    block starts once budget instructions have retired. */
-void mj_tr_run(struct M68KEngCPU *owner, ULONG budget, struct M68KEngExit *x)
+void mj_tr_run(struct M68KEngCPU *owner, ULONG budget, struct M68KEngExit *x, int deliver)
 {
     struct HJCpu *c = owner->tr;
     struct HJBackend *b = c->b;
@@ -3099,12 +4479,9 @@ void mj_tr_run(struct M68KEngCPU *owner, ULONG budget, struct M68KEngExit *x)
     struct HJState *st = c->st;
     ULONG retired = 0;
 
-    if (c->pages_generation != dom->pages_generation)
-    {
-        memcpy(st->pages, dom->pages, dom->npages);
-        c->pages_generation = dom->pages_generation;
-    }
     st->abort = 0;
+    st->yield = 0;
+    st->limit = mj_fast_limit(dom);
     c->declined = 0;
     hjb_sync();
     for (;;)
@@ -3112,19 +4489,20 @@ void mj_tr_run(struct M68KEngCPU *owner, ULONG budget, struct M68KEngExit *x)
         uint32_t pc = st->pc, reason;
         ULONG opcode = 0;
         struct HJBlock *blk;
+        int whole;
 
         if (pc & 1)
         {
             mj_exit(x, M68KENG_STOP_EXCEPTION, pc, retired);
             x->vector = 3;
             mj_text(x, "odd PC");
-            return;
+            break;
         }
         if (!mj_fetchable(dom, pc))
         {
             mj_exit(x, M68KENG_STOP_PC_OUTSIDE, pc, retired);
             x->address = pc;
-            return;
+            break;
         }
         /* An FP instruction begins in C after the preceding block has
            committed its integer registers. No FP code is emitted. */
@@ -3138,22 +4516,28 @@ void mj_tr_run(struct M68KEngCPU *owner, ULONG budget, struct M68KEngExit *x)
             LONG result;
 
             trap.arithmetic = dom->fpu_traps;
-            if (!frame && !mj_fetchable(dom, pc + 2))
+            trap.deliver = deliver;
+            /* a held exception first, as the step takes it: the
+               instruction does not run, so its command word is not read */
+            if (!frame && mj_fpu_take_held(owner, &trap, pc))
+                result = MJ_FPU_EXCEPTION;
+            else
             {
-                mj_exit(x, M68KENG_STOP_UNSUPPORTED, pc, retired);
-                x->opcode = opcode;
-                return;
+                if (!frame && !mj_fetchable(dom, pc + 2))
+                {
+                    mj_exit(x, M68KENG_STOP_UNSUPPORTED, pc, retired);
+                    x->opcode = opcode;
+                    break;
+                }
+                if (!frame)
+                    extension = (UWORD)mj_opcode(dom, pc + 2);
+                result = mj_fpu_from_block(owner, pc, (UWORD)opcode, extension, &trap);
             }
-            if (!frame)
-                extension = (UWORD)mj_opcode(dom, pc + 2);
-            result = mj_fpu_from_block(owner, pc, (UWORD)opcode, extension, &trap);
             if (result == M68KENG_OK)
             {
-                if (++retired >= budget)
-                {
-                    mj_exit(x, M68KENG_STOP_BUDGET, st->pc, retired);
-                    return;
-                }
+                retired++;
+                if (mj_end_slice(dom, st, x, retired, budget))
+                    break;
                 continue;
             }
             if (result == MJ_FPU_EXCEPTION)
@@ -3162,21 +4546,23 @@ void mj_tr_run(struct M68KEngCPU *owner, ULONG budget, struct M68KEngExit *x)
                 x->opcode = opcode;
                 x->vector = trap.vector;
                 x->address = trap.stacked_pc;
+                x->format = trap.format;
+                x->ea = trap.ea;
                 mj_text(x, trap.vector == 7 ? "FTRAPcc" : "enabled FPU exception");
-                return;
+                break;
             }
             if (result == MJ_FPU_FPSP)
             {
                 mj_exit(x, M68KENG_STOP_UNSUPPORTED, pc, retired);
                 x->opcode = opcode;
                 mj_text(x, "68040 unimplemented FPU instruction requires FPSP");
-                return;
+                break;
             }
             if (result != M68KENG_ERR_UNSUPPORTED)
             {
                 mj_exit(x, M68KENG_STOP_HOST, pc, retired);
                 mj_text(x, "an FPU host access asked to stop");
-                return;
+                break;
             }
             if (frame)
             {
@@ -3186,41 +4572,47 @@ void mj_tr_run(struct M68KEngCPU *owner, ULONG budget, struct M68KEngExit *x)
             }
             else
                 mj_classify(dom, x, pc, retired);
-            return;
+            break;
         }
         blk = get_block(c, pc);
         if (!blk)
         {
             mj_exit(x, M68KENG_STOP_FAULT, pc, retired);
             mj_text(x, "translation failed");
-            return;
+            break;
         }
         b->stats.enters++;
         reason = b->enter(st, blk->code);
         if (reason < HJ_EXIT_COUNT)
             b->stats.exits[reason]++;
-        if (reason == HJ_EXIT_BUDGET || reason == HJ_EXIT_LOOKUP)
+        /* A call has already set the target PC and retired the whole
+           block. Otherwise a code write can stop at the store's next
+           PC, even through a decoded A-line or fault there. Discard
+           that decode and look up the PC anew. An abort still wins. */
+        whole = reason == HJ_EXIT_BUDGET || reason == HJ_EXIT_LOOKUP;
+        retired += whole ? blk->ninsns : count_before(blk, st->pc);
+        if (whole || ((st->yield & MJ_YIELD_CODE) && reason != HJ_EXIT_ABORT))
         {
-            retired += blk->ninsns;
-            if (retired >= budget)
-            {
-                mj_exit(x, M68KENG_STOP_BUDGET, st->pc, retired);
-                return;
-            }
+            if (mj_end_slice(dom, st, x, retired, budget))
+                break;
             continue;
         }
-        retired += count_before(blk, st->pc);
+        if (reason == HJ_EXIT_YIELD)
+        {
+            mj_exit(x, M68KENG_STOP_BUDGET, st->pc, retired);
+            break;
+        }
         if (reason == HJ_EXIT_LINEA)
         {
             mj_exit(x, M68KENG_STOP_ALINE, st->pc, retired);
             x->opcode = mj_opcode(dom, st->pc);
-            return;
+            break;
         }
         if (reason == HJ_EXIT_ABORT)
         {
             mj_exit(x, M68KENG_STOP_HOST, st->pc, retired);
             mj_text(x, "a host access asked to stop");
-            return;
+            break;
         }
         if (c->declined)
         {
@@ -3230,21 +4622,23 @@ void mj_tr_run(struct M68KEngCPU *owner, ULONG budget, struct M68KEngExit *x)
             mj_exit(x, M68KENG_STOP_UNSUPPORTED, st->pc, retired);
             x->opcode = mj_opcode(dom, st->pc);
             mj_text(x, "divisor read through the host");
-            return;
+            break;
         }
         /* A cached BASE block may still end at the old Line-F stub
            when the host fixture enables the helper on a live domain. */
         pc = st->pc;
         if (dom->fpu_enabled && mj_fpu_candidate((UWORD)mj_opcode(dom, pc)))
         {
-            if (retired >= budget)
+            if (retired >= budget || st->yield)
             {
                 mj_exit(x, M68KENG_STOP_BUDGET, pc, retired);
-                return;
+                break;
             }
             continue;
         }
         mj_classify(dom, x, pc, retired);
-        return;
+        break;
     }
+    st->yield = 0;
+    st->limit = mj_fast_limit(dom);
 }

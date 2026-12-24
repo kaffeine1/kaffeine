@@ -27,6 +27,7 @@ typedef int BOOL;
 #define BNULL ((BPTR)0)
 #define MKBADDR(p) ((BPTR)(uintptr_t)(p))
 #include "constants.inc"
+#include "test_process_stack_abi.h"
 struct Node { UBYTE ln_Type; };
 struct Task { struct Node tc_Node; };
 struct MsgPort { unsigned unused; };
@@ -45,10 +46,24 @@ struct M68KEmuContext {
     UBYTE mem[16384]; ULONG bump,m68k_proc,seg_start,m68k_argptr,stack_top,stack_bottom;
     ULONG pc_ring[512]; ULONG pc_ring_pos; BOOL fh_refused_said;
     struct Task *emu_task;
+    BOOL main_task_reused;
+    struct { struct Task *task; } tasks[1];
+    BOOL eng_active; struct Task *eng_caller;
     unsigned num_shadows; BOOL shadow_full_logged;
-    struct { ULONG m68k_addr; void *native_ptr; UWORD type; UBYTE streams_valid; BPTR stream_native[3]; ULONG stream_handle[3]; } shadow_map[M68KEMU_MAX_SHADOWS];
+    struct {
+        ULONG m68k_addr;
+        void *native_ptr;
+        UWORD type;
+        UBYTE saved_addr_only;
+        UBYTE streams_valid;
+        BPTR stream_native[3];
+        ULONG stream_handle[3];
+        ULONG child_stack_lower, child_stack_upper;
+        UBYTE exec_task;
+    } shadow_map[M68KEMU_MAX_SHADOWS];
     BPTR *handles; ULONG num_handles;
     unsigned char handle_lock[1024];   /* m68k_bptr_out/m68k_bptr_drop keep the lock marks (M68KEMU_MAX_HANDLES) */
+    ULONG handle_releases[1024];
     char program_name[108];
     void *wb_startup; BOOL wb_queued;
     ULONG entry_point,m68k_argsize,m68k_sysbase;
@@ -86,6 +101,10 @@ static ULONG read32(struct M68KEmuContext *ctx,ULONG a) {
     return ((ULONG)ctx->mem[a]<<24)|((ULONG)ctx->mem[a+1]<<16)|((ULONG)ctx->mem[a+2]<<8)|ctx->mem[a+3];
 }
 static ULONG m68k_read32(struct M68KEmuContext *ctx,ULONG a) {return read32(ctx,a);}
+static void m68k_write16(struct M68KEmuContext *ctx,ULONG a,UWORD v) {
+    assert(a<=sizeof(ctx->mem)-2);
+    ctx->mem[a]=(UBYTE)(v>>8);ctx->mem[a+1]=(UBYTE)v;
+}
 static void m68k_write32(struct M68KEmuContext *ctx,ULONG a,ULONG v) {
     assert(a<=sizeof(ctx->mem)-4);
     ctx->mem[a]=(UBYTE)(v>>24);ctx->mem[a+1]=(UBYTE)(v>>16);
@@ -124,8 +143,9 @@ static void shadow_sync(struct M68KEmuContext *ctx,const struct M68KStructLayout
         memset(ctx->mem+a+task_rows[i].off,task_rows[i].off==M68K_TC_USERDATA?0xde:0,task_rows[i].size);
 }
 /* The actual stack-bounds publisher; no task here has a StackSwap() state. */
-struct M68KTaskState {ULONG stk_lower,stk_upper;};
+struct M68KTaskState {ULONG stk_lower,stk_upper;void *cur_cpu,*run_cpu;};
 static struct M68KTaskState *m68k_ts_find(struct M68KEmuContext *ctx,struct Task *task) {(void)ctx;(void)task;return NULL;}
+static ULONG M68KEmu_GetA(void *cpu,int n) {(void)cpu;(void)n;abort();}
 #include "task-stack.inc"
 static void m68k_gil_publish_task(struct M68KEmuContext *ctx, struct Task *task, ULONG addr)
 { (void)ctx; (void)task; (void)addr; }
@@ -140,6 +160,7 @@ void m68k_process_windowptr(struct M68KEmuContext *ctx, ULONG a, struct Process 
 { (void)proc; m68k_write32(ctx, a + M68K_PR_WINDOWPTR, 0); }
 #include "initial.inc"
 #include "process.inc"
+static BOOL m68k_is_exec_task(struct M68KEmuContext *ctx, ULONG addr) { (void)ctx; (void)addr; return FALSE; }
 #include "cli.inc"
 #include "lifetime.inc"
 static BPTR SelectInput(BPTR fh) {struct Process *me=(struct Process *)current;BPTR old=me->pr_CIS;++select_in_calls;last_selected=fh;me->pr_CIS=fh;return old;}
@@ -424,6 +445,8 @@ static void test_stack_bounds(void) {
     struct M68KEmuContext ctx;unsigned before=failures;ULONG a,b;
     a=start(&ctx);
     check(a&&read32(&ctx,a+58)==ctx.stack_bottom&&read32(&ctx,a+62)==ctx.stack_top&&read32(&ctx,a+54)==ctx.stack_top-4,"the root Process publishes the emulated stack's bounds");
+    check(a&&read32(&ctx,a+M68K_PR_STACKSIZE)==ctx.stack_top-ctx.stack_bottom&&
+          read32(&ctx,a+M68K_PR_STACKBASE)==ctx.stack_top/4,"the initial ExecBase Process publishes the emulated allocation");
     m68k_write32(&ctx,a+58,0x00400000);m68k_write32(&ctx,a+62,0x00440034);m68k_write32(&ctx,a+M68K_TC_USERDATA,0x13572468);
     refresh(&ctx,current,2);
     check(read32(&ctx,a+58)==0x00400000&&read32(&ctx,a+62)==0x00440034,"bounds the program wrote in its own Process stay through FindTask refreshes");

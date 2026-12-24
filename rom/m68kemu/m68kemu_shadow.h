@@ -11,6 +11,7 @@
 /* Manual shadow types used by the Intuition open thunks. */
 #define M68K_SHADOW_WINDOW 1
 #define M68K_SHADOW_SCREEN 5
+#define M68K_SHADOW_LAYER 30
 
 /* Field types */
 enum {
@@ -43,6 +44,10 @@ struct M68KEmuContext;
 struct MsgPort;
 struct Process;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Create a shadow: alloc m68k space, register, sync all fields */
 ULONG shadow_create(struct M68KEmuContext *ctx,
                     const struct M68KStructLayout *layout,
@@ -64,6 +69,9 @@ ULONG m68k_msgport_own(struct M68KEmuContext *ctx, struct MsgPort *native);
 /* Destroy an owned MsgPort and invalidate every shadow alias to it */
 void m68k_msgport_destroy(struct M68KEmuContext *ctx, ULONG m68k_port);
 
+/* True when m68k_addr is the pr_MsgPort inside a Process of the program's view */
+BOOL msgport_is_embedded_proc_port(const struct M68KEmuContext *ctx, ULONG m68k_addr);
+
 /* Find a generated layout by struct name (e.g. "Window", "Library") */
 const struct M68KStructLayout *shadow_find_layout(const char *name);
 void m68k_input_refresh_mouse(struct M68KEmuContext *ctx);
@@ -76,14 +84,28 @@ ULONG shadow_create_by_name(struct M68KEmuContext *ctx,
 ULONG shadow_init_execbase(struct M68KEmuContext *ctx, ULONG m68k_base, void *native_sysbase);
 
 
+struct M68KAslPenState
+{
+    ULONG front_pens;
+    ULONG back_pens;
+    UWORD max_front;
+    UWORD max_back;
+};
+
 /* m68k→native translation */
 struct TagItem *m68k_to_native_taglist(struct M68KEmuContext *ctx, ULONG m68k_addr);
+struct TagItem *m68k_to_native_taglist_typed(struct M68KEmuContext *ctx, ULONG m68k_addr,
+                                          BOOL (*is_numeric)(ULONG tag));
+struct TagItem *m68k_to_native_asl_taglist(struct M68KEmuContext *ctx, ULONG m68k_addr,
+                                           struct M68KAslPenState *pens);
 void free_native_taglist(struct TagItem *tags);
 void *m68k_to_native_struct(struct M68KEmuContext *ctx,
                             const char *struct_name, ULONG m68k_addr);
 void m68k_task_stack(struct M68KEmuContext *ctx, ULONG mtask, struct Task *task);
 APTR m68k_windowptr_in(struct M68KEmuContext *ctx, ULONG mwin);
 void m68k_process_windowptr(struct M68KEmuContext *ctx, ULONG mproc, struct Process *proc);
+void m68k_set_child_stack(struct M68KEmuContext *ctx, ULONG mproc, struct Task *task,
+                          ULONG lower, ULONG upper);
 void m68k_process_streams(struct M68KEmuContext *ctx, ULONG mproc, struct Task *task);
 void m68k_process_port(struct M68KEmuContext *ctx, ULONG mproc, struct Task *task);
 void m68k_process_stream_selected(struct M68KEmuContext *ctx, ULONG mproc, struct Task *task,
@@ -94,5 +116,9 @@ void m68k_screen_extras(struct M68KEmuContext *ctx, ULONG ms, struct Screen *scr
 /* Repack a m68k RawDoFmt datastream into a native one - FreeMem() the result */
 APTR m68k_to_native_fmt_stream(struct M68KEmuContext *ctx, const char *fmt,
                                ULONG m68k_args, ULONG *out_size);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

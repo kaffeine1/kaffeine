@@ -23,6 +23,12 @@ def sections(path, names):
     return ''.join(extract_function(path, name) for name in names.split())
 
 
+def device_methods(path, names):
+    # These fixtures call the bus methods directly and never stack CPU frames.
+    return sections(path, names).replace(
+        '        if (trap_frame_blocked)\n            return;\n', '\n\n')
+
+
 def input_guards(source):
     """Name the input handler guards that the bus callbacks call, if any."""
     return ''.join(f' {name}' for name in ('inputBlocksChipset', 'inputBlocksPlaneWrite')
@@ -74,7 +80,7 @@ def prepare(root, output, test_cia=False, paula_only=False):
                           '#define M68KEMU_CIA_RTE 32'))
     (output / 'constants.inc').write_text('\n'.join(constants) + '\n')
     methods = ('beamAdvance ciaTrace ciaDecode ciaRead ciaWrite ' if baseline else '')
-    methods += 'customRead16 customWrite16 read8 read16 write8 write16'
+    methods += 'taskRemoved customRead16 customWrite16 read8 read16 write8 write16'
     methods += input_guards(moira_source)
     if c2:
         methods += ' didJumpToVector'
@@ -82,7 +88,7 @@ def prepare(root, output, test_cia=False, paula_only=False):
         methods += ' stepChipsetIRQ'
     if shared_poll:
         methods += ' pollChipsetIRQ'
-    (output / 'methods.inc').write_text(sections(moira, methods))
+    (output / 'methods.inc').write_text(device_methods(moira, methods))
     (output / 'irq_stub.inc').write_text(sections(moira, 'install_chipset_irq') if exec_irq else '')
     (output / 'engine.inc').write_text(sections(moira, 'M68KEmu_EngineRead M68KEmu_EngineWrite'))
     if shared_poll:
@@ -92,7 +98,7 @@ def prepare(root, output, test_cia=False, paula_only=False):
                       '            if (m68k_read32(ctx, 4) != ctx->m68k_sysbase').split('\n', 1)[1]
     (output / 'irq.inc').write_text(irq)
     thunk_names = ('cia_vector cia_able ' if baseline else 'cia_vector ') + (
-        'thunk_exec_AddIntServer thunk_exec_RemIntServer ciaa_AddICRVector '
+        'thunk_exec_AddIntServer thunk_exec_RemIntServer thunk_exec_Cause ciaa_AddICRVector '
         'ciaa_RemICRVector ciaa_AbleICR ciab_AddICRVector ciab_AbleICR'
     )
     thunk_names += ' ciaa_SetICR ciab_SetICR' if c3 else ' cia_SetICR'

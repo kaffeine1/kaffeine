@@ -51,8 +51,9 @@ endif
 
 vpath %.c $(ENGINE) .
 
+.PHONY: check-sweep
 .PHONY: all check check-fpu-fmove check-fpu-round check-fpu-arith check-fpu-muldiv check-fpu-cond \
-        check-fpu-fmovem check-fpu-misc check-fpu-exc clean
+        check-fpu-fmovem check-fpu-misc check-fpu-trans check-fpu-trig check-fpu-exc clean
 
 all: $(BUILD)/asan/m68kjit_host_tests $(BUILD)/o2/m68kjit_host_tests $(BUILD)/o2/m68kjit_moira_compare
 
@@ -72,9 +73,13 @@ $(BUILD)/o2/%.o: %.c $(HEADERS)
 	@mkdir -p $(@D)
 	$(CC) $(O2FL) -c $< -o $@
 
+$(BUILD)/asan/m68kjit_translate.o $(BUILD)/o2/m68kjit_translate.o: \
+    $(ENGINE)/m68kjit_fpu_trig_table.h
+
 $(BUILD)/asan/m68kjit_host_tests.o $(BUILD)/o2/m68kjit_host_tests.o: \
     regressions/test_fpu_fmove.c regressions/test_fpu_round.c regressions/test_fpu_arith.c \
-    regressions/test_fpu_cond.c regressions/test_fpu_fmovem.c regressions/test_fpu_misc.c regressions/test_fpu_exc.c
+    regressions/test_fpu_cond.c regressions/test_fpu_fmovem.c regressions/test_fpu_misc.c regressions/test_fpu_exc.c \
+    regressions/test_fpu_delivery.c regressions/test_fpu_trans.c regressions/test_fpu_trig.c
 
 $(BUILD)/o2/m68kjit_moira_compare.o: m68kjit_moira_compare.cpp $(HEADERS)
 	@mkdir -p $(@D)
@@ -89,12 +94,16 @@ $(BUILD)/o2/m68kjit_host_tests: $(NAMES:%=$(BUILD)/o2/%.o)
 $(BUILD)/o2/m68kjit_moira_compare: $(ENGINE_NAMES:%=$(BUILD)/o2/%.o) $(BUILD)/o2/m68kjit_moira_compare.o
 	$(CXX) -o $@ $^
 
-check: all check-fpu-round check-fpu-arith check-fpu-muldiv check-fpu-cond check-fpu-fmovem check-fpu-misc check-fpu-exc
+check: all check-fpu-round check-fpu-arith check-fpu-muldiv check-fpu-cond check-fpu-fmovem \
+       check-fpu-misc check-fpu-trans check-fpu-trig check-fpu-exc
 	ASAN_OPTIONS=halt_on_error=1:abort_on_error=0:detect_leaks=0 \
 	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
 	$(BUILD)/asan/m68kjit_host_tests
 	$(BUILD)/o2/m68kjit_host_tests
 	$(BUILD)/o2/m68kjit_moira_compare $(COMPARE)
+
+check-sweep: $(BUILD)/o2/m68kjit_moira_compare
+	$(BUILD)/o2/m68kjit_moira_compare --sweep $(SWEEP)
 
 check-fpu-fmove: $(BUILD)/asan/m68kjit_host_tests $(BUILD)/o2/m68kjit_host_tests
 	ASAN_OPTIONS=halt_on_error=1:abort_on_error=0:detect_leaks=0 \
@@ -162,6 +171,30 @@ check-fpu-misc: $(BUILD)/asan/m68kjit_host_tests $(BUILD)/o2/m68kjit_host_tests 
 	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
 	$(BUILD)/asan/m68kjit_host_tests --fpu-misc $(BUILD)/fpu-misc-vectors.txt
 	$(BUILD)/o2/m68kjit_host_tests --fpu-misc $(BUILD)/fpu-misc-vectors.txt
+
+$(BUILD)/fpu-trans-vectors.txt: regressions/run_fpu_trans.py
+	@mkdir -p $(@D)
+	$(PYTHON) -B $< --write-vectors $@
+
+check-fpu-trans: $(BUILD)/asan/m68kjit_host_tests $(BUILD)/o2/m68kjit_host_tests \
+                 $(BUILD)/fpu-trans-vectors.txt
+	ASAN_OPTIONS=halt_on_error=1:abort_on_error=0:detect_leaks=0 \
+	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+	$(BUILD)/asan/m68kjit_host_tests --fpu-trans $(BUILD)/fpu-trans-vectors.txt
+	$(BUILD)/o2/m68kjit_host_tests --fpu-trans $(BUILD)/fpu-trans-vectors.txt
+
+$(BUILD)/fpu-trig-vectors.txt: regressions/run_fpu_trig.py regressions/run_fpu_trans.py \
+                              regressions/run_fpu_arith.py regressions/run_fpu_muldiv.py \
+                              regressions/run_fpu_round.py
+	@mkdir -p $(@D)
+	$(PYTHON) -B $< --write-vectors $@
+
+check-fpu-trig: $(BUILD)/asan/m68kjit_host_tests $(BUILD)/o2/m68kjit_host_tests \
+                $(BUILD)/fpu-trig-vectors.txt
+	ASAN_OPTIONS=halt_on_error=1:abort_on_error=0:detect_leaks=0 \
+	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+	$(BUILD)/asan/m68kjit_host_tests --fpu-trig $(BUILD)/fpu-trig-vectors.txt
+	$(BUILD)/o2/m68kjit_host_tests --fpu-trig $(BUILD)/fpu-trig-vectors.txt
 
 check-fpu-exc: $(BUILD)/asan/m68kjit_host_tests $(BUILD)/o2/m68kjit_host_tests
 	ASAN_OPTIONS=halt_on_error=1:abort_on_error=0:detect_leaks=0 \

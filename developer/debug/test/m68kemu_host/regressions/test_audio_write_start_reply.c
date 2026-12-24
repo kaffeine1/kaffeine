@@ -30,6 +30,7 @@ typedef bool BOOL;
 #define MEMF_CLEAR 2
 #define IOF_QUICK 1
 #define IOERR_OPENFAIL (-1)
+#define IOERR_UNITBUSY (-6)
 #define IOERR_ABORTED (-2)
 #define IOERR_NOCMD (-3)
 #define IOERR_BADLENGTH (-4)
@@ -66,7 +67,9 @@ typedef bool BOOL;
 #define D(log)
 #define timeval FixtureTimeVal
 
-struct Device { int unused; };
+#define M68K_LIB_VERSION 20
+#define M68K_LIB_REVISION 22
+struct Device { struct { UWORD lib_Version, lib_Revision; } dd_Library; };
 struct Unit;
 struct Task { ULONG tc_SigAlloc; };
 struct Node {
@@ -116,12 +119,21 @@ struct InputEvent {
 };
 
 #include "audio_map.inc"
+struct M68KChild;
+struct M68KHoldWaiter {
+    struct M68KHoldWaiter *next;
+    struct Task *task;
+};
 struct M68KEmuContext {
     UBYTE *mem;
+    struct { ULONG depth; } gil;
+    APTR emu_task;
     ULONG mem_size, num_libs, num_shadows;
-    BOOL trace_calls, trace_end;
+    BOOL trace_calls, trace_end, eng_kept, faulted;
     char program_name[32];
     struct M68KIoMap ioreqs[M68KEMU_MAX_IOREQS];
+    struct M68KChild *held_children;
+    struct M68KHoldWaiter *hold_exiting;
     struct MsgPort *retired_twins;
     UWORD num_port_twins;
     struct M68KPaula *paula;
@@ -138,6 +150,8 @@ struct Cpu { ULONG a[2], d[2]; };
 
 static void bug(const char *format, ...) {}
 static void m68k_log(struct M68KEmuContext *ctx, const char *format, ...) {}
+static void m68k_child_hold_clear(struct M68KEmuContext *ctx, ULONG slot) {}
+static void m68k_child_holds_cleanup(struct M68KEmuContext *ctx, BOOL free_mem) {}
 
 static struct Task task;
 static struct Device audio;
@@ -268,15 +282,19 @@ ULONG shadow_register(struct M68KEmuContext *ctx, ULONG addr, void *native, UWOR
 static ULONG M68KEmu_GetA(void *cpu, int reg) { return ((struct Cpu *)cpu)->a[reg]; }
 static ULONG M68KEmu_GetD(void *cpu, int reg) { return ((struct Cpu *)cpu)->d[reg]; }
 static ULONG M68KEmu_FindLibBase(struct M68KEmuContext *ctx, CONST_STRPTR name) { return opens ? 0x200 : 0; }
-static ULONG M68KEmu_SetupLibBase(struct M68KEmuContext *ctx, ULONG num, CONST_STRPTR name,
-                                 ULONG vectors, const struct M68KThunkEntry *tab, ULONG count,
-                                 void *extra, ULONG n)
+static ULONG M68KEmu_SetupDeviceOrResource(struct M68KEmuContext *ctx, const char *name,
+                                           UWORD vectors, const struct M68KThunkEntry *tab,
+                                           ULONG count)
 {
+    (void)ctx; (void)name;
+    (void)vectors; (void)tab; (void)count;
     return 0x200;
 }
 static ULONG m68k_bptr_out(struct M68KEmuContext *ctx, BPTR b) { return b; }
 static void m68k_gil_release(struct M68KEmuContext *ctx) {}
+static void m68k_gil_release_wait(struct M68KEmuContext *ctx) { m68k_gil_release(ctx); }
 static void m68k_gil_obtain(struct M68KEmuContext *ctx) {}
+static BOOL m68k_guest_write_guarded(struct M68KEmuContext *ctx, ULONG addr, ULONG size) { return FALSE; }
 static void AddTime(struct timeval *d, const struct timeval *s) {}
 static void SubTime(struct timeval *d, const struct timeval *s) {}
 static LONG CmpTime(const struct timeval *d, const struct timeval *s) { return 0; }
@@ -382,9 +400,36 @@ void m68k_paula_attach(struct M68KEmuContext *ctx, struct IORequest *io);
 void m68k_paula_free(struct M68KEmuContext *ctx);
 #endif
 BOOL m68k_release_audio_copy(struct M68KEmuContext *ctx, struct M68KIoMap *m);
+IPTR m68k_AbortIO(struct M68KEmuContext *ctx, void *cpu);
 static void Delay(ULONG ticks)
 {
     /* The fixture only waits for replies it has already completed. */
+    abort();
+}
+
+static BOOL m68k_wait_timer(struct M68KEmuContext *ctx, const struct M68KIoMap *m)
+{
+    (void)ctx;
+    (void)m;
+    return FALSE;  /* No running CPU in this fixture. */
+}
+
+static BOOL m68k_task_removed(struct M68KEmuContext *ctx)
+{
+    (void)ctx;
+    return FALSE;
+}
+
+static const BOOL *m68k_task_stop_flag(struct M68KEmuContext *ctx)
+{
+    (void)ctx;
+    return NULL;
+}
+
+static void m68k_exec_detach(struct M68KEmuContext *ctx, struct Task *task)
+{
+    (void)ctx;
+    (void)task;
     abort();
 }
 
