@@ -89,7 +89,8 @@ static auto *const child_task = child_irq_task();
 enum class ArmInWait { none, vblank, intena, cia, earlier_cia };
 
 enum class TimerCase {
-    none, single, shared, abort, ignored, foreign, predicate, packet_waitchar, packet_read
+    none, single, shared, abort, ignored, foreign, predicate, packet_waitchar, packet_read,
+    packet_console
 };
 static constexpr ULONG TIMER_IO = 0x3800;
 static constexpr ULONG REPLY_SIG = 1u << 17;
@@ -137,7 +138,8 @@ static TestHost host;
 
 static bool packet_case()
 {
-    return host.timer_case == TimerCase::packet_waitchar || host.timer_case == TimerCase::packet_read;
+    return host.timer_case == TimerCase::packet_waitchar || host.timer_case == TimerCase::packet_read ||
+        host.timer_case == TimerCase::packet_console;
 }
 
 extern "C" void m68k_sync_windowptr(M68KEmuContext *ctx)
@@ -846,7 +848,7 @@ static bool run_predicate(M68KEmuContext *ctx)
 static bool run_packet_call(M68KEmuContext *ctx, TimerCase mode)
 {
     const bool reading = mode != TimerCase::packet_waitchar;
-    child_interactive = !reading;
+    child_interactive = mode != TimerCase::packet_read;
     unsigned logs = refusal_lines;
     child_unlocks = 0;
     ctx->trace_end = TRUE;
@@ -948,7 +950,8 @@ static bool run_packet_call(M68KEmuContext *ctx, TimerCase mode)
 
 static bool run_timer(M68KEmuContext *ctx, TimerCase mode)
 {
-    if (mode == TimerCase::packet_waitchar || mode == TimerCase::packet_read)
+    if (mode == TimerCase::packet_waitchar || mode == TimerCase::packet_read ||
+        mode == TimerCase::packet_console)
         return run_packet_call(ctx, mode);
     if (mode == TimerCase::predicate)
         return run_predicate(ctx);
@@ -1383,6 +1386,8 @@ int main(int argc, char **argv)
                     TimerCase::packet_waitchar);
     ok &= test_case("file Read with VBlank servers", 3, true, false, ArmInWait::none,
                     TimerCase::packet_read);
+    ok &= test_case("console Read with VBlank servers", 3, true, false, ArmInWait::none,
+                    TimerCase::packet_console);
     ok &= test_case("predicate wait with late CIA-A", 0, true, true,
                     ArmInWait::earlier_cia, TimerCase::predicate);
     for (auto mode : {TimerCase::single, TimerCase::shared, TimerCase::abort,

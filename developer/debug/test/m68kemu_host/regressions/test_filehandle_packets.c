@@ -425,7 +425,8 @@ static void Signal(struct Task *task, ULONG mask)
 
 enum PacketCase {
     IMMEDIATE, PERIODS, DELAYED, FOREIGN, FOREIGN_WAKE, OLD_REPLY, STALE_WAKE,
-    REMOVED, FAULT, NO_TIMER, NO_PACKET, NO_PORT, BAD_MEMORY, BAD_TYPE, NULL_DEST, STOPPED
+    REMOVED, FAULT, NO_TIMER, NO_PACKET, NO_PORT, BAD_MEMORY, BAD_TYPE, NULL_DEST, STOPPED,
+    TYPED_IN_SERVER
 };
 /* What a second task of the program does in DOS once it has the lock */
 enum PeerCall {
@@ -1882,6 +1883,8 @@ static void handle_packet(struct DosPacket *dp, struct MsgPort *port, struct Msg
           dp->dp_Arg3 == script->args[2]);
     CHECK(!dp->dp_Arg4 && !dp->dp_Arg5 && !dp->dp_Arg6 && !dp->dp_Arg7);
     CHECK(!dp->dp_Res1 && !dp->dp_Res2 && script->timers == 1);
+    if (interactive && dp->dp_Type == ACTION_READ)
+        break_task = dp->dp_Port->mp_SigTask;
     script->sends++;
     if (script->scenario == FOREIGN)
     {
@@ -1914,6 +1917,8 @@ static ULONG m68k_chipset_wait_us(const struct M68KEmuContext *ctx, ULONG vbr, u
     assert(ctx == script->ctx && !vbr && !ipl && gil);
     if (script->scenario == REMOVED || script->scenario == FAULT ||
         script->scenario == FOREIGN_WAKE)
+        return 17000;
+    if (script->scenario == TYPED_IN_SERVER)
         return 17000;
     return (script->scenario == PERIODS && script->periods < 2) ? 17000 : UINT32_MAX;
 }
@@ -1966,6 +1971,11 @@ static void M68KEmu_ServiceWaitIRQs(const struct M68KEmuContext *ctx, const void
     }
 #endif
     script->irqs++;
+    if (script->action == ACTION_READ)
+        CHECK((pinned != NULL) == script->pin);
+    /* The user ends the line while the interrupt handler runs. */
+    if (script->scenario == TYPED_IN_SERVER)
+        packet_reply();
 }
 
 static void m68k_gil_release_wait(struct M68KEmuContext *ctx)
@@ -2012,7 +2022,10 @@ static ULONG Wait(ULONG mask)
         if (s->scenario == PERIODS && !s->periods)
         {
             CHECK(!(running->pending & SIGBREAKF_CTRL_C));
-            running->pending |= SIGBREAKF_CTRL_C;
+            if (interactive && s->action == ACTION_READ)
+                break_task->pending |= SIGBREAKF_CTRL_C;
+            else
+                running->pending |= SIGBREAKF_CTRL_C;
         }
         CHECK(s->periods == s->irqs);
         s->periods++;
@@ -2533,6 +2546,8 @@ static void run_read(struct M68KEmuContext *ctx, ULONG handle, BPTR native, ULON
         CHECK(s.irqs == 2 && s.sleeps == 3 && s.waits == 3);
     if (scenario == DELAYED)
         CHECK(s.waits == 1 && s.sleeps == 1);
+    if (scenario == TYPED_IN_SERVER)
+        CHECK(s.waits == 1 && s.sleeps == 1 && s.irqs == 1);
     if (scenario == NO_TIMER)
         CHECK(s.waits == 1 && !s.sleeps && !s.irqs);
     if (scenario == FAULT || scenario == REMOVED)
@@ -2573,6 +2588,32 @@ static void refused_read(struct M68KEmuContext *ctx, ULONG handle, ULONG addr)
     main_state.cur_cpu = NULL;
 }
 
+/* A console sends CTRL-C to the task whose read it saw last. That must be the
+   task that waits, whoever used the console before and whatever another task
+   tries during the read. CTRL-C does not end the read: the line does. */
+static void console_reads(struct M68KEmuContext *ctx, ULONG file)
+{
+    const ULONG stack = STACK + 1, heap = BLOCK + 1;
+
+    interactive = TRUE;
+    CHECK(IsInteractive(opened));
+    break_task = &peer;
+    run_read(ctx, file, opened, heap, 4, PERIODS, PEER_IDLE, "go\n", 3, 0);
+    CHECK(break_task == &caller);
+    run_read(ctx, file, opened, stack, 4, PERIODS, PEER_IDLE, "go\n", 3, 0);
+    /* Each line reaches the program once, also one typed in the handler. */
+    run_read(ctx, file, opened, heap, 4, TYPED_IN_SERVER, PEER_IDLE, "one\n", 4, 0);
+    run_read(ctx, file, opened, stack, 4, TYPED_IN_SERVER, PEER_IDLE, "two\n", 4, 0);
+    run_read(ctx, file, opened, heap, 4, IMMEDIATE, PEER_IDLE, NULL, 0, 0);
+    break_task = &peer;
+    run_read(ctx, file, opened, heap, 4, DELAYED, PEER_WRITES_AND_ENDS, "go\n", 3, 0);
+    run_read(ctx, file, opened, heap, 4, DELAYED, PEER_READS_SAME, "go\n", 3, 0);
+    run_read(ctx, file, opened, heap, 4, FAULT, PEER_IDLE, "go\n", 3, 0);
+    run_read(ctx, file, opened, heap, 4, REMOVED, PEER_IDLE, "go\n", 3, 0);
+    drop_reply(&main_state);
+    interactive = FALSE;
+}
+
 static void test_read(struct M68KEmuContext *ctx)
 {
     struct FileHandle nil = {0};
@@ -2605,10 +2646,10 @@ static void test_read(struct M68KEmuContext *ctx)
     run_read(ctx, file, opened, BLOCK + 1, 4, BAD_MEMORY, PEER_IDLE, NULL, 0, 0);
     run_read(ctx, file, opened, BLOCK + 1, 4, NO_PACKET, PEER_IDLE, NULL, 0, 0);
     drop_reply(&main_state);
+    console_reads(ctx, file);
 
-    /* DOS keeps these: no handler, nothing armed, a console or a pipe, a
-       caller in a nested call, and buffers that no single block or the fixed
-       stack holds */
+    /* DOS keeps these: no handler, nothing armed, a caller in a nested call,
+       and buffers that no single block or the fixed stack holds */
     native_read(ctx, 0, BNULL, BLOCK, 4);
     native_read(ctx, empty, MKBADDR(&nil), BLOCK, 4);
     source_armed = FALSE;
@@ -2616,7 +2657,7 @@ static void test_read(struct M68KEmuContext *ctx)
     interactive = TRUE;
     native_read(ctx, file, opened, BLOCK, 4);
     source_armed = TRUE;
-    native_read(ctx, file, opened, BLOCK, 4);
+    native_read(ctx, file, opened, STACK - 1, 4);
     interactive = FALSE;
     main_state.nest_depth = 1;
     native_read(ctx, file, opened, BLOCK, 4);

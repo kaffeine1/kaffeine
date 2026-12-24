@@ -3902,12 +3902,10 @@ static IPTR thunk_dos_Read(struct M68KEmuContext *ctx, void *cpu)
         return -1;
 
     /* A negative length has no span to protect. DOS decides what it means.
-       A file answers without help, so it takes the packet only while an
-       interrupt handler of the program is waiting to run. The choice is made
-       once: a handler installed during a native Read() waits for its end.
-       A console or a pipe keeps the native call. */
+       A file, a console or a pipe takes the packet only while an interrupt
+       handler of the program is waiting to run. The choice is made once: a
+       handler installed during a native Read() waits for its end. */
     BOOL eligible = native && length >= 0 && dos_packet_caller(ctx, cpu, native, me, ts) &&
-        !IsInteractive(native) &&
         m68k_chipset_wait_source(ctx, M68KEmu_GetVBR(cpu), (M68KEmu_GetSR(cpu) >> 8) & 7);
     struct MsgPort *dest = eligible ? m68k_fh_handler(native) : NULL;
     struct M68KHeapPin pin = {0};
