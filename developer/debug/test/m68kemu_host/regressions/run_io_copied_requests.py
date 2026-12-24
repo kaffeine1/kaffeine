@@ -41,9 +41,15 @@ def prepare(root, output):
     lookup = ''.join(extract_function(bridge / 'm68kemu_shadow.c', name)
                      for name in ('is_window_shadow', 'm68k_windowptr_in'))
     (output / 'io_copy_bridge.inc').write_text(
+        definitions((bridge / 'm68kemu_offsets.h').read_text(), ('CIA_ECLOCK',)) +
         lookup + console_units(root, output) + device_bridge(source, intern))
     thunks = (root / 'rom/m68kemu/m68kemu_thunks.c').read_text()
     shadow = (root / 'rom/m68kemu/m68kemu_shadow.c').read_text()
+    init = extract_function(bridge / 'm68kemu_shadow.c', 'shadow_init_execbase')
+    rate = init[init.index('lib->lib_Revision);') + len('lib->lib_Revision);'):
+                init.index("    /* exec's ID string")]
+    (output / 'clock_rate.inc').write_text(
+        'static void init_clock_rate(struct M68KEmuContext *ctx, ULONG m68k_base)\n{\n' + rate + '}\n')
     offsets = definitions((bridge / 'm68kemu_offsets.h').read_text(),
                           ('M68K_WIN_MENUSTRIP', 'M68K_WIN_USERPORT',
                            'M68K_WIN_FLAGS', 'M68K_WIN_FLAGS_SYNC'))

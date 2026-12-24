@@ -13,6 +13,7 @@ typedef void *APTR;
 typedef char *STRPTR;
 typedef const char *CONST_STRPTR;
 typedef uint32_t ULONG;
+typedef uint64_t UQUAD;
 typedef uintptr_t IPTR, BPTR;
 typedef int32_t LONG;
 typedef uint16_t UWORD;

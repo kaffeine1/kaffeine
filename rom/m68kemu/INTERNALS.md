@@ -2031,7 +2031,7 @@ private ones) are left out.
 | `shadow_destroy(ctx, layout, m68k_addr)` | Remove from the registry, free the m68k block. |
 | `shadow_find_layout(name)` | Linear scan of `shadow_gen_layouts[]`. |
 | `shadow_create_by_name(ctx, name, native)` | `shadow_find_layout` + `shadow_create`. |
-| `shadow_init_execbase(ctx, m68k_base, native)` | ExecBase init: syncs the layout, leaves the unmapped `AttnFlags` to `M68KEmu_Execute()`, sets `VBlankFrequency`/`PowerSupplyFrequency` = 50, `ThisTask` → a 228-byte Process stand-in with a 64-byte CLI (`cli_DefaultStack` 4096, `cli_CommandName`), `pr_CIS`/`pr_COS`, `ex_EClockFrequency`, `lib_IdString` -> ROM copy, the `MemList` with the two region MemHeaders, empty `LibList`/`DeviceList`/`ResourceList` (then publishes the bases made so far), and, through `m68k_execbase_private()`, five empty lists in the program's memory (`IntrList`, `PortList`, `TaskReady`, `TaskWait`, `SemaphoreList`) and the scheduler fields with values the emulator owns (`IdleCount`, `DispCount` 0, `Quantum`, `Elapsed` 4, `SysFlags`, `AttnResched` 0, `IDNestCnt`, `TDNestCnt`). Exec keeps these per CPU, for its scheduler alone or behind its own locks, so nothing of them comes from the native ExecBase. |
+| `shadow_init_execbase(ctx, m68k_base, native)` | ExecBase init: syncs the layout, leaves the unmapped `AttnFlags` to `M68KEmu_Execute()`, sets `VBlankFrequency`/`PowerSupplyFrequency` = 50, `ThisTask` → a 228-byte Process stand-in with a 64-byte CLI (`cli_DefaultStack` 4096, `cli_CommandName`), `pr_CIS`/`pr_COS`, `ex_EClockFrequency` = 709379, `lib_IdString` -> ROM copy, the `MemList` with the two region MemHeaders, empty `LibList`/`DeviceList`/`ResourceList` (then publishes the bases made so far), and, through `m68k_execbase_private()`, five empty lists in the program's memory (`IntrList`, `PortList`, `TaskReady`, `TaskWait`, `SemaphoreList`) and the scheduler fields with values the emulator owns (`IdleCount`, `DispCount` 0, `Quantum`, `Elapsed` 4, `SysFlags`, `AttnResched` 0, `IDNestCnt`, `TDNestCnt`). Exec keeps these per CPU, for its scheduler alone or behind its own locks, so nothing of them comes from the native ExecBase. |
 | `shadow_register(ctx, m68k_addr, native, type)` | Append to `shadow_map[]`; when full, logs once which two types fill it and returns 0. |
 | `shadow_lookup(ctx, m68k_addr)` | Linear scan by m68k address, returns the native pointer or NULL. |
 | `shadow_remove(ctx, m68k_addr)` | Linear scan + swap-with-last removal. |
@@ -2671,6 +2671,19 @@ native seglist record and child record are freed.
 A native child's exit hook clears its
 registry slot and releases its context reference. The last release can
 run context cleanup.
+
+The program's E clock is the native one at the PAL rate of 709379 Hz.
+`ReadEClock()` scales the native count, rounding down, and returns that rate,
+which `shadow_init_execbase()` also stores in `ex_EClockFrequency`. For a
+`TR_ADDREQUEST` on `UNIT_ECLOCK` or `UNIT_WAITECLOCK`, `timer_eclock_in()`
+scales the count in the native request, rounding up. The unit stays the
+same and the program's own words are not touched. The native timer waits on
+the clock that `ReadEClock()` reads, so nothing has to be sampled at the
+submission. If the native clock can represent the scaled count, a deadline
+ends at the first native tick at which the program's clock has reached it.
+A larger count is held to the end of the native clock's range:
+`eclock_scale()` passes the largest 64-bit count for both units. Everything
+after the submission is the same for all units.
 
 For a pending `timer.device` request, `WaitIO()` uses the same sleep and
 interrupt dispatch as Exec `Wait()`. It checks the exact request before
@@ -3550,7 +3563,7 @@ wait and task-exit definitions from the selected source tree.
 | Paula allocations | regressions/run_chipset_bus.py, test_audio_allocations.inc | lock replies, reload after the handler, exit of a locking task, independent keys, partial frees and takeover |
 | device reply interrupts | regressions/run_device_softint.py, test_device_softint.inc | private wake, callback registers, resubmission, delays, a private DOS wait, collection and retirement |
 | unlocked audio vectors | regressions/run_audio_vector.py, test_audio_vector.inc | grouped DMA starts and reloads, level 4 dispatch, stop and key loss |
-| copied non-audio IORequests | regressions/run_io_copied_requests.py, test_io_copied_requests.c | timer, keyboard, console and input copies through the request paths, clipboard writes, update and reads across requests, clipboard, trackdisk and keyboard refusals with separate replies, unmatched copies, owner close with completing and stalled copies, slot pressure, saved results, address reuse and teardown |
+| copied non-audio IORequests | regressions/run_io_copied_requests.py, test_io_copied_requests.c | timer, keyboard, console and input copies through the request paths, clipboard writes, update and reads across requests, clipboard, trackdisk and keyboard refusals with separate replies, unmatched copies, owner close with completing and stalled copies, slot pressure, saved results, address reuse and teardown; the PAL E clock and its waits on native clocks of several rates |
 | input close and drain | regressions/run_input_close_drain_race.py, test_input_close_drain_race.c | a drain during handler removal, deferred close and replacement during a close delay |
 
 `make test` runs all of them; `make test-memory-bounds` and
@@ -3727,6 +3740,15 @@ Messages the code prints mark the first group.
 
 Further limitations visible in the code:
 
+- The program's E clock has the resolution of the native one and jumps with
+  it. The PC timer counts its E clock from the system time, so setting that
+  time moves the program's clock and its `UNIT_WAITECLOCK` deadlines too.
+- An E clock count above (2^64 - 1) * 709379 / native rate does not fit in
+  the native clock. That is above 10967107112308292139 ticks at 1193180 Hz
+  and above 13085732864264008015 at 1000000 Hz. A deadline that large ends
+  with the native clock's range, before the program's clock has reached it.
+  The native timer keeps a delay that would pass the end of its range until
+  it is aborted.
 - Program memory bounds cannot identify allocation boundaries. If a
   clipboard request declares 52 bytes or more in `mn_Length` and its
   allocation is smaller, the bridge reads the next four bytes as an ID

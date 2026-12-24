@@ -32,7 +32,12 @@ def audio_device_bridge(root, source, intern):
     # The stubs supply the host Exec calls. Keep the device map, dispatch
     # table and the audio request paths wired together as in production.
     bridge = source[source.index('void *shadow_lookup'):]
-    bridge = device_commands(root) + device_prelude(intern) + bridge
+    timer = (root / 'compiler/include/devices/timer.h').read_text(encoding='latin1')
+    offsets = (root / 'rom/m68kemu/m68kemu_offsets.h').read_text()
+    clock = ''.join(re.search(rf'^#define[ \t]+{name}[ \t]+.*$', text, re.M)[0] + '\n' for text, name in (
+        (timer, 'TR_ADDREQUEST'), (timer, 'UNIT_ECLOCK'), (timer, 'UNIT_WAITECLOCK'),
+        (offsets, 'CIA_ECLOCK')))
+    bridge = device_commands(root) + clock + device_prelude(intern) + bridge
     start = bridge.index('/* The m68k InputEvent union')
     end = bridge.index('static struct InputEvent input_events', start)
     # A call to either input-only operation is a dispatch error in these tests.
