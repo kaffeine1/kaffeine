@@ -359,6 +359,7 @@ struct M68KEmuContext
         UWORD paula_key[4]; /* of those, the ones that seem to have the channels */
         struct M68KPaulaGrant *paula_spare; /* record for the allocation that this request asks for */
         BOOL paula_saved;   /* what this request allocated or freed is recorded there */
+        struct Task *paula_task[4]; /* submitters of their ADCMD_LOCKs */
     } ioreqs[M68KEMU_MAX_IOREQS];
     UWORD num_console_units;
     struct M68KChild *held_children; /* exited children awaiting their own I/O */

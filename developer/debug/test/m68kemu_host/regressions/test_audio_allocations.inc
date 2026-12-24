@@ -101,7 +101,7 @@ static bool playing(std::array<WORD, ADHARD_CHANNELS> keys)
     return true;
 }
 
-static void start_voices(AROSMoira &cpu)
+static void start_voices(AROSMoira &cpu, UWORD channels = DMA_AUDIO)
 {
     for (unsigned ch = 0; ch < ADHARD_CHANNELS; ++ch)
     {
@@ -109,7 +109,7 @@ static void start_voices(AROSMoira &cpu)
         cpu.write16(reg + 2, 0x200 + 16 * ch);
         cpu.write16(reg + 4, 4);
     }
-    cpu.write16(CUSTOM_BASE + CUSTOM_DMACON, 0x8000 | DMA_MASTER | DMA_AUDIO);
+    cpu.write16(CUSTOM_BASE + CUSTOM_DMACON, 0x8000 | DMA_MASTER | channels);
 }
 
 static void lose_repeat(AROSMoira &cpu, IOAudio &holder)
@@ -253,6 +253,65 @@ static void test_channel_takeover(AROSMoira &cpu)
     m68k_paula_free(ctx);
 }
 
+static void queue_theft(IOAudio &lock)
+{
+    lock.ioa_Request.io_Error = ADIOERR_CHANNELSTOLEN;
+    reply_audio(&lock.ioa_Request);
+}
+
+static void collect_theft(M68KEmuContext *ctx, MsgPort &port, unsigned index)
+{
+    auto &slot = ctx->ioreqs[index];
+    auto *msg = GetMsg(&port);
+    expect("retirement leaves the lock notification on its own port",
+           msg == &slot.native->io_Message && slot.queued && slot.pending, 1);
+    if (msg)
+        expect("the request bridge copies out the theft exactly once",
+               m68k_ioreq_getmsg(ctx, msg) == slot.m68k &&
+               ctx->mem[slot.m68k + IO_ERROR] == static_cast<UBYTE>(ADIOERR_CHANNELSTOLEN) &&
+               ctx->mem[slot.m68k + IO_MSGTYPE] == NT_REPLYMSG && !slot.queued && !slot.pending &&
+               msg->mn_Node.ln_Type == NT_FREEMSG && !GetMsg(&port), 1);
+}
+
+static void test_locked_subset(AROSMoira &cpu)
+{
+    auto *ctx = cpu.ctx;
+    IOAudio group{}, peer{};
+    audio_result(ctx, 0, group, ADCMD_ALLOCATE, 3, 17);
+    audio_result(ctx, 1, peer, ADCMD_ALLOCATE, 12, 23);
+    IOAudio lock = group;
+    lock.ioa_Request.io_Command = ADCMD_LOCK;
+    lock.ioa_Request.io_Message.mn_Node.ln_Type = NT_MESSAGE;
+    auto &slot = ctx->ioreqs[2];
+    slot.native = &lock.ioa_Request;
+    MsgPort port{};
+    NEWLIST(&port.mp_MsgList);
+    slot.native->io_Message.mn_ReplyPort = &port;
+    slot.kind = DEV_AUDIO;
+    slot.m68k = 0x5100;
+    slot.audio_owner = &ctx->ioreqs[0];
+    slot.submitter = FindTask(nullptr);
+    slot.pending = slot.queued = true;
+    cpu.write16(0xDFF09A, INTF_SETCLR | INTF_AUD0);
+    start_voices(cpu);
+    cpu.write16(0xDFF09A, INTF_AUD0);
+
+    lock.ioa_Request.io_Unit = reinterpret_cast<Unit *>(2);
+    complete_audio(0, IOERR_ABORTED);
+    audio_result(ctx, 0, group, ADCMD_FREE, 1, 17);
+    expect("partial FREE preserves the other locked voice and its task",
+           playing({0, 17, 23, 23}) && !ctx->ioreqs[0].paula_task[0] &&
+           ctx->ioreqs[0].paula_task[1] == slot.submitter &&
+           (ctx->chipset.intreq & (INTF_AUD0 | INTF_AUD1)) == INTF_AUD1, 1);
+    queue_theft(lock);
+    poll(cpu, 0, 1024);
+    expect("lock theft drops the remaining locked voice without stopping the peer",
+           playing({0, 0, 23, 23}) && !(ctx->chipset.intreq & INTF_AUD1) &&
+           !(ctx->chipset.dmacon & 3) && m68k_paula_holder(ctx, &peer.ioa_Request), 1);
+    collect_theft(ctx, port, 2);
+    m68k_paula_free(ctx);
+}
+
 static M68KEmuContext::M68KIoMap *open_audio(AROSMoira &cpu, ULONG addr, UBYTE mask, WORD key)
 {
     auto *ctx = cpu.ctx;
@@ -269,9 +328,9 @@ static M68KEmuContext::M68KIoMap *open_audio(AROSMoira &cpu, ULONG addr, UBYTE m
     return io_find(ctx, addr);
 }
 
-static IORequest *submit_lock(M68KEmuContext *ctx, ULONG addr, UWORD mask, MsgPort &port)
+static IORequest *submit_lock(M68KEmuContext *ctx, ULONG addr, UWORD mask, MsgPort &port,
+                              ULONG original = 0x5000)
 {
-    constexpr ULONG original = 0x5000;
     ULONG reply = addr + IOA_SIZE;
     NEWLIST(&port.mp_MsgList);
     port.mp_SigTask = FindTask(NULL);
@@ -984,6 +1043,640 @@ static void test_busy_free(AROSMoira &cpu)
     audio_close(ctx, open, false);
 }
 
+static void test_masked_lock(AROSMoira &cpu)
+{
+    auto *ctx = cpu.ctx;
+    auto *open = open_audio(cpu, 0x5000, 3, 17);
+    MsgPort port{};
+    auto *lock = submit_lock(ctx, 0x5100, 3, port);
+    /* A source of a channel outside the lock has no bearing on it. */
+    cpu.write16(0xDFF09A, INTF_SETCLR | INTF_AUD2);
+    cpu.write16(0xDFF0A6, 3200);
+    audio_events.clear();
+    start_voices(cpu);
+    expect("locked channels with masked sources start with a request",
+           audio_events.size() == 2 && playing({17, 17, 0, 0}) &&
+           (ctx->chipset.intreq & (INTF_AUD0 | INTF_AUD1)) == (INTF_AUD0 | INTF_AUD1), 1);
+    cpu.write16(0xDFF09C, INTF_AUD0 | INTF_AUD1);
+    audio_events.clear();
+    complete_audio(0);
+    cpu.write16(0xDFF0A4, 3);
+    cpu.write16(0xDFF09A, INTF_SETCLR | INTF_AUD0);
+    poll(cpu, 0, 1024);
+    expect("a new length queues one endless repeat, also with the source enabled later",
+           audio_events.size() == 1 && audio_events[0][0] == CMD_WRITE && audio_events[0][1] == 1 &&
+           audio_events[0][8] == 0 && playing({17, 17, 0, 0}) &&
+           !(ctx->chipset.intreq & (INTF_AUD0 | INTF_AUD1)) &&
+           m68k_chipset_wait_us(ctx, 0, 0) > PAULA_WAIT_US, 1);
+    constexpr ULONG interrupt = 0x400;
+    m68k_write32(ctx, interrupt + 18, 0x800);
+    install_chipset_irq(ctx);
+    exec_irq(cpu, 162, INTB_AUD0, interrupt);
+    cpu.write16(0xDFF09A, INTF_SETCLR | INTF_INTEN);
+    /* Four words at period 3200 take 5120 E ticks. */
+    clock_lo += 5119;
+    poll(cpu, 0, 1024);
+    expect("no interrupt comes before the timed end", cpu.ipl, 0);
+    expect("a wait ends at the timed end", m68k_chipset_wait_us(ctx, 0, 0), 2);
+    ++clock_lo;
+    poll(cpu, 0, 1024);
+    expect("a source enabled after a new length interrupts at the timed end", cpu.ipl, 4);
+    cpu.write16(0xDFF09C, INTF_AUD0);
+    cpu.write16(0xDFF09A, INTF_INTEN);
+    queue_theft(*reinterpret_cast<IOAudio *>(lock));
+    poll(cpu, 0, 1024);
+    expect("lock theft also ends the repeats",
+           playing({}) && !ctx->chipset.paula && !(ctx->chipset.dmacon & 3), 1);
+    collect_theft(ctx, port, io_find(ctx, 0x5100) - ctx->ioreqs);
+    audio_close(ctx, open, false);
+}
+
+static void end_locks(AROSMoira &cpu, std::initializer_list<IORequest *> locks,
+                      std::initializer_list<MsgPort *> ports,
+                      std::initializer_list<M68KEmuContext::M68KIoMap *> opens)
+{
+    auto *ctx = cpu.ctx;
+    for (auto *lock : locks)
+        queue_theft(*reinterpret_cast<IOAudio *>(lock));
+    poll(cpu, 0, 1024);
+    auto port = ports.begin();
+    ULONG addr = 0x5100;
+    for (; port != ports.end(); ++port, addr += 0x100)
+        collect_theft(ctx, **port, io_find(ctx, addr) - ctx->ioreqs);
+    for (auto *open : opens)
+        audio_close(ctx, open, false);
+}
+
+constexpr UWORD AUD01 = INTF_AUD0 | INTF_AUD1;
+
+enum class BadBuffer { first_outside, first_refused, loop_outside, loop_refused };
+
+/* A masked lock whose sound cannot play sets no requests, as nothing starts or
+   ends. The next pointer and length must play and set them again. */
+static void test_masked_failure(AROSMoira &cpu, BadBuffer bad)
+{
+    static const char *const silent[] = {
+        "a first buffer outside memory sets no request", "a refused first buffer sets no later request",
+        "a loop outside memory sets no later request", "a refused loop sets no later request"};
+    const bool loop = bad == BadBuffer::loop_outside || bad == BadBuffer::loop_refused;
+    auto *ctx = cpu.ctx;
+    auto *open = open_audio(cpu, 0x5000, 1, 17);
+    MsgPort port{};
+    auto *lock = submit_lock(ctx, 0x5100, 1, port);
+    auto request = [&] { return (cpu.read16(0xDFF01E) & INTF_AUD0) != 0; };
+    cpu.write16(0xDFF0A2, bad == BadBuffer::first_outside ? 0xFFFC : 0x200);
+    cpu.write16(0xDFF0A4, 4);
+    cpu.write16(0xDFF0A6, 320);
+    cpu.write16(0xDFF096, 0x8201);
+    expect("only a buffer that starts sets a request", request(), bad != BadBuffer::first_outside);
+    cpu.write16(0xDFF09C, INTF_AUD0);
+    if (loop)
+    {
+        complete_audio(0);
+        cpu.write16(0xDFF0A2, bad == BadBuffer::loop_outside ? 0xFFFC : 0x300);
+        cpu.write16(0xDFF0A4, 4);
+    }
+    if (bad == BadBuffer::first_refused || bad == BadBuffer::loop_refused)
+        complete_audio(0, IOERR_BADLENGTH);
+    poll(cpu, 0, 1024);
+    /* Four words at period 320 take 512 E ticks. */
+    clock_lo += 512;
+    expect("only a pass that was accepted sets a request at its end",
+           request(), bad == BadBuffer::loop_outside);
+    cpu.write16(0xDFF09C, INTF_AUD0);
+    clock_lo += 512;
+    expect(silent[static_cast<int>(bad)], request() || !playing({}), 0);
+    audio_events.clear();
+    cpu.write16(0xDFF0A2, 0x400);
+    cpu.write16(0xDFF0A4, 3);
+    expect("the next pointer and length play", audio_events.size() == 1 &&
+           audio_events[0][4] == 0x400 && audio_events[0][5] == 6 && playing({17, 0, 0, 0}), 1);
+    expect("the buffer that plays sets its request", request(), 1);
+    cpu.write16(0xDFF09C, INTF_AUD0);
+    clock_lo += 383;
+    expect("its pass is timed from the start", request(), 0);
+    ++clock_lo;
+    expect("the end of its pass sets the request", request(), 1);
+    end_locks(cpu, {lock}, {&port}, {open});
+}
+
+/* The device goes on with the loop it has when the registers name no buffer. */
+static void test_masked_span(AROSMoira &cpu, ULONG lc, UWORD len)
+{
+    auto *ctx = cpu.ctx;
+    auto *open = open_audio(cpu, 0x5000, 1, 17);
+    MsgPort port{};
+    auto *lock = submit_lock(ctx, 0x5100, 1, port);
+    auto request = [&] { return (cpu.read16(0xDFF01E) & INTF_AUD0) != 0; };
+    cpu.write16(0xDFF0A2, 0x200);
+    cpu.write16(0xDFF0A4, 4);
+    cpu.write16(0xDFF0A6, 320);
+    cpu.write16(0xDFF096, 0x8201);
+    cpu.write16(0xDFF0A4, 2);
+    complete_audio(0);
+    cpu.write16(0xDFF09C, INTF_AUD0);
+    audio_events.clear();
+    cpu.write16(0xDFF0A2, lc);
+    cpu.write16(0xDFF0A4, len);
+    /* Four words at period 320 take 512 E ticks, then two take 256. */
+    clock_lo += 511;
+    expect("registers without a buffer do not end the pass early", request(), 0);
+    ++clock_lo;
+    expect("the pass that was sent sets its request at the end", request(), 1);
+    for (unsigned pass = 0; pass < 2; ++pass)
+    {
+        cpu.write16(0xDFF09C, INTF_AUD0);
+        clock_lo += 255;
+        expect("the loop that was sent keeps its length", request(), 0);
+        ++clock_lo;
+        expect("the loop that was sent sets a request at each end", request(), 1);
+    }
+    expect("the loop goes on without another write",
+           audio_events.empty() && playing({17, 0, 0, 0}), 1);
+
+    /* The device refuses the next loop, but the poll comes late. */
+    cpu.write16(0xDFF09C, INTF_AUD0);
+    cpu.write16(0xDFF0A2, 0x300);
+    cpu.write16(0xDFF0A4, 3);
+    while (audio_pending[0])
+        complete_audio(0, IOERR_BADLENGTH);
+    clock_lo += 1024;
+    expect("a failed write sets no request before the poll", request(), 0);
+    poll(cpu, 0, 1024);
+    clock_lo += 1024;
+    expect("nor after it", request(), 0);
+
+    /* This time the error comes after the poll has settled the timing. The
+       first pass has ended, so its request is the next one the poll checks. */
+    cpu.write16(0xDFF0A4, 4);
+    cpu.write16(0xDFF09C, INTF_AUD0);
+    audio_check_request = &ctx->chipset.paula->ch[0].one->ioa_Request;
+    audio_check_hook = [] { complete_audio(0, IOERR_BADLENGTH); };
+    poll(cpu, 0, 1024);
+    clock_lo += 1024;
+    expect("a write that fails during the poll sets no later request",
+           !audio_check_request && !audio_pending[0] && !request(), 1);
+    end_locks(cpu, {lock}, {&port}, {open});
+}
+
+/* The program keeps every audio source masked and waits in INTREQR. */
+static void test_masked_requests(AROSMoira &cpu)
+{
+    constexpr UWORD all = AUD01 | INTF_AUD2 | INTF_AUD3;
+    auto *ctx = cpu.ctx;
+    MsgPort ports[ADHARD_CHANNELS]{};
+    M68KEmuContext::M68KIoMap *opens[ADHARD_CHANNELS];
+    IORequest *locks[ADHARD_CHANNELS];
+    auto requests = [&] { return cpu.read16(0xDFF01E) & all; };
+
+    for (unsigned ch = 0; ch < ADHARD_CHANNELS; ++ch)
+    {
+        opens[ch] = open_audio(cpu, 0x5800 + ch * 0x100, 1U << ch, 17 + ch);
+        locks[ch] = submit_lock(ctx, 0x5100 + ch * 0x100, 1U << ch, ports[ch], 0x5800 + ch * 0x100);
+        cpu.write16(0xDFF0A6 + ch * 16, 320);
+    }
+    cpu.write16(0xDFF09A, INTF_SETCLR | INTF_INTEN);
+    expect("no audio request is set before DMA starts", requests(), 0);
+    start_voices(cpu);
+    expect("INTREQR shows the start of each masked channel", requests(), all);
+    expect("a masked request raises no interrupt", cpu.ipl, 0);
+    cpu.write16(0xDFF09C, all);
+    audio_events.clear();
+    for (unsigned ch = 0; ch < ADHARD_CHANNELS; ++ch)
+    {
+        complete_audio(ch);
+        cpu.write16(0xDFF0A4 + ch * 16, 2);
+    }
+    expect("each new length queues one endless repeat", audio_events.size() == 4 &&
+           audio_events[0][8] == 0 && audio_events[3][8] == 0, 1);
+    /* Four words at period 320 take 512 E ticks, then two take 256. */
+    clock_lo += 511;
+    expect("a cleared request stays clear within the pass", requests(), 0);
+    ++clock_lo;
+    expect("the end of the first pass sets the requests", requests(), all);
+    cpu.write16(0xDFF09C, INTF_AUD0);
+    clock_lo += 255;
+    expect("only the cleared request waits for the next end", requests(), all & ~INTF_AUD0);
+    ++clock_lo;
+    expect("the next pass has the new length", requests(), all);
+    cpu.write16(0xDFF09C, all);
+    clock_lo += 256;
+    cpu.write16(0xDFF0A4, 4);
+    expect("a due end is set after a new length", requests(), all);
+    cpu.write16(0xDFF09C, all);
+    clock_lo += 256;
+    expect("the pass that was due keeps the old length", requests(), all);
+    cpu.write16(0xDFF0A4, 2);
+    clock_lo += 512;
+    expect("the pass after it has the longer one", requests(), all);
+    cpu.write16(0xDFF09C, all);
+    clock_lo += 256 * 1000 + 128;
+    expect("a long gap sets each request once", requests(), all);
+    cpu.write16(0xDFF09C, all);
+    cpu.write16(0xDFF0A6, 640);
+    clock_lo += 128;
+    expect("a longer period delays the end of its own channel", requests(), all & ~INTF_AUD0);
+    clock_lo += 129;
+    expect("the slower pass ends after twice the time", requests(), all);
+
+    /* The word that is left after the stop sets one more request. */
+    cpu.write16(0xDFF09C, all);
+    cpu.write16(0xDFF096, DMA_AUDIO);
+    clock_lo += 1024;
+    expect("the stopped channels finish a word", requests(), all);
+    cpu.write16(0xDFF09C, all);
+    clock_lo += 1024;
+    expect("no pass is timed after DMA stops", requests(), 0);
+    for (unsigned ch = 0; ch < ADHARD_CHANNELS; ++ch)
+        cpu.write16(0xDFF0A6 + ch * 16, 62);
+    start_voices(cpu);
+    expect("a restart sets the requests again", requests(), all);
+    /* The device plays period 62 as 124: four words take 198.4 E ticks. */
+    cpu.write16(0xDFF09C, all);
+    clock_lo += 198;
+    expect("a pass is not timed below the shortest period", requests(), 0);
+    ++clock_lo;
+    expect("the shortest pass ends with the device", requests(), all);
+    cpu.write16(0xDFF09C, all);
+    port_context = ctx;
+    audio_flush_hook = [] {
+        /* Another task reads INTREQR after a pass end while the lock is free. */
+        clock_lo += 1024;
+        m68k_chipset_read16(port_context, 0x01E);
+    };
+    end_locks(cpu, {locks[0], locks[1], locks[2], locks[3]},
+              {&ports[0], &ports[1], &ports[2], &ports[3]}, {opens[0], opens[1], opens[2], opens[3]});
+    audio_flush_hook = nullptr;
+    expect("a lost channel sets no request during its flush", ctx->chipset.intreq & all, 0);
+    clock_lo += 1024;
+    expect("the end of the locks also ends the timing", requests(), 0);
+}
+
+static void test_locked_join(AROSMoira &cpu, bool masked)
+{
+    auto *ctx = cpu.ctx;
+    auto *open = open_audio(cpu, 0x5000, 3, 17);
+    MsgPort port{};
+    auto *lock = submit_lock(ctx, 0x5100, 3, port);
+    cpu.write16(0xDFF09A, INTF_SETCLR | INTF_AUD0);
+    start_voices(cpu, 1);
+    expect("AUD0 starts in passes alone", playing({17, 0, 0, 0}) &&
+           (ctx->chipset.intreq & AUD01) == INTF_AUD0, 1);
+    /* The program can keep its handler out while it starts the channel. */
+    if (masked)
+        cpu.write16(0xDFF09A, INTF_AUD0);
+    start_voices(cpu, 2);
+    if (masked)
+        cpu.write16(0xDFF09A, INTF_SETCLR | INTF_AUD0);
+    audio_events.clear();
+    complete_audio(1);
+    cpu.write16(0xDFF0B4, 3);
+    expect(masked ? "a channel started under a masked source joins when it is enabled again" :
+                    "a masked channel joins the passes of its key", playing({17, 0, 0, 0}) &&
+           (ctx->chipset.intreq & AUD01) == AUD01 && audio_events.empty(), 1);
+    end_locks(cpu, {lock}, {&port}, {open});
+}
+
+static void write_loop(AROSMoira &cpu, unsigned ch, UWORD address, UWORD words)
+{
+    const ULONG reg = CUSTOM_BASE + PAULA_AUD0 + 16 * ch;
+    for (unsigned i = 0; i < 100; ++i)
+    {
+        cpu.write16(reg, 0);
+        cpu.write16(reg + 2, address);
+        cpu.write16(reg + 4, words);
+    }
+}
+
+/* AUD0 repeats in the device and AUD1 moves to passes. Both get their loop
+   on every tick. */
+static void test_locked_loops(AROSMoira &cpu)
+{
+    auto *ctx = cpu.ctx;
+    auto *open = open_audio(cpu, 0x5000, 3, 17);
+    MsgPort port{};
+    auto *lock = submit_lock(ctx, 0x5100, 3, port);
+    auto request = [&] { return cpu.read16(0xDFF01E) & INTF_AUD0; };
+    auto start = [&] {
+        start_voices(cpu, 1);
+        cpu.write16(0xDFF09C, AUD01);
+        audio_events.clear();
+        audio_aborts = 0;
+    };
+
+    cpu.write16(0xDFF0A6, 320);
+    start();
+    write_loop(cpu, 0, 0x400, 2);
+    expect("a masked locked channel queues its loop once",
+           audio_events.size() == 1 && audio_events[0][8] == 0 && !audio_aborts, 1);
+    complete_audio(0);
+    const auto *loop = audio_pending[0];
+    clock_lo += 511;
+    write_loop(cpu, 0, 0x400, 2);
+    expect("the same loop does not move the timed end", request(), 0);
+    ++clock_lo;
+    expect("the first pass ends on time", request(), INTF_AUD0);
+    cpu.write16(0xDFF09C, INTF_AUD0);
+    write_loop(cpu, 0, 0x400, 2);
+    expect("the same loop plays on", audio_events.size() == 1 && !audio_aborts &&
+           audio_pending[0] == loop, 1);
+    write_loop(cpu, 0, 0x500, 4);
+    expect("another loop waits for the end of the pass",
+           audio_events.size() == 3 && !audio_aborts && audio_pending[0] == loop &&
+           audio_waiting[0].size() == 1 && audio_finishing == loop, 1);
+    clock_lo += 256;
+    expect("the pass that plays keeps its length", request(), INTF_AUD0);
+    cpu.write16(0xDFF09C, INTF_AUD0);
+    complete_audio(0, IOERR_ABORTED);
+    poll(cpu, 0, 1024);
+    loop = audio_pending[0];
+    expect("the end of the old loop is not a loss", loop && audio_events.size() == 3 &&
+           (cpu.read16(0xDFF002) & 1), 1);
+    clock_lo += 511;
+    expect("the new loop has not ended yet", request(), 0);
+    ++clock_lo;
+    expect("the new loop ends after its own length", request(), INTF_AUD0);
+    cpu.write16(0xDFF09C, INTF_AUD0);
+
+    /* AUD1 starts with its source masked and has no new length yet. */
+    cpu.write16(0xDFF096, INTF_SETCLR | 2);
+    write_loop(cpu, 0, 0x400, 2);
+    audio_events.clear();
+    cpu.write16(0xDFF09A, INTF_SETCLR | AUD01);
+    cpu.write16(0xDFF09C, AUD01);
+    write_loop(cpu, 0, 0x400, 2);
+    write_loop(cpu, 1, 0x600, 3);
+    expect("sources enabled while a loop waits move only the undecided channel",
+           audio_events.empty() && !audio_aborts && audio_pending[0] == loop &&
+           audio_waiting[0].size() == 1 && playing({17, 17, 0, 0}) && audio_waiting[1].empty(), 1);
+    complete_audio(1);
+    poll(cpu, 0, 1024);
+    expect("the next pass takes the length written meanwhile",
+           audio_events.size() == 1 && audio_events[0][1] == 2 && audio_events[0][4] == 0x600 &&
+           audio_events[0][5] == 6 && audio_events[0][8] == 1, 1);
+
+    cpu.write16(0xDFF096, 3);
+    expect("DMA off ends the loop that plays and the one that waits",
+           playing({}) && audio_waiting[0].empty(), 1);
+    cpu.write16(0xDFF09C, AUD01);
+    clock_lo += 1024;
+    expect("the stopped loop finishes a word", request(), INTF_AUD0);
+
+    cpu.write16(0xDFF09A, AUD01);
+    start();
+    complete_audio(0);
+    write_loop(cpu, 0, 0x400, 2);
+    write_loop(cpu, 0, 0x500, 4);
+    expect("two loops are left to the theft", audio_waiting[0].size(), 1);
+    end_locks(cpu, {lock}, {&port}, {open});
+    expect("the theft ends both", audio_waiting[0].empty(), 1);
+}
+
+static void test_two_lock_keys(AROSMoira &cpu)
+{
+    auto *ctx = cpu.ctx;
+    auto *first = open_audio(cpu, 0x5000, 1, 17);
+    auto *second = open_audio(cpu, 0x5400, 2, 29);
+    MsgPort ports[2]{};
+    auto *enabled = submit_lock(ctx, 0x5100, 1, ports[0]);
+    auto *masked = submit_lock(ctx, 0x5200, 2, ports[1], 0x5400);
+    cpu.write16(0xDFF09A, INTF_SETCLR | INTF_AUD0);
+    start_voices(cpu, 3);
+    audio_events.clear();
+    complete_audio(0);
+    complete_audio(1);
+    cpu.write16(0xDFF0A4, 3);
+    cpu.write16(0xDFF0B4, 3);
+    expect("an enabled source of one key leaves the other key on its repeat",
+           playing({0, 29, 0, 0}) && (ctx->chipset.intreq & AUD01) == AUD01 &&
+           audio_events.size() == 1 && audio_events[0][1] == 2 && audio_events[0][8] == 0, 1);
+    end_locks(cpu, {enabled, masked}, {&ports[0], &ports[1]}, {first, second});
+}
+
+static void test_late_enable(AROSMoira &cpu)
+{
+    auto *ctx = cpu.ctx;
+    auto *open = open_audio(cpu, 0x5000, 3, 17);
+    MsgPort port{};
+    auto *lock = submit_lock(ctx, 0x5100, 3, port);
+    for (bool cleared : {false, true})
+    {
+        start_voices(cpu, 3);
+        if (cleared)
+            cpu.write16(0xDFF09C, AUD01);
+        audio_events.clear();
+        cpu.write16(0xDFF09A, INTF_SETCLR | INTF_AUD0);
+        expect(cleared ? "a source enabled later leaves a cleared start request clear" :
+                         "a source enabled later delivers the start requests of its key",
+               playing({17, 17, 0, 0}) && audio_events.empty() &&
+               (ctx->chipset.intreq & AUD01) == (cleared ? 0 : AUD01), 1);
+        cpu.write16(0xDFF09C, AUD01);
+        complete_audio(0);
+        cpu.write16(0xDFF0A4, 3);
+        poll(cpu, 0, 1024);
+        expect("the next pass takes the new length and requests AUD0",
+               playing({17, 17, 0, 0}) && audio_events.size() == 1 && audio_events[0][1] == 1 &&
+               audio_events[0][8] == 1 && (ctx->chipset.intreq & AUD01) == INTF_AUD0, 1);
+        if (cleared)
+            break;
+        cpu.write16(0xDFF09A, INTF_AUD0);
+        cpu.write16(0xDFF096, 3);
+        cpu.write16(0xDFF09C, AUD01);
+    }
+    end_locks(cpu, {lock}, {&port}, {open});
+}
+
+static void test_busy_enable(AROSMoira &cpu)
+{
+    static bool masked;
+    auto *ctx = cpu.ctx;
+    auto *open = open_audio(cpu, 0x5000, 3, 17);
+    MsgPort port{};
+    auto *task = m68kemu_host_task;
+
+    start_voices(cpu, 3);
+    bind_port(ctx, [] {
+        expect("an enable without a lock does not wait", 1, 0);
+        release_port();
+    });
+    cpu.write16(0xDFF09A, INTF_SETCLR | INTF_AUD0);
+    release_port();
+    m68kemu_host_task = task;
+    port_wait = nullptr;
+    expect("the enable left the port to its owner", port_woken == nullptr, 1);
+    cpu.write16(0xDFF09A, INTF_AUD0);
+    cpu.write16(0xDFF096, 3);
+
+    auto *lock = submit_lock(ctx, 0x5100, 3, port);
+    start_voices(cpu, 3);
+    for (bool again : {true, false})
+    {
+        masked = again;
+        bind_port(ctx, [] {
+            const auto *ch = port_context->chipset.paula->ch;
+            expect("the channels keep their mode while the port is busy",
+                   ch[0].one_pass || ch[1].one_pass, 0);
+            if (masked)
+                port_context->chipset.intena &= ~INTF_AUD0;
+            release_port();
+        });
+        cpu.write16(0xDFF09A, INTF_SETCLR | INTF_AUD0);
+        expect("the enable waited for the port", port_woken == task, 1);
+        port_wait = nullptr;
+        expect(masked ? "a source masked during the wait moves no channel" :
+                        "the channels change to passes after the wait",
+               ctx->chipset.paula->ch[0].one_pass && ctx->chipset.paula->ch[1].one_pass, !masked);
+    }
+    end_locks(cpu, {lock}, {&port}, {open});
+}
+
+/* The task that opened the device ends before the one whose lock plays. */
+static void test_opener_exit(AROSMoira &cpu)
+{
+    auto *ctx = cpu.ctx;
+    Task opener{}, child{};
+    MsgPort port{};
+    auto *saved = m68kemu_host_task;
+    const unsigned closes = audio_closes;
+
+    m68kemu_host_task = &opener;
+    auto *open = open_audio(cpu, 0x5000, 3, 17);
+    m68kemu_host_task = &child;
+    auto *lock = submit_lock(ctx, 0x5100, 3, port);
+    cpu.write16(0xDFF09A, INTF_SETCLR | INTF_AUD0);
+    start_voices(cpu, 3);
+    m68kemu_host_task = &opener;
+    audio_events.clear();
+    m68k_gil_obtain(ctx);
+    m68k_devices_task_end(ctx, FindTask(NULL), nullptr);
+    m68k_gil_release(ctx);
+    m68kemu_host_task = &child;
+    expect("the exit of the opener leaves the open and the locked channels alone",
+           open->native && !open->close_deferred && audio_closes == closes &&
+           audio_events.empty() && playing({17, 17, 0, 0}) &&
+           open->paula_task[0] == &child && open->paula_task[1] == &child, 1);
+    cpu.write16(0xDFF09C, AUD01);
+    complete_audio(0);
+    poll(cpu, 0, 1024);
+    expect("the channels of the child go on in passes", playing({17, 17, 0, 0}) &&
+           audio_events.size() == 1 && audio_events[0][8] == 1, 1);
+    end_locks(cpu, {lock}, {&port}, {open});
+    m68kemu_host_task = saved;
+}
+
+static void test_lock_exit(AROSMoira &cpu, unsigned first)
+{
+    auto *ctx = cpu.ctx;
+    auto *open = open_audio(cpu, 0x5000, 3, 17);
+    Task tasks[2]{};
+    MsgPort ports[2]{};
+    IORequest *locks[2]{};
+    auto *saved = m68kemu_host_task;
+    const unsigned closes = audio_closes;
+    for (unsigned ch = 0; ch < 2; ++ch)
+    {
+        m68kemu_host_task = &tasks[ch];
+        locks[ch] = submit_lock(ctx, 0x5100 + ch * 0x100, 1U << ch, ports[ch]);
+    }
+    m68kemu_host_task = saved;
+    auto *peer = first ? nullptr : open_audio(cpu, 0x5400, 4, 29);
+    /* One enabled source puts both locked channels on passes. */
+    cpu.write16(0xDFF09A, INTF_SETCLR | INTF_AUD0);
+    start_voices(cpu);
+    cpu.write16(0xDFF09A, INTF_AUD0);
+    expect("DMA registers both submitters on their shared open",
+           open->paula_task[0] == &tasks[0] && open->paula_task[1] == &tasks[1] &&
+           playing({17, 17, static_cast<WORD>(peer ? 29 : 0), 0}), 1);
+    for (unsigned step = 0; step < 2; ++step)
+    {
+        static unsigned departing;
+        static IORequest *notification;
+        departing = first ^ step;
+        notification = locks[departing];
+        m68kemu_host_task = &tasks[departing];
+        /* Remove the runner with DMA active, including the last user. */
+        removed_audio_task = departing == 0 ? FindTask(NULL) : nullptr;
+        if (!departing && !step)
+            bind_port(ctx, release_port);
+        audio_events.clear();
+        audio_free_hook = [](IORequest *io) {
+            expect("native FREE targets only the departing lock",
+                   reinterpret_cast<IPTR>(io->io_Unit) == (1U << departing) &&
+                   reinterpret_cast<IOAudio *>(io)->ioa_AllocKey == 17, 1);
+            complete_audio(departing, IOERR_ABORTED);
+            notification->io_Unit = nullptr;
+            reply_audio(notification);
+        };
+        m68k_gil_obtain(ctx);
+        m68k_devices_task_end(ctx, FindTask(NULL), nullptr);
+        m68k_gil_release(ctx);
+        if (port_wait)
+        {
+            expect("removal waited for the bound Paula port", port_woken == FindTask(NULL), 1);
+            port_wait = nullptr;
+        }
+        audio_free_hook = nullptr;
+        removed_audio_task = nullptr;
+        expect("exit retires DMA and collects the lock reply before returning",
+               !audio_pending[departing] && !(ctx->chipset.dmacon & (1U << departing)) &&
+               !(ctx->chipset.intreq & (INTF_AUD0 << departing)) &&
+               !open->paula_task[departing] && !open->paula_key[departing] &&
+               audio_events.size() == 1 && audio_events.front()[0] == ADCMD_FREE &&
+               !GetMsg(&ports[departing]) && !queued_audio_replies, 1);
+        if (!step)
+        {
+            unsigned survivor = 1 - first;
+            expect("the peer keeps its original, copy and write",
+                   open->native && !open->close_deferred && audio_closes == closes &&
+                   open->paula_task[survivor] == &tasks[survivor] &&
+                   audio_pending[survivor] && !CheckIO(locks[survivor]), 1);
+            complete_audio(survivor);
+            poll(cpu, 0, 1024);
+            expect("the surviving voice reloads", audio_pending[survivor] != nullptr, 1);
+        }
+    }
+    m68kemu_host_task = saved;
+    expect("the open of the main task survives both exits",
+           open->native && !open->close_deferred && audio_closes == closes, 1);
+    audio_events.clear();
+    audio_close(ctx, open, false);
+    expect("its later close has no channel left to free",
+           !open->native && audio_closes == closes + 1 && audio_events.empty() &&
+           !io_find(ctx, 0x5100) && !io_find(ctx, 0x5200), 1);
+    if (peer)
+    {
+        expect("a separate player survives both exits",
+               peer->native && playing({0, 0, 29, 0}), 1);
+        audio_close(ctx, peer, false);
+    }
+    expect("the last allocation leaves no Paula requests", !ctx->chipset.paula && playing({}), 1);
+}
+
+static void test_rejected_exit_free(AROSMoira &cpu)
+{
+    auto *ctx = cpu.ctx;
+    auto *open = open_audio(cpu, 0x5000, 1, 17);
+    MsgPort port{};
+    submit_lock(ctx, 0x5100, 1, port);
+    start_voices(cpu);
+    expect("the stopped runner has a live write", playing({17, 0, 0, 0}), 1);
+    removed_audio_task = FindTask(NULL);
+    audio_free_hook = [](IORequest *io) { io->io_Error = IOERR_ABORTED; };
+    m68k_gil_obtain(ctx);
+    m68k_devices_task_end(ctx, FindTask(NULL), nullptr);
+    m68k_gil_release(ctx);
+    audio_free_hook = nullptr;
+    removed_audio_task = nullptr;
+    expect("rejected FREE leaves no read or reply and transfers the key to close",
+           !ctx->chipset.paula && playing({}) && !queued_audio_replies &&
+           open->native && !open->paula_task[0] && open->paula_key[0] == 17, 1);
+    audio_events.clear();
+    audio_close(ctx, open, false);
+    expect("close retries the saved key after a rejected exit free",
+           !open->native && audio_events.size() == 1 && audio_events[0][0] == ADCMD_FREE &&
+           audio_events[0][1] == 1 && audio_events[0][2] == 17, 1);
+}
+
 static void test_program_allocations(void (*scenario)(AROSMoira &))
 {
     auto ctx = std::make_unique<M68KEmuContext>();
@@ -997,6 +1690,173 @@ static void test_program_allocations(void (*scenario)(AROSMoira &))
     m68k_chipset_start(ctx.get());
     scenario(cpu);
     expect("all channel replies collected once", bad_audio_unlinks | queued_audio_replies, 0);
+    m68k_chipset_close(ctx.get());
+    audio_async = track_audio_replies = false;
+}
+
+/* Model the device bridge at allocation copy-out and after SendIO of the
+   separate lock. The bus, native DMA requests and Exec dispatch are real. */
+static void attach_locked_audio(M68KEmuContext *ctx, IOAudio &holder, IOAudio &lock)
+{
+    audio_result(ctx, 0, holder, ADCMD_ALLOCATE, 8, 17);
+    lock = holder;
+    lock.ioa_Request.io_Command = ADCMD_LOCK;
+    lock.ioa_Request.io_Message.mn_Node.ln_Type = NT_MESSAGE;
+    auto &copy = ctx->ioreqs[1];
+    copy.native = &lock.ioa_Request;
+    copy.kind = DEV_AUDIO;
+    copy.m68k = 0x5100;
+    copy.audio_owner = &ctx->ioreqs[0];
+    copy.submitter = FindTask(nullptr);
+    copy.pending = copy.queued = true;
+}
+
+static bool aud3_handler(AROSMoira &cpu, ULONG handler, ULONG next)
+{
+    poll(cpu, handler, 1024);
+    if (cpu.ipl != 4 || !start_irq(cpu, 4))
+        return false;
+    bool called = cpu.a5 == handler && cpu.d1 == INTF_AUD3 &&
+                  (cpu.read16(0xDFF01E) & INTF_AUD3);
+    cpu.write16(0xDFF09C, INTF_AUD3);
+    if (next)
+    {
+        cpu.write16(0xDFF0D0, next >> 16);
+        cpu.write16(0xDFF0D2, next & 0xFFFF);
+        cpu.write16(0xDFF0D4, 128);
+    }
+    expect("the AUD3 handler ends the dispatch", return_irq(cpu, 4, 0), 0);
+    cpu.sr = 0;
+    poll(cpu, handler, 1024);
+    return called && !cpu.ipl;
+}
+
+/* The fixture supplies completion times independently of the submitted
+   spans. Only an actual completion may advance playback. */
+static void finish_aud3(AROSMoira &cpu, ULONG deadline)
+{
+    auto *pending = audio_pending[3];
+    auto before = audio_events.size();
+    clock_lo = deadline - 1;
+    poll(cpu, 0, 1024);
+    expect("clock and wait polls before completion leave AUD3 alone",
+           !cpu.ipl && !m68k_chipset_wait_irq(cpu.ctx, 0, 0) &&
+           pending && audio_pending[3] == pending && audio_events.size() == before &&
+           !(cpu.read16(0xDFF01E) & INTF_AUD3), 1);
+    clock_lo = deadline;
+    complete_audio(3);
+}
+
+static void check_locked_reload(AROSMoira &cpu, ULONG handler, ULONG first)
+{
+    const ULONG next = first + 1024;
+    expect("AUD3 calls its vector once at DMA start", aud3_handler(cpu, handler, 0), 1);
+    expect("Wait polls the locked write", m68k_chipset_wait_us(cpu.ctx, 0, 0), PAULA_WAIT_US);
+    expect("a locked channel in passes is a wait source",
+           m68k_chipset_wait_source(cpu.ctx, 0, 0) && !m68k_chipset_wait_source(cpu.ctx, 0, 4), 1);
+    const ULONG start = clock_lo;
+    finish_aud3(cpu, start + 91000);
+    bool called = aud3_handler(cpu, handler, next);
+    const AudioEvent old_pass{CMD_WRITE, 8, 17, ADIOF_PERVOL, first, 1024, 443, 32, 1};
+    expect("IRQ two leaves the current long pass intact", called && audio_events.size() == 2 &&
+           audio_events[0] == old_pass && audio_events[1] == old_pass, 1);
+    finish_aud3(cpu, start + 184000);
+    called = aud3_handler(cpu, handler, 0);
+    const AudioEvent new_pass{CMD_WRITE, 8, 17, ADIOF_PERVOL, next, 256, 443, 32, 1};
+    expect("IRQ three starts the new span on the second completion", called &&
+           audio_events.size() == 3 &&
+           audio_events[2] == new_pass, 1);
+    finish_aud3(cpu, start + 207000);
+    M68KIrqCall call{};
+    called = m68k_chipset_wait_irq(cpu.ctx, 0, 0) == 4 &&
+        m68k_chipset_irq_next(cpu.ctx, 4, 0, &call) && call.code == handler &&
+        call.mask == INTF_AUD3 && !m68k_chipset_irq_next(cpu.ctx, 4, 0, &call);
+    cpu.write16(0xDFF09C, INTF_AUD3);
+    expect("Wait serves IRQ four on completion of the short pass", called &&
+           audio_events.size() == 4 &&
+           audio_events[3] == new_pass, 1);
+
+    finish_aud3(cpu, start + 231000);
+    poll(cpu, handler, 1024);
+    expect("AUD3 enters the handler for the next update", start_irq(cpu, 4), 1);
+    cpu.write16(0xDFF09C, INTF_AUD3);
+    cpu.write16(0xDFF0D0, first >> 16);
+    cpu.write16(0xDFF0D2, first & 0xFFFF);
+    complete_audio(3);
+    poll(cpu, handler, 1024);
+    expect("completion between LC and LEN drains without a new pass",
+           !queued_audio_replies && !audio_pending[3] && audio_events.size() == 5 &&
+           !(cpu.read16(0xDFF01E) & INTF_AUD3), 1);
+    cpu.write16(0xDFF0D4, 512);
+    expect("the delayed update finishes", return_irq(cpu, 4, 0), 0);
+    cpu.sr = 0;
+    poll(cpu, handler, 1024);
+    expect("the first poll after return submits both updated registers once",
+           cpu.ipl == 4 && audio_events.size() == 6 && audio_events.back() == old_pass, 1);
+}
+
+enum class LockedEnd { free_channel, stolen, lost_key };
+
+static const char *end_locked_audio(AROSMoira &cpu, LockedEnd end, IOAudio &holder,
+                                    IOAudio &lock, ULONG handler, ULONG first)
+{
+    if (end == LockedEnd::stolen)
+    {
+        queue_theft(lock);
+        return "lock notification drains AUD3";
+    }
+    if (end == LockedEnd::lost_key)
+    {
+        complete_audio(3, ADIOERR_NOALLOCATION);
+        return "loss of the allocation key drains AUD3";
+    }
+    check_locked_reload(cpu, handler, first);
+    /* The next start is pending when FREE completes on the holder. */
+    expect("a further AUD3 start is pending at FREE", cpu.ipl, 4);
+    complete_audio(3, IOERR_ABORTED);
+    audio_result(cpu.ctx, 0, holder, ADCMD_FREE, 8, holder.ioa_AllocKey);
+    expect("FREE releases the last lock registration",
+           !cpu.ctx->ioreqs[0].paula_task[3] && !cpu.ctx->ioreqs[0].paula_key[3], 1);
+    return "FREE drains AUD3 and cancels pending delivery";
+}
+
+static void test_locked_audio(LockedEnd end)
+{
+    auto ctx = std::make_unique<M68KEmuContext>();
+    std::vector<UBYTE> memory(M68KEMU_CHIP_END);
+    ctx->mem = audio_memory = memory.data();
+    ctx->mem_size = memory.size();
+    AROSMoira cpu(ctx.get());
+    IOAudio holder{}, lock{};
+    constexpr ULONG interrupt = 0x400, handler = 0x900, first = M68KEMU_HEAP_BASE;
+    const unsigned opens = audio_opens, closes = audio_closes;
+
+    audio_events.clear();
+    audio_async = track_audio_replies = true;
+    m68k_chipset_start(ctx.get());
+    install_chipset_irq(ctx.get());
+    attach_locked_audio(ctx.get(), holder, lock);
+    MsgPort port{};
+    NEWLIST(&port.mp_MsgList);
+    lock.ioa_Request.io_Message.mn_ReplyPort = &port;
+    m68k_write32(ctx.get(), interrupt + 18, handler);
+    exec_irq(cpu, 162, INTB_AUD3, interrupt);
+    cpu.write16(0xDFF0D0, first >> 16);
+    cpu.write16(0xDFF0D2, first & 0xFFFF);
+    cpu.write16(0xDFF0D4, 512);
+    cpu.write16(0xDFF0D6, 443);
+    cpu.write16(0xDFF0D8, 32);
+    cpu.write16(0xDFF09A, INTF_SETCLR | INTF_AUD3);
+    cpu.write16(0xDFF096, 0x8008);
+    const char *label = end_locked_audio(cpu, end, holder, lock, handler, first);
+    poll(cpu, handler, 1024);
+    if (end == LockedEnd::stolen)
+        collect_theft(ctx.get(), port, 1);
+    expect(label, !ctx->chipset.paula && !audio_pending[3] && !cpu.ipl &&
+           !(cpu.read16(0xDFF002) & 8) && !(cpu.read16(0xDFF01E) & INTF_AUD3) &&
+           !queued_audio_replies && !bad_audio_unlinks &&
+           audio_opens == opens && audio_closes == closes, 1);
+    m68k_paula_free(ctx.get());
     m68k_chipset_close(ctx.get());
     audio_async = track_audio_replies = false;
 }

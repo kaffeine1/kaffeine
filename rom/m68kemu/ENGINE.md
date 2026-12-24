@@ -949,7 +949,9 @@ present and imports an all-zero register bank and controls.
   backend exit text for an unexpected stop when the backend supplies it.
 - Both `run()` and `fpu_step()` are marked active on the context while a call
   is out (`eng_active`, `eng_caller`). A host MMIO write to Paula audio
-  registers may release the program lock while waiting on native audio I/O;
+  registers or `DMACON` may release the program lock while waiting on native
+  audio I/O. So may an `INTENA` write that enables an audio source while a
+  locked channel plays without passes and has not queued a repeat;
   other tasks stay on the interpreter during that window, and any peer that
   needs an engine call (`cpu_create`, `fpu_get_state`, `fpu_set_state`,
   `fpu_step`) or enters or restores `Forbid()`/`Disable()` waits on the

@@ -112,9 +112,12 @@ static BYTE audio_open_priority;
 static UWORD audio_key = 0x42;
 static WORD next_open_key;
 static bool audio_stolen;
+static const struct IORequest *audio_check_request;
+static void (*audio_check_hook)();
 static bool audio_allocation_waits; /* the device keeps an ADCMD_ALLOCATE */
 static void (*audio_flush_hook)();
 static void (*audio_freed_hook)(IORequest *);
+static void (*audio_free_hook)(IORequest *);
 static const Task *removed_audio_task;
 
 enum class DelayedAudioOp { abort_write, flush, close, pervol };
@@ -257,6 +260,12 @@ void CloseDevice(struct IORequest *io)
 
 struct IORequest *CheckIO(struct IORequest *io)
 {
+    /* The device can answer between two looks of the bridge. */
+    if (io == audio_check_request)
+    {
+        audio_check_request = nullptr;
+        audio_check_hook();
+    }
     if ((io->io_Command == ADCMD_LOCK || io->io_Command == ADCMD_ALLOCATE) &&
         !(io->io_Flags & IOF_QUICK) && io->io_Message.mn_Node.ln_Type == NT_MESSAGE)
         return nullptr;
@@ -397,6 +406,11 @@ void BeginIO(struct IORequest *io)
         audio_flush_hook();
     if (io->io_Command == ADCMD_FREE && audio_freed_hook)
         audio_freed_hook(io);
+    if (io->io_Command == ADCMD_FREE && audio_free_hook)
+    {
+        audio_free_hook(io);
+        return;
+    }
     if (audio_stolen && (io->io_Command == CMD_READ || io->io_Command == CMD_WRITE))
     {
         io->io_Unit = nullptr;
@@ -2563,7 +2577,30 @@ int main(int argc, char **argv)
     test_program_allocations([](AROSMoira &bus) { test_open_after_grant(bus, true); });
 
     test_program_allocations(test_busy_free);
+    test_program_allocations(test_locked_subset);
+    test_program_allocations(test_masked_lock);
+    test_program_allocations(test_masked_requests);
+    test_program_allocations([](AROSMoira &bus) { test_masked_failure(bus, BadBuffer::first_outside); });
+    test_program_allocations([](AROSMoira &bus) { test_masked_failure(bus, BadBuffer::first_refused); });
+    test_program_allocations([](AROSMoira &bus) { test_masked_failure(bus, BadBuffer::loop_outside); });
+    test_program_allocations([](AROSMoira &bus) { test_masked_failure(bus, BadBuffer::loop_refused); });
+    test_program_allocations([](AROSMoira &bus) { test_masked_span(bus, 0xFFFC, 4); });
+    test_program_allocations([](AROSMoira &bus) { test_masked_span(bus, 0x8000, 0xFFFF); });
+
+    test_program_allocations([](AROSMoira &bus) { test_locked_join(bus, false); });
+    test_program_allocations([](AROSMoira &bus) { test_locked_join(bus, true); });
+    test_program_allocations(test_locked_loops);
+    test_program_allocations(test_two_lock_keys);
+    test_program_allocations(test_late_enable);
+    test_program_allocations(test_busy_enable);
+    test_program_allocations(test_opener_exit);
     test_program_allocations(test_reused_key_close);
+    test_program_allocations([](AROSMoira &bus) { test_lock_exit(bus, 0); });
+    test_program_allocations([](AROSMoira &bus) { test_lock_exit(bus, 1); });
+    test_program_allocations(test_rejected_exit_free);
+    test_locked_audio(LockedEnd::free_channel);
+    test_locked_audio(LockedEnd::stolen);
+    test_locked_audio(LockedEnd::lost_key);
     m68k_vbl_close(ctx.get());
     m68k_vbl_close(other.get());
     std::printf("%u/%u chipset observations matched\n", checks - failures, checks);

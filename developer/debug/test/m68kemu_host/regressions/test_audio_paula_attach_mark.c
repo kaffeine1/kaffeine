@@ -603,7 +603,7 @@ static void m68k_paula_detach(struct M68KEmuContext *ctx, const struct IORequest
     g_paula_holder = NULL;
 }
 
-/* The chipset bus fixture covers key retirement. */
+/* The chipset bus fixture covers locked DMA and key retirement. */
 static unsigned m68k_paula_key_slot(const struct M68KEmuContext *ctx, UWORD key)
 { (void)ctx; (void)key; return M68KEMU_MAX_IOREQS; }
 static BOOL g_no_record;
@@ -618,10 +618,11 @@ static void m68k_paula_granted(struct M68KEmuContext *ctx, const struct IOReques
             io->io_Command == ADCMD_ALLOCATE && CheckIO(ctx->ioreqs[i].native))
             g_recorded = ctx->ioreqs[i].native;
 }
-static BOOL m68k_paula_retire(struct M68KEmuContext *ctx, unsigned slot)
+static BOOL m68k_paula_retire(struct M68KEmuContext *ctx, unsigned slot, const struct Task *task)
 {
     (void)ctx;
     (void)slot;
+    (void)task;
     return TRUE;
 }
 

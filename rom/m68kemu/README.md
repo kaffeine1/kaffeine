@@ -143,6 +143,15 @@ are served by `m68kemu_chipset.c`:
   in `DMACON`. Clearing a playing channel or the DMA master stops sound.
   Each subsequent word end requests the channel interrupt until a word
   ends with the request still pending or DMA resumes.
+  With a pending `ADCMD_LOCK` and an audio interrupt enabled at DMA start,
+  or later but before a new length is written,
+  each accepted pass takes the current pointer and length before requesting
+  a level 4 interrupt. If the write finishes during service of that channel,
+  the next pass waits for the handler to return and uses the updated
+  registers. With the interrupts masked, a new length makes the buffer
+  repeat without a gap. `INTREQR` then shows the request of the start and of
+  each later pass, timed from the length and period. The program collects
+  the lock reply and frees the channel.
   On the native mixer, the interrupt marks logical
   sample consumption. The nominal delay over direct AHI playback is 65 ms,
   and a late handover can cause a gap.
@@ -551,7 +560,8 @@ within the emulator.
 
 - Endianness issues for structured (non-byte) io_Data buffers
 - A stalled native `audio.device` worker can block its caller indefinitely,
-  including during the last `CloseDevice()`.
+  including during the last `CloseDevice()` and at the exit of a task that
+  locked playing channels.
 - `CloseDevice()`, task exit and context teardown poll eligible in-flight
   requests for a bounded time before closing or deferring; a close that
   defers stays deferred until a later `CloseDevice()` retry or context
@@ -579,6 +589,15 @@ within the emulator.
   audio modulation, disk, or UART
 - Non-blitter/non-audio `DMACON` bits (copper, bitplane, sprite, disk, `BLTPRI`)
   are stored and read back in `DMACONR` with no hardware effect
+- A locked audio channel started with the interrupts of its key masked sets
+  its requests by the clock, also if the interrupt is enabled after a first
+  length was written. If a request comes before the real end of a buffer, a
+  new length can replace the buffer that still waits, which is then not heard
+- After the theft of a locked audio channel, or if the device refuses its
+  first write at once, `INTREQR` does not show the request of the DMA start. A
+  program that polls for it can wait forever
+- An unlocked audio channel that the program allocated shows no request in
+  `INTREQR` while it plays from its registers
 - Reopening a lost private Paula allocation interrupts other voices and
   requires all four audio channels to be available together.
 - Blitter executes synchronously when `DMAEN | BLTEN` are set; beam advances
