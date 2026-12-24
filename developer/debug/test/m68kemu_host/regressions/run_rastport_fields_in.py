@@ -50,7 +50,7 @@ def prepare(source, output):
         (native / 'graphics/gfx.h', r'BMA_DEPTH'),
         (native / 'graphics/clip.h', r'LAYERCOMPOSITED'),
         (native / 'graphics/layers.h', r'LAYER(REFRESH|UPDATING)'),
-        (native / 'intuition/intuition.h', r'IDCMP_REFRESHWINDOW|WFLG_(GIMMEZEROZERO|WINDOWREFRESH|RMBTRAP|REPORTMOUSE)'),
+        (native / 'intuition/intuition.h', r'IDCMP_(NEWSIZE|CHANGEWINDOW|REFRESHWINDOW)|WFLG_(BACKDROP|GIMMEZEROZERO|WINDOWREFRESH|RMBTRAP|REPORTMOUSE)'),
         (m68k / 'm68kemu_offsets.h', r'M68K_CR_\w+|M68K_SIZEOF_CLIPRECT'),
         (native / 'graphics/modeid.h', r'INVALID_ID'),
         (native / 'graphics/text.h', r'FS_NORMAL|FP[BF]_(ROMFONT|DESIGNED)'),
@@ -106,9 +106,8 @@ def prepare(source, output):
         'm68k_layer_release', 'm68k_layer_disown', 'm68k_method_rp', 'm68k_layer_refresh', 'layer_owned',
         'layer_supersede', 'm68k_layer_shadow',
         'window_layer_copy', 'window_refresh_flags', 'layer_clips_out', 'window_refresh',
-        'window_layer_box_out', 'setup_window_shadow', 'window_close_native',
-        'm68k_window_shadow',
-        'sync_window_box',
+        'window_layer_box_out', 'window_box_out', 'imsg_window_out',
+        'setup_window_shadow', 'window_close_native', 'm68k_window_shadow', 'sync_window_box',
         'thunk_intuition_MoveWindow_w', 'thunk_intuition_SizeWindow_w', 'thunk_gfx_SetAPen'))
     boopsi = m68k / 'm68kemu_boopsi.c'
     parts.append(extract_function(boopsi, 'native_to_m68k'))

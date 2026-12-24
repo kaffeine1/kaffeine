@@ -13,7 +13,8 @@ import subprocess  # nosec B404 - the developer explicitly selects a compiler
 import tempfile
 
 TABLE = ('shadow_register', 'shadow_lookup', 'shadow_remove')
-REQUIRED = ('window_layer_copy', 'child_window_copy', 'window_refresh_flags', 'm68k_window_flags_in',
+REQUIRED = ('window_layer_copy', 'child_window_copy', 'layer_bounds_out', 'window_refresh_flags', 'm68k_window_flags_in',
+            'grow_of', 'window_box_out', 'window_layer_box_out', 'imsg_window_out',
             'imsg_to_m68k',
             'thunk_exec_ReplyMsg', 'thunk_exec_PutMsg_m', 'thunk_exec_FreeVec', 'thunk_exec_FreeMem')
 GADGETS = ('gt_gadget_native', 'gadget_m68k', 'gadget_index', 'gadget_first', 'gadgets_sync_back',
@@ -22,13 +23,16 @@ HELPERS = ('imsg_copy_freed', 'gt_strinfo_stride')
 OFFSETS = ('M68K_IMSG_IDCMPWINDOW', 'M68K_WIN_MOUSEY', 'M68K_WIN_MOUSEX', 'M68K_WIN_USERPORT',
            'M68K_WIN_MENUSTRIP', 'M68K_WIN_IDCMPFLAGS', 'M68K_SIZEOF_MSGPORT',
            'M68K_WIN_FLAGS', 'M68K_WIN_FLAGS_SYNC', 'M68K_WIN_WLAYER',
-           'M68K_SIZEOF_WINDOW_SHADOW', 'M68K_SIZEOF_LAYER_SHADOW', 'M68K_LAYER_FLAGS')
+           'M68K_SIZEOF_WINDOW_SHADOW', 'M68K_SIZEOF_LAYER_SHADOW', 'M68K_LAYER_FLAGS',
+           'M68K_LAYER_BOUNDS', 'M68K_WIN_LEFTEDGE', 'M68K_WIN_TOPEDGE', 'M68K_WIN_WIDTH',
+           'M68K_WIN_HEIGHT', 'M68K_WIN_GZZWIDTH', 'M68K_WIN_GZZHEIGHT', 'M68K_WIN_GZZMOUSEX',
+           'M68K_WIN_GZZMOUSEY', 'M68K_WIN_BORDERLEFT', 'M68K_WIN_BORDERTOP',
+           'M68K_WIN_BORDERRIGHT', 'M68K_WIN_BORDERBOTTOM')
 CONSTANTS = (('m68kemu_shadow.h', ('M68K_SHADOW_WINDOW',)),
              ('m68kemu_intern.h', ('SIGB_M68KEMU', 'SIGF_M68KEMU')),
              ('m68kemu_devices.c', ('SHADOW_PORT_TWIN',)),
              ('m68kemu_thunks.c', ('ML_NATIVE', 'SHADOW_CLASSIC_REQUESTER')))
-BRIDGE = (('m68kemu_intern.h', ('m68k_write_allowed',)),
-          ('../intuition/sysrequest_intern.c', ('sysreqhandler_getmsg',)),
+BRIDGE = (('../intuition/sysrequest_intern.c', ('sysreqhandler_getmsg',)),
           ('m68kemu_devices.c', ('port_shadow_type', 'm68k_port_twin', 'm68k_port_has_twin', 'm68k_port_is_twin', 'm68k_port_twin_pin',
                                  'io_port_signal', 'io_port_task', 'm68k_port_twins_freed')),
           ('m68kemu_thunks.c', (
@@ -68,7 +72,7 @@ def run(args, output):
     text = ''
     for path, names in (
         (bridge / 'm68kemu_shadow.h', r'M68K_SHADOW_(WINDOW|LAYER)'),
-        (native / 'intuition/intuition.h', r'IDCMP_REFRESHWINDOW|WFLG_(WINDOWREFRESH|REPORTMOUSE|RMBTRAP)'),
+        (native / 'intuition/intuition.h', r'IDCMP_(NEWSIZE|CHANGEWINDOW|REFRESHWINDOW)|WFLG_(GIMMEZEROZERO|WINDOWREFRESH|REPORTMOUSE|RMBTRAP)'),
         (native / 'graphics/layers.h', r'LAYER(REFRESH|SIMPLE)'),
         (bridge / 'm68kemu_thunks.c', r'M68K_WIN_PROGRAM_FLAGS'),
     ):
@@ -86,8 +90,9 @@ def run(args, output):
         for name in names:
             constants += re.search(r'^#define[ \t]+' + name + r'\b[^\n]*', header, re.M)[0] + '\n'
     (output / 'imsg_constants.inc').write_text(constants)
-    text += helper.extract_function((bridge / 'm68kemu_intern.h').read_text(),
-                                    'm68k_in_mem', 'm68kemu_intern.h')
+    intern = (bridge / 'm68kemu_intern.h').read_text()
+    text += ''.join(helper.extract_function(intern, name, 'm68kemu_intern.h')
+                    for name in ('m68k_in_mem', 'm68k_write_allowed'))
     text += definition(helper, source, 'imsg_reply_port')
     text += ''.join(definition(helper, source, name) for name in HELPERS)
     text += ''.join(definition(helper, source, name) for name in TABLE)

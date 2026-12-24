@@ -62,7 +62,8 @@ def prepare(root, output):
         'shadow_register', 'shadow_lookup', 'shadow_remove', 'grow_of',
         'newwindow_tags', 'window_tags_from_m68k', 'window_userport_in',
         'child_window_copy', 'layer_bounds_out',
-        'window_userport_sync', 'setup_window_shadow', 'm68k_window_shadow', 'program_window_shadow',
+        'window_userport_sync', 'window_box_out', 'setup_window_shadow',
+        'm68k_window_shadow', 'program_window_shadow',
         'newscreen_in', 'open_screen'))
 
     # The library installs this manual table. Dispatch checks it before

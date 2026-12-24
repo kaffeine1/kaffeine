@@ -384,12 +384,11 @@ static void gt_disp_drop(struct M68KEmuContext *ctx, const struct Gadget *g)
     (void)g;
 }
 
-static void window_refresh_flags(struct M68KEmuContext *ctx, ULONG mw, const struct Window *w, ULONG class)
+static void imsg_window_out(struct M68KEmuContext *ctx, ULONG mw, const struct IntuiMessage *imsg)
 {
     (void)ctx;
     (void)mw;
-    (void)w;
-    (void)class;
+    (void)imsg;
 }
 
 #include "definitions.inc"

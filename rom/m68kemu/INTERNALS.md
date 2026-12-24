@@ -1797,7 +1797,23 @@ this path. The lock order and yield rules are unchanged.
 them out from the window's own fields and does not read the native
 layer. The bounds in the layer copy of a child window stay as at the
 open. A change to one window field ends the wait, so the layer may still
-be moving. A user drag can leave old bounds until another refresh.
+be moving. Polling holds the program lock for up to 50 ticks.
+
+`ChangeWindowBox` and `ZipWindow` return without polling. The program
+still sees the previous box until the bridge converts an
+`IDCMP_NEWSIZE`, `IDCMP_CHANGEWINDOW` or `IDCMP_REFRESHWINDOW` message
+for that window. Conversion copies the current native box, borders, GZZ
+dimensions and, except for a child window, the layer bounds. Every
+converted window message updates both pairs of mouse coordinates.
+
+After `SizeWindow`, the window copy keeps its previous GZZ sizes until
+the bridge converts one of those messages for that window. After the
+user drags the window to move or resize it, the copy keeps its previous
+box until the bridge converts one of those messages for that window.
+
+As at open, the bridge subtracts the extra border space from the outer
+size. `ChangeWindowBox` passes the requested dimensions through unchanged,
+so reusing the reported size after each message can shrink a grown window.
 
 `CloseWindow` and `FreeSysRequest` release the pair before they destroy
 the window's copy. `m68k_layer_release()` finds it by the recorded
@@ -4016,8 +4032,11 @@ Further limitations visible in the code:
   `CheckMark`, `ScreenTitle`, `ExtData` and `IFont` untranslated and initially
   zero. `FirstGadget` starts at zero until a gadget add or removal updates it.
   `UserData` starts at zero and belongs to the program. Size limits, requester
-  count, pens, pointer dimensions and offsets, GZZ fields and `MoreFlags` are
-  snapshots at open. A native class that calls `ModifyIDCMP` directly, such as
+  count, pens, pointer dimensions and offsets, and `MoreFlags` are snapshots at
+  open, while the bridge updates GZZ mouse coordinates on every converted window
+  message and GZZ sizes on converted `IDCMP_NEWSIZE`, `IDCMP_CHANGEWINDOW` and
+  `IDCMP_REFRESHWINDOW` messages.
+  A native class that calls `ModifyIDCMP` directly, such as
   `window.class` setting `WA_IDCMP` on an open window, bypasses the mask update.
 - Walks over a program's gadget list, and the count and position
   conversions, stop at `M68KEMU_MAX_GADGETS` (256) groups. A repeated

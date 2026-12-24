@@ -49,9 +49,11 @@ struct Image;
 struct Border;
 struct Screen;
 struct DrawInfo { struct Image *dri_CheckMark; };
-struct Layer { UWORD Flags; };
+struct Layer { UWORD Flags; struct { WORD MinX, MinY, MaxX, MaxY; } bounds; };
 struct Window {
-    WORD MouseY, MouseX;
+    WORD MouseY, MouseX, LeftEdge, TopEdge, Width, Height;
+    WORD GZZWidth, GZZHeight, GZZMouseX, GZZMouseY;
+    BYTE BorderLeft, BorderTop, BorderRight, BorderBottom;
     struct Layer *WLayer;
     ULONG Flags;
     struct MsgPort *UserPort, *WindowPort;
@@ -85,6 +87,7 @@ struct PropInfo { UWORD HorizPot, VertPot, HorizBody, VertBody; };
 
 struct M68KStructLayout { const char *name; ULONG m68k_size; UWORD shadow_type; };
 #define M68KEMU_MAX_SHADOWS 32
+#define M68KEMU_MAX_GROWN 1
 struct M68KEmuContext
 {
     UBYTE mem[0x6000]; ULONG mem_size;
@@ -97,6 +100,7 @@ struct M68KEmuContext
     struct Message *wb_startup;
     UWORD num_port_twins, num_owned_ports, num_requesters;
     ULONG pubports[16];
+    struct { APTR win; WORD dw, dh; } grown[M68KEMU_MAX_GROWN];
     struct {
         ULONG m68k_addr; void *native_ptr; UWORD type;
         UBYTE saved_addr_only, streams_valid, program_window, idcmp_owed; ULONG idcmp_port;
@@ -505,6 +509,73 @@ static void check_refresh_message(void)
     mi = imsg_to_m68k(&ctx, &msg);
     CHECK(mi && !m68k_read32(&ctx, mi + M68K_IMSG_IDCMPWINDOW), "a message of an unmapped window shows no window and reads none");
     reply_msg(mi);
+}
+
+static void check_user_resize(void)
+{
+    struct Layer layer = { .bounds = { 1, 2, 3, 4 } };      /* not read */
+    struct Window win = { .LeftEdge = -9, .TopEdge = 24,
+        .Width = 329, .Height = 178, .GZZWidth = 319, .GZZHeight = 158,
+        .BorderLeft = 4, .BorderRight = 6, .BorderTop = 13, .BorderBottom = 7,
+        .GZZMouseX = -2, .GZZMouseY = 37 };
+    struct IntuiMessage msg;
+    ULONG mw = 0x400, ml = 0x600;
+    shadow_register(&ctx, mw, &win, M68K_SHADOW_WINDOW);
+    ctx.shadow_map[ctx.num_shadows - 1].window_layer = ml;
+    shadow_register(&ctx, ml, &layer, M68K_SHADOW_LAYER);
+    ctx.grown[0].win = &win;
+    ctx.grown[0].dw = 2;
+    ctx.grown[0].dh = 6;
+    native_msg(&msg, NULL);
+    msg.IDCMPWindow = &win;
+    msg.Class = IDCMP_NEWSIZE;
+    ULONG mi = imsg_to_m68k(&ctx, &msg);
+    CHECK(mi && (WORD)m68k_read16(&ctx, mw + M68K_WIN_LEFTEDGE) == -9 &&
+          m68k_read16(&ctx, mw + M68K_WIN_TOPEDGE) == 24 &&
+          m68k_read16(&ctx, mw + M68K_WIN_WIDTH) == 327 &&
+          m68k_read16(&ctx, mw + M68K_WIN_HEIGHT) == 172,
+          "NEWSIZE reports the user resize with the opening size adjustment");
+    CHECK(m68k_read16(&ctx, mw + M68K_WIN_GZZWIDTH) == 319 &&
+          m68k_read16(&ctx, mw + M68K_WIN_GZZHEIGHT) == 158 &&
+          (WORD)m68k_read16(&ctx, mw + M68K_WIN_GZZMOUSEX) == -2 &&
+          m68k_read16(&ctx, mw + M68K_WIN_GZZMOUSEY) == 37 &&
+          ctx.mem[mw + M68K_WIN_BORDERLEFT] == 4 && ctx.mem[mw + M68K_WIN_BORDERTOP] == 13 &&
+          ctx.mem[mw + M68K_WIN_BORDERRIGHT] == 6 && ctx.mem[mw + M68K_WIN_BORDERBOTTOM] == 7 &&
+          m68k_read16(&ctx, ml + M68K_LAYER_BOUNDS + 6) == 201,
+          "the inner area, borders and layer bounds follow the native window");
+    reply_msg(mi);
+    msg.Class = IDCMP_CHANGEWINDOW;
+    win.LeftEdge = 83;
+    mi = imsg_to_m68k(&ctx, &msg);
+    CHECK(mi && m68k_read16(&ctx, mw + M68K_WIN_LEFTEDGE) == 83 &&
+          m68k_read16(&ctx, ml + M68K_LAYER_BOUNDS) == 83, "CHANGEWINDOW follows a user drag");
+    reply_msg(mi);
+    msg.Class = IDCMP_REFRESHWINDOW;
+    win.Height = 298;
+    mi = imsg_to_m68k(&ctx, &msg);
+    CHECK(mi && m68k_read16(&ctx, mw + M68K_WIN_HEIGHT) == 292 &&
+          m68k_read16(&ctx, ml + M68K_LAYER_BOUNDS + 6) == 321,
+          "REFRESHWINDOW alone picks up the latest height");
+    reply_msg(mi);
+    win.Flags = WFLG_GIMMEZEROZERO;
+    mi = imsg_to_m68k(&ctx, &msg);
+    CHECK(mi && m68k_read16(&ctx, ml + M68K_LAYER_BOUNDS) == 87 && m68k_read16(&ctx, ml + M68K_LAYER_BOUNDS + 2) == 37 &&
+          m68k_read16(&ctx, ml + M68K_LAYER_BOUNDS + 4) == 405 && m68k_read16(&ctx, ml + M68K_LAYER_BOUNDS + 6) == 194,
+          "the layer of a GimmeZeroZero window covers its inner area");
+    reply_msg(mi);
+    msg.Class = IDCMP_MOUSEBUTTONS;
+    win.GZZMouseX = 12;
+    win.GZZMouseY = -3;
+    win.Height = 320;
+    mi = imsg_to_m68k(&ctx, &msg);
+    CHECK(mi && m68k_read16(&ctx, mw + M68K_WIN_GZZMOUSEX) == 12 &&
+          (WORD)m68k_read16(&ctx, mw + M68K_WIN_GZZMOUSEY) == -3 &&
+          m68k_read16(&ctx, mw + M68K_WIN_HEIGHT) == 292,
+          "a mouse message updates the GZZ pointer and leaves the box alone");
+    reply_msg(mi);
+    ctx.grown[0].win = NULL;
+    shadow_remove(&ctx, ml);
+    shadow_remove(&ctx, mw);
 }
 
 static void check_cut_gadget_chain(void)
@@ -1461,6 +1532,7 @@ int main(void)
 
     check_cut_gadget_chain();
     check_refresh_message();
+    check_user_resize();
     CHECK(bad_frees == 0, "no block was freed that the heap did not hand out");
     /* Stand in for publication of a new process port at the old native address. */
     for (UWORD i = 0; i < ctx.num_shadows; i++)

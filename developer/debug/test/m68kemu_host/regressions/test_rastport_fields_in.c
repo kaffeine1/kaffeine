@@ -115,6 +115,8 @@ struct Window
     struct Window *parent;
 };
 
+struct IntuiMessage { ULONG Class; struct Window *IDCMPWindow; };
+
 struct M68KEmuContext
 {
     UBYTE *mem;
@@ -1179,6 +1181,30 @@ static void check_address_reused(struct M68KEmuContext *ctx, BOOL seen, BOOL sam
     native_close(&a);
 }
 
+/* What the bridge writes for a refresh message is there when the class
+   closes the window. The program saved the addresses of the layer and port.
+   The conversion of the message itself is under test elsewhere. */
+static void check_message_taken(struct M68KEmuContext *ctx)
+{
+    struct native a = { 0 };
+    UWORD count = ctx->num_shadows;
+    ULONG start = heap_next;
+    native_open(&a);
+    struct copy c = copy_of(ctx, attr_out(ctx, 1, WINDOW_Window, (IPTR)a.w));
+    const struct IntuiMessage refresh = { IDCMP_REFRESHWINDOW, a.w };
+    imsg_window_out(ctx, c.mw, &refresh);
+    struct saved_pair s = pair_save(ctx, c);
+    check((m68k_read16(ctx, c.ml + M68K_LAYER_FLAGS) & LAYERREFRESH) &&
+          m68k_read16(ctx, c.ml + M68K_LAYER_BOUNDS + 4) == 7, "the message brings the damage flag and the box");
+    super_method(ctx, &a, WM_CLOSE, FALSE);
+    check(!shadow_lookup(ctx, c.mw) && pair_kept(ctx, c, &s) && resolve_rp(ctx, c.mrp) == a.rp,
+          "what a message wrote before the class closed its window stays in the layer and port copies");
+    drop_copy(ctx, c);
+    check(ctx->num_shadows == count, "nothing of the window is left");
+    heap_next = start;
+    native_close(&a);
+}
+
 /* A lookup without a type has a bare address and no layer in hand. It gives the
    pair as long as nothing has retired it. */
 static BOOL untyped(struct M68KEmuContext *ctx, const struct saved_pair *saved, ULONG ml, ULONG mrp)
@@ -1412,6 +1438,71 @@ static void check_child_record(struct M68KEmuContext *ctx)
     native_close(&later);
 }
 
+/* The user moves and resizes a window, and its parent with it: only messages
+   tell the program. The layer of a window, a backdrop window too, starts from
+   the screen. That of a child starts from the parent's layer, and its copy
+   keeps the bounds from the open: here the parent moves between the reads of
+   the child's position and of its layer, and then comes back. */
+static void check_message_box(struct M68KEmuContext *ctx)
+{
+    static const ULONG classes[] = { IDCMP_NEWSIZE, IDCMP_CHANGEWINDOW, IDCMP_REFRESHWINDOW };
+    enum { GZZ = 1, CHILD = 2, GZZ_PARENT = 4, BACKDROP = 8 };
+    static const UBYTE kinds[] = { 0, GZZ, BACKDROP, BACKDROP | GZZ, CHILD, CHILD | GZZ,
+                                   CHILD | GZZ_PARENT, CHILD | GZZ_PARENT | GZZ };
+    for (unsigned k = 0; k < sizeof(kinds); k++)
+    {
+        struct native p = { 0 }, c = { 0 };
+        BOOL gzz = kinds[k] & GZZ;
+        WORD in_x = (kinds[k] & GZZ_PARENT) ? 3 : 0, in_y = (kinds[k] & GZZ_PARENT) ? 4 : 0;
+        native_open(&p);
+        native_open(&c);
+        p.w->LeftEdge = 40;
+        p.w->TopEdge = 30;
+        c.w->LeftEdge = 50;
+        c.w->TopEdge = 41;
+        c.w->Flags = (gzz ? WFLG_GIMMEZEROZERO : 0) | ((kinds[k] & BACKDROP) ? WFLG_BACKDROP : 0);
+        if (kinds[k] & CHILD) c.w->parent = p.w;
+        if (gzz)
+        {
+            c.w->BorderLeft = 5;
+            c.w->BorderTop = 6;
+            c.w->GZZWidth = c.w->GZZHeight = 2;
+        }
+        WORD dx = in_x + c.w->BorderLeft, dy = in_y + c.w->BorderTop;
+        c.l->bounds.MinX = 50 + dx;
+        c.l->bounds.MinY = 41 + dy;
+        c.l->bounds.MaxX = c.l->bounds.MinX + (gzz ? 2 : 8) - 1;
+        c.l->bounds.MaxY = c.l->bounds.MinY + (gzz ? 2 : 8) - 1;
+        BOOL child = kinds[k] & CHILD;
+        if (child) c.w->LeftEdge += 20;
+        struct copy cc = copy_of(ctx, m68k_window_shadow(ctx, c.w));
+        if (child) c.w->LeftEdge -= 20;
+        BOOL good = cc.ml != 0;
+        for (WORD step = 0; step < 6 && good; step++)
+        {
+            const struct IntuiMessage msg = { classes[step % 3], c.w };
+            if (step >= 3)              /* at the open first, then after a drag of both */
+            {
+                p.w->LeftEdge += 7;
+                c.w->LeftEdge += 7;
+                c.w->TopEdge -= 2;
+                SizeWindow(c.w, 3, 1);
+            }
+            WORD n = (step < 3 || child) ? 0 : step - 2, x = 50 + dx + 7 * n, y = 41 + dy - 2 * n;
+            imsg_window_out(ctx, cc.mw, &msg);
+            good = m68k_read16(ctx, cc.ml + M68K_LAYER_BOUNDS) == x &&
+                   m68k_read16(ctx, cc.ml + M68K_LAYER_BOUNDS + 2) == y &&
+                   m68k_read16(ctx, cc.ml + M68K_LAYER_BOUNDS + 4) == x + (gzz ? 2 : 8) + 3 * n - 1 &&
+                   m68k_read16(ctx, cc.ml + M68K_LAYER_BOUNDS + 6) == y + (gzz ? 2 : 8) + n - 1;
+        }
+        if (!good) fprintf(stderr, "window kind %u: ", kinds[k]);
+        check(good, "a size, change or refresh message gives the layer box, and leaves a child's as at the open");
+        drop_copy(ctx, cc);
+        native_close(&p);
+        native_close(&c);
+    }
+}
+
 /* Another program's screen closed unseen, and a live Layer_Info is where the
    one inside that screen was. A class window whose layer uses it: the rest
    of the closed screen must not be read, whatever is there now. */
@@ -1441,10 +1532,10 @@ static void check_screen_gone(struct M68KEmuContext *ctx, ULONG ms)
    in hand, and moves back to A. The copy of a child shows A throughout. */
 static void check_box_round_trip(struct M68KEmuContext *ctx, ULONG ms)
 {
-    for (unsigned k = 0; k < 4; k++)
+    for (unsigned k = 0; k < 8; k++)
     {
         struct native p = { 0 }, c = { 0 };
-        BOOL child = k & 1, hits = k & 2;
+        BOOL child = k & 1, hits = k & 2, user = k & 4;
         native_open(&p);
         native_open(&c);
         if (child) c.w->parent = p.w;
@@ -1457,7 +1548,14 @@ static void check_box_round_trip(struct M68KEmuContext *ctx, ULONG ms)
         for (WORD x = 80; x >= 50 && good; x -= 30)
         {
             struct FakeCPU move = { .a = { cc.mw }, .d = { (ULONG)(x - c.w->LeftEdge) } };
-            thunk_intuition_MoveWindow_w(ctx, &move);
+            if (user)
+            {
+                const struct IntuiMessage msg = { IDCMP_CHANGEWINDOW, c.w };
+                MoveWindow(c.w, x - c.w->LeftEdge, 0);
+                imsg_window_out(ctx, cc.mw, &msg);
+            }
+            else
+                thunk_intuition_MoveWindow_w(ctx, &move);
             c.l->bounds.MinX = x;
             c.l->bounds.MaxX = x + 7;
             WORD want = child ? 50 : x;
@@ -1545,11 +1643,13 @@ static void check_child_untouched(struct M68KEmuContext *ctx, ULONG ms)
     c.l->Flags = 0x91;
     c.l->Scroll_X = c.l->Scroll_Y = 5;
     struct ClipRect one = { .bounds = { 21, 2, 24, 5 } };
+    const struct IntuiMessage size = { IDCMP_NEWSIZE, c.w }, change = { IDCMP_CHANGEWINDOW, c.w },
+                              refresh = { IDCMP_REFRESHWINDOW, c.w };
     c.l->ClipRect = damage = &one;
     struct FakeCPU cpu = { .a = { 0, cc.ml }, .d = { 4, 5 } }, both = { .a = { cc.ml, co.ml } },
                    at = { .a = { ms + M68K_SCR_LAYERINFO } }, win = { .a = { cc.mw }, .d = { 4, 5 } };
     hit = c.l;
-    for (int i = 0; i < 13; i++)
+    for (int i = 0; i < 16; i++)
     {
         switch (i)
         {
@@ -1566,6 +1666,9 @@ static void check_child_untouched(struct M68KEmuContext *ctx, ULONG ms)
         case 10: CALL_EndRefresh(ctx, &win); break;
         case 11: CALL_GT_BeginRefresh(ctx, &win); break;
         case 12: CALL_GT_EndRefresh(ctx, &win); break;
+        case 13: imsg_window_out(ctx, cc.mw, &size); break;
+        case 14: imsg_window_out(ctx, cc.mw, &change); break;
+        case 15: imsg_window_out(ctx, cc.mw, &refresh); break;
         }
         BOOL same = !memcmp(ctx->mem + cc.ml, ctx->mem + want, M68K_SIZEOF_LAYER_SHADOW);
         if (!same) fprintf(stderr, "writer %d: ", i);
@@ -1635,9 +1738,11 @@ static void check_no_links(struct M68KEmuContext *ctx, BOOL child, ULONG event)
     check(ms && co.ml && links_zero(ctx, ca.ml), "a new pair gives no link out");
     struct ClipRect one = { .bounds = { 1, 2, 3, 4 } };
     a.l->ClipRect = damage = &one;
+    const struct IntuiMessage size = { IDCMP_NEWSIZE, a.w }, change = { IDCMP_CHANGEWINDOW, a.w },
+                              refresh = { IDCMP_REFRESHWINDOW, a.w };
     struct Layer *l = a.l;
     ULONG ml = ca.ml;
-    for (int i = 0; i < 13; i++)
+    for (int i = 0; i < 16; i++)
     {
         {
             struct FakeCPU cpu = { .a = { 0, ml }, .d = { 4, 5 } }, both = { .a = { ml, co.ml } },
@@ -1658,6 +1763,9 @@ static void check_no_links(struct M68KEmuContext *ctx, BOOL child, ULONG event)
             case 10: CALL_EndRefresh(ctx, &win); break;
             case 11: CALL_GT_BeginRefresh(ctx, &win); break;
             case 12: CALL_GT_EndRefresh(ctx, &win); break;
+            case 13: imsg_window_out(ctx, ca.mw, &size); break;
+            case 14: imsg_window_out(ctx, ca.mw, &change); break;
+            case 15: imsg_window_out(ctx, ca.mw, &refresh); break;
             }
         }
         BOOL zero = links_zero(ctx, ml);
@@ -2057,10 +2165,12 @@ int main(void)
             check_child_box(&ctx);
             check_child_record(&ctx);
             check_child_refresh(&ctx);
+            check_message_box(&ctx);
             check_screen_gone(&ctx, ms);
             check_class_close(&ctx);
             for (int i = 0; i < 4; i++)
                 check_address_reused(&ctx, i & 1, i & 2);
+            check_message_taken(&ctx);
             check_layer_reuse(&ctx, ms);
             check_box_round_trip(&ctx, ms);
             check_child_border(&ctx, ms);

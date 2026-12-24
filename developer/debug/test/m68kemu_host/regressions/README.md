@@ -2181,15 +2181,16 @@ keeps the bounds from the open when it moves and when the bridge has its
 layer in hand. All else in it but its port reads zero, and no call that
 has the layer, message or refresh writes it. A window without a parent
 that gets the slot or the program address of a closed child follows its
-own box. A window that moves away, is hit by `WhichLayer` or moved by
-`MoveLayer` there and comes back shows its box again, a child the one
-from the open throughout. A live Layer_Info at the address of a closed
-screen's does not lead the bridge to that screen. `CloseWindow` and
-`FreeSysRequest` release the pair. A `CloseWindow` refused because a
-device request still names the port keeps it for the next call. A draw
-after close creates a twin before the fixture reissues the same
-addresses. A copied port accepts both Layer tags and rejects an address
-reused for a BitMap.
+own box. Size, change and refresh messages bring the box of plain,
+GimmeZeroZero and backdrop windows, and leave that of a child alone. A
+window that moves away, is hit by `WhichLayer` or moved by `MoveLayer`
+there and comes back shows its box again, a child the one from the open
+throughout. A live Layer_Info at the address of a closed screen's does
+not lead the bridge to that screen. `CloseWindow` and `FreeSysRequest`
+release the pair. A `CloseWindow` refused because a device request still
+names the port keeps it for the next call. A draw after close creates a
+twin before the fixture reissues the same addresses. A copied port
+accepts both Layer tags and rejects an address reused for a BitMap.
 
 The class cases have native windows in memory of their own, for the
 sanitizer. A window that window.class closes in `WM_CLOSE`, `WM_ICONIFY`
@@ -2214,7 +2215,8 @@ without a type goes on giving the old port, also after the new window
 has its copy. After a close the bridge did not see, an answer gives the
 old copy, and an open makes a second record that a lookup by address
 does not find, which is master's defect. The old blocks stay allocated
-in every case.
+in every case. What `imsg_window_out()` writes for a refresh message
+before the class closes the window can still be read there afterwards.
 
 No pair gives a link to its window, its Layer_Info, a SuperBitMap or
 another layer. The port of a window's pair and that of a title bar still

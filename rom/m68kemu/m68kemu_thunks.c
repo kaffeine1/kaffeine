@@ -2432,6 +2432,26 @@ static void window_layer_box_out(struct M68KEmuContext *ctx, ULONG mw, const str
     layer_bounds_out(ctx, ml, left, top, left + width - 1, top + height - 1);
 }
 
+/* Open and subsequent snapshots use the same outer size adjustment.
+   GZZ dimensions already describe the native inner area. */
+static void window_box_out(struct M68KEmuContext *ctx, ULONG mw, struct Window *w)
+{
+    WORD dw, dh;
+    if (!m68k_in_mem(ctx, mw, M68K_SIZEOF_WINDOW_SHADOW) || !m68k_write_allowed(ctx, mw))
+        return;
+    grow_of(ctx, w, &dw, &dh);
+    m68k_write16(ctx, mw + M68K_WIN_LEFTEDGE, (UWORD)w->LeftEdge);
+    m68k_write16(ctx, mw + M68K_WIN_TOPEDGE,  (UWORD)w->TopEdge);
+    m68k_write16(ctx, mw + M68K_WIN_WIDTH,    (UWORD)(w->Width - dw));
+    m68k_write16(ctx, mw + M68K_WIN_HEIGHT,   (UWORD)(w->Height - dh));
+    ctx->mem[mw + M68K_WIN_BORDERLEFT]   = w->BorderLeft;
+    ctx->mem[mw + M68K_WIN_BORDERTOP]    = w->BorderTop;
+    ctx->mem[mw + M68K_WIN_BORDERRIGHT]  = w->BorderRight;
+    ctx->mem[mw + M68K_WIN_BORDERBOTTOM] = w->BorderBottom;
+    m68k_write16(ctx, mw + M68K_WIN_GZZWIDTH,  (UWORD)w->GZZWidth);
+    m68k_write16(ctx, mw + M68K_WIN_GZZHEIGHT, (UWORD)w->GZZHeight);
+}
+
 /* 0 when the program's heap has no room: the window stays open then, for
    the caller to free as it was made */
 ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
@@ -2448,14 +2468,7 @@ ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
     ctx->shadow_map[ctx->num_shadows - 1].child_window = w->parent != NULL;
 
     /* Sync scalar fields */
-    m68k_write16(ctx, mw + M68K_WIN_LEFTEDGE, (UWORD)w->LeftEdge);
-    m68k_write16(ctx, mw + M68K_WIN_TOPEDGE,  (UWORD)w->TopEdge);
-    {
-        WORD dw, dh;
-        grow_of(ctx, w, &dw, &dh);
-        m68k_write16(ctx, mw + M68K_WIN_WIDTH,  (UWORD)(w->Width - dw));
-        m68k_write16(ctx, mw + M68K_WIN_HEIGHT, (UWORD)(w->Height - dh));
-    }
+    window_box_out(ctx, mw, w);
     m68k_write16(ctx, mw + M68K_WIN_MOUSEY,   (UWORD)w->MouseY);
     m68k_write16(ctx, mw + M68K_WIN_MOUSEX,   (UWORD)w->MouseX);
     m68k_write16(ctx, mw + M68K_WIN_MINWIDTH,  (UWORD)w->MinWidth);
@@ -2466,10 +2479,6 @@ ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
     m68k_write32(ctx, mw + M68K_WIN_FLAGS_SYNC, w->Flags);
     m68k_write32(ctx, mw + M68K_WIN_IDCMPFLAGS, w->IDCMPFlags);
     m68k_write16(ctx, mw + M68K_WIN_REQCOUNT, (UWORD)w->ReqCount);
-    ctx->mem[mw + M68K_WIN_BORDERLEFT]   = w->BorderLeft;
-    ctx->mem[mw + M68K_WIN_BORDERTOP]    = w->BorderTop;
-    ctx->mem[mw + M68K_WIN_BORDERRIGHT]  = w->BorderRight;
-    ctx->mem[mw + M68K_WIN_BORDERBOTTOM] = w->BorderBottom;
     ctx->mem[mw + M68K_WIN_PTRHEIGHT] = w->PtrHeight;
     ctx->mem[mw + M68K_WIN_PTRWIDTH]  = w->PtrWidth;
     ctx->mem[mw + M68K_WIN_XOFFSET]   = w->XOffset;
@@ -2478,8 +2487,6 @@ ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
     ctx->mem[mw + M68K_WIN_BLOCKPEN]  = w->BlockPen;
     m68k_write16(ctx, mw + M68K_WIN_GZZMOUSEX, (UWORD)w->GZZMouseX);
     m68k_write16(ctx, mw + M68K_WIN_GZZMOUSEY, (UWORD)w->GZZMouseY);
-    m68k_write16(ctx, mw + M68K_WIN_GZZWIDTH,  (UWORD)w->GZZWidth);
-    m68k_write16(ctx, mw + M68K_WIN_GZZHEIGHT, (UWORD)w->GZZHeight);
     m68k_write32(ctx, mw + M68K_WIN_MOREFLAGS, w->MoreFlags);
 
     /* Intuition sets RPort to WLayer->rp. Keep the two links together. */
@@ -2818,6 +2825,23 @@ static ULONG imsg_reply_port(struct M68KEmuContext *ctx, struct MsgPort *port)
     return mp;
 }
 
+/* A queued message may describe an earlier resize. Read the current
+   box without waiting for another move. Only the window is read, as for the
+   pointer position, and not its layer. */
+static void imsg_window_out(struct M68KEmuContext *ctx, ULONG mw, const struct IntuiMessage *imsg)
+{
+    struct Window *w = imsg->IDCMPWindow;
+    window_refresh_flags(ctx, mw, w, imsg->Class);
+    m68k_write16(ctx, mw + M68K_WIN_GZZMOUSEX, (UWORD)w->GZZMouseX);
+    m68k_write16(ctx, mw + M68K_WIN_GZZMOUSEY, (UWORD)w->GZZMouseY);
+    if (imsg->Class == IDCMP_NEWSIZE || imsg->Class == IDCMP_CHANGEWINDOW ||
+        imsg->Class == IDCMP_REFRESHWINDOW)
+    {
+        window_box_out(ctx, mw, w);
+        window_layer_box_out(ctx, mw, w);
+    }
+}
+
 /* the program's view of a message: IntuiMessage layout, window and gadget
    named by their m68k addresses; ReplyMsg/GT_ReplyIMsg drop it again */
 static ULONG imsg_to_m68k(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
@@ -2848,7 +2872,7 @@ static ULONG imsg_to_m68k(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
     /* programs read the pointer position from the window (Blitz WMouseX/Y) */
     if (m68k_win && imsg->IDCMPWindow)
     {
-        window_refresh_flags(ctx, m68k_win, imsg->IDCMPWindow, imsg->Class);
+        imsg_window_out(ctx, m68k_win, imsg);
         m68k_write16(ctx, m68k_win + M68K_WIN_MOUSEY, (UWORD)imsg->IDCMPWindow->MouseY);
         m68k_write16(ctx, m68k_win + M68K_WIN_MOUSEX, (UWORD)imsg->IDCMPWindow->MouseX);
     }

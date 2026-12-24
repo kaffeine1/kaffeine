@@ -643,12 +643,11 @@ static BOOL m68k_console_close_window(const struct M68KEmuContext *ctx, const vo
     (void)window;
     return TRUE;
 }
-static void window_refresh_flags(struct M68KEmuContext *ctx, ULONG mw, const struct Window *w, ULONG class)
+static void imsg_window_out(struct M68KEmuContext *ctx, ULONG mw, const struct IntuiMessage *imsg)
 {
     (void)ctx;
     (void)mw;
-    (void)w;
-    (void)class;
+    (void)imsg;
 }
 
 #include "production.inc"

@@ -433,12 +433,11 @@ static BOOL fx_activate_gadget(struct Gadget *g, struct Window *w, struct Reques
 #define ClearDMRequest fx_clear
 /* no GadTools gadgets here: their StringInfo copy is not under test */
 static void gt_strinfo_sync_one(struct M68KEmuContext *ctx, ULONG i) { (void)ctx; (void)i; }
-static void window_refresh_flags(struct M68KEmuContext *ctx, ULONG mw, const struct Window *w, ULONG class)
+static void imsg_window_out(struct M68KEmuContext *ctx, ULONG mw, const struct IntuiMessage *imsg)
 {
     (void)ctx;
     (void)mw;
-    (void)w;
-    (void)class;
+    (void)imsg;
 }
 
 #include "request_classic_thunks.inc"
