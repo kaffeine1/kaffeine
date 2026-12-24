@@ -2340,6 +2340,25 @@ static void HIDDCompositorStampKeys(struct HIDDCompositorData *compdata)
 /* Surface regions and drawing                                                          */
 /****************************************************************************************/
 
+static BOOL HIDDCompositorMapShape(struct HIDDCompositorData *compdata,
+    struct StackBitMapNode *n,
+    struct HIDD_CompositeRequest *req, struct Region *region)
+{
+    struct RegionRectangle *rr;
+    struct Rectangle r;
+
+    for (rr = req->Shape->RegionRectangle; rr; rr = rr->Next)
+    {
+        HIDDCompositorNodeMapRect(n,
+            rr->bounds.MinX + req->Shape->bounds.MinX, rr->bounds.MinY + req->Shape->bounds.MinY,
+            rr->bounds.MaxX + req->Shape->bounds.MinX, rr->bounds.MaxY + req->Shape->bounds.MinY, &r);
+        if (!OrRectRegion(region, &r))
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
 /*
  * Compute the display relative region of every surface of a screen (its Dest
  * rectangle or Shape, moved by the screen's offset and clipped to what is
@@ -2376,17 +2395,7 @@ static void HIDDCompositorRecalculateSurfaces(struct HIDDCompositorData *compdat
             continue;
 
         if (req->Shape)
-        {
-            struct RegionRectangle *rr;
-
-            for (rr = req->Shape->RegionRectangle; rr; rr = rr->Next)
-            {
-                HIDDCompositorNodeMapRect(n,
-                    rr->bounds.MinX + req->Shape->bounds.MinX, rr->bounds.MinY + req->Shape->bounds.MinY,
-                    rr->bounds.MaxX + req->Shape->bounds.MinX, rr->bounds.MaxY + req->Shape->bounds.MinY, &r);
-                OrRectRegion(sn->region, &r);
-            }
-        }
+            HIDDCompositorMapShape(compdata, n, req, sn->region);
         else
         {
             HIDDCompositorNodeMapRect(n, req->Dest.MinX, req->Dest.MinY, req->Dest.MaxX, req->Dest.MaxY, &r);
@@ -4446,6 +4455,58 @@ BOOL Compositor__Hidd_Compositor__BitMapEnable(OOP_Class *cl, OOP_Object *o, str
     return FALSE;
 }
 
+/* Layers can rewrite Shape in place. Compare the mapped, visible pixels
+ * with the previous display region, which belongs to the compositor. */
+static BOOL HIDDCompositorSameShape(struct HIDDCompositorData *compdata,
+    struct StackBitMapNode *n,
+    struct HIDD_CompositeRequest *req, struct SurfaceNode *sn)
+{
+    struct Region *visible;
+    BOOL same;
+
+    if (!n->screenregion || !(visible = NewRegion()))
+        return FALSE;
+
+    same = HIDDCompositorMapShape(compdata, n, req, visible) &&
+           AndRegionRegion(n->screenregion, visible) &&
+           XorRegionRegion(sn->region, visible) &&
+           !visible->RegionRectangle;
+    DisposeRegion(visible);
+    return same;
+}
+
+/* Is 'req' the list of layer surfaces the screen already shows? */
+static BOOL HIDDCompositorSameLayerSurfaces(struct HIDDCompositorData *compdata,
+    struct StackBitMapNode *n, struct HIDD_CompositeRequest *req)
+{
+    struct SurfaceNode *sn;
+    BOOL any = FALSE;
+
+    if (n->promoted)
+        return FALSE;
+
+    ForeachNode(&n->surfaces, sn)
+    {
+        if (sn->client)
+            continue;
+        if (!req || !sn->region || !!sn->req.Shape != !!req->Shape)
+            return FALSE;
+        if ((sn->req.BitMap != req->BitMap) ||
+            (sn->req.Src.MinX != req->Src.MinX) || (sn->req.Src.MinY != req->Src.MinY) ||
+            (sn->req.Src.MaxX != req->Src.MaxX) || (sn->req.Src.MaxY != req->Src.MaxY) ||
+            (sn->req.Dest.MinX != req->Dest.MinX) || (sn->req.Dest.MinY != req->Dest.MinY) ||
+            (sn->req.Dest.MaxX != req->Dest.MaxX) || (sn->req.Dest.MaxY != req->Dest.MaxY) ||
+            (sn->req.Opacity != req->Opacity) || (sn->req.AlphaMode != req->AlphaMode) ||
+            (sn->req.Flags != req->Flags) || (sn->req.ZOrder != req->ZOrder))
+            return FALSE;
+        if (req->Shape && !HIDDCompositorSameShape(compdata, n, req, sn))
+            return FALSE;
+        req = req->Next;
+        any = TRUE;
+    }
+    return any && !req;
+}
+
 /*****************************************************************************************
 
     NAME
@@ -4483,6 +4544,21 @@ VOID Compositor__Hidd_Compositor__SurfaceStackChanged(OOP_Class *cl, OOP_Object 
     if (!n)
     {
         /* Not on display: nothing to show until the next stack change */
+        UNLOCK_COMPOSITOR
+        return;
+    }
+
+    /*
+     * layers.library reports after every layer operation of a screen with
+     * composited layers, and most of them (another window moved, resized or
+     * changed depth) leave the surfaces as they are. What is on display is
+     * current then: pixels that changed under a surface arrive through
+     * BitMapRectChanged.
+     */
+    if (compdata->displaybitmap && (n->plane < 0) &&
+        !(compdata->clientexposed && compdata->clientexposed->RegionRectangle) &&
+        HIDDCompositorSameLayerSurfaces(compdata, n, msg->data->Surfaces))
+    {
         UNLOCK_COMPOSITOR
         return;
     }

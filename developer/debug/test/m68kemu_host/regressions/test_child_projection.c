@@ -48,15 +48,26 @@ typedef char seg_size_before_next[(offsetof(struct AROSSegment, seg_Size) + size
 typedef char seg_data_at_header[(offsetof(struct AROSSegment, seg_Data) == AROS_SEG_HEADER) ? 1 : -1];
 #include "constants.inc"
 #include "file-record.inc"
+#include "test_process_stack_abi.h"
 /* struct HunkRelocGroup, the HUNKRELOC_* kinds, struct HunkRelocTable */
 #include "relocs.inc"
 struct Node { UBYTE ln_Type; };
-struct Task { struct Node tc_Node; APTR tc_UserData; };
-struct MsgPort { int unused; };
+struct Task { struct Node tc_Node; APTR tc_UserData; ULONG native_sp[3]; };
+struct MsgPort { UBYTE mp_Flags, mp_SigBit; };
+struct IORequest { int unused; };
+struct M68KChild;
 struct Process { struct Task pr_Task; BPTR pr_CLI; struct MsgPort pr_MsgPort; };
 struct TagItem { Tag ti_Tag; IPTR ti_Data; };
+#include "iomap.inc"
 struct M68KStructLayout { UWORD shadow_type; };
-struct M68KTaskState { BPTR home_borrowed; BOOL process; ULONG handler_port[2]; struct MsgPort *handler_native[2]; };
+struct M68KTaskState {
+    BPTR home_borrowed;
+    BOOL process;
+    ULONG handler_port[2];
+    struct MsgPort *handler_native[2];
+    ULONG stk_lower, stk_upper;
+    void *cur_cpu, *run_cpu;
+};
 struct M68KEmuContext {
     UBYTE *mem;
     BPTR *handles;
@@ -67,17 +78,35 @@ struct M68KEmuContext {
     BOOL fh_refused_said;
     struct M68KFileHandle *files;
     ULONG mem_size, m68k_sysbase, m68k_argptr, m68k_proc, seg_start, entry_point;
-    BOOL low_guard, shadow_full_logged, trace_calls, trace_end, faulted;
+    ULONG stack_bottom, stack_top;
+    BOOL low_guard, shadow_full_logged, trace_calls, trace_end, faulted, eng_active;
     APTR emu_task;
+    BOOL main_task_reused;
+    struct { struct Task *task; } tasks[1];
+    struct Task *eng_caller;
     APTR native_procs[8];
+    struct M68KTaskState orphan;
     LONG num_children;
     UWORD num_shadows;
+    struct M68KIoMap ioreqs[M68KEMU_MAX_IOREQS];
+    struct M68KChild *held_children;
+    struct M68KHoldWaiter *hold_exiting;
 #if HAS_GUEST_SEGLIST
     struct M68KGuestSeg guest_segs[M68KEMU_MAX_GUEST_SEGS];
     UWORD num_guest_segs;
 #endif
     char program_name[32];
-    struct { ULONG m68k_addr; void *native_ptr; UWORD type; UBYTE streams_valid; BPTR stream_native[3]; ULONG stream_handle[3]; } shadow_map[M68KEMU_MAX_SHADOWS];
+    struct {
+        ULONG m68k_addr;
+        void *native_ptr;
+        UWORD type;
+        UBYTE saved_addr_only;
+        UBYTE streams_valid;
+        BPTR stream_native[3];
+        ULONG stream_handle[3];
+        ULONG child_stack_lower, child_stack_upper;
+        UBYTE exec_task;
+    } shadow_map[M68KEMU_MAX_SHADOWS];
 };
 
 /* where the test puts things in the program's memory */
@@ -98,8 +127,12 @@ static unsigned checks, failures;
 static unsigned logs, low_traps, bugs, unexpected, forbids, permits;
 static struct M68KStructLayout task_layout = { 1 }, port_layout = { 4 };
 static struct Process root, pool[CHILDREN];
+static struct Process *recycle;
+static struct M68KTaskState root_state, child_states[CHILDREN];
 static struct Task *current;        /* the native task that runs now */
 static struct Task *lock_owner;     /* the task that holds the program's lock */
+static struct Task *named_task;
+static void (*guest_probe)(struct M68KEmuContext *, ULONG, ULONG);
 
 /* the program's heap: every block, and whether it is still allocated */
 static struct { ULONG addr, size; BOOL live; unsigned frees, order; struct Task *holder; } blocks[BLOCKS];
@@ -120,6 +153,7 @@ static struct {
     char name[40];
     BOOL terminated;
     struct Task *lock;
+    struct Process *process;
 } made[CHILDREN];
 static unsigned create_calls, creates;
 static BOOL native_refuse;
@@ -281,36 +315,58 @@ static BOOL vec_is_live(IPTR p)
     return FALSE;
 }
 
-/* The Task field sync, the stack bounds and the stream fields are not under test here. */
-static void shadow_sync(struct M68KEmuContext *ctx, const struct M68KStructLayout *layout, ULONG a, void *native) { (void)ctx; (void)layout; (void)a; (void)native; }
-static void m68k_task_stack(struct M68KEmuContext *ctx, ULONG a, struct Task *task) { (void)ctx; (void)a; (void)task; }
+/* Model the native Task layout's three stack rows. The stream fields are
+   covered in their own fixture. */
+static void shadow_sync(struct M68KEmuContext *ctx, const struct M68KStructLayout *layout, ULONG a, void *native)
+{
+    struct Task *task = native;
+
+    assert(layout == &task_layout);
+    m68k_write32(ctx, a + M68K_TC_SPREG, task->native_sp[0]);
+    m68k_write32(ctx, a + M68K_TC_SPLOWER, task->native_sp[1]);
+    m68k_write32(ctx, a + M68K_TC_SPUPPER, task->native_sp[2]);
+}
 static void m68k_process_streams(struct M68KEmuContext *ctx, ULONG a, struct Task *task) { (void)ctx; (void)a; (void)task; }
 void m68k_process_windowptr(struct M68KEmuContext *ctx, ULONG a, struct Process *proc)
 { (void)ctx; (void)a; (void)proc; }
 APTR m68k_windowptr_in(struct M68KEmuContext *ctx, ULONG a)
 { (void)ctx; (void)a; abort(); } /* This fixture supplies no NP_WindowPtr. */
 static void m68k_process_curdir(struct M68KEmuContext *ctx, ULONG a, struct Task *task) { (void)ctx; (void)a; (void)task; }
-static struct Task *FindTask(const void *name) { (void)name; return current; }
+static struct Task *FindTask(const void *name) { return name ? named_task : current; }
+static struct M68KTaskState *m68k_ts_find(struct M68KEmuContext *ctx, struct Task *task)
+{
+    (void)ctx;
+    if (task == &root.pr_Task)
+        return &root_state;
+    for (unsigned i = 0; i < CHILDREN; i++)
+        if (task == &pool[i].pr_Task)
+            return &child_states[i];
+    return NULL;
+}
+static struct M68KTaskState *m68k_ts(struct M68KEmuContext *ctx)
+{
+    struct M68KTaskState *state = m68k_ts_find(ctx, current);
+    return state ? state : &ctx->orphan;
+}
+struct FixtureCpu { ULONG a[8]; };
+static ULONG M68KEmu_GetA(void *cpu, int n) { return ((struct FixtureCpu *)cpu)->a[n]; }
+static void M68KEmu_SetA(void *cpu, int n, ULONG value) { ((struct FixtureCpu *)cpu)->a[n] = value; }
+#define THUNK_A(n) M68KEmu_GetA(cpu, n)
+#define THUNK_SET_A(n, value) M68KEmu_SetA(cpu, n, value)
+#define THUNK_PTR(n) (THUNK_A(n) ? m68k_to_host(ctx, THUNK_A(n)) : NULL)
+#include "task-stack.inc"
 static void m68k_gil_publish_task(struct M68KEmuContext *ctx, struct Task *task, ULONG addr)
 { (void)ctx; (void)task; (void)addr; }
-/* The guest pr_MsgPort bytes are checked by the process port regression. */
-static void m68k_process_port(struct M68KEmuContext *ctx, ULONG mproc, struct Task *task)
-{ (void)ctx; (void)mproc; (void)task; }
+#include "port.inc"
 #include "process.inc"
+#include "exec-stack.inc"
 #include "lifetime.inc"
 #include "tags.inc"
 
 /* what the registry holds for a native task, without making anything */
 static ULONG guest_of(struct M68KEmuContext *ctx, struct Task *task)
 {
-    unsigned i;
-
-    for (i = 0; i < ctx->num_shadows; i++)
-    {
-        if (ctx->shadow_map[i].native_ptr == task && ctx->shadow_map[i].type == task_layout.shadow_type)
-            return ctx->shadow_map[i].m68k_addr;
-    }
-    return 0;
+    return m68k_task_shadow(ctx, task);
 }
 
 /* the program's lock: who has it, and whether it was taken while held */
@@ -332,13 +388,18 @@ static void m68k_gil_release(struct M68KEmuContext *ctx)
     lock_owner = NULL;
 }
 
-static struct M68KTaskState parent_state, child_ts;
-static struct Task *state_owner;   /* the one task with a task state here: parent_state */
-static struct M68KTaskState *m68k_ts_find(struct M68KEmuContext *ctx, struct Task *task) { (void)ctx; return task && task == state_owner ? &parent_state : NULL; }
-static struct M68KTaskState *m68k_ts(struct M68KEmuContext *ctx) { (void)ctx; return &child_ts; }
 static void m68k_home_done(struct M68KEmuContext *ctx, BPTR foreign) { (void)ctx; (void)foreign; }
-static void m68k_ts_drop(struct M68KEmuContext *ctx) { (void)ctx; ++ts_drops; }
+static unsigned ts_drop_hold_waiters;
+static void m68k_ts_drop(struct M68KEmuContext *ctx)
+{
+    if (ctx->hold_exiting && ctx->hold_exiting->task == current)
+        ++ts_drop_hold_waiters;
+    if (ctx->tasks[0].task == current)
+        ctx->tasks[0].task = NULL;
+    ++ts_drops;
+}
 static void m68k_input_task_end(struct M68KEmuContext *ctx) { (void)ctx; }
+#include "devices.inc"
 static void m68k_context_hold(struct M68KEmuContext *ctx) { (void)ctx; ++holds; }
 static void m68k_context_release(struct M68KEmuContext *ctx) { (void)ctx; ++releases; }
 static void Forbid(void) { ++forbids; }
@@ -359,6 +420,8 @@ static ULONG M68KEmu_RunTask(struct M68KEmuContext *ctx, ULONG entry, ULONG stac
     runs[guest_runs].found = guest_of(ctx, current);
     runs[guest_runs].watched_live = watch_row >= 0 && blocks[watch_row].live && blocks[watch_row + 1].live;
     ++guest_runs;
+    if (guest_probe)
+        guest_probe(ctx, entry, stacktop);
     return run_result;
 }
 
@@ -372,10 +435,12 @@ static struct Process *CreateNewProc(const struct TagItem *t)
     if (native_refuse)
         return NULL;
     assert(creates < CHILDREN);
-    p = &pool[creates];
+    p = recycle ? recycle : &pool[creates];
     memset(p, 0, sizeof(*p));
     p->pr_Task.tc_Node.ln_Type = NT_PROCESS;
     memset(&made[creates], 0, sizeof(made[0]));
+    made[creates].process = p;
+    p->pr_MsgPort.mp_SigBit = 5 + creates;
     made[creates].close_input = TRUE;
     for (i = 0; i < 20 && t[i].ti_Tag != TAG_DONE; i++)
     {
@@ -634,10 +699,16 @@ static void reset(struct M68KEmuContext *ctx)
     memset(runs, 0, sizeof(runs));
     memset(pool, 0, sizeof(pool));
     memset(&root, 0, sizeof(root));
+    memset(&root_state, 0, sizeof(root_state));
+    memset(child_states, 0, sizeof(child_states));
     memset(ctx->mem, 0, ctx->mem_size);
     memset(ctx->shadow_map, 0, sizeof(ctx->shadow_map));
+    memset(ctx->ioreqs, 0, sizeof(ctx->ioreqs));
+    ctx->held_children = NULL;
     memset(ctx->native_procs, 0, sizeof(ctx->native_procs));
     ctx->num_shadows = 0;
+    ctx->eng_active = FALSE;
+    ctx->eng_caller = NULL;
 #if HAS_GUEST_SEGLIST
     memset(ctx->guest_segs, 0, sizeof(ctx->guest_segs));
     ctx->num_guest_segs = 0;
@@ -649,14 +720,21 @@ static void reset(struct M68KEmuContext *ctx)
     ctx->m68k_argptr = 0;
     ctx->seg_start = 0;
     ctx->entry_point = 0;
+    ctx->stack_top = MEMORY;
+    ctx->stack_bottom = MEMORY - 0x18008;
     ctx->low_guard = TRUE;
     ctx->trace_calls = ctx->trace_end = ctx->faulted = FALSE;
     ctx->num_children = 0;
     ctx->program_name[0] = 0;
     root.pr_Task.tc_Node.ln_Type = NT_PROCESS;
     current = &root.pr_Task;
+    named_task = NULL;
+    guest_probe = NULL;
     lock_owner = current;
     ctx->emu_task = current;
+    ctx->main_task_reused = FALSE;
+    ctx->tasks[0].task = current;
+    recycle = NULL;
     ctx->m68k_proc = ROOT;
     heap_allocs = heap_frees = heap_bad_frees = heap_blocks = 0;
     heap_next = HEAP;
@@ -702,7 +780,7 @@ static LONG run_child(unsigned i)
     LONG rc;
 
     lock_owner = NULL;
-    current = &pool[i].pr_Task;
+    current = &made[i].process->pr_Task;
     rc = ((LONG (*)(void))made[i].entry)();
     current = &root.pr_Task;
     return rc;
@@ -1638,22 +1716,291 @@ static void test_handler_pair(struct M68KEmuContext *ctx)
     static struct MsgPort console, filesys;
 
     reset(ctx);
-    parent_state.handler_port[0] = 0x5000;
-    parent_state.handler_native[0] = &console;
-    parent_state.handler_port[1] = 0x5040;
-    parent_state.handler_native[1] = &filesys;
-    memset(&child_ts, 0, sizeof(child_ts));
-    state_owner = &root.pr_Task;
+    root_state.handler_port[0] = 0x5000;
+    root_state.handler_native[0] = &console;
+    root_state.handler_port[1] = 0x5040;
+    root_state.handler_native[1] = &filesys;
     tags_begin();
     tag(ctx, NP_Entry, ENTRY);
     tag(ctx, TAG_DONE, 0);
     check(create(ctx) != 0, "a child is created by a process that set fh_Type ports");
     (void)run_child(0);
-    check(child_ts.handler_port[0] == 0x5000 && child_ts.handler_native[0] == &console &&
-          child_ts.handler_port[1] == 0x5040 && child_ts.handler_native[1] == &filesys,
+    check(child_states[0].handler_port[0] == 0x5000 && child_states[0].handler_native[0] == &console &&
+          child_states[0].handler_port[1] == 0x5040 && child_states[0].handler_native[1] == &filesys,
           "the child starts with its creator's console and file system pairs");
-    state_owner = NULL;
-    memset(&parent_state, 0, sizeof(parent_state));
+    memset(&root_state, 0, sizeof(root_state));
+}
+
+static void test_child_device_io(struct M68KEmuContext *ctx)
+{
+    static struct IORequest other_io, child_io, child_io2, stuck_io;
+    unsigned before = failures, first, seg_first, srow;
+    ULONG r, stack, stack2, seg;
+
+    /* Another task keeps a request in flight while children exit. */
+    reset(ctx);
+    seglist_make(ctx, TRUE, TRUE);
+    ctx->ioreqs[0].native = &other_io;
+    ctx->ioreqs[0].m68k = 0x5000;
+    ctx->ioreqs[0].queued = TRUE;
+    ctx->ioreqs[0].submitter = &root.pr_Task;
+    owned_tags(ctx, seg_handle, 0, 16384, TRUE, 1, 0);
+    first = heap_blocks;
+    r = create(ctx);
+    stack = live_block(16384);
+    (void)run_child(0);
+    parent_runs();
+    check(r && stack && freed_once(blocks[first].addr) && freed_once(blocks[first + 1].addr) &&
+          freed_once(stack) && !ctx->held_children && vec_live() == 0 && no_double_free(),
+          "peer I/O in flight: child copy and stack are freed at exit");
+
+    /* Owned LoadSeg record is also freed while another task has I/O in flight. */
+    seg_first = heap_blocks;
+    seg = M68KEmu_SegListOut(ctx, seg_record.seg);
+    owned_tags(ctx, seg, 0, 16384, TRUE, 1, 0);
+    r = create_new(ctx);
+    stack = live_block(16384);
+    (void)run_child(1);
+    parent_runs();
+    check(r && stack && freed_once(blocks[seg_first].addr) &&
+          freed_once(blocks[seg_first + 1].addr) && freed_once(stack) &&
+          native_unloads == 1 && !ctx->held_children && vec_live() == 0 && no_double_free(),
+          "peer I/O in flight: child owned LoadSeg record and stack are freed at exit");
+
+    /* Child's own request is outstanding: storage held at exit, then freed when it finishes. */
+    reset(ctx);
+    ts_drop_hold_waiters = 0;
+    seglist_make(ctx, TRUE, TRUE);
+    owned_tags(ctx, seg_handle, 0, 16384, TRUE, 1, 0);
+    first = heap_blocks;
+    r = create(ctx);
+    stack = live_block(16384);
+    srow = row_of(stack);
+    ctx->ioreqs[1].native = &child_io;
+    ctx->ioreqs[1].m68k = 0x5100;
+    ctx->ioreqs[1].queued = TRUE;
+    ctx->ioreqs[1].departed = &pool[0].pr_Task;
+    (void)run_child(0);
+    parent_runs();
+    check(r && stack && srow < BLOCKS && blocks[first].live && blocks[first + 1].live &&
+          blocks[srow].live && ctx->held_children != NULL && !ctx->ioreqs[1].departed &&
+          ts_drop_hold_waiters == 1 && !ctx->hold_exiting,
+          "own I/O in flight: child registers hold waiter across drop, holds storage, clears tag");
+
+    /* A later child with no requests of its own frees immediately while child 0 stays held. */
+    owned_tags(ctx, seg_handle, 0, 32768, TRUE, 1, 0);
+    seg_first = heap_blocks;
+    r = create(ctx);
+    stack2 = live_block(32768);
+    (void)run_child(1);
+    parent_runs();
+    check(r && stack2 && freed_once(blocks[seg_first].addr) &&
+          freed_once(blocks[seg_first + 1].addr) && freed_once(stack2) &&
+          blocks[first].live && blocks[srow].live,
+          "later child without own I/O frees its storage while earlier held child stays held");
+
+    /* Finishing slot 1 frees child 0's held copy before its stack, under the lock. */
+    memset(&ctx->ioreqs[1], 0, sizeof(ctx->ioreqs[1]));
+    m68k_child_hold_clear(ctx, 1);
+    check(freed_once(blocks[first].addr) && freed_once(blocks[first + 1].addr) &&
+          freed_once(stack) && blocks[first].order < blocks[srow].order &&
+          blocks[first].holder == &root.pr_Task && !ctx->held_children &&
+          vec_live() == 0 && no_double_free(),
+          "own I/O in flight: held copy and stack are freed when the request finishes");
+
+    /* Two outstanding requests (low and high mask words): freed only after both finish. */
+    reset(ctx);
+    seglist_make(ctx, TRUE, TRUE);
+    seg_first = heap_blocks;
+    seg = M68KEmu_SegListOut(ctx, seg_record.seg);
+    owned_tags(ctx, seg, 0, 16384, TRUE, 1, 0);
+    r = create_new(ctx);
+    stack = live_block(16384);
+    ctx->ioreqs[2].native = &child_io;
+    ctx->ioreqs[2].m68k = 0x5200;
+    ctx->ioreqs[2].queued = TRUE;
+    ctx->ioreqs[2].submitter = &pool[0].pr_Task;
+    ctx->ioreqs[35].native = &child_io2;
+    ctx->ioreqs[35].m68k = 0x5300;
+    ctx->ioreqs[35].lost_process_port = TRUE;
+    ctx->ioreqs[35].departed = &pool[0].pr_Task;
+    (void)run_child(0);
+    parent_runs();
+    check(r && stack && blocks[seg_first].live && blocks[seg_first + 1].live &&
+          blocks[row_of(stack)].live && native_unloads == 0 && ctx->held_children != NULL,
+          "two own requests: owned LoadSeg record and stack are held at exit");
+    memset(&ctx->ioreqs[2], 0, sizeof(ctx->ioreqs[2]));
+    m68k_child_hold_clear(ctx, 2);
+    check(blocks[seg_first].live && blocks[row_of(stack)].live &&
+          native_unloads == 0 && ctx->held_children != NULL,
+          "two own requests: storage stays held while the second request is still open");
+    memset(&ctx->ioreqs[35], 0, sizeof(ctx->ioreqs[35]));
+    m68k_child_hold_clear(ctx, 35);
+    check(freed_once(blocks[seg_first].addr) && freed_once(blocks[seg_first + 1].addr) &&
+          freed_once(stack) && native_unloads == 1 && !ctx->held_children &&
+          vec_live() == 0 && no_double_free(),
+          "two own requests: owned LoadSeg record and stack are freed once the last finishes");
+
+    /* Teardown with arena freed: held copy, stack and record are freed cleanly. */
+    reset(ctx);
+    seglist_make(ctx, TRUE, TRUE);
+    owned_tags(ctx, seg_handle, 0, 16384, TRUE, 1, 0);
+    first = heap_blocks;
+    r = create(ctx);
+    stack = live_block(16384);
+    ctx->ioreqs[3].native = &child_io;
+    ctx->ioreqs[3].m68k = 0x5400;
+    ctx->ioreqs[3].queued = TRUE;
+    ctx->ioreqs[3].departed = &pool[0].pr_Task;
+    (void)run_child(0);
+    parent_runs();
+    check(r && stack && blocks[first].live && blocks[row_of(stack)].live &&
+          ctx->held_children != NULL,
+          "teardown (arena freed): held child stays live until teardown");
+    m68k_child_holds_cleanup(ctx, TRUE);
+    check(freed_once(blocks[first].addr) && freed_once(blocks[first + 1].addr) &&
+          freed_once(stack) && !ctx->held_children && vec_live() == 0 && no_double_free(),
+          "teardown (arena freed): held copy, stack and record are freed");
+
+    /* Teardown with stuck I/O (arena kept): 68k blocks stay untouched, native record freed. */
+    reset(ctx);
+    seglist_make(ctx, TRUE, TRUE);
+    seg_first = heap_blocks;
+    seg = M68KEmu_SegListOut(ctx, seg_record.seg);
+    owned_tags(ctx, seg, 0, 16384, TRUE, 1, 0);
+    r = create_new(ctx);
+    stack = live_block(16384);
+    ctx->ioreqs[4].native = &stuck_io;
+    ctx->ioreqs[4].m68k = 0x5500;
+    ctx->ioreqs[4].lost_process_port = TRUE;
+    ctx->ioreqs[4].departed = &pool[0].pr_Task;
+    (void)run_child(0);
+    parent_runs();
+    check(r && stack && blocks[seg_first].live && blocks[row_of(stack)].live &&
+          native_unloads == 0 && ctx->held_children != NULL,
+          "teardown (arena kept): held LoadSeg child stays live until teardown");
+    m68k_child_holds_cleanup(ctx, FALSE);
+    check(blocks[seg_first].live && blocks[seg_first + 1].live && blocks[row_of(stack)].live &&
+          native_unloads == 1 && !ctx->held_children && vec_live() == 0 && no_double_free(),
+          "teardown (arena kept): 68k blocks stay live while native seglist and record are freed");
+    printf("GROUP child-device-io: %u failed\n", failures - before);
+}
+
+static void check_reused_findtask(struct M68KEmuContext *ctx, ULONG entry, ULONG stacktop)
+{
+    struct FixtureCpu cpu = {0};
+    ULONG found = (ULONG)thunk_exec_FindTask(ctx, &cpu);
+
+    (void)entry;
+    check(found && found != ROOT && found == m68k_task_shadow(ctx, current) &&
+          m68k_read32(ctx, found + M68K_TC_SPUPPER) == stacktop &&
+          m68k_read32(ctx, found + M68K_PR_STACKBASE) == stacktop >> 2,
+          "FindTask(NULL) and native task lookup show the running child's own stack and Process");
+}
+
+static void test_first_task_reuse(struct M68KEmuContext *ctx)
+{
+    UBYTE saved[M68K_SIZEOF_PROCESS];
+    ULONG previous = ROOT;
+
+    reset(ctx);
+    child_tags(ctx, ENTRY, 16384, 0, 0);
+    if (!create(ctx))
+        abort();
+    m68k_write32(ctx, ROOT + M68K_TC_USERDATA, NAME);
+    memcpy(saved, ctx->mem + ROOT, sizeof(saved));
+    m68k_ts_drop(ctx);
+    check(m68k_to_host_or_shadow(ctx, ROOT) == &root.pr_Task &&
+          m68k_to_host_or_shadow(ctx, ROOT + M68K_PR_MSGPORT) == &root.pr_MsgPort,
+          "saved first-task and port addresses still translate before reuse");
+
+    const UWORD rows = ctx->num_shadows;
+    recycle = &root;
+    for (unsigned i = 1; i <= 2; i++)
+    {
+        current = lock_owner = &pool[0].pr_Task;
+        ULONG child = create(ctx);
+        ULONG port = child + M68K_PR_MSGPORT;
+
+        check(child && child != ROOT && child != previous &&
+              m68k_process_of(ctx, &root.pr_Task) == child &&
+              shadow_lookup(ctx, child) == &root.pr_Task &&
+              shadow_lookup(ctx, port) == &root.pr_MsgPort &&
+              m68k_read32(ctx, port + 16) == child &&
+              ctx->mem[port + 15] == root.pr_MsgPort.mp_SigBit,
+              "each replacement has its own registered Process and initialized port");
+        check(child && child != ROOT && !memcmp(saved, ctx->mem + ROOT, sizeof(saved)) &&
+              m68k_to_host_or_shadow(ctx, ROOT) == &root.pr_Task &&
+              m68k_to_host_or_shadow(ctx, ROOT + M68K_PR_MSGPORT) == &root.pr_MsgPort,
+              "fresh publication preserves the saved first pair and its bytes");
+        check(ctx->num_shadows == rows + 2 && (i == 1 ||
+              (!shadow_lookup(ctx, previous) && !shadow_lookup(ctx, previous + M68K_PR_MSGPORT))),
+              "successive reuse replaces only the previous child's registry pair");
+        guest_probe = check_reused_findtask;
+        (void)run_child(i);
+        previous = child;
+    }
+
+    guest_probe = NULL;
+    (void)run_child(0);
+    check(previous != ROOT && !ctx->num_children && holds == releases &&
+          gil_obtains == gil_releases && !lock_violations && !vec_live(),
+          "the replacements finish through normal child exit");
+}
+
+static void test_reuse_without_port_slot(struct M68KEmuContext *ctx)
+{
+    reset(ctx);
+    shadow_remove(ctx, ROOT + M68K_PR_MSGPORT);
+    shadow_remove(ctx, ROOT);
+    ctx->m68k_proc = 0;
+    ULONG first = m68k_process_of(ctx, current);
+    if (!first)
+        abort();
+    child_tags(ctx, ENTRY, 16384, 0, 0);
+    if (!create(ctx))
+        abort();
+    m68k_ts_drop(ctx);
+    current = lock_owner = &pool[0].pr_Task;
+    recycle = &root;
+    const UWORD rows = ctx->num_shadows;
+    ctx->num_shadows = M68KEMU_MAX_SHADOWS - 1;
+    ULONG child = create(ctx);
+    BOOL rolled_back = ctx->num_shadows == M68KEMU_MAX_SHADOWS - 1;
+    ctx->num_shadows = rows;
+    LONG rc = run_child(1);
+    check(!child && rolled_back && !rc && !guest_runs && holds == releases + 1 &&
+          shadow_lookup(ctx, first) == &root.pr_Task &&
+          shadow_lookup(ctx, first + M68K_PR_MSGPORT) == &root.pr_MsgPort,
+          "one free slot cancels a replacement and preserves the lazily made first pair");
+    (void)run_child(0);
+}
+
+static void test_native_reuse_without_projection(struct M68KEmuContext *ctx,
+    UWORD free_rows, BOOL refuse_heap, const char *description)
+{
+    reset(ctx);
+    child_tags(ctx, ENTRY, 16384, 0, 0);
+    if (!create(ctx))
+        abort();
+    m68k_ts_drop(ctx);
+    current = lock_owner = &pool[0].pr_Task;
+    recycle = &root;
+    if (refuse_heap)
+        heap_refuse_size = M68K_SIZEOF_PROCESS;
+    else
+        ctx->num_shadows = M68KEMU_MAX_SHADOWS - free_rows;
+    const UWORD rows = ctx->num_shadows;
+    const unsigned live = heap_live();
+
+    seglist_make(ctx, FALSE, FALSE);
+    seglist_tags(ctx, 16384, 0, 0);
+    ULONG result = create(ctx);
+    check(result == ROOT && creates == 2 && made[1].seglist == (IPTR)seg_record.seg &&
+          ctx->native_procs[0] == &root && made[1].exitcode == (IPTR)m68k_native_proc_exit &&
+          ctx->emu_task == &root.pr_Task && !ctx->main_task_reused &&
+          !ctx->shadow_map[0].saved_addr_only && !ctx->shadow_map[1].saved_addr_only &&
+          ctx->num_shadows == rows && heap_live() == live, description);
 }
 
 int main(int argc, char **argv)
@@ -1670,6 +2017,7 @@ int main(int argc, char **argv)
     else
     {
         test_creation(&ctx);
+        test_first_task_reuse(&ctx);
         test_child_input(&ctx);
         test_handler_pair(&ctx);
 #if HAS_PROJECTED_FILES
@@ -1684,6 +2032,15 @@ int main(int argc, char **argv)
 #if HAS_GUEST_SEGLIST
         test_loadseg_child(&ctx);
 #endif
+        test_child_device_io(&ctx);
+        /* These cases can log a full registry. Earlier groups read cumulative counters. */
+        test_reuse_without_port_slot(&ctx);
+        test_native_reuse_without_projection(&ctx, 0, FALSE,
+            "native reuse with a full registry returns the first Process after launch");
+        test_native_reuse_without_projection(&ctx, 1, FALSE,
+            "native reuse with one free row returns the first Process after launch");
+        test_native_reuse_without_projection(&ctx, 0, TRUE,
+            "native reuse without Process heap space returns the first Process after launch");
     }
     for (i = 0; i < vec_blocks; i++)
     {

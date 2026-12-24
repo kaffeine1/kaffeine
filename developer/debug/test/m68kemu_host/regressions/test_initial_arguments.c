@@ -45,8 +45,13 @@ struct M68KEmuContext {
     struct M68KFileHandle *files;
     UBYTE mem[16384]; ULONG bump,m68k_proc,seg_start,m68k_argptr;
     struct Task *emu_task;
+    BOOL main_task_reused;
     unsigned num_shadows;
-    struct { ULONG m68k_addr; void *native_ptr; UWORD type; UBYTE streams_valid; BPTR stream_native[3]; ULONG stream_handle[3]; } shadow_map[16];
+    struct {
+        ULONG m68k_addr; void *native_ptr; UWORD type;
+        UBYTE saved_addr_only; UBYTE streams_valid; BPTR stream_native[3]; ULONG stream_handle[3];
+        UBYTE exec_task;
+    } shadow_map[16];
     BPTR *handles; ULONG num_handles;
     unsigned char handle_lock[1024];   /* m68k_bptr_out/m68k_bptr_drop keep the lock marks (M68KEMU_MAX_HANDLES) */
     char program_name[108];
@@ -77,6 +82,10 @@ static void *m68k_to_host(struct M68KEmuContext *ctx,ULONG a) {return ctx->mem+a
 static ULONG m68k_read32(struct M68KEmuContext *ctx,ULONG a) {
     assert(a<=sizeof(ctx->mem)-4);
     return ((ULONG)ctx->mem[a]<<24)|((ULONG)ctx->mem[a+1]<<16)|((ULONG)ctx->mem[a+2]<<8)|ctx->mem[a+3];
+}
+static void m68k_write16(struct M68KEmuContext *ctx,ULONG a,UWORD v) {
+    assert(a<=sizeof(ctx->mem)-2);
+    ctx->mem[a]=(UBYTE)(v>>8);ctx->mem[a+1]=(UBYTE)v;
 }
 static void m68k_write32(struct M68KEmuContext *ctx,ULONG a,ULONG v) {
     assert(a<=sizeof(ctx->mem)-4);

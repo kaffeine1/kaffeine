@@ -60,6 +60,16 @@ test-native-returns-sanitize:
 
 .PHONY: test-native-returns test-native-returns-sanitize
 
+test: test-readargs
+
+test-readargs:
+	CC="$(CC)" $(PYTHON) -B "$(TEST_DIR)/regressions/run_readargs.py"
+
+test-readargs-sanitize:
+	CC="$(CC)" $(PYTHON) -B "$(TEST_DIR)/regressions/run_readargs.py" --sanitize
+
+.PHONY: test-readargs test-readargs-sanitize
+
 # input.device guest handler registration, event chains and teardown.
 INPUT_HANDLERS_ARGS ?=
 test: test-input-handlers
@@ -177,6 +187,18 @@ test-requested-stack-sanitize:
 
 .PHONY: test-requested-stack test-requested-stack-sanitize
 
+# Stack fields of the root Process, children and native-only Processes.
+PROCESS_STACK_ARGS ?=
+test: test-process-stack
+
+test-process-stack:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_process_stack.py" --cc "$(CC)" $(PROCESS_STACK_ARGS)
+
+test-process-stack-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_process_stack.py" --cc "$(CC)" --sanitize $(PROCESS_STACK_ARGS)
+
+.PHONY: test-process-stack test-process-stack-sanitize
+
 # Process stream borrowing and translation: ordinary fixture in test, sanitizer optional.
 PROCESS_STREAMS_ARGS ?=
 test: test-process-streams
@@ -224,6 +246,18 @@ test-filehandle-packets-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_filehandle_packets.py" --cc "$(CC)" --sanitize $(FILEHANDLE_PACKETS_ARGS)
 
 .PHONY: test-filehandle-packets test-filehandle-packets-sanitize
+
+# DOS SendPkt with a packet and ports in program memory.
+SENDPKT_PROGRAM_PACKET_ARGS ?=
+test: test-sendpkt-program-packet
+
+test-sendpkt-program-packet:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_filehandle_packets.py" --cc "$(CC)" --sendpkt $(SENDPKT_PROGRAM_PACKET_ARGS)
+
+test-sendpkt-program-packet-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_filehandle_packets.py" --cc "$(CC)" --sendpkt --sanitize $(SENDPKT_PROGRAM_PACKET_ARGS)
+
+.PHONY: test-sendpkt-program-packet test-sendpkt-program-packet-sanitize
 
 # Stale FileHandle BPTRs after Close() never reach native DOS as guest memory.
 FILEHANDLE_STALE_ARGS ?=
@@ -402,6 +436,18 @@ test-cgx-bitmap-attr-sanitize:
 
 .PHONY: test-cgx-bitmap-attr test-cgx-bitmap-attr-sanitize
 
+CGX_BITMAP_LOCK_ARGS ?=
+test: test-cgx-bitmap-lock
+
+test-cgx-bitmap-lock:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_cgx_bitmap_lock.py" --cc "$(CC)" $(CGX_BITMAP_LOCK_ARGS)
+
+test-cgx-bitmap-lock-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_cgx_bitmap_lock.py" --cc "$(CC)" \
+		--sanitize $(CGX_BITMAP_LOCK_ARGS)
+
+.PHONY: test-cgx-bitmap-lock test-cgx-bitmap-lock-sanitize
+
 test: test-bitmap-result
 
 test-bitmap-result:
@@ -411,6 +457,17 @@ test-bitmap-result-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_bitmap_result.py" --cc "$(CC)" --sanitize $(BITMAP_RESULT_ARGS)
 
 .PHONY: test-bitmap-result test-bitmap-result-sanitize
+
+UPDATE_BITMAP_ARGS ?=
+test: test-update-bitmap test-update-bitmap-sanitize
+
+test-update-bitmap:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_update_bitmap.py" --cc "$(CC)" $(UPDATE_BITMAP_ARGS)
+
+test-update-bitmap-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_update_bitmap.py" --cc "$(CC)" --sanitize $(UPDATE_BITMAP_ARGS)
+
+.PHONY: test-update-bitmap test-update-bitmap-sanitize
 
 ALLOC_RASTER_ARGS ?=
 test: test-alloc-raster test-alloc-raster-sanitize
@@ -433,6 +490,17 @@ test-bitmap-scale-sanitize:
 
 .PHONY: test-bitmap-scale test-bitmap-scale-sanitize
 
+ALLOC_SPRITE_DATA_ARGS ?=
+test: test-alloc-sprite-data test-alloc-sprite-data-sanitize
+
+test-alloc-sprite-data:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_alloc_sprite_data.py" --cc "$(CC)" $(ALLOC_SPRITE_DATA_ARGS)
+
+test-alloc-sprite-data-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_alloc_sprite_data.py" --cc "$(CC)" --sanitize $(ALLOC_SPRITE_DATA_ARGS)
+
+.PHONY: test-alloc-sprite-data test-alloc-sprite-data-sanitize
+
 DATATYPES_RDT1_ARGS ?=
 test: test-datatypes-rdt1
 
@@ -444,6 +512,18 @@ test-datatypes-rdt1-sanitize:
 
 .PHONY: test-datatypes-rdt1 test-datatypes-rdt1-sanitize
 
+# iffparse.library for a 68k program: the IFFHandle and its stream. Plain and sanitizer runs both in test.
+IFFPARSE_PROGRAM_ARGS ?=
+test: test-iffparse-program test-iffparse-program-sanitize
+
+test-iffparse-program:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_iffparse_program.py" --cc "$(CC)" $(IFFPARSE_PROGRAM_ARGS)
+
+test-iffparse-program-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_iffparse_program.py" --cc "$(CC)" --sanitize $(IFFPARSE_PROGRAM_ARGS)
+
+.PHONY: test-iffparse-program test-iffparse-program-sanitize
+
 PREFERENCES_FIELDS_ARGS ?=
 test: test-preferences-fields test-preferences-fields-sanitize
 
@@ -454,6 +534,17 @@ test-preferences-fields-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_preferences_fields.py" --cc "$(CC)" --sanitize $(PREFERENCES_FIELDS_ARGS)
 
 .PHONY: test-preferences-fields test-preferences-fields-sanitize
+
+CHANGE_VP_BITMAP_ARGS ?=
+test: test-change-vp-bitmap test-change-vp-bitmap-sanitize
+
+test-change-vp-bitmap:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_change_vp_bitmap.py" --cc "$(CC)" $(CHANGE_VP_BITMAP_ARGS)
+
+test-change-vp-bitmap-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_change_vp_bitmap.py" --cc "$(CC)" --sanitize $(CHANGE_VP_BITMAP_ARGS)
+
+.PHONY: test-change-vp-bitmap test-change-vp-bitmap-sanitize
 
 # Generated shadow layouts follow the build: ordinary fixture in test, sanitizer optional.
 SHADOW_LAYOUTS_ARGS ?=
@@ -523,6 +614,18 @@ test-windowptr-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_windowptr.py" --cc "$(CC)" --sanitize $(WINDOWPTR_ARGS)
 
 .PHONY: test-windowptr test-windowptr-sanitize
+
+# Exec tasks created from 68k code.
+EXEC_ADDTASK_ARGS ?=
+test: test-exec-addtask
+
+test-exec-addtask:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_exec_addtask.py" --cxx "$(CXX)" $(EXEC_ADDTASK_ARGS)
+
+test-exec-addtask-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_exec_addtask.py" --cxx "$(CXX)" --sanitize $(EXEC_ADDTASK_ARGS)
+
+.PHONY: test-exec-addtask test-exec-addtask-sanitize
 
 # ExecBase lists and scheduler fields kept out of the native SysBase: ordinary fixture in test, sanitizer optional.
 EXECBASE_PRIVATE_ARGS ?=
@@ -626,7 +729,7 @@ test-boopsi-gobj-capacity-sanitize:
 
 .PHONY: test-boopsi-gobj-capacity test-boopsi-gobj-capacity-sanitize
 
-# Native-width listview tag sentinels.
+# GadTools listview sentinels and numeric tag translation.
 GTLV_LABELS_ARGS ?=
 test: test-gtlv-labels test-gtlv-labels-sanitize
 
@@ -637,6 +740,18 @@ test-gtlv-labels-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_gtlv_labels.py" --cc "$(CC)" --sanitize $(GTLV_LABELS_ARGS)
 
 .PHONY: test-gtlv-labels test-gtlv-labels-sanitize
+
+# GadTools INTEGER_KIND and STRING_KIND StringInfo mirroring.
+GADTOOLS_STRINGINFO_ARGS ?=
+test: test-gadtools-stringinfo test-gadtools-stringinfo-sanitize
+
+test-gadtools-stringinfo:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_gadtools_stringinfo.py" --cc "$(CC)" $(GADTOOLS_STRINGINFO_ARGS)
+
+test-gadtools-stringinfo-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_gadtools_stringinfo.py" --cc "$(CC)" --sanitize $(GADTOOLS_STRINGINFO_ARGS)
+
+.PHONY: test-gadtools-stringinfo test-gadtools-stringinfo-sanitize
 
 # Font bridge (TextAttr/TTextAttr and TextFont names): ordinary fixture in test, sanitizer optional.
 FONT_BRIDGE_ARGS ?=
@@ -792,6 +907,42 @@ test-gfxbase-chiprev-sanitize:
 
 .PHONY: test-gfxbase-chiprev test-gfxbase-chiprev-sanitize
 
+# Guest GfxBase->DefaultFont TextFont shadow and OpenFont/CloseFont lifetime.
+GFXBASE_DEFAULTFONT_ARGS ?=
+test: test-gfxbase-defaultfont test-gfxbase-defaultfont-sanitize
+
+test-gfxbase-defaultfont:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_gfxbase_defaultfont.py" --cc "$(CC)" $(GFXBASE_DEFAULTFONT_ARGS)
+
+test-gfxbase-defaultfont-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_gfxbase_defaultfont.py" --cc "$(CC)" --sanitize $(GFXBASE_DEFAULTFONT_ARGS)
+
+.PHONY: test-gfxbase-defaultfont test-gfxbase-defaultfont-sanitize
+
+# Device base lib_Version/lib_Revision populated from native io_Device.
+DEVICE_BASE_VERSION_ARGS ?=
+test: test-device-base-version test-device-base-version-sanitize
+
+test-device-base-version:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_device_base_version.py" --cc "$(CC)" $(DEVICE_BASE_VERSION_ARGS)
+
+test-device-base-version-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_device_base_version.py" --cc "$(CC)" --sanitize $(DEVICE_BASE_VERSION_ARGS)
+
+.PHONY: test-device-base-version test-device-base-version-sanitize
+
+# OpenDevice() clears io_Device and io_Unit on refused or failed open.
+OPENDEVICE_FAIL_CLEAR_ARGS ?=
+test: test-opendevice-fail-clear test-opendevice-fail-clear-sanitize
+
+test-opendevice-fail-clear:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_opendevice_fail_clear.py" --cc "$(CC)" $(OPENDEVICE_FAIL_CLEAR_ARGS)
+
+test-opendevice-fail-clear-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_opendevice_fail_clear.py" --cc "$(CC)" --sanitize $(OPENDEVICE_FAIL_CLEAR_ARGS)
+
+.PHONY: test-opendevice-fail-clear test-opendevice-fail-clear-sanitize
+
 # Guest DrawInfo from GetScreenDrawInfo(): its resolution and flags.
 DRAWINFO_SHADOW_ARGS ?=
 test: test-drawinfo-shadow test-drawinfo-shadow-sanitize
@@ -839,6 +990,30 @@ test-rastport-fields-in-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_rastport_fields_in.py" --cc "$(CC)" --sanitize $(RASTPORT_FIELDS_IN_ARGS)
 
 .PHONY: test-rastport-fields-in test-rastport-fields-in-sanitize
+
+# The mode and font a 68k program's OpenScreen asks for.
+OPENSCREEN_REQUEST_ARGS ?=
+test: test-openscreen-request test-openscreen-request-sanitize
+
+test-openscreen-request:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_openscreen_request.py" --cc "$(CC)" $(OPENSCREEN_REQUEST_ARGS)
+
+test-openscreen-request-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_openscreen_request.py" --cc "$(CC)" --sanitize $(OPENSCREEN_REQUEST_ARGS)
+
+.PHONY: test-openscreen-request test-openscreen-request-sanitize
+
+# ASL requester shadows: ordinary fixture in test, sanitizer optional.
+ASL_REQUESTER_ARGS ?=
+test: test-asl-requester
+
+test-asl-requester:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_asl_requester.py" --cc "$(CC)" $(ASL_REQUESTER_ARGS)
+
+test-asl-requester-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_asl_requester.py" --cc "$(CC)" --sanitize $(ASL_REQUESTER_ARGS)
+
+.PHONY: test-asl-requester test-asl-requester-sanitize
 
 # Focused audio-open-key regression.
 test: test-audio-open-key
@@ -919,7 +1094,7 @@ test-audio-native-stop-start-sanitize:
 
 .PHONY: test-audio-native-stop-start test-audio-native-stop-start-sanitize
 
-# audio.device cycles played as short linked AHI writes.
+# audio.device mixer and linked AHI output.
 AUDIO_NATIVE_PERVOL_ARGS ?=
 test: test-audio-native-pervol
 
@@ -1243,6 +1418,18 @@ test-initrequester-sanitize:
 
 .PHONY: test-initrequester test-initrequester-sanitize
 
+# OpenWorkBench() returns a 68k Screen shadow rather than a raw native pointer.
+OPENWORKBENCH_SHADOW_ARGS ?=
+test: test-openworkbench-shadow test-openworkbench-shadow-sanitize
+
+test-openworkbench-shadow:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_openworkbench_shadow.py" --cc "$(CC)" $(OPENWORKBENCH_SHADOW_ARGS)
+
+test-openworkbench-shadow-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_openworkbench_shadow.py" --cc "$(CC)" --sanitize $(OPENWORKBENCH_SHADOW_ARGS)
+
+.PHONY: test-openworkbench-shadow test-openworkbench-shadow-sanitize
+
 # Classic Requester conversion and lifetime.
 REQUEST_CLASSIC_ARGS ?=
 test: test-request-classic test-request-classic-sanitize
@@ -1289,3 +1476,147 @@ test-backfill-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_backfill.py" --cc "$(CC)" --sanitize $(BACKFILL_ARGS)
 
 .PHONY: test-backfill test-backfill-sanitize
+
+# GadTools FreeMenus() on attached strips and explicit menustrips[] ownership.
+MENU_STRIP_LIFECYCLE_ARGS ?=
+test: test-menu-strip-lifecycle test-menu-strip-lifecycle-sanitize
+
+test-menu-strip-lifecycle:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_menu_strip_lifecycle.py" --cc "$(CC)" $(MENU_STRIP_LIFECYCLE_ARGS)
+
+test-menu-strip-lifecycle-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_menu_strip_lifecycle.py" --cc "$(CC)" --sanitize $(MENU_STRIP_LIFECYCLE_ARGS)
+
+.PHONY: test-menu-strip-lifecycle test-menu-strip-lifecycle-sanitize
+
+# Unit-0 timer.device AbortIO (io_Unit == NULL).
+TIMER_UNIT0_ABORTIO_ARGS ?=
+test: test-timer-unit0-abortio
+
+test-timer-unit0-abortio:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_timer_unit0_abortio.py" --cc "$(CC)" $(TIMER_UNIT0_ABORTIO_ARGS)
+
+test-timer-unit0-abortio-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_timer_unit0_abortio.py" --cc "$(CC)" --sanitize $(TIMER_UNIT0_ABORTIO_ARGS)
+
+.PHONY: test-timer-unit0-abortio test-timer-unit0-abortio-sanitize
+
+# diskfont AvailFonts buffer layout.
+AVAILFONTS_ARGS ?=
+test: test-availfonts test-availfonts-sanitize
+
+test-availfonts:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_availfonts.py" --cc "$(CC)" $(AVAILFONTS_ARGS)
+
+test-availfonts-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_availfonts.py" --cc "$(CC)" --sanitize $(AVAILFONTS_ARGS)
+
+.PHONY: test-availfonts test-availfonts-sanitize
+
+# diskfont NewFontContents: a copy the program can read.
+NEWFONTCONTENTS_ARGS ?=
+test: test-newfontcontents test-newfontcontents-sanitize
+
+test-newfontcontents:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_newfontcontents.py" --cc "$(CC)" $(NEWFONTCONTENTS_ARGS)
+
+test-newfontcontents-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_newfontcontents.py" --cc "$(CC)" --sanitize $(NEWFONTCONTENTS_ARGS)
+
+.PHONY: test-newfontcontents test-newfontcontents-sanitize
+
+# Intuition SetEditHook must not install a 68k program's hook in the native input task.
+SETEDITHOOK_ARGS ?=
+test: test-setedithook test-setedithook-sanitize
+
+test-setedithook:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_setedithook.py" --cc "$(CC)" $(SETEDITHOOK_ARGS)
+
+test-setedithook-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_setedithook.py" --cc "$(CC)" --sanitize $(SETEDITHOOK_ARGS)
+
+.PHONY: test-setedithook test-setedithook-sanitize
+
+# Screens opened on the program's own BitMap: ordinary and sanitizer fixture in test.
+SCREEN_CUSTOM_BITMAP_ARGS ?=
+test: test-screen-custom-bitmap test-screen-custom-bitmap-sanitize
+
+test-screen-custom-bitmap:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_screen_custom_bitmap.py" --cc "$(CC)" $(SCREEN_CUSTOM_BITMAP_ARGS)
+
+test-screen-custom-bitmap-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_screen_custom_bitmap.py" --cc "$(CC)" --sanitize $(SCREEN_CUSTOM_BITMAP_ARGS)
+
+.PHONY: test-screen-custom-bitmap test-screen-custom-bitmap-sanitize
+
+# GELS calls from a 68k program: run the ordinary and sanitized fixtures in test.
+GELS_PROGRAM_ARGS ?=
+test: test-gels-program test-gels-program-sanitize
+
+test-gels-program:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_gels_program.py" --cc "$(CC)" $(GELS_PROGRAM_ARGS)
+
+test-gels-program-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_gels_program.py" --cc "$(CC)" --sanitize $(GELS_PROGRAM_ARGS)
+
+.PHONY: test-gels-program test-gels-program-sanitize
+
+# An audio request stays marked while Paula attaches.
+AUDIO_PAULA_ATTACH_MARK_ARGS ?=
+test: test-audio-paula-attach-mark
+
+test-audio-paula-attach-mark:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_audio_paula_attach_mark.py" --cc "$(CC)" $(AUDIO_PAULA_ATTACH_MARK_ARGS)
+
+test-audio-paula-attach-mark-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_audio_paula_attach_mark.py" --cc "$(CC)" --sanitize $(AUDIO_PAULA_ATTACH_MARK_ARGS)
+
+.PHONY: test-audio-paula-attach-mark test-audio-paula-attach-mark-sanitize
+
+# Task trap fields and tc_TrapCode exception dispatch.
+TRAPCODE_ARGS ?=
+test: test-trapcode
+
+test-trapcode:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_trapcode.py" --cc "$(CC)" --cxx "$(CXX)" $(TRAPCODE_ARGS)
+
+test-trapcode-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_trapcode.py" --cc "$(CC)" --cxx "$(CXX)" --sanitize $(TRAPCODE_ARGS)
+
+.PHONY: test-trapcode test-trapcode-sanitize
+
+# Task trap allocation and the Exec AllocTrap/FreeTrap thunks.
+TRAPALLOC_ARGS ?=
+test: test-trapalloc
+
+test-trapalloc:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_trapalloc.py" --cc "$(CC)" $(TRAPALLOC_ARGS)
+
+test-trapalloc-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_trapalloc.py" --cc "$(CC)" --sanitize $(TRAPALLOC_ARGS)
+
+.PHONY: test-trapalloc test-trapalloc-sanitize
+
+# Device IORequest task-end drain and context cleanup.
+DEVICE_IOREQS_CLEANUP_ARGS ?=
+test: test-device-ioreqs-cleanup
+
+test-device-ioreqs-cleanup:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_device_ioreqs_cleanup.py" --cc "$(CC)" $(DEVICE_IOREQS_CLEANUP_ARGS)
+
+test-device-ioreqs-cleanup-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_device_ioreqs_cleanup.py" --cc "$(CC)" --sanitize $(DEVICE_IOREQS_CLEANUP_ARGS)
+
+.PHONY: test-device-ioreqs-cleanup test-device-ioreqs-cleanup-sanitize
+
+# input.device CloseDevice() checks its request again after removing its handlers.
+INPUT_CLOSE_DRAIN_RACE_ARGS ?=
+test: test-input-close-drain-race
+
+test-input-close-drain-race:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_input_close_drain_race.py" --cc "$(CC)" $(INPUT_CLOSE_DRAIN_RACE_ARGS)
+
+test-input-close-drain-race-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_input_close_drain_race.py" --cc "$(CC)" --sanitize $(INPUT_CLOSE_DRAIN_RACE_ARGS)
+
+.PHONY: test-input-close-drain-race test-input-close-drain-race-sanitize

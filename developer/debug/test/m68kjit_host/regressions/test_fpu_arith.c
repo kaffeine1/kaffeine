@@ -31,8 +31,8 @@ static void check_fpu_arith_vectors(unsigned count, ULONG accrued)
     for (;;)
     {
         char name[64];
-        unsigned fpcr, ext, dst_se, src_se, result_se, fpsr;
-        uint64_t dst, src, result;
+        unsigned fpcr, ext, dst_se, src_se, result_se, fpsr, cos_se = 0;
+        uint64_t dst, src, result, cos_sig = 0;
         struct M68KEngFPUState want = fpu_reset;
         struct M68KEngExit x;
         unsigned before = failures;
@@ -42,6 +42,14 @@ static void check_fpu_arith_vectors(unsigned count, ULONG accrued)
                         &src_se, &src, &result_se, &result, &fpsr);
         if (fields != 10)
             break;
+        if ((ext & 0x78) == 0x30)
+        {
+            char tail[64];
+
+            if (!fgets(tail, sizeof(tail), input) ||
+                sscanf(tail, "%x %" SCNx64, &cos_se, &cos_sig) != 2)
+                break;
+        }
         rows++;
         want.fpcr = fpcr;
         want.fpsr = 0x0F35FF00 | accrued;
@@ -56,6 +64,11 @@ static void check_fpu_arith_vectors(unsigned count, ULONG accrued)
         x = one(&m, (const UWORD[]){0xF200, (UWORD)ext}, 2, 1);
         CHECK(x.reason == M68KENG_STOP_BUDGET && x.retired == 1 && x.pc == L_ENTRY + 4);
         CHECK(reg(m.c, M68KENG_REG_SR) == 0x271F && m.h.nlog == 0);
+        if ((ext & 0x78) == 0x30)
+        {
+            want.fp_sign_exp[ext & 7] = (UWORD)cos_se;
+            want.fp_significand[ext & 7] = cos_sig;
+        }
         want.fp_sign_exp[1] = (UWORD)result_se;
         want.fp_significand[1] = result;
         want.fpsr = fpsr;
@@ -84,7 +97,7 @@ struct FPUArithEA
 {
     UWORD code, result_exp;
     UQUAD result_sig;
-    ULONG status;
+    ULONG fpsr;
 };
 
 static void check_fpu_arith_ea(const struct FPUArithEA *ops_ea, unsigned count)
@@ -200,7 +213,7 @@ static void check_fpu_arith_ea(const struct FPUArithEA *ops_ea, unsigned count)
                 CHECK(x.reason == M68KENG_STOP_BUDGET && x.retired == 1 && x.pc == L_ENTRY + 2 * n);
                 CHECK(reg(m.c, R_A(r)) == want_ar && reg(m.c, R_D(0)) == formats[f].dn);
                 CHECK(reg(m.c, M68KENG_REG_SR) == 0x271F && m.h.nlog == 0);
-                want.fpsr = 0x00350010 | ops_ea[o].status;
+                want.fpsr = 0x10 | ops_ea[o].fpsr;
                 want.fpiar = L_ENTRY;
                 want.fp_sign_exp[1] = ops_ea[o].result_exp;
                 want.fp_significand[1] = ops_ea[o].result_sig;
@@ -229,12 +242,12 @@ static void t_fpu_arith_ea(void)
 {
     static const struct FPUArithEA cases[] =
     {
-        {0x22, 0x3FFF, UINT64_C(0x8000000000000000), 0}, /* 3 + -2 = 1 */
-        {0x6C, 0x4001, UINT64_C(0xA000000000000000), 0}, /* 3 - -2 = 5 */
-        {0x5C, 0x4000, UINT64_C(0x8000000000000000), 0}, /* abs(-2) = 2 */
-        {0x5A, 0x4000, UINT64_C(0x8000000000000000), 0}, /* -(-2) = 2 */
-        {0x38, 0x4000, UINT64_C(0xC000000000000000), 0}, /* 3 > -2 */
-        {0x3A, 0x4000, UINT64_C(0xC000000000000000), 0x08000000}
+        {0x22, 0x3FFF, UINT64_C(0x8000000000000000), 0x00350000}, /* 3 + -2 = 1 */
+        {0x6C, 0x4001, UINT64_C(0xA000000000000000), 0x00350000}, /* 3 - -2 = 5 */
+        {0x5C, 0x4000, UINT64_C(0x8000000000000000), 0x00350000}, /* abs(-2) = 2 */
+        {0x5A, 0x4000, UINT64_C(0x8000000000000000), 0x00350000}, /* -(-2) = 2 */
+        {0x38, 0x4000, UINT64_C(0xC000000000000000), 0x00350000}, /* 3 > -2 */
+        {0x3A, 0x4000, UINT64_C(0xC000000000000000), 0x08350000}
     };
 
     check_fpu_arith_ea(cases, sizeof(cases) / sizeof(*cases));
@@ -244,9 +257,9 @@ static void t_fpu_muldiv_ea(void)
 {
     static const struct FPUArithEA cases[] =
     {
-        {0x23, 0xC001, UINT64_C(0xC000000000000000), 0x08000000}, /* 3 * -2 = -6 */
-        {0x64, 0xBFFF, UINT64_C(0xC000000000000000), 0x08000000}, /* 3 / -2 = -1.5 */
-        {0x41, 0x7FFF, UINT64_MAX, 0x01002080}                  /* sqrt(-2) */
+        {0x23, 0xC001, UINT64_C(0xC000000000000000), 0x08350000}, /* 3 * -2 = -6 */
+        {0x64, 0xBFFF, UINT64_C(0xC000000000000000), 0x08350000}, /* 3 / -2 = -1.5 */
+        {0x41, 0x7FFF, UINT64_MAX, 0x01352080}                  /* sqrt(-2) */
     };
 
     check_fpu_arith_ea(cases, sizeof(cases) / sizeof(*cases));

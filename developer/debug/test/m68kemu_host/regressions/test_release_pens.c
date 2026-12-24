@@ -37,6 +37,7 @@ struct M68KEmuContext {
     int eng_kept, trace_calls;
     struct Screen *plane_screen;
     ULONG plane_base, plane_size, plane_depth;
+    void *cbm_screen;
 };
 
 static unsigned fixture_failures, fixture_obtains, fixture_total, fixture_frees, fixture_cm_frees;
@@ -173,6 +174,7 @@ static LONG CloseWorkBench(void)
 #define m68k_sysrequest_cleanup(fixture_context) ((void)(fixture_context))
 #define m68k_port_twins_cleanup(fixture_context) ((void)(fixture_context))
 #define m68k_own_rps_cleanup(fixture_context) ((void)(fixture_context))
+#define m68k_gfxbase_cleanup(fixture_context) ((void)(fixture_context))
 #define m68k_pubscreen_list_release(fixture_context) ((void)(fixture_context))
 #define M68KEMU_MAX_TASKS 1
 #define DOS_FIB 1
@@ -185,12 +187,17 @@ static LONG CloseWorkBench(void)
 #define M68KEmu_FreeNestCpus(fixture_context, fixture_task) ((void)(fixture_task))
 #define m68k_input_cleanup(fixture_context) ((void)(fixture_context))
 #define m68k_audio_cleanup(fixture_context) ((void)(fixture_context))
+#define m68k_devices_busy(fixture_context) (0)
+#define m68k_devices_cleanup(fixture_context) ((void)(fixture_context))
 #define m68k_chipset_close(fixture_context) ((void)(fixture_context))
 #define m68k_engine_close(fixture_context) ((void)(fixture_context))
 #define m68k_boopsi_cleanup(fixture_context) ((void)(fixture_context))
 #define m68k_bitmap_cleanup(fixture_context) ((void)(fixture_context))
+#define m68k_iffparse_cleanup(fixture_context) ((void)(fixture_context))
+#define m68k_asl_cleanup(fixture_context) ((void)(fixture_context))
 #define M68KEmu_SegListsDone(fixture_context) ((void)(fixture_context))
 #define m68k_library_table_done(fixture_context) ((void)(fixture_context))
+#define m68k_heap_track_done(fixture_context) ((void)(fixture_context))
 static void FreeMem(void *fixture_memory, size_t fixture_size)
 {
     CHECK(fixture_memory && fixture_size && !fixture_locked);
@@ -201,6 +208,12 @@ static void FreeVec(void *fixture_pointer)
 {
     CHECK(fixture_pointer == &fixture_tags && fixture_tags_live && fixture_obtains);
     fixture_tags_live = 0;
+}
+
+/* screens on the program's own BitMap are not under test here */
+static void screen_bitmap_drop(struct M68KEmuContext *fixture_context)
+{
+    fixture_context->cbm_screen = NULL;
 }
 
 #include "release_pens.inc"
