@@ -114,6 +114,7 @@ struct M68KChipset
     struct M68KIrqDispatch irq[M68KEMU_IRQ_LEVELS + 1];
     UBYTE irq_active;           /* one bit per IPL in service */
     UWORD irq_retry;            /* INTREQ bits a sole vector left set */
+    UWORD paula_hold;           /* selected voices and new passes published during level 4 */
     ULONG   vbl_count;
     APTR    vbl_timerport;
     APTR    vbl_timerio;
@@ -210,7 +211,7 @@ BOOL  m68k_paula_wait_free(struct M68KEmuContext *ctx, const struct IORequest *i
 void  m68k_paula_release(struct M68KEmuContext *ctx, const struct IORequest *io);
 unsigned m68k_paula_key_slot(const struct M68KEmuContext *ctx, UWORD key);
 BOOL  m68k_paula_reserve(struct M68KEmuContext *ctx, unsigned slot);
-BOOL  m68k_paula_retire(struct M68KEmuContext *ctx, unsigned slot);
+BOOL  m68k_paula_retire(struct M68KEmuContext *ctx, unsigned slot, const struct Task *task);
 BOOL  m68k_paula_holder(struct M68KEmuContext *ctx, const struct IORequest *io);
 void  m68k_paula_free(struct M68KEmuContext *ctx);
 

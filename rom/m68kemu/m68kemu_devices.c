@@ -1987,7 +1987,7 @@ static BOOL audio_close_finish(struct M68KEmuContext *ctx, struct M68KIoMap *m, 
         struct MsgPort *temporary = NULL;
 
         /* A reused request can have allocated more than one key. */
-        if (!m68k_paula_retire(ctx, m - ctx->ioreqs))
+        if (!m68k_paula_retire(ctx, m - ctx->ioreqs, NULL))
             return FALSE;
 
         /* Native close can issue ADCMD_FREE and wait on the request. */
@@ -2325,6 +2325,22 @@ void m68k_devices_task_end(struct M68KEmuContext *ctx, struct Task *task,
     if (!task)
         return;
     hold = io_task_takes_hold(ctx, task);
+    /* The allocation has already replied. Draining the separate lock
+       notification alone would leave the channel reserved and playing. As
+       in Exec, the open itself outlives the task. */
+    for (ULONG i = 0; i < M68KEMU_MAX_IOREQS; i++)
+    {
+        struct M68KIoMap *m = &ctx->ioreqs[i];
+
+        if (!m->native || m->kind != DEV_AUDIO || m->audio_owner)
+            continue;
+        for (int ch = 0; ch < 4; ch++)
+            if (m->paula_task[ch] == task)
+            {
+                m68k_paula_retire(ctx, i, task);
+                break;
+            }
+    }
     for (ULONG i = 0; i < M68KEMU_MAX_IOREQS; i++)
     {
         struct M68KIoMap *m = &ctx->ioreqs[i];

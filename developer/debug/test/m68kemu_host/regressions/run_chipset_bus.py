@@ -76,7 +76,7 @@ def prepare(root, output):
     copyout = sections(devices, 'io_slot_done m68k_ioreq_of input_handler_command '
                                 'io_takes_time clip_id_fits '
                                 'audio_mirror_unported_start m68k_ioreq_out '
-                                'audio_write_prepare audio_begin io_find io_in '
+                                'audio_write_prepare audio_begin io_find m68k_ioreq_getmsg io_in '
                                 'io_port_task io_reply_port io_wait_drained '
                                 'io_wait_polls io_wait_done io_in_flight io_collect io_wait_cancel '
                                 'io_wait io_release io_unlink_reply '

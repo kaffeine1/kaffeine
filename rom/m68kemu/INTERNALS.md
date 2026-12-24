@@ -2285,7 +2285,7 @@ there, of the size asked for); a native twin is kept in `ctx->ioreqs[64]`
 (`struct M68KIoMap { m68k, native, kind, refused, pending, queued, result_pending,
 waiting, draining, close_deferred, lost_process_port, retry_reply_port, private_clip, submitter, departed, ownport,
 audio_owner, copy_owner, open_device, open_unit, console_window, console_window_addr,
-paula_grants, paula_key }`).
+paula_grants, paula_key, paula_task }`).
 For a submission, `io_prepare()` reads `io_Command` and checks it against
 the device kind saved at open. For commands that pass, `io_in()` copies
 `io_Flags` and, according to the kind, `tr_time`, the `IOAudio` fields or
@@ -2331,6 +2331,16 @@ that fails or is aborted drops its record, and so does a released slot. A
 grant to a stopped wait is recorded too. A completed program `ADCMD_FREE`
 removes only the returned subset matching the device and key. Collecting a
 reply at task exit leaves an allocation attached while its open keeps a key.
+
+At DMA start a pending `ADCMD_LOCK` registers its submitter in
+`paula_task` for that channel. A theft reply ends playback but leaves
+the allocation reserved until free. Before draining replies,
+`m68k_devices_task_end()` waits for the Paula port even on a stopped
+runner and frees only the departing task's registered channels. If the
+device rejects the free, the bridge stops the reads and retains the key
+for close. The open itself stays, as in Exec, until the program closes it
+or the context is torn down. A task that locked a channel without starting
+its DMA is not registered, and its exit leaves the channel allocated.
 
 For an `IOStdReq`, a device that rejects a command such as `NSCMD_DEVICEQUERY`
 by setting only `io_Error` leaves the program's count intact. If the device
@@ -2474,9 +2484,9 @@ the request allocation and buffers live through completion and must not
 reuse the address during the drain.
 
 `CloseDevice()`, task exit and teardown cap the completion poll per request
-at 50 one-tick delays. If neither reply names the departing Process port,
-task exit skips requests on private queues and requests whose final reply
-port signals another task. On timeout it can disarm a reply port outside
+at 50 one-tick delays. In the ordinary drain after lock retirement, if
+neither reply names the departing Process port, task exit skips requests on
+private queues and requests whose final reply port signals another task. On timeout it can disarm a reply port outside
 the Process that signals the departing task. Total cleanup time can be
 longer. Input handler commands can leave a reply type on an unlinked
 message. Automatic cleanup leaves a possible handler reply, its request and
@@ -3056,7 +3066,7 @@ there if the program had not cleared it through INTENA. All four CIA timer count
 | 0x010 | ADKCONR | stored `adkcon` (bits 0-14; stored bits have no effect yet) |
 | 0x016 | POTGOR | `POTGOR_DEFAULT` (`0x5500`, no buttons pressed) |
 | 0x01C | INTENAR | `intena` OR `intena_os` (bit 14 enables interrupts, bits 0-13 select sources) |
-| 0x01E | INTREQR | syncs CIAs (`cia_sync()`) and Paula word ends after DMA stops, then returns `intreq` (bits 0-14) |
+| 0x01E | INTREQR | syncs CIAs (`cia_sync()`), Paula word ends after DMA stops and the timed passes of locked channels with masked sources, then returns `intreq` (bits 0-14) |
 | other | - | 0 (includes `JOY*DAT`, `CLXDAT`, `DSK*`, `SERDATR`, `POT0/1DAT`, and `0x200-0xFFE`) |
 
 Every read calls `beam_advance(ctx, 2)`: 2 colour clocks per register access.
@@ -3077,11 +3087,11 @@ Every read calls `beam_advance(ctx, 2)`: 2 colour clocks per register access.
 | 0x05E | BLTSIZH | ECS start: `width = val & 0x7FF` (`0 -> 2048`; if `height == 0` uses `32768`), sets `busy = zero = TRUE`, runs `blit_run()` if `DMAEN \| BLTEN` enabled |
 | 0x060-0x066 | BLTxMOD | signed 16-bit word-aligned modulo `(WORD)(val & 0xFFFE)` for C, B, A, D (`0x068-0x06E` ignored) |
 | 0x070-0x074 | BLTxDAT | stores data word for C (`0x070`), B (`0x072`, also updates shifted `b_hold`), A (`0x074`) |
-| 0x096 | DMACON | waits for Paula port idle and settles due word ends before set/clear (bit 15) on bits 0-10 (`0x07FF`). Starts word timing when a playing channel loses DMA and ends it when DMA resumes. Runs any pending blit if `DMAEN \| BLTEN` are now set, updates Paula audio DMA channels 0-3. Other DMA bits are stored for readback only |
-| 0x09A | INTENA | set/clear (bit 15) on bits 0-14 (`0x7FFF`); wakes chipset waiters if any bit became newly enabled |
-| 0x09C | INTREQ | syncs CIAs and settles due Paula word ends before set/clear (bit 15) on bits 0-14 (`0x7FFF`), keeps only still-latched bits in `irq_retry` and `cia_requests`, re-asserts active CIA `/IRQ` lines, wakes chipset waiters for new requests |
+| 0x096 | DMACON | waits for Paula port idle and settles due word ends and timed passes before set/clear (bit 15) on bits 0-10 (`0x07FF`). Starts word timing when a playing channel loses DMA and ends it when DMA resumes. Runs any pending blit if `DMAEN \| BLTEN` are now set, updates Paula audio DMA channels 0-3. Other DMA bits are stored for readback only |
+| 0x09A | INTENA | set/clear (bit 15) on bits 0-14 (`0x7FFF`); wakes chipset waiters if any bit became newly enabled. If an audio source became enabled while a locked channel plays without passes and has not queued a repeat, the write then waits for Paula port idle, which can release the program lock, and can move locked channels to passes |
+| 0x09C | INTREQ | syncs CIAs and settles due Paula word ends and timed passes before set/clear (bit 15) on bits 0-14 (`0x7FFF`), keeps only still-latched bits in `irq_retry` and `cia_requests`, re-asserts active CIA `/IRQ` lines, wakes chipset waiters for new requests |
 | 0x09E | ADKCON | set/clear (bit 15) on bits 0-14 (`0x7FFF`); stored for `ADKCONR` readback only, no hardware effect yet |
-| 0x0A0-0x0DF | AUD0-3 LCH/LCL/LEN/PER/VOL | per channel `ch = 0..3` at `0x0A0 + ch * 0x10`: `+0` `LCH` (bits 4-0 -> 21-bit chip addr), `+2` `LCL` (`val & 0xFFFE`; reevaluates DMA start if this channel has no program holder, DMA off, and `LEN` written), `+4` `LEN` (stores raw word, marks valid; if this channel has a program holder with DMA on, submits a repeat write for the next pass unless the last one sent has the same pointer and length and still plays or waits, else reevaluates DMA start if DMA off; `0 -> 65536` words), `+6` `PER` (stores raw word, `0 -> 0xFFFF` in native requests), `+8` `VOL` (`val & 0x7F` clamped to 64); `+0xA` (`AUDxDAT`), `+0xC`, `+0xE` ignored |
+| 0x0A0-0x0DF | AUD0-3 LCH/LCL/LEN/PER/VOL | per channel `ch = 0..3` at `0x0A0 + ch * 0x10`: `+0` `LCH` (bits 4-0 -> 21-bit chip addr), `+2` `LCL` (`val & 0xFFFE`; reevaluates DMA start if this channel has no program holder, DMA off, and `LEN` written), `+4` `LEN` (settles due word ends and timed passes, stores raw word, marks valid; if this channel has a program holder with DMA on and is not played in passes, submits a repeat write for the next pass unless the last one sent has the same pointer and length and still plays or waits, else reevaluates DMA start if DMA off; `0 -> 65536` words), `+6` `PER` (stores raw word, `0 -> 0xFFFF` in native requests), `+8` `VOL` (`val & 0x7F` clamped to 64); `+0xA` (`AUDxDAT`), `+0xC`, `+0xE` ignored |
 | other | - | ignored (includes copper `COP*`, disk `DSK*`, serial `SER*`, `POTGO`, display/bitplane `BPL*`/`DIW*`/`DDF*`/`FMODE`, sprites `SPR*`, `COLOR00-31`, and `0x200-0xFFE`) |
 
 `PER` and `VOL` send `ADCMD_PERVOL` only when the effective stored value changes,
@@ -3129,29 +3139,71 @@ DMA is active, and no reload is pending. Custom register tracing
   Both paths submit a `cycles = 1` write on DMA start.
   On the private allocation, `paula_poll()` latches `INTF_AUD0..3`
   in `intreq` after a successful completion.
-  On a program allocation the `LEN` write submits the loop as a `cycles = 0`
-  write behind the first pass (`paula_repeat()`). Writing the same `LC` and
-  `LEN` again does not touch that request, as players refresh them on every
-  tick. Behind an active write it is sent without `ADIOF_PERVOL`, so it keeps
-  the period and volume that the channel has when it starts. Another loop
-  replaces a waiting one. If a loop plays, the new one is queued behind it and
-  `ADCMD_FINISH` with `ADIOF_SYNCCYCLE` ends the playing one with its pass.
+  On program channels not played in passes the `LEN` write submits the loop
+  as a `cycles = 0` write behind the first pass (`paula_repeat()`). Writing
+  the same `LC` and `LEN` again does not touch that request, as players
+  refresh them on every tick. Behind an active write it is sent without
+  `ADIOF_PERVOL`, so it keeps the period and volume that the channel has when
+  it starts. Another loop replaces a waiting one. If a loop plays, the new one
+  is queued behind it and `ADCMD_FINISH` with `ADIOF_SYNCCYCLE` ends the
+  playing one with its pass.
   A failed private write clears that channel's `DMACONR` bit and leaves `INTREQR`
   unchanged. Polling does not retry it. The program can set the channel bit
   again in `DMACON` with or without clearing it first. On the next valid start,
   `ADIOERR_NOALLOCATION` requires a fresh open. After `IOERR_ABORTED`,
   `CMD_READ` checks whether the key still owns the channel. If ownership
   cannot be confirmed, the same private open is attempted again.
+  On a program allocation, `paula_lock_starts()` looks at DMA start for a
+  pending `ADCMD_LOCK` with the same device, key and channel. If the
+  `INTENA` bit is set for at least one of the locked channels that start
+  together under that key, or for one that already plays in passes under it,
+  `paula_start_pass()` plays them all one pass at a time. The state of
+  `INTEN` does not matter. If all are masked, they use the repeat path below.
+  `paula_time_repeat()` still sets the request of the start in `INTREQ`, and
+  `paula_sync_words()` sets it again at the end of each pass. The device does
+  not report those ends, so they are timed on the E clock from `LEN` and
+  `PER`, with periods below 124 counted as 124 like in the device. A pass ends
+  after the length that was sent for it, whatever the registers hold by then.
+  The next one has the length of the repeat that was sent, or of the register
+  if none was. A period change applies to the rest of the pass at once.
+  A later `INTENA` write that enables the source of such a channel, or of one
+  of the same key already in passes, reaches them through
+  `paula_lock_enable()`. It moves the channels of that key that have not
+  queued a repeat yet over to passes and ends the timing. A request that is
+  still set then interrupts, and one the program has cleared does not come
+  back. After a new `LEN` the repeat stays until the next DMA start. In both
+  cases the bridge remembers the request slot and rechecks it when polling.
+  Each accepted pass takes `LC` and `LEN` before setting the channel's request
+  in `INTREQ`. Completion makes the channel ready for reload. The bridge
+  collects the reply, but the next pass waits until an enabled request has
+  been served and its level 4 handler has returned, even if the handler
+  acknowledged it earlier. A disabled source does not hold the reload.
+  A write error stops DMA of a channel in passes. A channel on the timed
+  repeat keeps its DMA bit, but its requests end. The bridge looks for the error
+  before it sets the request for the end of a pass, so an error that the device
+  reports just after that look can still be followed by one request. Without a
+  repeat the requests also end after a pass if the registers then describe no
+  memory of the program. The next `LEN` with a
+  buffer that plays sets a request and starts the timing again.
+  Losing the key or the pending lock
+  retires the channel and clears its DMA and interrupt bits. The program
+  collects the lock reply and must still free a contested allocation.
+  A `DMACON` stop leaves the request of a locked channel set and starts
+  word timing as below.
   On a program allocation, polling checks both the initial write and the
-  repeat for loss. For a write aborted with `IOERR_ABORTED`, `CMD_READ` checks the key. Confirmed
+  repeat for loss. For a write aborted with `IOERR_ABORTED`, `CMD_READ`
+  checks the key. Confirmed
   loss removes only that channel from the allocation mask.
+  A parked `Wait()` polls private playback and playback in passes at
+  intervals of at most 1 ms when the wait timer is available.
   For `ADCMD_FREE` the bridge matches the device and key and uses the
   returned `io_Unit` mask, including the owned subset on
   `ADIOERR_NOALLOCATION`. A copy and the holder can both free channels.
   A free that overlaps an attached allocation waits for the Paula port
   before native submission. The slot stays marked during the wait. Removal
   during that wait leaves the command unsent. The native worker resets the
-  owned channels before acknowledging the free, so the bridge collects the
+  owned channels before acknowledging the free, so the bridge withdraws the
+  pending interrupts under the same program lock and collects the
   write replies without another flush. Partial release retains `LC`, `LEN`,
   the length-valid flag, `PER` and `VOL`. Freeing a channel or losing it to
   another open withdraws its interrupt request, also one from a word that
@@ -3187,8 +3239,9 @@ DMA is active, and no reload is pending. Custom register tracing
   the channel goes idle and leaves the request pending. Enabling DMA
   again ends this mode and preserves any pending request.
 
-  `paula_sync_words()` advances all due words on `INTREQR` reads, before
-  `INTREQ` and `DMACON` writes, on clock polls and during chipset waits.
+  `paula_sync_words()` advances all due words and timed passes on `INTREQR`
+  reads, before `INTREQ` and `DMACON` writes, on clock polls and during
+  chipset waits.
   If a channel has a word in progress, a write that changes `AUDxPER`
   settles due words at the old period before storing the new value.
   A sole vector clears its request through `INTREQ`. Exec settles due
@@ -3370,7 +3423,7 @@ wait and task-exit definitions from the selected source tree.
 | child projection | regressions/run_child_projection.py, test_child_projection.c | `create_proc`, `child_entry`, the `CreateNewProc` and `CreateProc` entries, the tag walker, the Process registry and the seglist copy extracted from the sources with a recording fixture: 191 checks in eight groups, among them a cancelled child, an owned copy and duplicate `NP_FreeSeglist` tags |
 | memory bounds | regressions/run_memory_bounds.py, test_memory_bounds.cpp | compiles `m68k_read16/32`, `m68k_write16/32` and `AROSMoira::read16/write16/read16OnReset/read16Dasm` extracted verbatim from the sources against a fixture; arenas of 0, 1, 2, 3, 4 and 17 bytes, the last complete word/longword, partial accesses, wrapping addresses near `UINT32_MAX`; rejected writes leave memory unchanged; custom-register dispatch, both sentinels and the low-vector guard; `--sanitize` adds ASan/UBSan |
 | device IORequests cleanup | regressions/run_device_ioreqs_cleanup.py, test_device_ioreqs_cleanup.c | task exit and teardown, peer submissions, audio reply routing and writeback, retained requests and late completion |
-| Paula allocations | regressions/run_chipset_bus.py, test_audio_allocations.inc | independent keys, partial frees, channel takeover and close after key reuse |
+| Paula allocations | regressions/run_chipset_bus.py, test_audio_allocations.inc | lock replies, reload after the handler, exit of a locking task, independent keys, partial frees and takeover |
 | copied non-audio IORequests | regressions/run_io_copied_requests.py, test_io_copied_requests.c | timer, keyboard, console and input copies through the request paths, clipboard writes, update and reads across requests, clipboard, trackdisk and keyboard refusals with separate replies, unmatched copies, owner close with completing and stalled copies, slot pressure, saved results, address reuse and teardown |
 | input close and drain | regressions/run_input_close_drain_race.py, test_input_close_drain_race.c | a drain during handler removal, deferred close and replacement during a close delay |
 
@@ -3672,8 +3725,8 @@ Further limitations visible in the code:
   have thunks.
 - Missed vertical blanks share one VERTB request. A program counting
   deliveries can lose time if several periods pass between polls.
-- On a channel that the program allocated, a new loop pointer is taken over
-  while DMA is on only with the next `LEN` write. One written without `LEN`
+- On a program allocation that repeats inside the device, a new loop pointer
+  is taken over while DMA is on only with the next `LEN` write. One written without `LEN`
   or after it is not used, and the new `LEN` then plays with the old pointer.
   Hardware takes both for the next pass. If a pass ends just between the
   device requests that queue a new loop and end the old one, the old loop
@@ -3711,6 +3764,40 @@ Further limitations visible in the code:
   attached, and the loss is noticed only when a write is refused.
 - A partial program allocation leaves the other channels silent. The
   private open cannot fill gaps while any program allocation is attached.
+- A locked audio channel started with the sources of its key masked repeats
+  inside the device. Its bit in `INTREQ` is set at the start and at the end of
+  each pass. The ends are timed, not reported by the device, so they can
+  differ from what is heard by the delay of the native output, and drift from
+  it over a long repeat, as the device rounds the sample rate. If a timed
+  end comes before the real one, a buffer that the program sets then replaces
+  the one that still waits, which is not heard. A pointer written without a
+  length, or after it, waits for the next length. Until the first `LEN` write
+  the buffer plays once, while the timed requests go on. Words and
+  passes are timed with the PAL colour clock on every system.
+- Among channels in passes, one with a masked source does not wait for the
+  handler of another. If its pass ends while that handler sets its registers,
+  it can take the new pointer with the old length for one pass.
+- Enabling a source after a new length was written leaves the channel on
+  its repeat until the next DMA start. The timed requests then interrupt, with
+  the same limits. Such a channel does not follow a channel of the same key
+  that starts later with its source enabled. An `INTENA` write does not move
+  a channel whose DMA start is still in progress in another task either.
+- If the first pass of a locked channel started with masked sources ends
+  before one of them is enabled, with no new length written, a timed request
+  that is still set interrupts, and the pass that starts then sets its own.
+  The handler runs once more than on hardware.
+- Theft of a lock withdraws the requests of the channel, also one of a start
+  that the program has not read yet. A channel whose first native write is
+  refused at once sets none. A DMA start after the theft sets none either. If
+  private playback can take over all four channels, the first request comes at
+  the end of a pass. Hardware sets the bit whoever owns the channel, so a
+  program that polls `INTREQR` for the start waits forever in the other cases,
+  and may never collect the lock reply that reports the theft. The theft of a
+  channel whose DMA is off is noticed only when DMA starts again or the
+  program frees it. Until then a request of its last word stays set.
+- An unlocked channel on a program allocation sets no bit in `INTREQ` while
+  it plays from its registers. A program that polls `INTREQR` for it waits
+  forever.
 - Replacing a lost private Paula allocation stops the other voices sharing
   it. Selected voices restart from their registers only if all four channels
   can be allocated together. If that allocation is refused, the channel

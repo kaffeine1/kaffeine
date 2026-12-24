@@ -2932,6 +2932,30 @@ plays and the one that waits behind it, as must the loss of the key. Freeing a
 stopped channel, or losing it to another open, must withdraw the request of
 its last word. An allocation whose reply is dropped with its request must be
 freed when the open closes.
+The locked cases check that each pass takes the registers the level 4
+handler left, including a completion between its pointer and length
+writes. They end with a free, a lock reply that reports theft or a lost
+key. One enabled source must put every channel of the same lock on passes,
+also one that starts later, and none of another key. With all of them masked
+the buffer must repeat in the device, and `INTREQR` must show the request of
+the start and of the end of each timed pass, also after a change of period or
+length. A first buffer outside memory must set none. If the registers name no
+memory during a pass, that pass must still set its request at the end, and so
+must each pass of a loop that was sent before. None may follow a write that
+fails, also when the poll that collects it comes late. The next valid one must
+play and set them again. A cleared request must stay clear until the next end, and a lost
+channel must not set one while its flush releases the program lock. The same
+length written again must send nothing and keep the timing, in passes as well,
+and another one must wait for the end of the pass. A source enabled after a
+new length must get an interrupt at the timed end. A source enabled before a
+new length is written must change the channels to passes and deliver the start
+request only if the program has not cleared it. That holds too when the source
+belongs to a channel already in passes. While another task has the Paula port,
+the enable must wait, and change nothing if the source is masked again by
+then. Without a lock it must not wait. The task that opened the device can
+exit while another task's locked channels go on playing. Tasks that locked
+channels of a shared open also exit in both orders, one of them while another
+task has the Paula port, and with a refused free. The open must survive them.
 At `cbfa7f45`, the device sees zero flags on writes and only IOF_QUICK on
 controls. No Moira checkout or native audio device is required.
 
