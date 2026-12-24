@@ -8,6 +8,9 @@
 #include <hardware/blit.h>
 #define CHIPSET_BLITTER_BUS
 #include "blitter_bus.inc"
+
+/* These cases model a native PAL display. */
+UWORD m68k_audio_period(UWORD period) { return period; }
 #undef CHIPSET_BLITTER_BUS
 
 static unsigned chipset_wakeups;

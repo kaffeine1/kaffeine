@@ -66,6 +66,11 @@ def prepare(root, output):
     thunk_code += '\n    { 0, nullptr }\n};\n'
     (output / 'thunks.inc').write_text(thunk_code)
     (output / 'chipset.inc').write_text('#include "m68kemu_chipset.c"\n')
+    gfxbase = (root / 'compiler/include/graphics/gfxbase.h').read_text(encoding='latin-1')
+    (output / 'audio_period.inc').write_text(
+        re.search(r'^#define[ \t]+PAL[ \t]+.*$', gfxbase, re.M)[0] + '\n' +
+        'static struct { UWORD DisplayFlags; } gfx_base = { PAL }, *const GfxBase = &gfx_base;\n' +
+        sections(bridge / 'm68kemu_shadow.c', 'm68k_audio_period'))
     devices = bridge / 'm68kemu_devices.c'
     layout = between(devices, '#define IO_MSGTYPE', 'static struct M68KIoMap *io_find')
     for header, name in (('input', 'IND_ADDHANDLER'), ('input', 'IND_REMHANDLER'),

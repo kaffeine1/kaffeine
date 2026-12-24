@@ -477,6 +477,7 @@ static const struct M68KStructLayout *shadow_find_layout(const char *name)
     return !strcmp(name, "MsgPort") ? &port : NULL;
 }
 
+static struct { UWORD DisplayFlags; } gfx_base, *const GfxBase = &gfx_base;
 #include "audio_bridge.inc"
 
 
@@ -583,9 +584,11 @@ int main(void)
     struct MsgPort *port;
 
     open_audio(&ctx, &cpu);
+    m68k_write16(&ctx, REQ + IOA_PERIOD, 321);
     submit_write(&ctx, &cpu);
     native = last_begin;
     CHECK(native && starts == 1);
+    CHECK(last_period == 324 && m68k_read16(&ctx, REQ + IOA_PERIOD) == 321);
     CHECK(last_flags == (ADIOF_WRITEMESSAGE | ADIOF_PERVOL | IOF_QUICK));
     port = shadow_lookup(&ctx, START_PORT);
     CHECK(port != NULL);

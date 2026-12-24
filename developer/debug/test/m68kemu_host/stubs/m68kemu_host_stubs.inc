@@ -82,6 +82,8 @@ const struct M68KStructLayout *shadow_find_layout(const char *) { return nullptr
 static ULONG Wait(ULONG) { std::abort(); }
 static void Signal(struct Task *, ULONG) { std::abort(); }
 #endif
+/* These cases model a native PAL display. */
+UWORD m68k_audio_period(UWORD period) { return period; }
 /* Run the real register decoder with host substitutes for native I/O. */
 #include "m68kemu_chipset.c"
 

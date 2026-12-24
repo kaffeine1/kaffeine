@@ -1632,7 +1632,7 @@ static BOOL paula_send(struct M68KEmuContext *ctx, struct M68KPaula *p,
         0 : ADIOF_PERVOL;
     io->ioa_Data = ctx->mem + c->lc;
     io->ioa_Length = length;
-    io->ioa_Period = c->per ? c->per : 0xFFFF;
+    io->ioa_Period = m68k_audio_period(c->per ? c->per : 0xFFFF);
     io->ioa_Volume = c->vol;
     io->ioa_Cycles = cycles;
     req->io_Message.mn_Node.ln_Type = 0;
@@ -1657,7 +1657,7 @@ static void paula_control(struct M68KEmuContext *ctx, struct M68KPaula *p,
     req->io_Unit = (struct Unit *)(IPTR)(1U << (c - p->ch));
     req->io_Command = cmd;
     req->io_Flags = IOF_QUICK | (cmd == ADCMD_FINISH ? ADIOF_SYNCCYCLE : ADIOF_PERVOL);
-    io->ioa_Period = c->per ? c->per : 0xFFFF;
+    io->ioa_Period = m68k_audio_period(c->per ? c->per : 0xFFFF);
     io->ioa_Volume = c->vol;
     req->io_Message.mn_Node.ln_Type = 0;
     /* BeginIO can block. Keep the port bound through any subsequent WaitIO. */

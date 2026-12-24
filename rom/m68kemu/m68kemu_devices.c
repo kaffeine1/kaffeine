@@ -175,7 +175,7 @@ static void io_in(struct M68KEmuContext *ctx, struct M68KIoMap *m)
         ia->ioa_AllocKey = (WORD)m68k_read16(ctx, a + IOA_ALLOCKEY);
         ia->ioa_Data     = data ? m68k_to_host(ctx, data) : NULL;
         ia->ioa_Length   = m68k_read32(ctx, a + IOA_LENGTH);
-        ia->ioa_Period   = m68k_read16(ctx, a + IOA_PERIOD);
+        ia->ioa_Period   = m68k_audio_period(m68k_read16(ctx, a + IOA_PERIOD));
         ia->ioa_Volume   = m68k_read16(ctx, a + IOA_VOLUME);
         ia->ioa_Cycles   = m68k_read16(ctx, a + IOA_CYCLES);
     }

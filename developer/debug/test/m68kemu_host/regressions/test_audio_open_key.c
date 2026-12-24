@@ -235,6 +235,8 @@ static const struct M68KStructLayout *shadow_find_layout(const char *name)
     return !strcmp(name, "MsgPort") ? &port : NULL;
 }
 
+/* These cases model a native PAL display. */
+static UWORD m68k_audio_period(UWORD period) { return period; }
 #include "audio_bridge.inc"
 
 
