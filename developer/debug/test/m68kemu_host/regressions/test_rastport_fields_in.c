@@ -156,6 +156,7 @@ struct M68KEmuContext
         ULONG bar_refs;
     } shadow_map[M68KEMU_MAX_SHADOWS];
     struct M68KProgramLayer *program_layers;
+    struct M68KProgramList *program_lists;
     UWORD num_own_rps;
     struct { ULONG mrp; APTR rp; UBYTE seen[M68KEMU_RP_SEEN_SIZE]; } rp_seen[M68KEMU_RP_SEEN_MAX];
     UBYTE rp_seen_next;
@@ -3005,7 +3006,7 @@ static const Vector creators[] = { layers_36, layers_42, layers_186, layers_192,
 #define COUNT(array) (sizeof(array) / sizeof((array)[0]))
 
 enum { TAGS = 0x1300, NATIVE_BM = 0x1400, SUPER_BM = 0x1500, PLANAR_BM = 0x1600, PLANES = 0x1700,
-       RAW_LIST = 0x1800, PORT_COPY = 0x1900 };
+       RAW_LIST = 0x1800, PORT_COPY = 0x1900, SMALL_BM = 0x1A00 };
 static struct BitMap native_bm = { .BytesPerRow = 80, .Rows = 50, .Depth = 1 };
 static struct BitMap native_super = { .BytesPerRow = 80, .Rows = 50, .Depth = 1 };
 
@@ -3237,8 +3238,8 @@ static void check_refused(struct M68KEmuContext *ctx, unsigned which, ULONG info
     check(!strcmp(refused_line, line), "the log shows what was refused");
 }
 
-/* Without a backfill the program's bytes pass on as before, on a list of
-   native code too. Native code must not draw with them: no port. */
+/* Without a backfill the program's bytes pass on as before, on the list of
+   a screen too. Native code must not draw with them: no port. */
 static void check_raw_bitmap(struct M68KEmuContext *ctx, ULONG info)
 {
     for (unsigned i = 0; i < COUNT(creators); i++)
@@ -3257,6 +3258,54 @@ static void check_raw_bitmap(struct M68KEmuContext *ctx, ULONG info)
         shadow_remove(ctx, ml);
         m68k_bptr_drop(ctx, ml);
     }
+}
+
+/* On the program's own Layer_Info its own BitMap has a native header, and
+   the layer a port that draws into the program's planes. */
+static void check_planar(struct M68KEmuContext *ctx)
+{
+    const UWORD entries = ctx->num_shadows;
+    const int held = vectors_held;
+
+    for (unsigned i = 0; i < COUNT(creators); i++)
+    {
+        ULONG info = new_list(ctx);
+        check_refused(ctx, i, info, 0x44);      /* LAYERSUPER */
+        ULONG ml = create(ctx, i, info, PLANAR_BM, 0, 0, 0, 0);
+        const struct Layer *l = shadow_lookup(ctx, ml);
+
+        check(ml && pair_ok(ctx, ml, info, PLANAR_BM, 0) && l->rp->BitMap->BytesPerRow == 2 &&
+              l->rp->BitMap->Rows == 4 && l->rp->BitMap->Depth == 1 &&
+              l->rp->BitMap->Planes[0] == ctx->mem + PLANES, "the port leads to the program's planes");
+        check(delete_layer(ctx, ml) && !records(ctx) && ctx->num_shadows == entries, "DeleteLayer ends that layer");
+        call_a0(ctx, layers_150, info);
+        check(!ctx->program_lists && vectors_held == held, "nothing is left of the list");
+    }
+
+    /* A layer left behind keeps the header. */
+    ULONG info = new_list(ctx);
+    ULONG ml = create(ctx, 2, info, PLANAR_BM, 0, 0, 0, 0);
+    struct BitMap *header = ctx->program_lists->header;
+
+    call_a0(ctx, layers_150, info);
+    check(vectors_held == held + 1 && made[0].rp.BitMap == header && header->Rows == 4, "the layer left has its header");
+    draw(ctx, m68k_read32(ctx, ml + M68K_LAYER_RP), 7, 8);
+    check(empty_bitmap(ctx, m68k_read32(ctx, ml + M68K_LAYER_RP)), "but its port draws nowhere");
+
+    /* The next list has the native address of the old one, not its limits. */
+    const int left = vectors_held;
+    memcpy(ctx->mem + SMALL_BM, ctx->mem + PLANAR_BM, 40);
+    put16(ctx->mem + SMALL_BM, 2, 3);
+    info = new_list(ctx);
+    ULONG next = create(ctx, 2, info, SMALL_BM, 0, 0, 0, 0);
+    check(next && pair_ok(ctx, next, info, SMALL_BM, 0) && made[1].rp.BitMap != header &&
+          made[1].rp.BitMap->Rows == 3 && header->Rows == 4 && records(ctx) == 1, "a new list takes a smaller BitMap");
+    check(delete_layer(ctx, next), "DeleteLayer ends the layer on the new list");
+    call_a0(ctx, layers_150, info);
+    check(vectors_held == left && !ctx->program_lists, "only the header of the layer left stays");
+    FreeVec(header);
+    made[0].live = FALSE;
+    drop_dead(ctx, ml);
 }
 
 static void check_raw_list(struct M68KEmuContext *ctx)
@@ -3453,6 +3502,15 @@ static void check_closed(struct M68KEmuContext *ctx, BOOL workbench)
     drop_dead(ctx, ml);
 }
 
+/* Its record is there before the checks that count. */
+static ULONG used_list(struct M68KEmuContext *ctx)
+{
+    const ULONG info = new_list(ctx);
+
+    check(delete_layer(ctx, create(ctx, 0, info, NATIVE_BM, 0, 0, 0, 0)), "a first layer on the new list");
+    return info;
+}
+
 /* A context of its own: nothing of the other checks is in its memory. */
 static void check_program_layers(void)
 {
@@ -3475,7 +3533,7 @@ static void check_program_layers(void)
     m68k_write32(&ctx, PLANAR_BM + 8, PLANES);
 
     ULONG ms = shadow_create_by_name(&ctx, "Screen", &screen);
-    ULONG info = new_list(&ctx);
+    ULONG info = used_list(&ctx);
     const ULONG start = heap_next;
     check_created(&ctx, ms + M68K_SCR_LAYERINFO, ms + M68K_SCR_BITMAP, screen.RastPort.BitMap);
     heap_next = start;
@@ -3486,7 +3544,9 @@ static void check_program_layers(void)
     check_kept(&ctx, info);
     check_replaced(&ctx, ms + M68K_SCR_LAYERINFO);
     check_raw_bitmap(&ctx, ms + M68K_SCR_LAYERINFO);
-    check_raw_bitmap(&ctx, info);
+    call_a0(&ctx, layers_150, info);
+    check_planar(&ctx);
+    info = used_list(&ctx);
     check_raw_list(&ctx);
     check_no_space(&ctx, ms + M68K_SCR_LAYERINFO, NULL);
     check_no_space(&ctx, info, LAYERS_BACKFILL);

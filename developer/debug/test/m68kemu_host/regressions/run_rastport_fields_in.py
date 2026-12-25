@@ -48,7 +48,7 @@ def prepare(source, output):
         (native / 'reaction/reaction.h', r'REACTION_Dummy'),
         (native / 'classes/window.h', r'WINDOW_(Dummy|Window)|WM_(CLOSE|ICONIFY)'),
         (native / 'intuition/classusr.h', r'OM_(Dummy|DISPOSE|GET)'),
-        (native / 'graphics/gfx.h', r'BMA_DEPTH'),
+        (native / 'graphics/gfx.h', r'BMA_DEPTH|BMF_(INTERLEAVED|SPECIALFMT)'),
         (native / 'graphics/clip.h', r'LAYERCOMPOSITED'),
         (native / 'graphics/layers.h', r'LAYER(REFRESH|UPDATING|SUPER)'),
         (native / 'intuition/intuition.h', r'WA_(Dummy|IDCMP|Flags)|IDCMP_(NEWSIZE|CHANGEWINDOW|REFRESHWINDOW)|WFLG_(BACKDROP|GIMMEZEROZERO|WINDOWREFRESH|RMBTRAP|REPORTMOUSE)'),
@@ -78,6 +78,7 @@ def prepare(source, output):
     constants.append(re.search(r'(?m)^typedef .*\bPLANEPTR;', gfx)[0])
     for text, name in ((gfx, 'BitMap'), (header.read_text(), 'M68KFileHandle'),
                        (header.read_text(), 'M68KProgramLayer'),
+                       (header.read_text(), 'M68KProgramList'),
                        (thunk_text, 'M68KBitMapView')):
         constants.append(re.search(r'(?m)^struct ' + name + r'\s*\{[^}]*\};', text)[0])
     # Use the generated rp field and its real pointer conversion on the small copy.
@@ -166,10 +167,11 @@ def prepare(source, output):
     parts.append(re.search(r'(?m)^struct M68KLayerBitMaps\b[^\n]*', thunk_text)[0])
     parts.extend(extract_function(thunks, name) for name in (
         'layer_program_hook', 'layer_backfill',
-        'layer_info', 'layer_native_bitmap', 'layer_screen_bitmap', 'layer_bitmaps',
-        'layer_program_bytes', 'layer_own_list', 'layer_screen_list'))
+        'layer_info', 'layer_native_bitmap', 'layer_bitmap_screen', 'layer_screen_bitmap',
+        'layer_bitmaps', 'layer_program_bytes', 'layer_own_list', 'layer_screen_list'))
     parts.append(re.search(r'(?m)^struct M68KNewLayer\s*\{[^}]*\};', thunk_text)[0])
     parts.extend(extract_function(thunks, name) for name in (
+        'layer_list', 'layer_list_make', 'layer_list_used', 'layer_header', 'layer_own_bitmaps',
         'layer_begin', 'layer_start', 'layer_finish', 'layer_previous',
         'layer_hook_tag', 'layer_tag_begin', 'layer_tags'))
     for library, slots in (

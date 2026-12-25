@@ -22,6 +22,7 @@ struct List { int fixture_dummy; };
 struct M68KPen { struct ColorMap *cm; ULONG pen, count; };
 struct M68KFileHandle { struct M68KFileHandle *next; };
 struct M68KProgramLayer { struct M68KProgramLayer *next; };
+struct M68KProgramList { struct M68KProgramList *next; };
 #include "release_pens_defs.inc"
 
 struct M68KEmuContext {
@@ -29,6 +30,7 @@ struct M68KEmuContext {
     ULONG num_pens;
     struct M68KFileHandle *files, *files_closed;
     struct M68KProgramLayer *program_layers;
+    struct M68KProgramList *program_lists;
     struct M68KTaskState tasks[1], orphan;
     struct List more_tasks, gfx_owned;
     UWORD num_notify;

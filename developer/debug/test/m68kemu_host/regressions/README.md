@@ -2445,8 +2445,8 @@ works on and goes after the child. With no memory for the record, no space
 for the pair or no free entry for one of its halves, the call returns zero
 and the layer is deleted with no backfill on it or on the list, whose own
 hook comes back.
-A layer over the program's own bytes gets no port, on either list, and a
-list in program memory gives the plain copy or a handle as before. A
+A layer over the program's own bytes gets no port, and a list in program
+memory gives the plain copy or a handle as before. A
 refused BitMap is described in the log if the list is a handle, and not on
 the other lists.
 A layer that went away unseen loses its pair to a new one at the same
@@ -2461,6 +2461,10 @@ still leads to the old port, which draws into an empty BitMap. A held
 lock with a waiting task goes on to that task and can be taken again. A
 new list and a new screen at the same native address do not find the old
 layer. A refused close changes nothing.
+
+On a `Layer_Info` handle a BitMap of the program's own gives a port that
+leads to its planes. A layer left behind keeps the header of that BitMap,
+and a new list at the same native address takes a smaller BitMap.
 
 ## Layer updates
 
@@ -4190,6 +4194,17 @@ takes, and a conversion without memory. `test-rastport-fields-in` checks the
 `sc_BitMap` with the real records of a Screen copy, and the port and the
 end of a layer that the program made. Here a double stands for the pair,
 and the fixture checks which layers get one with a record.
+
+On a `Layer_Info` from `NewLayerInfo` the six constructors also take BitMaps
+that the program built. The fixture checks the fields and planes that native
+code gets, a plane that ends with the program's memory and planes that
+become NULL, and refuses a wrong size, depth, flag or address, the
+`sc_BitMap` of a screen and every use with `LAYERSUPER`. While a layer
+lives only an equal BitMap passes. The native double keeps the BitMap and
+the size of the first creation, also of one that fails, and stops the test
+if a later layer with planes is smaller. Native BitMaps and the program's
+own are refused in turn. The header goes with the list after the native
+call, and stays for a layer left behind. Each allocation fails once.
 Without the layers overrides the doubles receive program hooks
 and the generated pointer conversion also changes the value one.
 

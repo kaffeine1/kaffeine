@@ -254,6 +254,16 @@ struct M68KProgramLayer
     ULONG ml;       /* the pair in program memory */
 };
 
+/* A Layer_Info from NewLayerInfo() on which the program made a layer. */
+struct M68KProgramList
+{
+    struct M68KProgramList *next;
+    const struct Layer_Info *li;
+    struct BitMap *header;      /* native one over the program's own planes, for all its layers */
+    BOOL native_bm;             /* a native BitMap was used */
+    UWORD max_bpr, max_rows;    /* largest values of the program's BitMaps so far */
+};
+
 struct M68KEmuContext
 {
     UBYTE  *mem;
@@ -585,6 +595,7 @@ struct M68KEmuContext
     } shadow_map[M68KEMU_MAX_SHADOWS];
     UWORD num_shadows;
     struct M68KProgramLayer *program_layers;
+    struct M68KProgramList *program_lists;
 
     struct IntuiMessage *publishing;   /* protects requester gadgets during conversion */
     struct M68KSysRequestText *sysrequest_texts;

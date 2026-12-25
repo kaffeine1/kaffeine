@@ -432,8 +432,10 @@ A layer that the program makes on a Layer_Info from `NewLayerInfo`, or
 on that of a screen, has a drawing port of its own in `rp` too. Its
 bounds, LayerInfo and SuperBitMap can be read, `front` and `back` read
 zero, and `WhichLayer` gives the address that the creator gave.
-`DeleteLayer` ends the layer and its port. If the program disposes of
-the Layer_Info or closes the screen first, the layers left there stay
+`DeleteLayer` ends the layer and its port. On a Layer_Info from
+`NewLayerInfo` the BitMap can be a planar one that the program built
+itself, with limits that `INTERNALS.md` lists. If the program disposes
+of the Layer_Info or closes the screen first, the layers left there stay
 allocated and cannot be used any more: calls on them do nothing and
 return zero, and drawing through their `rp` draws nothing. On a
 Layer_Info that the program set up with `InitLayers` a layer has no

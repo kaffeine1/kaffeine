@@ -1840,11 +1840,25 @@ with children is refused and works on. If there is no space for the pair,
 the constructor deletes the new layer again, without a backfill on the
 layer or on a `Layer_Info` from `NewLayerInfo()`, and returns zero.
 
+On a `Layer_Info` from `NewLayerInfo()` the program can use a planar BitMap
+that it built itself. `layer_header()` reads it when the layer is created
+and makes a native header over the same planes. A plane that is zero, or
+not wholly in program memory, becomes NULL there, and native code skips it.
+A plane of `ffffffff` stays as it is: native code takes it as all ones.
+Native layers keep a hidden layer behind the others, with the BitMap and
+the size of the first creation, until the `Layer_Info` goes, and cut later
+layers to that size. A record in `ctx->program_lists` therefore holds one
+header for all layers of the list and the largest BytesPerRow and Rows that
+it had. `layer_own_bitmaps()` accepts another BitMap only when no layer is
+left, and one with planes only if neither value is below the largest.
+`DisposeLayerInfo` frees the header after the native call, unless a layer
+is left: that one still names it.
+
 Two kinds of layers have no pair and no record, and keep the plain copy or
 the handle that they had before: every layer on a `Layer_Info` that the
 program set up with `InitLayers()`, and a layer over the program's own
-bytes, for which see the exception for `LAYERS_NOBACKFILL` under
-[Known Limitations](#known-limitations).
+bytes on a screen's `Layer_Info`, for which see the exception for
+`LAYERS_NOBACKFILL` under [Known Limitations](#known-limitations).
 
 `m68k_layer_shadow()` seeds the drawing state once. `layer_fields()`
 refreshes the bounds, flags and scroll offsets, for a layer that the
@@ -4240,7 +4254,23 @@ Messages the code prints mark the first group.
   the program's address. A new layer whose hook is the program's own is
   cleared, so a picture that was already in the bitmap at that place is
   lost. With `LAYERS_NOBACKFILL` it stays.
-- A program cannot yet create a layer over a BitMap that it built itself.
+- On a `Layer_Info` from `NewLayerInfo`, a BitMap that the program built
+  itself can be followed by another only when no layer is left, and only by
+  one that is at least as wide and high as all before it, or has no plane in
+  program memory. A program-built BitMap and one from `AllocBitMap` cannot
+  be mixed there. A new `Layer_Info` has no such limit. A program-built
+  BitMap is also refused if its depth is 0 or more than 8, if its BytesPerRow
+  is 0, odd or more than 4094, if its Rows are 0 or more than 32767, if its
+  address is odd, if it is interleaved or in a special format, if it is the
+  one inside a Screen, or if the layer has `LAYERSUPER`. The constructor then
+  returns zero. It reads the BitMap once, so later changes to its fields are
+  not seen through the layer's port (`m68kemu_thunks.c`).
+- If such a BitMap has a plane that is unset, not in program memory or
+  `ffffffff` in front of a real one, native calls that move whole chunky
+  images in or out of it leave out that plane and all behind it, so the
+  picture can be wrong (`rom/hidds/gfx/gfx_planarbitmapclass.c`).
+- A program cannot yet create a layer over a BitMap that it built itself on
+  the `Layer_Info` of a screen or on one that it set up with `InitLayers`.
   The six layer constructors return zero and call nothing native, because
   native code would take the byte-swapped fields and the 68k plane
   addresses for its own. That includes a BitMap without planes that serves
@@ -4264,8 +4294,9 @@ Messages the code prints mark the first group.
   to return a layer whose super BitMap never showed. It returns zero now.
   Without the flag a second BitMap that is not native becomes NULL.
 - With `LAYERS_NOBACKFILL` as the hook of the new layer and without
-  `LAYERSUPER`, the four constructors that take a hook still pass on a
-  BitMap that is refused otherwise, as the address of the program's bytes.
+  `LAYERSUPER`, on the `Layer_Info` of a screen or one from `InitLayers`,
+  the four constructors that take a hook still pass on a BitMap that is
+  refused otherwise, as the address of the program's bytes.
   Native code reads a wrong size from it and must not draw through the
   layer, so the layer has no port: its `rp` reads zero. At most the layer
   clips what the program draws through a RastPort of its own.

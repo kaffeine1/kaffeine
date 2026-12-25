@@ -433,13 +433,21 @@ void M68KEmu_DestroyContext(struct M68KEmuContext *ctx)
     if (ctx->handles) FreeVec(ctx->handles);
     m68k_boopsi_cleanup(ctx);
     m68k_bitmap_cleanup(ctx);
-    /* The layers that the program left stay with their Layer_Info. */
+    /* The layers that the program left stay with their Layer_Info, and so
+       does the header of their BitMap. */
     while (ctx->program_layers)
     {
         struct M68KProgramLayer *layer = ctx->program_layers;
 
         ctx->program_layers = layer->next;
         FreeVec(layer);
+    }
+    while (ctx->program_lists)
+    {
+        struct M68KProgramList *list = ctx->program_lists;
+
+        ctx->program_lists = list->next;
+        FreeVec(list);
     }
     while (!IsListEmpty(&ctx->gfx_owned))
     {

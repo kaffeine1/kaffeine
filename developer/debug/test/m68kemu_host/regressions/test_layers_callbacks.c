@@ -4,20 +4,33 @@
 
 #include <stdlib.h>
 
-/* The list conversion allocates through this. */
-static int allocations, no_memory;
+/* The list conversion and the records allocate through this. */
+static int allocations, no_memory, fail_at = -1, blocks;
 static void *counted_calloc(size_t count, size_t size)
 {
+    void *p = NULL;
+
+    if (!no_memory && allocations != fail_at)
+        p = calloc(count, size);
     allocations++;
-    return no_memory ? NULL : calloc(count, size);
+    blocks += p != NULL;
+    return p;
+}
+static void counted_free(void *p)
+{
+    blocks -= p != NULL;
+    free(p);
 }
 #define calloc counted_calloc
+#define free counted_free
 #include "callback_fixture.h"
 
 struct Hook { int unused; };
-struct BitMap { int unused; };
+struct BitMap { UWORD BytesPerRow, Rows; UBYTE Flags, Depth; UWORD pad; UBYTE *Planes[8]; };
+typedef UBYTE *PLANEPTR;
 struct Layer { int unused; };
-struct Layer_Info { struct Hook *BlankHook; };
+/* back is what the hidden layer keeps from the first creation. */
+struct Layer_Info { struct Hook *BlankHook; const struct BitMap *back; UWORD back_bpr, back_rows; };
 static struct Layer layer = { 0 };
 static struct Hook old_hook = { 0 };
 static struct Hook *previous;
@@ -66,19 +79,80 @@ static APTR shadow_lookup(const struct M68KEmuContext *ctx, ULONG addr)
 #define shadow_create_by_name(ctx, name, ptr) (objects++, OBJECT)
 #define m68k_log(...) ((void)0)
 
+/* A Layer_Info from NewLayerInfo() and what native code got for it. */
+enum { OWN_INFO = 0x7f000008, PAIRS = 0x17000 };
+static struct Layer_Info own_info;
+static struct Layer own_layers[8];
+static int natives, deletions;
+static BOOL native_fails, delete_refused, no_pair;
+static const struct BitMap *own_bm;
+static const struct Layer *last_layer;
+
+static struct Layer *own_native(const struct BitMap *bm)
+{
+    struct Layer *made = native_fails ? NULL : &own_layers[natives++ % 8];
+
+    own_bm = bm;
+    last_layer = made;
+    if (!own_info.back)
+    {
+        own_info.back = bm;
+        own_info.back_bpr = bm->BytesPerRow;
+        own_info.back_rows = bm->Rows;
+    }
+    /* A layer never reaches past its planes. */
+    for (int i = 0; i < bm->Depth; i++)
+        if (bm->Planes[i] >= arena && bm->Planes[i] < arena + sizeof(arena))
+            CHECK(bm->BytesPerRow >= own_info.back_bpr && bm->Rows >= own_info.back_rows);
+    return made;
+}
+
 /* The pair itself is under test in rastport-fields-in. */
 static int pairs;
+static ULONG pair_addr = OBJECT;
 static ULONG m68k_program_layer_shadow(const struct M68KEmuContext *ctx, const struct Layer *l)
 {
     CHECK(l);
     pairs++;
-    return OBJECT;
+    return no_pair ? 0 : pair_addr;
 }
-static void DeleteLayer(LONG dummy, const struct Layer *l) { abort(); }
+
+static BOOL DeleteLayer(LONG dummy, const struct Layer *l)
+{
+    CHECK(l >= own_layers && l < own_layers + 8);
+    deletions++;
+    return !delete_refused;
+}
+
+static int releases;
+static void m68k_layer_release(const struct M68KEmuContext *ctx, ULONG ml) { releases++; }
+static BOOL m68k_layer_borrowed(const struct M68KEmuContext *ctx, ULONG ml) { return FALSE; }
+static ULONG m68k_layer_pair(const struct M68KEmuContext *ctx, const struct Layer *l);
+static void m68k_program_layers_dead(struct M68KEmuContext *ctx, const struct Layer_Info *li);
+
+static void m68k_bptr_drop(const struct M68KEmuContext *ctx, ULONG handle)
+{
+    CHECK(handle == OWN_INFO);
+    ctx->handles[(handle - 0x7f000000) / 4] = 0;
+}
+
+/* The native list still has its BitMap when it goes. */
+static int disposals, blocks_then;
+static void DisposeLayerInfo(const struct Layer_Info *li)
+{
+    CHECK(li == &own_info);
+    disposals++;
+    blocks_then = blocks;
+}
 
 static struct Hook *install(const void *object, const struct Hook *hook)
 {
     calls++;
+    if (object == last_layer)
+    {
+        CHECK(hook == LAYERS_NOBACKFILL);   /* the layer goes at once */
+        return NULL;
+    }
     CHECK(object == arena + OBJECT);
     CHECK((IPTR)hook == expected);
     return previous;
@@ -89,7 +163,7 @@ static struct Hook *blank_hook(const void *li)
 {
     struct Hook *hook;
 
-    CHECK(li == arena + OBJECT || li == &screen_info ||
+    CHECK(li == arena + OBJECT || li == &screen_info || li == &own_info ||
           li == &screen.LayerInfo || li == &other_screen.LayerInfo);
     memcpy(&hook, li, sizeof(hook));
     return hook;
@@ -132,6 +206,8 @@ static struct Layer *create_hook(BOOL upfront, const void *li, const void *bm,
 {
     calls++;
     CHECK(upfront == front && (IPTR)hook == expected);
+    if (li == &own_info)
+        return own_native(bm);
     CHECK(bm == want_bm && bm2 == want_super);
     CHECK(blank_hook(li) == root);
     return &layer;
@@ -162,6 +238,8 @@ static struct Layer *create_tags(BOOL upfront, const void *li, const void *bm,
     CHECK(!FindTagItem(LA_ShapeHook, tags));
     CHECK(GetTagData(LA_Hidden, 0, tags) == 1);
     CHECK(last_tag(LA_BackfillHook, 0, tags) == expected);
+    if (li == &own_info)
+        return own_native(bm);
     CHECK(bm == want_bm && last_tag(LA_SuperBitMap, 0, tags) == (IPTR)want_super);
     CHECK(blank_hook(li) == root);
     return (struct Layer *)(arena + OBJECT);
@@ -170,6 +248,31 @@ static struct Layer *create_tags(BOOL upfront, const void *li, const void *bm,
 #define CreateBehindLayerTagList(...) create_tags(FALSE, __VA_ARGS__)
 
 #include "callback_vectors.inc"
+
+/* No layer goes away unseen here. */
+static ULONG m68k_layer_pair(const struct M68KEmuContext *ctx, const struct Layer *l)
+{
+    const struct M68KProgramLayer *made = ctx->program_layers;
+
+    while (made && made->native != l)
+        made = made->next;
+    return made ? made->ml : 0;
+}
+
+/* Of this only the end of the records matters here. */
+static void m68k_program_layers_dead(struct M68KEmuContext *ctx, const struct Layer_Info *li)
+{
+    struct M68KProgramLayer **link = &ctx->program_layers, *l;
+
+    while ((l = *link))
+        if (l->li == li)
+        {
+            *link = l->next;
+            FreeVec(l);
+        }
+        else
+            link = &l->next;
+}
 
 /* The previous hook comes back, and the new one is in its place. */
 static void check_install(IPTR old)
@@ -325,9 +428,10 @@ static void check_made(int i, ULONG bm, ULONG super, ULONG hook, ULONG flags,
 
 /* Zero, no native call, nothing allocated or recorded, and every byte of
    the program is as it was, its Layer_Info included. */
+static const struct M68KProgramLayer *living;
 static void check_nothing_done(ULONG result, const UBYTE *before, ULONG records)
 {
-    CHECK(!result && !calls && !allocations && !objects && !pairs && !state.program_layers);
+    CHECK(!result && !calls && !allocations && !objects && !pairs && state.program_layers == living);
     CHECK(state.num_shadows == records && !memcmp(before, arena, sizeof(arena)));
 }
 
@@ -340,8 +444,13 @@ static void check_refused(int i, ULONG bm, ULONG super, ULONG hook, ULONG flags)
     construct(i, bm, super, hook, flags);
     item(OBJECT, CODE, CODE);
     memcpy(before, arena, sizeof(arena));
+    const struct M68KProgramList *list = state.program_lists;
+    const struct M68KProgramList old = list ? *list : (struct M68KProgramList){ 0 };
+    const struct BitMap header = old.header ? *old.header : (struct BitMap){ 0 };
     const ULONG result = construct(i, bm, super, hook, flags);
     check_nothing_done(result, before, records);
+    CHECK(state.program_lists == list && (!list || !memcmp(&old, list, sizeof(old))));
+    CHECK(!old.header || !memcmp(&header, old.header, sizeof(header)));
 }
 
 /* BitMaps for a new layer: a native one, the program's own, none. */
@@ -485,6 +594,255 @@ static void check_screen_bitmaps(void)
     state.num_shadows = records;
 }
 
+/* ── The program's own BitMaps on a Layer_Info from NewLayerInfo() ── */
+
+enum { BM_A = 0x19000, BM_B = 0x19100, BM_C = 0x19200, PLANE_A = 0x2000, PLANE_B = 0xa000,
+       OUTSIDE = sizeof(arena) + 0x1000 };
+
+static void put_bitmap(ULONG addr, UWORD bpr, UWORD rows, UBYTE flags, UBYTE depth, ULONG plane)
+{
+    m68k_write32(&state, addr, (ULONG)bpr << 16 | rows);
+    m68k_write32(&state, addr + 4, (ULONG)flags << 24 | (ULONG)depth << 16 | 0xbeef);
+    for (int i = 0; i < 8; i++)
+        m68k_write32(&state, addr + 8 + 4 * i, i ? 0 : plane);
+}
+
+static void new_list(void)
+{
+    static const struct Layer_Info empty = { 0 };
+
+    own_info = empty;
+    state.handles[2] = (IPTR)&own_info;
+    program_info = OWN_INFO;
+}
+
+static ULONG own_create(int i, ULONG bm)
+{
+    static int next;
+
+    pair_addr = PAIRS + 0x200 * (next++ & 7);
+    const ULONG ml = construct(i, bm, 0, 0, 0);
+    CHECK(!ml || ml == pair_addr);
+    pair_addr = OBJECT;
+    living = state.program_layers;
+    return ml;
+}
+
+static ULONG own_delete(ULONG ml)
+{
+    regs.a[0] = 0;
+    regs.a[1] = ml;
+    const ULONG result = CALL(layers_90);
+    living = state.program_layers;
+    return result;
+}
+
+/* Makes a layer and deletes it. */
+static BOOL own_cycle(int i, ULONG bm)
+{
+    const ULONG ml = own_create(i, bm);
+
+    return ml && own_delete(ml);
+}
+
+static void own_dispose(void)
+{
+    const BOOL used = state.program_layers != NULL;
+
+    disposals = 0;
+    regs.a[0] = OWN_INFO;
+    CHECK(!CALL(layers_150) && disposals == 1 && !state.handles[2]);
+    CHECK(!state.program_lists && !state.program_layers);
+    CHECK(used || !blocks);
+    living = NULL;
+}
+
+/* Each of these refusals is the BitMap's own. */
+static void check_own_headers(int i)
+{
+    static const struct { UWORD bpr, rows; UBYTE flags, depth; BOOL ok; } headers[] = {
+        { 80, 400, 0, 1, TRUE }, { 2, 1, 0, 1, TRUE }, { 4094, 8, 0, 8, TRUE }, { 2, 32767, 0, 1, TRUE },
+        { 80, 400, 0xff & ~(BMF_INTERLEAVED | BMF_SPECIALFMT), 5, TRUE },
+        { 79, 400, 0, 1, FALSE }, { 0, 400, 0, 1, FALSE }, { 4096, 8, 0, 1, FALSE },
+        { 80, 0, 0, 1, FALSE }, { 2, 32768, 0, 1, FALSE }, { 80, 400, 0, 0, FALSE }, { 80, 400, 0, 9, FALSE },
+        { 80, 400, BMF_INTERLEAVED, 1, FALSE }, { 80, 400, BMF_SPECIALFMT, 1, FALSE },
+    };
+
+    for (unsigned n = 0; n < sizeof(headers) / sizeof(headers[0]); n++)
+    {
+        new_list();
+        put_bitmap(BM_A, headers[n].bpr, headers[n].rows, headers[n].flags, headers[n].depth, PLANE_A);
+        if (headers[n].ok)
+        {
+            const ULONG ml = own_create(i, BM_A);
+            CHECK(ml && own_bm == state.program_lists->header);
+            CHECK(own_bm->BytesPerRow == headers[n].bpr && own_bm->Rows == headers[n].rows &&
+                  own_bm->Depth == headers[n].depth && !own_bm->Flags && own_bm->Planes[0] == arena + PLANE_A);
+            CHECK(own_delete(ml));
+        }
+        else
+            check_refused(i, BM_A, 0, 0, 0);
+        own_dispose();
+    }
+
+    new_list();
+    put_bitmap(BM_A + 1, 80, 400, 0, 1, PLANE_A);
+    check_refused(i, BM_A + 1, 0, 0, 0);
+    put_bitmap(BM_A, 80, 400, 0, 1, PLANE_A);
+    check_refused(i, BM_A, 0, 0, LAYERSUPER);
+    check_refused(i, BM_A, BM_A, 1, LAYERSUPER);
+    check_refused(i, BM_A, SUPER, 1, LAYERSUPER);
+    check_refused(i, BITMAP, BM_A, 0, LAYERSUPER);
+    check_refused(i, 0, 0, 0, 0);
+    check_refused(i, sizeof(arena) - 38, 0, 0, 0);
+
+    /* the BitMap inside a Screen copy, and the same bytes without one */
+    put_bitmap(OPENED + M68K_SCR_BITMAP, 80, 400, 0, 1, PLANE_A);
+    add_record(OPENED, &screen, M68K_SHADOW_SCREEN);
+    check_refused(i, OPENED + M68K_SCR_BITMAP, 0, 0, 0);
+    check_refused(i, OPENED + M68K_SCR_BITMAP, 0, 1, 0);
+    state.num_shadows--;
+    CHECK(own_cycle(i, OPENED + M68K_SCR_BITMAP));
+    own_dispose();
+
+    /* planes that native code skips, and one at the end of the memory */
+    new_list();
+    put_bitmap(BM_A, 80, 400, 0, 6, 0);
+    m68k_write32(&state, BM_A + 12, 0xffffffff);
+    m68k_write32(&state, BM_A + 16, OUTSIDE);
+    m68k_write32(&state, BM_A + 20, sizeof(arena) - 80 * 400 + 2);
+    m68k_write32(&state, BM_A + 24, sizeof(arena) - 80 * 400);
+    m68k_write32(&state, BM_A + 28, 0xfffffffe);
+    m68k_write32(&state, BM_A + 32, PLANE_A);
+    CHECK(own_cycle(i, BM_A));
+    CHECK(!own_bm->Planes[0] && own_bm->Planes[1] == (PLANEPTR)-1 && !own_bm->Planes[2] && !own_bm->Planes[3] &&
+          own_bm->Planes[4] == arena + sizeof(arena) - 80 * 400 && !own_bm->Planes[5] && !own_bm->Planes[6]);
+    own_dispose();
+}
+
+/* One BitMap at a time while a layer lives, and no smaller one after it. */
+static void check_own_sizes(int i)
+{
+    new_list();
+    put_bitmap(BM_A, 40, 200, 0, 2, PLANE_A);
+    put_bitmap(BM_B, 40, 200, 0, 2, PLANE_B);
+    const ULONG first = own_create(i, BM_A), second = own_create(5 - i, BM_A);
+    CHECK(first && second);
+    check_refused(i, BM_B, 0, 0, 0);
+    check_refused(i, BITMAP, 0, 0, 0);
+    m68k_write32(&state, BM_A + 12, OUTSIDE);       /* still no plane */
+    const ULONG third = own_create(i, BM_A);
+    CHECK(third && own_delete(third));
+    m68k_write32(&state, BM_A + 12, PLANE_B);
+    check_refused(i, BM_A, 0, 0, 0);
+    CHECK(own_delete(first));
+    delete_refused = TRUE;
+    CHECK(!own_delete(second) && state.program_layers);
+    delete_refused = FALSE;
+    check_refused(i, BM_B, 0, 0, 0);
+    CHECK(own_delete(second) && !state.program_layers);
+
+    /* None is left: a header at the same place with the new planes. */
+    CHECK(own_cycle(i, BM_B) && own_bm == own_info.back && own_bm->Planes[0] == arena + PLANE_B);
+    put_bitmap(BM_A, 80, 200, 0, 1, PLANE_A);
+    CHECK(own_cycle(i, BM_A) && own_bm == own_info.back && own_bm->BytesPerRow == 80);
+    check_refused(i, BM_B, 0, 0, 0);
+    /* a maximum of each kind */
+    put_bitmap(BM_C, 40, 400, 0, 1, 0);
+    CHECK(own_cycle(i, BM_C));
+    put_bitmap(BM_C, 40, 400, 0, 1, PLANE_A);
+    check_refused(i, BM_C, 0, 0, 0);
+    put_bitmap(BM_C, 80, 398, 0, 1, PLANE_A);
+    check_refused(i, BM_C, 0, 0, 0);
+    put_bitmap(BM_C, 80, 400, 0, 1, PLANE_A);
+    CHECK(own_cycle(i, BM_C));
+    check_refused(i, BITMAP, 0, 0, 0);
+    own_dispose();
+    new_list();
+    put_bitmap(BM_A, 40, 400, 0, 1, PLANE_A);
+    put_bitmap(BM_B, 80, 200, 0, 1, 0);
+    put_bitmap(BM_C, 80, 200, 0, 1, PLANE_B);
+    CHECK(own_cycle(i, BM_A) && own_cycle(i, BM_B));
+    check_refused(i, BM_C, 0, 0, 0);
+    own_dispose();
+
+    /* Large, small without planes, small with planes. The hidden layer has
+       the first size, also when the first creation failed. */
+    for (int fails = 0; fails < 3; fails++)
+    {
+        new_list();
+        put_bitmap(BM_A, 80, 400, 0, 1, PLANE_A);
+        put_bitmap(BM_B, 40, 200, 0, 1, fails ? OUTSIDE : 0xffffffff);
+        put_bitmap(BM_C, 40, 200, 0, 1, PLANE_B);
+        native_fails = fails == 1;
+        no_pair = fails == 2;
+        deletions = 0;
+        CHECK(fails ? !own_create(i, BM_A) : own_cycle(i, BM_A));
+        CHECK(!state.program_layers && deletions == (fails != 1) && own_info.back_bpr == 80);
+        native_fails = no_pair = FALSE;
+        CHECK(own_cycle(i, BM_B) && own_bm == own_info.back);
+        check_refused(i, BM_C, 0, 0, 0);
+        own_dispose();
+    }
+}
+
+/* Native BitMaps, lists that go with a layer, no memory. */
+static void check_own_ends(int i)
+{
+    put_bitmap(BM_A, 80, 400, 0, 1, PLANE_A);
+    put_bitmap(BM_B, 40, 200, 0, 1, PLANE_B);
+    new_list();
+    CHECK(own_cycle(i, BITMAP) && own_bm == &bitmap && !state.program_lists->header);
+    CHECK(own_cycle(i, SUPER) && own_bm == &super_bitmap);
+    check_refused(i, BM_A, 0, 0, 0);
+    own_dispose();
+
+    new_list();
+    CHECK(own_cycle(i, BM_A));
+    own_dispose();
+    CHECK(blocks_then == 2);        /* the record of the list and the header */
+
+    new_list();
+    CHECK(own_create(i, BM_A));
+    struct BitMap *header = state.program_lists->header;
+    own_dispose();
+    CHECK(blocks == 1 && header->Rows == 400 && header->Planes[0] == arena + PLANE_A);
+    /* the next list at that address knows nothing of the layer left behind */
+    FreeVec(header);
+    new_list();
+    CHECK(own_cycle(i, BM_B));
+    CHECK(own_cycle(i, BM_A));
+    own_dispose();
+
+    for (int n = 0; ; n++)
+    {
+        new_list();
+        fail_at = n;
+        const ULONG ml = own_create(i, BM_A);
+        fail_at = -1;
+        CHECK(!state.program_lists || ml || (!state.program_lists->header && !state.program_lists->max_rows));
+        CHECK(ml ? own_delete(ml) : !calls && !state.program_layers);
+        own_dispose();
+        if (ml)
+        {
+            CHECK(n == (i < 4 ? 3 : 4));
+            break;
+        }
+    }
+}
+
+static void check_own_lists(void)
+{
+    memset(arena + BM_A, 0, 0x300);
+    for (int i = 0; i < 6; i++)
+    {
+        check_own_headers(i);
+        check_own_sizes(i);
+        check_own_ends(i);
+    }
+    program_info = OBJECT;
+}
+
 int main(void)
 {
     state.shadow_map[0].m68k_addr = INFO;
@@ -507,13 +865,14 @@ int main(void)
     check_backfill(1, 1);
 
     /* A native hook that an installer returned is put back as it was. */
-    IPTR handles[] = { 0, (IPTR)&old_hook };
+    IPTR handles[] = { 0, (IPTR)&old_hook, 0 };
     state.handles = handles;
-    state.num_handles = 2;
+    state.num_handles = 3;
     const ULONG handle = m68k_bptr_out(&state, (BPTR)&old_hook);
     check_backfill(handle, (IPTR)&old_hook);
     check_bitmaps(handle);
     check_screen_bitmaps();
+    check_own_lists();
     state.handles[1] = 0;
     check_backfill(handle, 0);
     regs.a[0] = OBJECT;

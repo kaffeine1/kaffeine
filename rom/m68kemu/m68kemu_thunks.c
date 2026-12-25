@@ -14612,14 +14612,11 @@ static struct BitMap *layer_native_bitmap(struct M68KEmuContext *ctx, ULONG addr
     return (p >= ctx->mem && p < ctx->mem + ctx->mem_size) ? NULL : (struct BitMap *)p;
 }
 
-/* The sc_BitMap of a Screen copy gives the native one to a layer on the
-   Layer_Info of that same screen, as in a native program. Only records
-   say which screen it is. On another Layer_Info nothing would end the
-   layer when the screen frees its BitMap. */
-static struct BitMap *layer_screen_bitmap(struct M68KEmuContext *ctx, ULONG info, ULONG bm)
+/* The screen that has its sc_BitMap at this address of the program. Only
+   records say which one it is. */
+static struct Screen *layer_bitmap_screen(const struct M68KEmuContext *ctx, ULONG bm)
 {
     const struct M68KStructLayout *layout = shadow_find_layout("Screen");
-    const void *li = shadow_lookup(ctx, info);
 
     for (UWORD i = 0; i < ctx->num_shadows; i++)
     {
@@ -14628,12 +14625,19 @@ static struct BitMap *layer_screen_bitmap(struct M68KEmuContext *ctx, ULONG info
         if (ctx->shadow_map[i].m68k_addr + M68K_SCR_BITMAP == bm &&
             !ctx->shadow_map[i].saved_addr_only &&
             (type == M68K_SHADOW_SCREEN || (layout && type == layout->shadow_type)))
-        {
-            struct Screen *scr = (struct Screen *)ctx->shadow_map[i].native_ptr;
-            return li == &scr->LayerInfo ? scr->RastPort.BitMap : NULL;
-        }
+            return (struct Screen *)ctx->shadow_map[i].native_ptr;
     }
     return NULL;
+}
+
+/* The sc_BitMap of a Screen copy gives the native one to a layer on the
+   Layer_Info of that same screen, as in a native program. On another
+   Layer_Info nothing would end the layer when the screen frees its BitMap. */
+static struct BitMap *layer_screen_bitmap(struct M68KEmuContext *ctx, ULONG info, ULONG bm)
+{
+    const struct Screen *scr = layer_bitmap_screen(ctx, bm);
+
+    return scr && shadow_lookup(ctx, info) == &scr->LayerInfo ? scr->RastPort.BitMap : NULL;
 }
 
 struct M68KLayerBitMaps { struct BitMap *bm, *super; };
@@ -14692,9 +14696,94 @@ struct M68KNewLayer
 {
     struct M68KLayerBitMaps maps;
     struct M68KProgramLayer *record;
+    struct Layer_Info *own;     /* the list, if it is from NewLayerInfo() */
+    struct BitMap header;       /* over the program's planes, when maps.bm is this */
     ULONG super;        /* address of the second BitMap */
     BOOL pair;
 };
+
+static struct M68KProgramList *layer_list(const struct M68KEmuContext *ctx, const struct Layer_Info *li)
+{
+    struct M68KProgramList *list = ctx->program_lists;
+
+    while (list && list->li != li)
+        list = list->next;
+    return list;
+}
+
+static struct M68KProgramList *layer_list_make(struct M68KEmuContext *ctx, const struct Layer_Info *li)
+{
+    struct M68KProgramList *list = layer_list(ctx, li);
+
+    if (!list && (list = (struct M68KProgramList *)AllocVec(sizeof(*list), MEMF_CLEAR)))
+    {
+        list->li = li;
+        list->next = ctx->program_lists;
+        ctx->program_lists = list;
+    }
+    return list;
+}
+
+static BOOL layer_list_used(const struct M68KEmuContext *ctx, const struct Layer_Info *li)
+{
+    for (const struct M68KProgramLayer *layer = ctx->program_layers; layer; layer = layer->next)
+        if (layer->li == li)
+            return TRUE;
+    return FALSE;
+}
+
+/* A native header over a BitMap that the program built. A plane that is not
+   wholly in program memory becomes NULL, which native code skips: a program
+   can leave the planes unset for a layer that only clips. */
+static BOOL layer_header(struct M68KEmuContext *ctx, ULONG bm, struct BitMap *header, BOOL *planes)
+{
+    struct M68KBitMapView v;
+
+    /* bitmap_view() limits the depth, so read the program's value */
+    if ((bm & 1) || layer_bitmap_screen(ctx, bm) || !bitmap_view(ctx, bm, &v) ||
+        !v.bpr || (v.bpr & 1) || v.bpr > 4094 || !v.rows || v.rows > 32767 ||
+        !v.depth || ctx->mem[bm + 5] > 8 || (ctx->mem[bm + 4] & (BMF_INTERLEAVED | BMF_SPECIALFMT)))
+        return FALSE;
+    bitmap_native(ctx, &v, header);
+    *planes = FALSE;
+    for (ULONG i = 0; i < v.depth; i++)
+    {
+        if (v.planes[i] == 0xFFFFFFFF)
+            continue;
+        if (v.planes[i] && m68k_in_mem(ctx, v.planes[i], v.bpr * v.rows))
+            *planes = TRUE;
+        else
+            header->Planes[i] = NULL;
+    }
+    return TRUE;
+}
+
+/* The BitMaps for a layer on a Layer_Info from NewLayerInfo(). The hidden
+   layer behind the others keeps the BitMap and the size of the first
+   creation, and native code cuts every later layer to that size. So all
+   layers of the list share one header, which changes only when none is
+   left, and a BitMap with planes may then not be smaller than any before
+   it, or a layer could reach past its planes. Nothing says when a native
+   BitMap is freed, so the two kinds do not meet on one list. */
+static BOOL layer_own_bitmaps(struct M68KEmuContext *ctx, void *cpu, struct M68KNewLayer *n)
+{
+    const struct M68KProgramList *list = layer_list(ctx, n->own);
+    BOOL planes;
+
+    n->maps.bm = layer_native_bitmap(ctx, THUNK_A(1));
+    n->maps.super = layer_native_bitmap(ctx, n->super);
+    if (n->maps.bm)
+        return (!(THUNK_D(4) & LAYERSUPER) || n->maps.super) && !(list && list->header);
+    if ((THUNK_D(4) & LAYERSUPER) || (list && list->native_bm) ||
+        !layer_header(ctx, THUNK_A(1), &n->header, &planes))
+        return FALSE;
+    n->maps.bm = &n->header;
+    if (!list || !list->header)
+        return TRUE;
+    if (layer_list_used(ctx, n->own))
+        return !memcmp(&n->header, list->header, sizeof(n->header));
+    return !planes || (n->header.BytesPerRow >= list->max_bpr && n->header.Rows >= list->max_rows);
+}
 
 /* Decides without writing anything. FALSE: the call returns zero. */
 static BOOL layer_begin(struct M68KEmuContext *ctx, void *cpu,
@@ -14706,9 +14795,11 @@ static BOOL layer_begin(struct M68KEmuContext *ctx, void *cpu,
     n->super = super;
     if (!m68k_to_host_or_shadow(ctx, info))
         return FALSE;
-    if (!layer_bitmaps(ctx, cpu, &n->maps, super, hook))
+    if (layer_own_list(info))
+        n->own = (struct Layer_Info *)m68k_to_host_or_shadow(ctx, info);
+    if (!(n->own ? layer_own_bitmaps(ctx, cpu, n) : layer_bitmaps(ctx, cpu, &n->maps, super, hook)))
     {
-        if (layer_own_list(info) && m68k_in_mem(ctx, bm, 40))
+        if (n->own && m68k_in_mem(ctx, bm, 40))
             m68k_log(ctx, "layer with flags %08lx refused on list %08lx: second BitMap %08lx, "
                 "BitMap %08lx has BytesPerRow %u, Rows %u, "
                 "Flags %02x, Depth %u, planes %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx",
@@ -14721,17 +14812,43 @@ static BOOL layer_begin(struct M68KEmuContext *ctx, void *cpu,
                 (unsigned long)m68k_read32(ctx, bm + 32), (unsigned long)m68k_read32(ctx, bm + 36));
         return FALSE;
     }
-    n->pair = (layer_own_list(info) || layer_screen_list(ctx, info)) &&
-        !layer_program_bytes(ctx, n->maps.bm);
+    n->pair = n->own || (layer_screen_list(ctx, info) && !layer_program_bytes(ctx, n->maps.bm));
     return TRUE;
 }
 
-/* The last step before the native call. FALSE: do not make it. */
-static BOOL layer_start(struct M68KNewLayer *n)
+/* The last step before the native call. FALSE: do not make it. The hidden
+   layer can stay when the call fails, so the list counts it at once. */
+static BOOL layer_start(struct M68KEmuContext *ctx, struct M68KNewLayer *n)
 {
-    if (n->pair)
-        n->record = (struct M68KProgramLayer *)AllocVec(sizeof(*n->record), MEMF_CLEAR);
-    return !n->pair || n->record;
+    struct M68KProgramList *list;
+
+    if (!n->pair)
+        return TRUE;
+    if (!(n->record = (struct M68KProgramLayer *)AllocVec(sizeof(*n->record), MEMF_CLEAR)))
+        return FALSE;
+    if (!n->own)
+        return TRUE;
+    list = layer_list_make(ctx, n->own);
+    if (list && n->maps.bm == &n->header && !list->header)
+        list->header = (struct BitMap *)AllocVec(sizeof(*list->header), MEMF_CLEAR);
+    if (!list || (n->maps.bm == &n->header && !list->header))
+    {
+        FreeVec(n->record);
+        n->record = NULL;
+        return FALSE;
+    }
+    if (n->maps.bm != &n->header)
+    {
+        list->native_bm = TRUE;
+        return TRUE;
+    }
+    memcpy(list->header, &n->header, sizeof(n->header));
+    if (n->header.BytesPerRow > list->max_bpr)
+        list->max_bpr = n->header.BytesPerRow;
+    if (n->header.Rows > list->max_rows)
+        list->max_rows = n->header.Rows;
+    n->maps.bm = list->header;
+    return TRUE;
 }
 
 /* The program's address for the layer that the native call made. Without
@@ -14809,7 +14926,7 @@ static IPTR thunk_layers_CreateUpfrontLayer_m(struct M68KEmuContext *ctx, void *
     struct M68KNewLayer n;
     struct Layer *l;
 
-    if (!layer_begin(ctx, cpu, &n, THUNK_A(2), 0) || !layer_start(&n))
+    if (!layer_begin(ctx, cpu, &n, THUNK_A(2), 0) || !layer_start(ctx, &n))
         return 0;
     l = CreateUpfrontLayer(layer_info(ctx, THUNK_A(0)), n.maps.bm,
         THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), n.maps.super);
@@ -14823,7 +14940,7 @@ static IPTR thunk_layers_CreateBehindLayer_m(struct M68KEmuContext *ctx, void *c
     struct M68KNewLayer n;
     struct Layer *l;
 
-    if (!layer_begin(ctx, cpu, &n, THUNK_A(2), 0) || !layer_start(&n))
+    if (!layer_begin(ctx, cpu, &n, THUNK_A(2), 0) || !layer_start(ctx, &n))
         return 0;
     l = CreateBehindLayer(layer_info(ctx, THUNK_A(0)), n.maps.bm,
         THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), n.maps.super);
@@ -14837,7 +14954,7 @@ static IPTR thunk_layers_CreateUpfrontHookLayer_m(struct M68KEmuContext *ctx, vo
     struct M68KNewLayer n;
     struct Layer *l;
 
-    if (!layer_begin(ctx, cpu, &n, THUNK_A(2), THUNK_A(3)) || !layer_start(&n))
+    if (!layer_begin(ctx, cpu, &n, THUNK_A(2), THUNK_A(3)) || !layer_start(ctx, &n))
         return 0;
     l = CreateUpfrontHookLayer(layer_info(ctx, THUNK_A(0)), n.maps.bm,
         THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4),
@@ -14852,7 +14969,7 @@ static IPTR thunk_layers_CreateBehindHookLayer_m(struct M68KEmuContext *ctx, voi
     struct M68KNewLayer n;
     struct Layer *l;
 
-    if (!layer_begin(ctx, cpu, &n, THUNK_A(2), THUNK_A(3)) || !layer_start(&n))
+    if (!layer_begin(ctx, cpu, &n, THUNK_A(2), THUNK_A(3)) || !layer_start(ctx, &n))
         return 0;
     l = CreateBehindHookLayer(layer_info(ctx, THUNK_A(0)), n.maps.bm,
         THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4),
@@ -14917,7 +15034,7 @@ static IPTR thunk_layers_CreateUpfrontLayerTagList_m(struct M68KEmuContext *ctx,
     tags = layer_tags(ctx, THUNK_A(2), n.maps.super);
     if (THUNK_A(2) && !tags)
         return 0;
-    l = !layer_start(&n) ? NULL : CreateUpfrontLayerTagList(layer_info(ctx, THUNK_A(0)), n.maps.bm,
+    l = !layer_start(ctx, &n) ? NULL : CreateUpfrontLayerTagList(layer_info(ctx, THUNK_A(0)), n.maps.bm,
         THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), tags);
 
     if (tags) FreeVec(tags);
@@ -14938,7 +15055,7 @@ static IPTR thunk_layers_CreateBehindLayerTagList_m(struct M68KEmuContext *ctx, 
     tags = layer_tags(ctx, THUNK_A(2), n.maps.super);
     if (THUNK_A(2) && !tags)
         return 0;
-    l = !layer_start(&n) ? NULL : CreateBehindLayerTagList(layer_info(ctx, THUNK_A(0)), n.maps.bm,
+    l = !layer_start(ctx, &n) ? NULL : CreateBehindLayerTagList(layer_info(ctx, THUNK_A(0)), n.maps.bm,
         THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), tags);
 
     if (tags) FreeVec(tags);
@@ -15075,15 +15192,27 @@ static IPTR thunk_layers_DeleteLayer_m(struct M68KEmuContext *ctx, void *cpu)
 }
 
 /* layers -150: DisposeLayerInfo(A0=li). The handle goes too, so a later
-   call with it finds no Layer_Info. */
+   call with it finds no Layer_Info. The header of a BitMap stays for layers
+   that are left, which name it. */
 static IPTR thunk_layers_DisposeLayerInfo_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer_Info *li = THUNK_PTR(0);
+    struct M68KProgramList **link = &ctx->program_lists, *list;
 
     if (!li)
         return 0;
+    BOOL used = layer_list_used(ctx, li);
     m68k_program_layers_dead(ctx, li);
     DisposeLayerInfo(li);
+    while (*link && (*link)->li != li)
+        link = &(*link)->next;
+    if ((list = *link))
+    {
+        *link = list->next;
+        if (!used)
+            FreeVec(list->header);
+        FreeVec(list);
+    }
     m68k_bptr_drop(ctx, THUNK_A(0));
     return 0;
 }

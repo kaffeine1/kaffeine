@@ -15,7 +15,7 @@ from run_bitmap_result import extract_function
 
 VECTORS = {
     'intuition': {'intuition': (606, 858, 912, 924)},
-    'layers': {'layers': (36, 42, 186, 192, 198, 204, 216, 222, 234, 240, 270)},
+    'layers': {'layers': (36, 42, 90, 150, 186, 192, 198, 204, 216, 222, 234, 240, 270)},
     'dos': {'dos': (606, 1014), 'locale': (162,)},
     'exec': {'exec': (804, 882, 894, 918, 1056)},
     'graphics': {'graphics': (648, 708, 1194, 1200), 'cybergraphics': (156,)},
@@ -36,6 +36,7 @@ def constants(root, emu):
         (inc / 'classes/window.h', r'WINDOW_(Dummy|IDCMPHook)'),
         (inc / 'graphics/layers.h', r'LAYERS_(NO)?BACKFILL|LAYERUPDATING|LAYERSUPER'),
         (inc / 'graphics/layersext.h', r'LA_(Dummy|ShapeHook|BackfillHook|SuperBitMap|Hidden)'),
+        (inc / 'graphics/gfx.h', r'BMF_(INTERLEAVED|SPECIALFMT)'),
         (inc / 'graphics/modeid.h', r'BIDTAG_(SourceID|MonitorID|DIPFMustHave|DIPFMustNotHave)'),
         (inc / 'libraries/asl.h', r'ASL_TB|ASLSM_(InitialDisplayID|PropertyFlags|PropertyMask)'),
         (inc / 'dos/dostags.h', r'NP_(Dummy|CurrentDir|ConsoleTask|ExitCode|ExitData)|SYS_\w+'),
@@ -110,11 +111,15 @@ def prepare(root, group, out):
         parts.append(re.search(r'(?m)^struct M68KLayerBitMaps\b[^\n]*\n', manual.read_text())[0])
         parts += [re.search(r'(?m)^struct ' + name + r'\s*\{[^}]*\};\n', path.read_text())[0]
                   for path, name in ((emu / 'm68kemu_intern.h', 'M68KProgramLayer'),
+                                     (emu / 'm68kemu_intern.h', 'M68KProgramList'),
                                      (manual, 'M68KNewLayer'))]
+        parts.append(re.search(r'(?m)^struct M68KBitMapView\b[^\n]*\n', manual.read_text())[0])
+        parts += [extract_function(manual, name) for name in ('bitmap_view', 'bitmap_native')]
         parts += [extract_function(manual, name) for name in (
             'layer_program_hook', 'layer_backfill', 'layer_info',
-            'layer_native_bitmap', 'layer_screen_bitmap', 'layer_bitmaps',
+            'layer_native_bitmap', 'layer_bitmap_screen', 'layer_screen_bitmap', 'layer_bitmaps',
             'layer_program_bytes', 'layer_own_list', 'layer_screen_list',
+            'layer_list', 'layer_list_make', 'layer_list_used', 'layer_header', 'layer_own_bitmaps',
             'layer_begin', 'layer_start', 'layer_finish', 'layer_previous',
             'layer_hook_tag', 'layer_tag_begin', 'layer_tags')]
 
