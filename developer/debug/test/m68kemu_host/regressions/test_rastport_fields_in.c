@@ -2705,6 +2705,91 @@ static void check_bar_layer(struct M68KEmuContext *ctx, ULONG ms)
     shadow_destroy(ctx, shadow_find_layout("Screen"), front);
 }
 
+/* The twin of the last call has a BitMap of its own with nothing in it. */
+static BOOL empty_bitmap(struct M68KEmuContext *ctx, ULONG mrp)
+{
+    static const struct BitMap none;
+    const struct M68KOwnRP *twin = shadow_lookup(ctx, mrp);
+
+    return twin && drawn.BitMap == &twin->bm && !memcmp(&twin->bm, &none, sizeof(none));
+}
+
+/* A port whose BitMap field does not lead to a BitMap */
+static void check_no_bitmap(struct M68KEmuContext *ctx)
+{
+    enum { PORT = 0x1400, LAYER = 0x1500, PLANAR = 0x1600, PLANE = 0x1700, NATIVE = 0x1800 };
+    static struct BitMap driver_bitmap = { .BytesPerRow = 8, .Rows = 9, .Depth = 24 };
+    struct BitMap planar = { .BytesPerRow = 2, .Rows = 4, .Depth = 1, .Planes = { ctx->mem + PLANE } };
+    struct BitMap *const behind[] = { screen.RastPort.BitMap, &planar, &driver_bitmap };
+    BPTR gone[1] = { BNULL }, *handles = ctx->handles;
+    const ULONG count = ctx->num_handles;
+    const ULONG unresolved[] = { 0, MEM_SIZE + 0x100, 0xFFFFFFF0, M68KEMU_HANDLE_BASE, M68KEMU_HANDLE_BASE + 4 };
+    struct RastPort paint_port = { 0 };
+    struct Layer l = { .rp = &paint_port, .LayerInfo = &screen.LayerInfo };
+    UBYTE *g = ctx->mem + PORT;
+
+    paint_port.Layer = &l;
+    ctx->handles = gone;
+    ctx->num_handles = 1;
+    memset(g, 0, 100);
+    g[24] = 0x0F;
+    shadow_register(ctx, LAYER, &l, shadow_find_layout("Layer")->shadow_type);
+    shadow_register(ctx, NATIVE, &driver_bitmap, shadow_find_layout("BitMap")->shadow_type);
+
+    for (unsigned i = 0; i < sizeof(unresolved) / sizeof(unresolved[0]); i++)
+    {
+        m68k_write32(ctx, PORT, 0);
+        m68k_write32(ctx, PORT + 4, unresolved[i]);
+        draw(ctx, PORT, 1, 1);
+        check(empty_bitmap(ctx, PORT) && !drawn.Layer, "no BitMap: a port without a Layer gets an empty BitMap");
+        check(empty_bitmap(ctx, PORT) && !m68k_read32(ctx, PORT) && m68k_read32(ctx, PORT + 4) == unresolved[i],
+              "no BitMap: the program's Layer and BitMap fields stay");
+
+        m68k_write32(ctx, PORT, LAYER);
+        for (unsigned b = 0; b < sizeof(behind) / sizeof(behind[0]); b++)
+        {
+            paint_port.BitMap = behind[b];
+            draw(ctx, PORT, 2, 1);
+            check(empty_bitmap(ctx, PORT) && drawn.Layer == &l && drawn.Mask == 0x0F,
+                  "no BitMap: the Layer stays and the BitMap of its port is not used");
+            check(empty_bitmap(ctx, PORT) && m68k_read32(ctx, PORT) == LAYER &&
+                  m68k_read32(ctx, PORT + 4) == unresolved[i],
+                  "no BitMap: the program's fields stay with a Layer too");
+        }
+    }
+
+    put16(ctx->mem + PLANAR, 0, 2);
+    put16(ctx->mem + PLANAR, 2, 4);
+    ctx->mem[PLANAR + 5] = 1;
+    m68k_write32(ctx, PLANAR + 8, PLANE);
+    for (unsigned i = 0; i < 2; i++)
+    {
+        const struct M68KOwnRP *twin = shadow_lookup(ctx, PORT);
+
+        m68k_write32(ctx, PORT, i ? LAYER : 0);
+        m68k_write32(ctx, PORT + 4, PLANAR);
+        draw(ctx, PORT, 3, 1);
+        check(twin && drawn.BitMap == &twin->bm && twin->bm.Rows == 4 && twin->bm.Planes[0] == ctx->mem + PLANE,
+              "no BitMap: the port draws into a planar BitMap it names later");
+        m68k_write32(ctx, PORT + 4, 0);
+        draw(ctx, PORT, 4, 1);
+        check(empty_bitmap(ctx, PORT), "no BitMap: nothing is left of the planar BitMap");
+        m68k_write32(ctx, PORT + 4, NATIVE);
+        draw(ctx, PORT, 5, 1);
+        check(drawn.BitMap == &driver_bitmap, "no BitMap: the port draws into a native BitMap it names later");
+        m68k_write32(ctx, PORT + 4, 0);
+        draw(ctx, PORT, 6, 1);
+        check(empty_bitmap(ctx, PORT) && drawn.Layer == (i ? &l : NULL) && driver_bitmap.Rows == 9,
+              "no BitMap: nothing is left of the native BitMap, which stays as it was");
+    }
+
+    m68k_own_rps_freed(ctx, PORT, PORT + 100);
+    shadow_remove(ctx, LAYER);
+    shadow_remove(ctx, NATIVE);
+    ctx->handles = handles;
+    ctx->num_handles = count;
+}
+
 int main(void)
 {
     static struct M68KEmuContext ctx;
@@ -2873,6 +2958,7 @@ int main(void)
             for (int i = 0; i < 4; i++)
                 check_no_links(&ctx, i & 1, (i & 2) ? WM_ICONIFY : 0);
             check_bar_layer(&ctx, ms);
+            check_no_bitmap(&ctx);
         }
     }
 

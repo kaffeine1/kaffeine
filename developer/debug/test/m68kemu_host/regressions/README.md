@@ -2315,6 +2315,10 @@ pattern counter and FRST_DOT of Draw, AROS's private Flags bits). It also
 compiles the production `open_screen()` with a heap that hands out stale
 bytes, and checks that the 68k RastPort of the new screen holds the native
 fields and that a copy of it, drawn into, gets a twin with those fields.
+A port of the program whose BitMap field is 0 or holds an address the bridge
+does not resolve gets an empty BitMap, with and without a Layer. The
+Layer stays, the BitMap of the Layer's own port is not used, and nothing is
+left of a planar or a native BitMap the port had before.
 
 The same fixture opens a window copy, follows both WLayer and RPort, and
 checks the port's BitMap, move and size refresh and a direct pen edit.

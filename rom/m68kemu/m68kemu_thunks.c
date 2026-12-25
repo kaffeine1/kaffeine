@@ -7733,6 +7733,13 @@ static struct RastPort *own_rp_in(struct M68KEmuContext *ctx, ULONG mrp, struct 
     ULONG ml = m68k_read32(ctx, mrp);
 
     rp->BitMap = m68k_bitmap_in(ctx, m68k_read32(ctx, mrp + 4), &own->bm);
+    if (!rp->BitMap)
+    {
+        /* Native drawing reads the BitMap without a check. An empty one has
+           no rows and no planes to draw into. */
+        memset(&own->bm, 0, sizeof(own->bm));
+        rp->BitMap = &own->bm;
+    }
     rp->Layer = ml ? own_rp_layer(ctx, ml) : NULL;
     if (tf && rp->Font != tf)
         SetFont(rp, tf);

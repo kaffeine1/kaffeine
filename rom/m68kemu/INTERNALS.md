@@ -2077,7 +2077,14 @@ layer returns the copy its creator made.
   all remaining `SHADOW_OWNRP` entries in `shadow_map[]`. Limit: a RastPort on
   the stack or in the program's static data never passes through
   `M68KEmu_HeapFree()`, so its twin stays until the context ends and a later
-  structure at that address still resolves to it
+  structure at that address still resolves to it. The twin's BitMap is empty
+  (no rows, no planes) when the BitMap field is 0 or holds an address that
+  `m68k_bitmap_in()` does not resolve, and its Layer is the one the program
+  named. Nothing is looked up through that Layer. Limit: such a port draws
+  nothing on the visible parts of its Layer. Where a graphics.library call
+  draws on hidden parts, it still uses the BitMaps of their ClipRects. The
+  write mask of the RastPort counts there, on a truecolor screen too, where a
+  port with the screen's BitMap ignores it
 - BitMaps: `m68k_bitmap_in()` accepts a native BitMap (shadow or handle), a
   screen's `sc_BitMap`, or planes in the program's memory, for which a native
   planar BitMap is built; `BltBitMap`, `BltBitMapRastPort`,
