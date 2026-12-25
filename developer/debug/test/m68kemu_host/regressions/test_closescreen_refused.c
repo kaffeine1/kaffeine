@@ -39,6 +39,7 @@ struct Screen {
     int open_windows;
     int visitors;
     struct { struct ColorMap *ColorMap; } ViewPort;
+    struct Layer_Info { int unused; } LayerInfo;
 };
 
 struct M68KStructLayout {
@@ -196,6 +197,17 @@ static void screen_bitmap_drop(struct M68KEmuContext *ctx)
     ctx->cbm_screen = NULL;
 }
 
+/* The program's layers on the screen. What happens to them is under test in
+   rastport-fields-in. */
+static unsigned g_layer_calls;
+static const struct Layer_Info *g_layer_list;
+static void m68k_program_layers_dead(struct M68KEmuContext *ctx, const struct Layer_Info *li)
+{
+    (void)ctx;
+    g_layer_calls++;
+    g_layer_list = li;
+}
+
 #include "closescreen.inc"
 
 static void reset_env(struct M68KEmuContext *ctx, UBYTE *mem, ULONG mem_size)
@@ -214,13 +226,15 @@ static void reset_env(struct M68KEmuContext *ctx, UBYTE *mem, ULONG mem_size)
     g_shadow_destroys = 0;
     g_last_destroyed_addr = 0;
     g_next_alloc = 0x5000;
+    g_layer_calls = 0;
+    g_layer_list = NULL;
 }
 
 static void test_refused_then_accepted(void)
 {
     static UBYTE mem[32768];
     struct M68KEmuContext ctx;
-    struct Screen scr = { 1, 1, 0, { NULL } }; /* 1 open window blocks CloseScreen */
+    struct Screen scr = { 1, 1, 0, { NULL }, { 0 } }; /* 1 open window blocks CloseScreen */
     struct FakeCpu cpu;
     ULONG ms = 0x2000;
     ULONG plane_base = 0x3000;
@@ -267,6 +281,7 @@ static void test_refused_then_accepted(void)
     check(shadow_lookup(&ctx, ms) == &scr && ctx.plane_screen == &scr &&
           ctx.plane_base == plane_base && g_heap_frees == 0 && g_shadow_destroys == 0,
           "second refused close still preserves shadow, planes, and heap");
+    check(!g_layer_calls, "refused closes leave the program's layers on the screen alone");
 
     /* Attempt 3: visitor leaves -> native CloseScreen accepts and returns TRUE. */
     scr.visitors = 0;
@@ -286,6 +301,8 @@ static void test_refused_then_accepted(void)
     check(shadow_lookup(&ctx, ms) == NULL && g_shadow_destroys == 1 &&
           g_last_destroyed_addr == ms,
           "accepted close destroys the Screen shadow");
+    check(g_layer_calls == 1 && g_layer_list == &scr.LayerInfo,
+          "accepted close ends the program's layers on the screen's Layer_Info");
 
     /* Attempt 4: already closed (and NULL) -> no native call, returns FALSE. */
     IPTR r4 = thunk_intuition_CloseScreen(&ctx, &cpu);
@@ -293,6 +310,7 @@ static void test_refused_then_accepted(void)
     IPTR r5 = thunk_intuition_CloseScreen(&ctx, &cpu);
     check(r4 == FALSE && r5 == FALSE && g_close_calls == 3,
           "already-closed or NULL CloseScreen does not call native again and returns FALSE");
+    check(g_layer_calls == 1, "a close without a screen ends no layers");
 }
 
 static void test_second_screen_leaves_plane_screen_intact(void)

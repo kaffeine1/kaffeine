@@ -42,13 +42,15 @@ struct Screen { int first; struct Layer_Info LayerInfo; struct RastPort RastPort
 static struct BitMap screen_bitmap = { 0 }, other_bitmap = { 0 };
 static struct Screen screen = { .RastPort = { &screen_bitmap } };
 static struct Screen other_screen = { .RastPort = { &other_bitmap } };
-enum { OPENED = 0x18000, LOCKED = 0x18200, OTHER = 0x18400, SCREEN_TYPE = 77 };
+enum { OPENED = 0x18000, LOCKED = 0x18200, OTHER = 0x18400, SCREEN_TYPE = 77, INFO_TYPE = 78 };
 
 struct M68KStructLayout { UWORD shadow_type; };
 static const struct M68KStructLayout *shadow_find_layout(const char *name)
 {
-    static const struct M68KStructLayout layout = { SCREEN_TYPE };
+    static const struct M68KStructLayout layout = { SCREEN_TYPE }, info = { INFO_TYPE };
 
+    if (!strcmp(name, "Layer_Info"))
+        return &info;
     return strcmp(name, "Screen") ? NULL : &layout;
 }
 
@@ -62,6 +64,17 @@ static APTR shadow_lookup(const struct M68KEmuContext *ctx, ULONG addr)
 
 #define resolve_rp(ctx, addr) m68k_to_host(ctx, addr)
 #define shadow_create_by_name(ctx, name, ptr) (objects++, OBJECT)
+#define m68k_log(...) ((void)0)
+
+/* The pair itself is under test in rastport-fields-in. */
+static int pairs;
+static ULONG m68k_program_layer_shadow(const struct M68KEmuContext *ctx, const struct Layer *l)
+{
+    CHECK(l);
+    pairs++;
+    return OBJECT;
+}
+static void DeleteLayer(LONG dummy, const struct Layer *l) { abort(); }
 
 static struct Hook *install(const void *object, const struct Hook *hook)
 {
@@ -141,7 +154,7 @@ static IPTR last_tag(ULONG tag, IPTR value, struct TagItem *list)
     return value;
 }
 
-static APTR create_tags(BOOL upfront, const void *li, const void *bm,
+static struct Layer *create_tags(BOOL upfront, const void *li, const void *bm,
     LONG x, LONG y, LONG r, LONG b, ULONG flags, struct TagItem *tags)
 {
     calls++;
@@ -151,7 +164,7 @@ static APTR create_tags(BOOL upfront, const void *li, const void *bm,
     CHECK(last_tag(LA_BackfillHook, 0, tags) == expected);
     CHECK(bm == want_bm && last_tag(LA_SuperBitMap, 0, tags) == (IPTR)want_super);
     CHECK(blank_hook(li) == root);
-    return arena + OBJECT;
+    return (struct Layer *)(arena + OBJECT);
 }
 #define CreateUpfrontLayerTagList(...) create_tags(TRUE, __VA_ARGS__)
 #define CreateBehindLayerTagList(...) create_tags(FALSE, __VA_ARGS__)
@@ -263,7 +276,7 @@ static void check_layer_infos(void)
 static ULONG program_info = OBJECT;
 static ULONG construct(int i, ULONG bm, ULONG super, ULONG hook, ULONG flags)
 {
-    calls = allocations = objects = 0;
+    calls = allocations = objects = pairs = 0;
     front = !(i & 1);
     root = NULL;
     expected = i < 2 || hook != 1 ? 0 : hook;
@@ -295,8 +308,17 @@ static void check_made(int i, ULONG bm, ULONG super, ULONG hook, ULONG flags,
     want_bm = native;
     want_super = native_super;
     CHECK(construct(i, bm, super, hook, flags) == OBJECT);
+    /* A layer on the list of a screen gets a pair and a record, except over
+       the program's own bytes. */
+    const BOOL pair = program_info != OBJECT && !layer_program_bytes(&state, native);
+    struct M68KProgramLayer *made = state.program_layers;
     /* the program's Layer_Info was cleaned first, a native one is left alone */
-    CHECK(calls == (program_info == OBJECT ? 2 : 1) && objects == (i < 4));
+    CHECK(calls == (program_info == OBJECT ? 2 : 1) && objects == (!pair && i < 4));
+    CHECK(pairs == pair && !made == !pair);
+    CHECK(!made || (made->ml == OBJECT && !made->next && made->native &&
+                    made->li == m68k_to_host_or_shadow(&state, program_info)));
+    FreeVec(made);
+    state.program_layers = NULL;
     want_bm = &bitmap;
     want_super = NULL;
 }
@@ -305,7 +327,7 @@ static void check_made(int i, ULONG bm, ULONG super, ULONG hook, ULONG flags,
    the program is as it was, its Layer_Info included. */
 static void check_nothing_done(ULONG result, const UBYTE *before, ULONG records)
 {
-    CHECK(!result && !calls && !allocations && !objects);
+    CHECK(!result && !calls && !allocations && !objects && !pairs && !state.program_layers);
     CHECK(state.num_shadows == records && !memcmp(before, arena, sizeof(arena)));
 }
 
@@ -409,10 +431,10 @@ static void check_screen_bitmaps(void)
 
     /* only the address that a case needs: the fixture has few records */
     add_record(OPENED, &screen, M68K_SHADOW_SCREEN);
-    add_record(OPENED + M68K_SCR_LAYERINFO, &screen.LayerInfo, 0);
+    add_record(OPENED + M68K_SCR_LAYERINFO, &screen.LayerInfo, INFO_TYPE);
     add_record(LOCKED, &screen, SCREEN_TYPE);
     add_record(OTHER, &other_screen, SCREEN_TYPE);
-    add_record(OTHER + M68K_SCR_LAYERINFO, &other_screen.LayerInfo, 0);
+    add_record(OTHER + M68K_SCR_LAYERINFO, &other_screen.LayerInfo, INFO_TYPE);
     for (int i = 0; i < 6; i++)
     {
         static const ULONG hooks[] = { 0, 1, CODE };

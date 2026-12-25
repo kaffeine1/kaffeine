@@ -3227,6 +3227,7 @@ static IPTR thunk_graphics_MoveSprite(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_graphics_LockLayerRom(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *arg_l = (struct Layer *)m68k_to_host_or_shadow(ctx, THUNK_A(5));
+    if (!arg_l) return 0;
     LockLayerRom(arg_l);
     return 0;
 }
@@ -3235,6 +3236,7 @@ static IPTR thunk_graphics_LockLayerRom(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_graphics_UnlockLayerRom(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *arg_l = (struct Layer *)m68k_to_host_or_shadow(ctx, THUNK_A(5));
+    if (!arg_l) return 0;
     UnlockLayerRom(arg_l);
     return 0;
 }
@@ -3243,6 +3245,7 @@ static IPTR thunk_graphics_UnlockLayerRom(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_graphics_SyncSBitMap(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *arg_l = (struct Layer *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
+    if (!arg_l) return 0;
     SyncSBitMap(arg_l);
     return 0;
 }
@@ -3251,6 +3254,7 @@ static IPTR thunk_graphics_SyncSBitMap(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_graphics_CopySBitMap(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *arg_l = (struct Layer *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
+    if (!arg_l) return 0;
     CopySBitMap(arg_l);
     return 0;
 }
@@ -3533,6 +3537,7 @@ static IPTR thunk_graphics_AddDisplayDriverA(struct M68KEmuContext *ctx, void *c
 static IPTR thunk_graphics_AttemptLockLayerRom(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *arg_l = (struct Layer *)m68k_to_host_or_shadow(ctx, THUNK_A(5));
+    if (!arg_l) return 0;
     return (IPTR)AttemptLockLayerRom(arg_l);
 }
 
@@ -5911,7 +5916,7 @@ static IPTR thunk_keymap_MapANSI(struct M68KEmuContext *ctx, void *cpu)
     return (IPTR)MapANSI(arg_string, arg_count, arg_buffer, arg_length, arg_keyMap);
 }
 
-/* ── layers.library (15 thunks) ── */
+/* ── layers.library (14 thunks) ── */
 
 /* -30: InitLayers(li=a0) */
 static IPTR thunk_layers_InitLayers(struct M68KEmuContext *ctx, void *cpu)
@@ -5934,6 +5939,7 @@ static IPTR thunk_layers_LockLayer(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG arg_dummy = THUNK_A(0);
     struct Layer *arg_layer = (struct Layer *)m68k_to_host_or_shadow(ctx, THUNK_A(1));
+    if (!arg_layer) return 0;
     LockLayer(arg_dummy, arg_layer);
     return 0;
 }
@@ -5942,6 +5948,7 @@ static IPTR thunk_layers_LockLayer(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_layers_UnlockLayer(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *arg_layer = (struct Layer *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
+    if (!arg_layer) return 0;
     UnlockLayer(arg_layer);
     return 0;
 }
@@ -5950,6 +5957,7 @@ static IPTR thunk_layers_UnlockLayer(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_layers_LockLayers(struct M68KEmuContext *ctx, void *cpu)
 {
     APTR arg_li = THUNK_PTR(0);
+    if (!arg_li) return 0;
     LockLayers(arg_li);
     return 0;
 }
@@ -5958,6 +5966,7 @@ static IPTR thunk_layers_LockLayers(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_layers_UnlockLayers(struct M68KEmuContext *ctx, void *cpu)
 {
     APTR arg_li = THUNK_PTR(0);
+    if (!arg_li) return 0;
     UnlockLayers(arg_li);
     return 0;
 }
@@ -5966,6 +5975,7 @@ static IPTR thunk_layers_UnlockLayers(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_layers_LockLayerInfo(struct M68KEmuContext *ctx, void *cpu)
 {
     APTR arg_li = THUNK_PTR(0);
+    if (!arg_li) return 0;
     LockLayerInfo(arg_li);
     return 0;
 }
@@ -5974,6 +5984,7 @@ static IPTR thunk_layers_LockLayerInfo(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_layers_UnlockLayerInfo(struct M68KEmuContext *ctx, void *cpu)
 {
     APTR arg_li = THUNK_PTR(0);
+    if (!arg_li) return 0;
     UnlockLayerInfo(arg_li);
     return 0;
 }
@@ -5984,18 +5995,11 @@ static IPTR thunk_layers_NewLayerInfo(struct M68KEmuContext *ctx, void *cpu)
     return m68k_native_out(ctx, (APTR)NewLayerInfo());
 }
 
-/* -150: DisposeLayerInfo(li=a0) */
-static IPTR thunk_layers_DisposeLayerInfo(struct M68KEmuContext *ctx, void *cpu)
-{
-    APTR arg_li = THUNK_PTR(0);
-    DisposeLayerInfo(arg_li);
-    return 0;
-}
-
 /* -156: FattenLayerInfo(li=a0) */
 static IPTR thunk_layers_FattenLayerInfo(struct M68KEmuContext *ctx, void *cpu)
 {
     APTR arg_li = THUNK_PTR(0);
+    if (!arg_li) return 0;
     return (IPTR)FattenLayerInfo(arg_li);
 }
 
@@ -6003,6 +6007,7 @@ static IPTR thunk_layers_FattenLayerInfo(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_layers_ThinLayerInfo(struct M68KEmuContext *ctx, void *cpu)
 {
     APTR arg_li = THUNK_PTR(0);
+    if (!arg_li) return 0;
     ThinLayerInfo(arg_li);
     return 0;
 }
@@ -6021,6 +6026,7 @@ static IPTR thunk_layers_SortLayerCR(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_layers_IsLayerVisible(struct M68KEmuContext *ctx, void *cpu)
 {
     APTR arg_l = THUNK_PTR(0);
+    if (!arg_l) return 0;
     return (IPTR)IsLayerVisible(arg_l);
 }
 
@@ -6029,6 +6035,7 @@ static IPTR thunk_layers_IsLayerHiddenBySibling(struct M68KEmuContext *ctx, void
 {
     APTR arg_l = THUNK_PTR(0);
     ULONG arg_check_invisible = THUNK_D(0);
+    if (!arg_l) return 0;
     return (IPTR)IsLayerHiddenBySibling(arg_l, arg_check_invisible);
 }
 
@@ -7361,7 +7368,6 @@ const struct M68KThunkEntry m68kemu_thunks_layers_gen[] = {
     { 120, thunk_layers_LockLayerInfo },
     { 138, thunk_layers_UnlockLayerInfo },
     { 144, thunk_layers_NewLayerInfo },
-    { 150, thunk_layers_DisposeLayerInfo },
     { 156, thunk_layers_FattenLayerInfo },
     { 162, thunk_layers_ThinLayerInfo },
     { 210, thunk_layers_SortLayerCR },
@@ -7369,7 +7375,7 @@ const struct M68KThunkEntry m68kemu_thunks_layers_gen[] = {
     { 264, thunk_layers_IsLayerHiddenBySibling },
     { 0, NULL }
 };
-const ULONG m68kemu_thunks_layers_gen_count = 15;
+const ULONG m68kemu_thunks_layers_gen_count = 14;
 
 const struct M68KThunkEntry m68kemu_thunks_locale_gen[] = {
     { 36, thunk_locale_CloseCatalog },
@@ -7469,4 +7475,4 @@ const struct M68KLibThunkSet m68kemu_all_gen_libs[] = {
 };
 const ULONG m68kemu_all_gen_libs_count = 17;
 
-/* Total: 740 auto-generated thunks across 17 libraries */
+/* Total: 739 auto-generated thunks across 17 libraries */

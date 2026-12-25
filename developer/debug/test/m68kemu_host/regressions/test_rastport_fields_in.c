@@ -39,7 +39,7 @@ typedef const char *CONST_STRPTR;
 #define JAM1 0
 #define JAM2 1
 
-struct Layer_Info { int unused; };
+struct Layer_Info { struct Hook *BlankHook; };
 
 struct ClipRect
 {
@@ -155,6 +155,7 @@ struct M68KEmuContext
         ULONG clip_addr, clip_bytes;
         ULONG bar_refs;
     } shadow_map[M68KEMU_MAX_SHADOWS];
+    struct M68KProgramLayer *program_layers;
     UWORD num_own_rps;
     struct { ULONG mrp; APTR rp; UBYTE seen[M68KEMU_RP_SEEN_SIZE]; } rp_seen[M68KEMU_RP_SEEN_MAX];
     UBYTE rp_seen_next;
@@ -177,16 +178,37 @@ static void m68k_low_write_trap(struct M68KEmuContext *ctx, ULONG addr, const ch
     abort();
 }
 
+static int vectors_held;
+static BOOL no_vectors;
 static void *AllocVec(ULONG size, ULONG flags)
 {
     (void)flags;
+    if (no_vectors)
+        return NULL;
+    vectors_held++;
     return calloc(1, size);
 }
 
-static void FreeVec(void *p) { free(p); }
+static void FreeVec(void *p)
+{
+    vectors_held -= p != NULL;
+    free(p);
+}
+
+/* The line of a refused layer */
+static char refused_line[256];
 
 static void m68k_log(const struct M68KEmuContext *ctx, const char *format, ...)
 {
+    if (!strncmp(format, "layer with flags", 16))
+    {
+        va_list args;
+
+        va_start(args, format);
+        vsnprintf(refused_line, sizeof(refused_line), format, args);
+        va_end(args);
+        return;
+    }
     if (!ctx->shadow_full_logged && !strstr(format, "ClipRects")) abort();
 }
 
@@ -587,16 +609,45 @@ static void WindowToFront(const struct Window *w) { depth_window = w; to_front++
 static struct Layer created, *hit;
 static struct RastPort paint;
 static unsigned deletions;
+static unsigned native_calls;       /* layers calls that take a layer or a list */
 
-/* The list of a native screen keeps its hook. */
+/* The other creators' layers. A deleted one's address is used again first. */
+struct Made { struct Layer l; struct RastPort rp; const struct Layer *parent; struct Hook *hook; BOOL live; };
+static struct Made made[4];
+
 struct Hook;
 #define LAYERS_BACKFILL   ((struct Hook *)0)
 #define LAYERS_NOBACKFILL ((struct Hook *)1)
-static struct Hook *InstallLayerInfoHook(struct Layer_Info *li, struct Hook *hook)
+/* The list of a native screen keeps its hook. The program's own memory has
+   no alignment for a pointer. */
+static struct Hook *list_hook(const void *li)
 {
-    (void)li;
-    (void)hook;
-    abort();
+    struct Hook *hook;
+
+    memcpy(&hook, li, sizeof(hook));
+    return hook;
+}
+static struct Hook *InstallLayerInfoHook(void *li, struct Hook *hook)
+{
+    struct Hook *old = list_hook(li);
+
+    if (li == &screen.LayerInfo) abort();
+    native_calls++;
+    memcpy(li, &hook, sizeof(hook));
+    return old;
+}
+static struct Hook *InstallLayerHook(const struct Layer *l, struct Hook *hook)
+{
+    struct Hook *old = NULL;
+
+    native_calls += l != NULL;      /* layers returns at once without a layer */
+    for (int i = 0; i < 4; i++)
+        if (&made[i].l == l)
+        {
+            old = made[i].hook;
+            made[i].hook = hook;
+        }
+    return old;
 }
 
 static struct Layer *CreateUpfrontLayer(struct Layer_Info *li, struct BitMap *bm,
@@ -608,8 +659,110 @@ static struct Layer *CreateUpfrontLayer(struct Layer_Info *li, struct BitMap *bm
     return &created;
 }
 
+static struct Layer *make_layer(struct Layer_Info *li, struct BitMap *bm, LONG x, LONG y,
+    LONG right, LONG bottom, ULONG flags, struct Hook *hook, struct BitMap *super)
+{
+    struct Made *m = made;
+
+    native_calls++;
+    while (m < made + 4 && m->live)
+        m++;
+    if (m == made + 4) abort();
+    *m = (struct Made){ .l = { .LayerInfo = li, .rp = &m->rp, .Flags = flags,
+                               .bounds = { x, y, right, bottom }, .SuperBitMap = super },
+                        .rp = { .Layer = &m->l, .BitMap = bm }, .hook = hook, .live = TRUE };
+    return &m->l;
+}
+#define CreateBehindLayer(li, bm, x, y, r, b, flags, super) \
+    make_layer(li, bm, x, y, r, b, flags, LAYERS_BACKFILL, super)
+#define CreateUpfrontHookLayer make_layer
+#define CreateBehindHookLayer make_layer
+static struct Layer *make_tagged(struct Layer_Info *li, struct BitMap *bm, LONG x, LONG y,
+    LONG right, LONG bottom, ULONG flags, const struct TagItem *tags)
+{
+    struct Layer *l = make_layer(li, bm, x, y, right, bottom, flags, LAYERS_BACKFILL, NULL);
+
+    for (; tags && tags->ti_Tag != TAG_DONE; tags++)
+        for (int i = 0; i < 4; i++)
+        {
+            if (&made[i].l != l) continue;
+            if (tags->ti_Tag == LA_BackfillHook) made[i].hook = (struct Hook *)tags->ti_Data;
+            if (tags->ti_Tag == LA_SuperBitMap) l->SuperBitMap = (struct BitMap *)tags->ti_Data;
+            if (tags->ti_Tag == LA_ChildOf) made[i].parent = (const struct Layer *)tags->ti_Data;
+        }
+    return l;
+}
+#define CreateUpfrontLayerTagList make_tagged
+#define CreateBehindLayerTagList make_tagged
+
+/* Calls of which only the number counts here. */
+static IPTR counted(const void *what)
+{
+    (void)what;
+    native_calls++;
+    return (IPTR)&native_calls;
+}
+#define UpfrontLayer(dummy, l) ((void)(dummy), counted(l))
+#define BehindLayer(dummy, l) ((void)(dummy), counted(l))
+#define SizeLayer(dummy, l, dw, dh) ((void)(dummy), counted(l))
+#define ScrollLayer(dummy, l, dx, dy) ((void)(dummy), counted(l))
+#define BeginUpdate(l) counted(l)
+#define EndUpdate(l, flag) counted(l)
+#define SortLayerCR(l, dx, dy) counted(l)
+#define InstallClipRegion(l, region) ((void)(region), (struct Region *)counted(l))
+#define MoveSizeLayer(l, dx, dy, dw, dh) counted(l)
+#define ChangeLayerShape(l, shape, callback) ((void)(shape), (APTR)counted(l))
+#define ScaleLayer(l, tags) counted(l)
+#define ChangeLayerVisibility(l, visible) counted(l)
+#define LockLayer(dummy, l) ((void)(dummy), counted(l))
+#define UnlockLayer(l) counted(l)
+#define IsLayerVisible(l) counted(l)
+#define IsLayerHiddenBySibling(l, all) ((void)(all), counted(l))
+#define LockLayerRom(l) counted(l)
+#define UnlockLayerRom(l) counted(l)
+#define AttemptLockLayerRom(l) counted(l)
+#define SyncSBitMap(l) counted(l)
+#define CopySBitMap(l) counted(l)
+#define LockLayers(li) counted(li)
+#define UnlockLayers(li) counted(li)
+#define LockLayerInfo(li) counted(li)
+#define UnlockLayerInfo(li) counted(li)
+#define FattenLayerInfo(li) counted(li)
+#define ThinLayerInfo(li) counted(li)
+
+static struct Layer_Info own_list;  /* what NewLayerInfo() gives, always the same address */
+static unsigned disposals;
+static void DisposeLayerInfo(const struct Layer_Info *li)
+{
+    if (li != &own_list) abort();
+    native_calls++;
+    disposals++;
+}
+
+/* Handles as the runtime gives them: a pointer keeps its own, a dropped one
+   is used again. */
+static ULONG m68k_bptr_out(struct M68KEmuContext *ctx, BPTR b)
+{
+    ULONG slot = ctx->num_handles;
+
+    for (ULONG i = ctx->num_handles; i-- > 0; )
+        if (ctx->handles[i] == b || (!ctx->handles[i] && (slot == ctx->num_handles || ctx->handles[slot] != b)))
+            slot = i;
+    if (slot == ctx->num_handles) abort();
+    ctx->handles[slot] = b;
+    return M68KEMU_HANDLE_BASE + 4 * slot;
+}
+static void m68k_bptr_drop(struct M68KEmuContext *ctx, ULONG v)
+{
+    if (v >= M68KEMU_HANDLE_BASE)
+        ctx->handles[(v - M68KEMU_HANDLE_BASE) / 4] = NULL;
+}
+#define M68KEmu_GuestValue(ctx, addr, value) (value)
+#define M68KEMU_HEAP_BASE HEAP_START
+
 static struct Layer *WhichLayer(const struct Layer_Info *li, LONG x, LONG y)
 {
+    native_calls++;
     (void)x;
     (void)y;
     return (hit && hit->LayerInfo == li) ? hit : NULL;
@@ -618,6 +771,7 @@ static struct Layer *WhichLayer(const struct Layer_Info *li, LONG x, LONG y)
 static LONG MoveLayer(LONG dummy, struct Layer *l, LONG dx, LONG dy)
 {
     (void)dummy;
+    native_calls++;
     l->bounds.MinX += dx;
     l->bounds.MinY += dy;
     return TRUE;
@@ -625,16 +779,31 @@ static LONG MoveLayer(LONG dummy, struct Layer *l, LONG dx, LONG dy)
 
 static LONG MoveLayerInFrontOf(struct Layer *l, struct Layer *other)
 {
+    native_calls++;
     l->front = other->back = NULL;
     l->back = other;
     other->front = l;
     return TRUE;
 }
 
+/* As in layers a layer with children stays. */
+static struct Hook *deleted_hook, *deleted_list_hook;
 static LONG DeleteLayer(LONG dummy, const struct Layer *l)
 {
     (void)dummy;
     deletions++;
+    for (int i = 0; i < 4; i++)
+        if (made[i].live && made[i].parent == l)
+            return FALSE;
+    for (int i = 0; i < 4; i++)
+        if (&made[i].l == l)
+        {
+            if (!made[i].live) abort();
+            made[i].live = FALSE;
+            deleted_hook = made[i].hook;
+            deleted_list_hook = list_hook(l->LayerInfo);
+            return TRUE;
+        }
     return l == &created;
 }
 
@@ -750,8 +919,12 @@ static void check_screen_layer(struct M68KEmuContext *ctx, ULONG ms, const char 
     ULONG ml = try_layer(ctx, ms + M68K_SCR_LAYERINFO, ms + M68K_SCR_BITMAP, 0, 0);
 
     check(ml && created.LayerInfo == &screen.LayerInfo && paint.BitMap == screen.RastPort.BitMap, what);
-    if (ml)
-        shadow_remove(ctx, ml);
+    struct FakeCPU cpu = { .a = { 0, ml } };
+    check(ml && m68k_read32(ctx, m68k_read32(ctx, ml + M68K_LAYER_RP) + M68K_RP_BITMAP) == ms + M68K_SCR_BITMAP &&
+          m68k_read32(ctx, ml + M68K_LAYER_INFO) == ms + M68K_SCR_LAYERINFO,
+          "the layer and its port name what the program gave");
+    check(thunk_layers_DeleteLayer_m(ctx, &cpu) && !shadow_lookup(ctx, ml) && !ctx->program_layers,
+          "the program deletes its layer");
     check(mli && mbm && !try_layer(ctx, mli, ms + M68K_SCR_BITMAP, 0, 0),
           "sc_BitMap with a Layer_Info in the program's memory is refused");
     shadow_register(ctx, mli, &own_info, shadow_find_layout("Layer_Info")->shadow_type);
@@ -765,10 +938,12 @@ static void check_screen_layer(struct M68KEmuContext *ctx, ULONG ms, const char 
     heap_next = heap;           /* no record is left there, and the heap is small */
 }
 
-static void check_layer_reuse(struct M68KEmuContext *ctx, ULONG ms)
+static void check_layer_reuse(struct M68KEmuContext *ctx)
 {
     ULONG mbm = shadow_create_by_name(ctx, "BitMap", screen.RastPort.BitMap);
-    struct FakeCPU cpu = { .a = { ms + M68K_SCR_LAYERINFO, mbm }, .d = { 2, 5, 23, 39 } };
+    /* A Layer_Info that the program set up in its own memory: no pair. */
+    enum { LIST = 0x1A00 };
+    struct FakeCPU cpu = { .a = { LIST, mbm }, .d = { 2, 5, 23, 39 } };
     ULONG small = thunk_layers_CreateUpfrontLayer_m(ctx, &cpu);
     ULONG guard = M68KEmu_HeapAlloc(ctx, 8, 0);
     UBYTE saved[M68K_SIZEOF_LAYER_SHADOW + 8];
@@ -2790,6 +2965,549 @@ static void check_no_bitmap(struct M68KEmuContext *ctx)
     ctx->num_handles = count;
 }
 
+/* ── Layers that the program makes ── */
+
+/* LAYERS_NOBACKFILL */
+static struct Hook *no_fill(void)
+{
+    const IPTR one = 1;
+    return (struct Hook *)one;
+}
+
+typedef IPTR (*Vector)(struct M68KEmuContext *ctx, void *cpu);
+struct Call { const char *name; Vector vector; int arg; };
+
+/* Every call that takes a layer, with the address register it is in. */
+static const struct Call layer_calls[] = {
+    { "UpfrontLayer", layers_48, 1 }, { "BehindLayer", layers_54, 1 },
+    { "MoveLayer", layers_60, 1 }, { "SizeLayer", layers_66, 1 },
+    { "ScrollLayer", layers_72, 1 }, { "BeginUpdate", layers_78, 0 },
+    { "EndUpdate", layers_84, 0 }, { "LockLayer", layers_96, 1 },
+    { "UnlockLayer", layers_102, 0 }, { "MoveLayerInFrontOf", layers_168, 0 },
+    { "MoveLayerInFrontOf", layers_168, 1 }, { "InstallClipRegion", layers_174, 0 },
+    { "MoveSizeLayer", layers_180, 0 }, { "InstallLayerHook", layers_198, 0 },
+    { "SortLayerCR", layers_210, 0 },
+    { "ChangeLayerShape", layers_222, 0 }, { "ScaleLayer", layers_228, 0 },
+    { "ChangeLayerVisibility", layers_246, 0 }, { "IsLayerVisible", layers_258, 0 },
+    { "IsLayerHiddenBySibling", layers_264, 0 }, { "LockLayerRom", graphics_432, 5 },
+    { "UnlockLayerRom", graphics_438, 5 }, { "SyncSBitMap", graphics_444, 0 },
+    { "CopySBitMap", graphics_450, 0 }, { "AttemptLockLayerRom", graphics_654, 5 },
+};
+/* Every call that takes a list, in A0. */
+static const struct Call list_calls[] = {
+    { "LockLayers", layers_108, 0 }, { "UnlockLayers", layers_114, 0 },
+    { "LockLayerInfo", layers_120, 0 }, { "WhichLayer", layers_132, 0 },
+    { "UnlockLayerInfo", layers_138, 0 }, { "FattenLayerInfo", layers_156, 0 },
+    { "ThinLayerInfo", layers_162, 0 }, { "InstallLayerInfoHook", layers_204, 0 },
+    { "DisposeLayerInfo", layers_150, 0 },
+};
+static const Vector creators[] = { layers_36, layers_42, layers_186, layers_192, layers_234, layers_240 };
+#define COUNT(array) (sizeof(array) / sizeof((array)[0]))
+
+enum { TAGS = 0x1300, NATIVE_BM = 0x1400, SUPER_BM = 0x1500, PLANAR_BM = 0x1600, PLANES = 0x1700,
+       RAW_LIST = 0x1800, PORT_COPY = 0x1900 };
+static struct BitMap native_bm = { .BytesPerRow = 80, .Rows = 50, .Depth = 1 };
+static struct BitMap native_super = { .BytesPerRow = 80, .Rows = 50, .Depth = 1 };
+
+static void put_tag(struct M68KEmuContext *ctx, int n, ULONG tag, ULONG data)
+{
+    m68k_write32(ctx, TAGS + 8 * n, tag);
+    m68k_write32(ctx, TAGS + 8 * n + 4, data);
+}
+
+/* One of the six creators. The first two have no hook argument. */
+static ULONG create(struct M68KEmuContext *ctx, unsigned which, ULONG info, ULONG bm, ULONG super,
+                    ULONG hook, ULONG flags, ULONG parent)
+{
+    struct FakeCPU cpu = { .a = { info, bm, which < 4 ? super : TAGS, hook }, .d = { 2, 5, 23, 39, flags } };
+
+    put_tag(ctx, 0, LA_BackfillHook, hook);
+    put_tag(ctx, 1, LA_SuperBitMap, super);
+    put_tag(ctx, 2, LA_ChildOf, parent);
+    put_tag(ctx, 3, TAG_DONE, 0);
+    return creators[which](ctx, &cpu);
+}
+
+/* native_calls is then what this call made */
+static IPTR watched(struct M68KEmuContext *ctx, Vector vector, struct FakeCPU *cpu)
+{
+    native_calls = 0;
+    return vector(ctx, cpu);
+}
+
+static IPTR call_a0(struct M68KEmuContext *ctx, Vector vector, ULONG a0)
+{
+    struct FakeCPU cpu = { .a = { a0 } };
+    return watched(ctx, vector, &cpu);
+}
+
+static IPTR delete_layer(struct M68KEmuContext *ctx, ULONG ml)
+{
+    struct FakeCPU cpu = { .a = { 0, ml } };
+    return layers_90(ctx, &cpu);
+}
+
+static ULONG new_list(struct M68KEmuContext *ctx)
+{
+    own_list.BlankHook = LAYERS_BACKFILL;
+    return m68k_native_out(ctx, &own_list);
+}
+
+static unsigned records(const struct M68KEmuContext *ctx)
+{
+    unsigned count = 0;
+
+    for (const struct M68KProgramLayer *l = ctx->program_layers; l; l = l->next)
+        count++;
+    return count;
+}
+
+static unsigned pairs(const struct M68KEmuContext *ctx)
+{
+    unsigned count = 0;
+
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        count += ctx->shadow_map[i].type == M68K_SHADOW_LAYER;
+    return count;
+}
+
+/* The layer copy, its port and what a program reads there. */
+static BOOL pair_ok(struct M68KEmuContext *ctx, ULONG ml, ULONG info, ULONG bm, ULONG super)
+{
+    const struct Layer *l = shadow_lookup(ctx, ml);
+    ULONG mrp = m68k_read32(ctx, ml + M68K_LAYER_RP);
+
+    if (!l || !m68k_layer_borrowed(ctx, ml) || m68k_layer_pair(ctx, l) != ml ||
+        mrp != ml + M68K_SIZEOF_LAYER_SHADOW || resolve_rp(ctx, mrp) != l->rp)
+        return FALSE;
+    draw(ctx, mrp, 3, 4);
+    return drawn.Layer == l && drawn.BitMap == l->rp->BitMap &&
+           m68k_read32(ctx, mrp + M68K_RP_LAYER) == ml && m68k_read32(ctx, mrp + M68K_RP_BITMAP) == bm &&
+           !m68k_read32(ctx, ml + LINK_FRONT) && !m68k_read32(ctx, ml + LINK_BACK) &&
+           !m68k_read32(ctx, ml + M68K_LAYER_WINDOW) &&
+           m68k_read32(ctx, ml + M68K_LAYER_INFO) == info &&
+           m68k_read32(ctx, ml + M68K_LAYER_SUPERBITMAP) == super &&
+           (WORD)m68k_read16(ctx, ml + M68K_LAYER_BOUNDS) == l->bounds.MinX &&
+           (WORD)m68k_read16(ctx, ml + M68K_LAYER_BOUNDS + 6) == l->bounds.MaxY && lock_free(ctx, ml);
+}
+
+/* A layer whose Layer_Info is gone: each call on it does nothing. The live
+   one is the other layer of a call that takes two. */
+static void check_dead(struct M68KEmuContext *ctx, ULONG ml, ULONG live)
+{
+    const ULONG mrp = m68k_read32(ctx, ml + M68K_LAYER_RP);
+    const unsigned gone = deletions;
+    ULONG kept = 0;
+
+    check(m68k_layer_borrowed(ctx, ml) && !m68k_to_host_or_shadow(ctx, ml),
+          "the address of a layer left behind gives no native layer, not the bytes there");
+    check(mrp == ml + M68K_SIZEOF_LAYER_SHADOW, "its copy still names the port");
+    for (ULONG i = 0; i < M68K_LAYER_LOCK; i++)
+        if (i < M68K_LAYER_RP || i >= M68K_LAYER_RP + 4)
+            kept += ctx->mem[ml + i];
+    check(!kept && !m68k_read32(ctx, mrp + M68K_RP_LAYER), "the copy and the port keep no other link");
+    for (unsigned i = 0; i < COUNT(layer_calls); i++)
+    {
+        const struct Call *c = &layer_calls[i];
+        struct FakeCPU cpu = { .a = { 0 } };
+
+        cpu.a[c->arg] = ml;
+        if (c->vector == layers_168)
+            cpu.a[1 - c->arg] = live;
+        const IPTR result = watched(ctx, c->vector, &cpu);
+        if (result || native_calls)
+            fprintf(stderr, "%s: ", c->name);
+        check(!result && !native_calls, "no native call on a layer left behind");
+    }
+    check(!delete_layer(ctx, ml) && deletions == gone, "DeleteLayer refuses a layer left behind");
+    draw(ctx, mrp, 7, 8);
+    check(empty_bitmap(ctx, mrp) && !drawn.Layer, "its port draws nowhere");
+    memcpy(ctx->mem + PORT_COPY, ctx->mem + mrp, M68K_SIZEOF_RASTPORT);
+    m68k_write32(ctx, PORT_COPY + M68K_RP_LAYER, ml);
+    m68k_write32(ctx, PORT_COPY + M68K_RP_BITMAP, NATIVE_BM);
+    draw(ctx, PORT_COPY, 7, 8);
+    check(drawn.BitMap == &native_bm && !drawn.Layer, "a port that names it draws without a layer");
+    m68k_own_rps_freed(ctx, PORT_COPY, PORT_COPY + M68K_SIZEOF_RASTPORT);
+}
+
+/* The two addresses of a pair that nothing ends before the exit. */
+static void drop_dead(struct M68KEmuContext *ctx, ULONG ml)
+{
+    m68k_own_rps_freed(ctx, ml, ml + M68K_SIZEOF_LAYER_SHADOW + M68K_SIZEOF_RASTPORT);
+    shadow_remove(ctx, ml);
+}
+
+static void check_created(struct M68KEmuContext *ctx, ULONG info, ULONG bm, const struct BitMap *native)
+{
+    const UWORD entries = ctx->num_shadows;
+    const int held = vectors_held;
+
+    for (unsigned i = 0; i < COUNT(creators); i++)
+    {
+        ULONG ml = create(ctx, i, info, bm, 0, 0, 0, 0);
+        const struct Layer *l = shadow_lookup(ctx, ml);
+        struct FakeCPU at = { .a = { info } };
+
+        check(ml && pair_ok(ctx, ml, info, bm, 0) && l->rp->BitMap == native && records(ctx) == 1,
+              "a created layer has a port of its own");
+        hit = (struct Layer *)l;
+        check(layers_132(ctx, &at) == ml && ctx->num_shadows == entries + 2, "WhichLayer gives the address of the creator");
+        hit = NULL;
+        pair_block = ml;
+        pair_frees = 0;
+        check(delete_layer(ctx, ml) && !records(ctx) && !shadow_lookup(ctx, ml) &&
+              !shadow_lookup(ctx, ml + M68K_SIZEOF_LAYER_SHADOW) && pair_frees == 1 &&
+              ctx->num_shadows == entries && vectors_held == held, "DeleteLayer ends the layer and its port");
+        unsigned before = deletions;
+        check(!delete_layer(ctx, ml) && deletions == before, "a second DeleteLayer reaches no native call");
+
+        if (bm != NATIVE_BM)
+            continue;
+        ml = create(ctx, i, info, bm, SUPER_BM, 0, LAYERSUPER, 0);
+        l = shadow_lookup(ctx, ml);
+        check(ml && pair_ok(ctx, ml, info, bm, SUPER_BM) && l->SuperBitMap == &native_super,
+              "the copy names the second BitMap");
+        delete_layer(ctx, ml);
+        ml = create(ctx, i, info, bm, PLANAR_BM, 0, 0, 0);
+        l = shadow_lookup(ctx, ml);
+        check(ml && pair_ok(ctx, ml, info, bm, 0) && !l->SuperBitMap,
+              "a second BitMap that native code did not get is not named");
+        delete_layer(ctx, ml);
+        check(ctx->num_shadows == entries && vectors_held == held, "nothing is left of these layers");
+        no_vectors = TRUE;
+        native_calls = 0;
+        check(!create(ctx, i, info, bm, 0, 0, 0, 0) && !native_calls, "no layer without memory for its record");
+        no_vectors = FALSE;
+    }
+}
+
+/* The program deletes a layer that has a child, then goes on with it. */
+static void check_kept(struct M68KEmuContext *ctx, ULONG info)
+{
+    const UWORD entries = ctx->num_shadows;
+    const int held = vectors_held;
+    ULONG parent = create(ctx, 4, info, NATIVE_BM, 0, 0, 0, 0);
+    ULONG child = create(ctx, 5, info, NATIVE_BM, 0, 0, 0, parent);
+    const struct Layer *l = shadow_lookup(ctx, parent);
+
+    check(parent && child && parent != child && records(ctx) == 2, "a layer and its child");
+    unsigned before = deletions;
+    check(!delete_layer(ctx, parent) && deletions == before + 1, "layers refuses to delete a layer with a child");
+    check(l && pair_ok(ctx, parent, info, NATIVE_BM, 0) && records(ctx) == 2, "the refused layer works as before");
+    check(delete_layer(ctx, child) && delete_layer(ctx, parent) && !records(ctx) &&
+          ctx->num_shadows == entries && vectors_held == held, "both go, the child first");
+}
+
+/* The screen of a layer closed where the bridge did not see it, and the next
+   layer has the native address of that one. */
+static void check_replaced(struct M68KEmuContext *ctx, ULONG info)
+{
+    const UWORD entries = ctx->num_shadows;
+    ULONG ml = create(ctx, 3, info, NATIVE_BM, 0, 0, 0, 0);
+
+    made[0].live = FALSE;
+    ULONG next = create(ctx, 3, info, NATIVE_BM, 0, 0, 0, 0);
+    check(ml && next && ml != next && shadow_lookup(ctx, next) == &made[0].l && records(ctx) == 2,
+          "a new layer at the native address of an old one");
+    unsigned before = deletions;
+    check(!delete_layer(ctx, ml) && deletions == before && records(ctx) == 1,
+          "DeleteLayer of the old one makes no native call and drops the record");
+    check(pair_ok(ctx, next, info, NATIVE_BM, 0), "the new one works as before");
+    check(!delete_layer(ctx, ml) && deletions == before, "nor does it the next time");
+    check(delete_layer(ctx, next) && !records(ctx), "DeleteLayer ends the new one");
+    shadow_remove(ctx, ml + M68K_SIZEOF_LAYER_SHADOW);
+    drop_dead(ctx, ml);
+    check(ctx->num_shadows == entries, "nothing is left of them");
+}
+
+/* Only on a list of the program's own from native code is a refused BitMap
+   described in the log. */
+static void check_refused(struct M68KEmuContext *ctx, unsigned which, ULONG info, ULONG flags)
+{
+    const UWORD entries = ctx->num_shadows;
+    char line[256] = "";
+
+    if (info >= M68KEMU_HANDLE_BASE)
+        snprintf(line, sizeof(line), "layer with flags %08lx refused on list %08lx: second BitMap 00001500, "
+                 "BitMap 00001600 has BytesPerRow 2, Rows 4, Flags 00, Depth 1, planes 00001700 00000000 "
+                 "00000000 00000000 00000000 00000000 00000000 00000000", (unsigned long)flags, (unsigned long)info);
+    refused_line[0] = 0;
+    check(!create(ctx, which, info, PLANAR_BM, SUPER_BM, 0, flags, 0) && ctx->num_shadows == entries,
+          "a BitMap of the program's own is refused");
+    check(!strcmp(refused_line, line), "the log shows what was refused");
+}
+
+/* Without a backfill the program's bytes pass on as before, on a list of
+   native code too. Native code must not draw with them: no port. */
+static void check_raw_bitmap(struct M68KEmuContext *ctx, ULONG info)
+{
+    for (unsigned i = 0; i < COUNT(creators); i++)
+    {
+        check_refused(ctx, i, info, 0x41);
+        if (i < 2)
+            continue;       /* no hook argument */
+        ULONG ml = create(ctx, i, info, PLANAR_BM, 0, 1, 0, 0);
+        const struct Layer *l = m68k_to_host_or_shadow(ctx, ml);
+
+        check(ml && l && l->rp->BitMap == (struct BitMap *)(ctx->mem + PLANAR_BM) && !records(ctx) && !pairs(ctx) &&
+              (i < 4 ? ml < M68KEMU_HANDLE_BASE && !m68k_read32(ctx, ml + M68K_LAYER_RP) : ml >= M68KEMU_HANDLE_BASE),
+              "a layer over the program's bytes gets no port");
+        unsigned before = deletions;
+        check(delete_layer(ctx, ml) && deletions == before + 1, "DeleteLayer goes to native code for it");
+        shadow_remove(ctx, ml);
+        m68k_bptr_drop(ctx, ml);
+    }
+}
+
+static void check_raw_list(struct M68KEmuContext *ctx)
+{
+    const int held = vectors_held;
+
+    memset(ctx->mem + RAW_LIST, 0, 102);
+    check_raw_bitmap(ctx, RAW_LIST);
+    for (unsigned i = 1; i < COUNT(creators); i++)
+    {
+        ULONG ml = create(ctx, i, RAW_LIST, NATIVE_BM, 0, 0, 0, 0);
+
+        check(ml && !records(ctx) && !pairs(ctx) && (i < 4 || ml >= M68KEMU_HANDLE_BASE) &&
+              m68k_to_host_or_shadow(ctx, ml) == &made[0].l, "a list of the program's own gives the plain copy or a handle");
+        check(delete_layer(ctx, ml) && vectors_held == held, "and native code deletes the layer");
+        shadow_remove(ctx, ml);
+        m68k_bptr_drop(ctx, ml);
+    }
+}
+
+/* No space for the copy, for the first record, for the second one. */
+static void check_no_space(struct M68KEmuContext *ctx, ULONG info, const struct Hook *blank)
+{
+    const UWORD entries = ctx->num_shadows;
+    const int held = vectors_held;
+
+    for (unsigned i = 1; i < COUNT(creators); i++)
+        for (int free_slots = 0; free_slots < 3; free_slots++)
+        {
+            const ULONG heap = heap_next;
+            unsigned before = deletions;
+
+            if (free_slots == 2)
+                heap_next = HEAP_END;
+            else
+                while (ctx->num_shadows < M68KEMU_MAX_SHADOWS - free_slots)
+                    shadow_register(ctx, 0xE0000000 + ctx->num_shadows, NULL, 0);
+            deleted_hook = NULL;
+            check(!create(ctx, i, info, NATIVE_BM, 0, 0, 0, 0) && deletions == before + 1 && !made[0].live &&
+                  !records(ctx) && !pairs(ctx) && vectors_held == held, "a layer without space for its port goes again");
+            check(deleted_hook == no_fill(), "deleting it fills nothing");
+            if (info >= M68KEMU_HANDLE_BASE)
+                check(deleted_list_hook == no_fill() && own_list.BlankHook == blank,
+                      "the list has no backfill while the layer goes, and its own one after");
+            ctx->num_shadows = entries;
+            heap_next = heap;
+        }
+}
+
+/* Another task waits for the Lock of a layer that is left behind. */
+static ULONG hold_lock(struct M68KEmuContext *ctx, ULONG ml)
+{
+    ULONG lock = ml + M68K_LAYER_LOCK, queue = lock + SS_WAITQUEUE;
+    ULONG request = M68KEmu_HeapAlloc(ctx, SR_SIZE, MEMF_CLEAR);
+
+    running = &first_task;
+    check(m68k_sem_obtain(ctx, lock, FALSE, FALSE), "the program holds the lock of its layer");
+    /* what a task that waits leaves there */
+    m68k_write32(ctx, request, queue + 4);
+    m68k_write32(ctx, request + 4, queue);
+    m68k_write32(ctx, request + SR_WAITER, second_task.process);
+    m68k_write32(ctx, queue, request);
+    m68k_write32(ctx, queue + 8, request);
+    m68k_write16(ctx, lock + SS_QUEUECOUNT, 1);
+    return lock;
+}
+
+static void hand_over(struct M68KEmuContext *ctx, ULONG ml, ULONG lock)
+{
+    m68k_sem_release(ctx, lock);
+    check(m68k_read32(ctx, lock + SS_OWNER) == second_task.process, "the waiting task gets the lock");
+    running = &second_task;
+    m68k_sem_release(ctx, lock);
+    check(lock_free(ctx, ml) && m68k_sem_obtain(ctx, lock, FALSE, TRUE), "and frees it for the next one");
+    m68k_sem_release(ctx, lock);
+    running = &first_task;
+    check(lock_free(ctx, ml), "the lock works on in a layer left behind");
+}
+
+static void check_disposed(struct M68KEmuContext *ctx, ULONG ms)
+{
+    const int held = vectors_held;
+    ULONG info = new_list(ctx);
+    ULONG live = create(ctx, 2, ms + M68K_SCR_LAYERINFO, NATIVE_BM, 0, 0, 0, 0);
+    ULONG ml = create(ctx, 2, info, NATIVE_BM, 0, 0, 0, 0);
+    struct Layer *l = shadow_lookup(ctx, ml);
+
+    check(live && ml && l, "a layer on a screen's list and one on the program's");
+    l->Flags = LAYERUPDATING;
+    for (unsigned i = 0; i < COUNT(layer_calls); i++)
+    {
+        const struct Call *c = &layer_calls[i];
+        struct FakeCPU cpu = { .a = { 0 } };
+
+        cpu.a[c->arg] = ml;
+        if (c->vector == layers_168)
+            cpu.a[1 - c->arg] = live;
+        watched(ctx, c->vector, &cpu);
+        check(native_calls, "a call on a live layer reaches native code");
+        if (c->vector == layers_174)
+            shadow_remove(ctx, ctx->shadow_map[ctx->num_shadows - 1].m68k_addr);
+        m68k_bptr_drop(ctx, m68k_bptr_out(ctx, (BPTR)&native_calls));
+    }
+
+    ULONG lock = hold_lock(ctx, ml);
+    unsigned before = deletions;
+    disposals = 0;
+    call_a0(ctx, layers_150, info);
+    check(disposals == 1 && deletions == before, "DisposeLayerInfo deletes no layer itself");
+    check(records(ctx) == 1 && !m68k_to_host_or_shadow(ctx, info), "the records and the handle of the list are gone");
+    check(pair_ok(ctx, live, ms + M68K_SCR_LAYERINFO, NATIVE_BM, 0), "a layer on another list works as before");
+    check_dead(ctx, ml, live);
+    hand_over(ctx, ml, lock);
+
+    for (unsigned i = 0; i < COUNT(list_calls); i++)
+    {
+        const IPTR result = call_a0(ctx, list_calls[i].vector, info);
+        if (result || native_calls)
+            fprintf(stderr, "%s: ", list_calls[i].name);
+        check(!result && !native_calls, "no native call on a list that is gone");
+    }
+    for (unsigned i = 0; i < COUNT(creators); i++)
+    {
+        native_calls = 0;
+        created = (struct Layer){ .Flags = 0 };
+        check(!create(ctx, i, info, NATIVE_BM, 0, 0, 0, 0) && !native_calls && !created.LayerInfo,
+              "no layer on a list that is gone");
+    }
+
+    /* The next list has the native address of the old one, and its first
+       layer that of the old layer. */
+    made[1].live = FALSE;
+    ULONG again = new_list(ctx);
+    ULONG next = create(ctx, 3, again, NATIVE_BM, 0, 0, 0, 0);
+    check(next && next != ml && shadow_lookup(ctx, next) == l && pair_ok(ctx, next, again, NATIVE_BM, 0) &&
+          records(ctx) == 2, "a new list at the same native address has only its own layer");
+    check_dead(ctx, ml, live);
+    for (unsigned i = 0; i < COUNT(list_calls); i++)
+    {
+        call_a0(ctx, list_calls[i].vector, again);
+        check(native_calls, "a call on a live list reaches native code");
+    }
+    check(!m68k_to_host_or_shadow(ctx, next), "the last of these calls left that layer behind too");
+    /* the child of a layer left behind takes the default place */
+    made[1].live = FALSE;
+    again = new_list(ctx);
+    next = create(ctx, 4, again, NATIVE_BM, 0, 0, 0, ml);
+    check(next && !made[1].parent, "a layer left behind counts as not given in a tag");
+    check(delete_layer(ctx, next) && delete_layer(ctx, live), "delete the layers that are left");
+    call_a0(ctx, layers_150, again);
+    check(!records(ctx), "no record of a layer is left");
+    for (UWORD i = 0; i < ctx->num_shadows; )
+        if (ctx->shadow_map[i].type == M68K_SHADOW_LAYER)
+        {
+            drop_dead(ctx, ctx->shadow_map[i].m68k_addr);
+            i = 0;
+        }
+        else
+            i++;
+    check(vectors_held == held, "nothing native is left of them");
+}
+
+/* Both calls that close a screen, refused and accepted. */
+static void check_closed(struct M68KEmuContext *ctx, BOOL workbench)
+{
+    ULONG ms = shadow_create_by_name(ctx, "Screen", &screen);
+    ULONG info = ms + M68K_SCR_LAYERINFO, own = new_list(ctx);
+    ULONG ml = create(ctx, 3, info, ms + M68K_SCR_BITMAP, 0, 0, 0, 0);
+    ULONG other = create(ctx, 3, own, NATIVE_BM, 0, 0, 0, 0);
+    Vector close = workbench ? thunk_intuition_CloseWorkBench_m : thunk_intuition_CloseScreen;
+
+    allow_close = FALSE;
+    check(!call_a0(ctx, close, ms) && records(ctx) == 2 && pair_ok(ctx, ml, info, ms + M68K_SCR_BITMAP, 0),
+          "a refused close leaves the layer as it was");
+    ULONG lock = hold_lock(ctx, ml);
+    unsigned before = deletions;
+    allow_close = TRUE;
+    check(call_a0(ctx, close, ms) && deletions == before && records(ctx) == 1, "the close deletes no layer itself");
+    check_dead(ctx, ml, other);
+    hand_over(ctx, ml, lock);
+    check(pair_ok(ctx, other, own, NATIVE_BM, 0), "a layer on the program's list outlives the screen");
+    made[0].live = FALSE;
+
+    /* The next screen has the native address of the old one. */
+    ms = shadow_create_by_name(ctx, "Screen", &screen);
+    info = ms + M68K_SCR_LAYERINFO;
+    ULONG next = create(ctx, 3, info, ms + M68K_SCR_BITMAP, 0, 0, 0, 0);
+    check(next && records(ctx) == 2 && pair_ok(ctx, next, info, ms + M68K_SCR_BITMAP, 0) &&
+          !m68k_to_host_or_shadow(ctx, ml), "a screen at the same native address has only its own layer");
+    check(delete_layer(ctx, next) && delete_layer(ctx, other), "delete the layers that are left");
+    call_a0(ctx, layers_150, own);
+    call_a0(ctx, close, ms);
+    check(!records(ctx), "no record of a layer is left");
+    drop_dead(ctx, ml);
+}
+
+/* A context of its own: nothing of the other checks is in its memory. */
+static void check_program_layers(void)
+{
+    static struct M68KEmuContext ctx;
+    static BPTR handles[4];
+
+    ctx.mem = calloc(1, MEM_SIZE);
+    if (!ctx.mem) abort();
+    ctx.mem_size = MEM_SIZE;
+    ctx.handles = handles;
+    ctx.num_handles = COUNT(handles);
+    heap_next = HEAP_START;
+    heap_again = 0;
+    public_screens.wb.psn_Screen = &screen;
+    shadow_register(&ctx, NATIVE_BM, &native_bm, shadow_find_layout("BitMap")->shadow_type);
+    shadow_register(&ctx, SUPER_BM, &native_super, shadow_find_layout("BitMap")->shadow_type);
+    put16(ctx.mem + PLANAR_BM, 0, 2);
+    put16(ctx.mem + PLANAR_BM, 2, 4);
+    ctx.mem[PLANAR_BM + 5] = 1;
+    m68k_write32(&ctx, PLANAR_BM + 8, PLANES);
+
+    ULONG ms = shadow_create_by_name(&ctx, "Screen", &screen);
+    ULONG info = new_list(&ctx);
+    const ULONG start = heap_next;
+    check_created(&ctx, ms + M68K_SCR_LAYERINFO, ms + M68K_SCR_BITMAP, screen.RastPort.BitMap);
+    heap_next = start;
+    check_created(&ctx, ms + M68K_SCR_LAYERINFO, NATIVE_BM, &native_bm);
+    heap_next = start;
+    check_created(&ctx, info, NATIVE_BM, &native_bm);
+    heap_next = start;
+    check_kept(&ctx, info);
+    check_replaced(&ctx, ms + M68K_SCR_LAYERINFO);
+    check_raw_bitmap(&ctx, ms + M68K_SCR_LAYERINFO);
+    check_raw_bitmap(&ctx, info);
+    check_raw_list(&ctx);
+    check_no_space(&ctx, ms + M68K_SCR_LAYERINFO, NULL);
+    check_no_space(&ctx, info, LAYERS_BACKFILL);
+    own_list.BlankHook = no_fill();
+    check_no_space(&ctx, info, no_fill());
+    call_a0(&ctx, layers_150, info);
+    heap_next = start;
+    check_disposed(&ctx, ms);
+    check(!delete_layer(&ctx, 0) && !delete_layer(&ctx, RAW_LIST), "DeleteLayer refuses what is no layer");
+    allow_close = TRUE;
+    call_a0(&ctx, thunk_intuition_CloseScreen, ms);
+    heap_next = start;
+    check_closed(&ctx, FALSE);
+    heap_next = start;
+    check_closed(&ctx, TRUE);
+    for (UWORD i = 0; i < ctx.num_shadows; i++)
+        if (ctx.shadow_map[i].type == SHADOW_OWNRP)
+            free(ctx.shadow_map[i].native_ptr);
+    free(ctx.mem);
+}
+
 int main(void)
 {
     static struct M68KEmuContext ctx;
@@ -2940,7 +3658,7 @@ int main(void)
             for (int i = 0; i < 4; i++)
                 check_address_reused(&ctx, i & 1, i & 2);
             check_message_taken(&ctx);
-            check_layer_reuse(&ctx, ms);
+            check_layer_reuse(&ctx);
             check_screen_layer(&ctx, ms, "a layer on a screen the program opened gets its native BitMap");
             check_box_round_trip(&ctx, ms);
             check_child_border(&ctx, ms);
@@ -2959,6 +3677,7 @@ int main(void)
                 check_no_links(&ctx, i & 1, (i & 2) ? WM_ICONIFY : 0);
             check_bar_layer(&ctx, ms);
             check_no_bitmap(&ctx);
+            check_program_layers();
         }
     }
 

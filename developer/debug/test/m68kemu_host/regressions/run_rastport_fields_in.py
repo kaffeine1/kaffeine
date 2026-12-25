@@ -11,6 +11,7 @@ import shlex
 import subprocess  # nosec B404 - the developer selects the host compiler
 import tempfile
 
+from run_callbacks import installed
 from run_rastport_area_pattern import extract_function, graphics_table
 
 
@@ -42,7 +43,7 @@ def prepare(source, output):
     constants.append(re.search(r'(?m)^#\s+define BNULL\b.*', fast)[0])
     constants.append(re.search(r'(?m)^#\s+define MKBADDR\b.*', fast)[0])
     for path, names in (
-        (native / 'utility/tagitem.h', r'TAG_(DONE|IGNORE|MORE|USER)'),
+        (native / 'utility/tagitem.h', r'TAG_(DONE|IGNORE|MORE|SKIP|USER)'),
         (native / 'intuition/screens.h', r'SA_\w+|SHOWTITLE|CUSTOMBITMAP|CUSTOMSCREEN|WBENCHSCREEN'),
         (native / 'reaction/reaction.h', r'REACTION_Dummy'),
         (native / 'classes/window.h', r'WINDOW_(Dummy|Window)|WM_(CLOSE|ICONIFY)'),
@@ -50,9 +51,11 @@ def prepare(source, output):
         (native / 'graphics/gfx.h', r'BMA_DEPTH'),
         (native / 'graphics/clip.h', r'LAYERCOMPOSITED'),
         (native / 'graphics/layers.h', r'LAYER(REFRESH|UPDATING|SUPER)'),
-        (native / 'intuition/intuition.h', r'IDCMP_(NEWSIZE|CHANGEWINDOW|REFRESHWINDOW)|WFLG_(BACKDROP|GIMMEZEROZERO|WINDOWREFRESH|RMBTRAP|REPORTMOUSE)'),
+        (native / 'intuition/intuition.h', r'WA_(Dummy|IDCMP|Flags)|IDCMP_(NEWSIZE|CHANGEWINDOW|REFRESHWINDOW)|WFLG_(BACKDROP|GIMMEZEROZERO|WINDOWREFRESH|RMBTRAP|REPORTMOUSE)'),
         (m68k / 'm68kemu_offsets.h', r'M68K_CR_\w+|M68K_SIZEOF_CLIPRECT'),
-        (native / 'graphics/modeid.h', r'INVALID_ID'),
+        (native / 'graphics/layersext.h', r'LA_(AROS|Dummy|ShapeHook|BackfillHook|SuperBitMap|InFrontOf|Behind|ChildOf)'),
+        (native / 'graphics/modeid.h', r'INVALID_ID|BIDTAG_(SourceID|MonitorID|DIPFMustHave|DIPFMustNotHave)'),
+        (native / 'libraries/asl.h', r'ASL_TB|ASLSM_(InitialDisplayID|PropertyFlags|PropertyMask)'),
         (native / 'graphics/text.h', r'FS_NORMAL|FP[BF]_(ROMFONT|DESIGNED)'),
         (m68k / 'm68kemu_offsets.h', r'M68K_SCR_\w+|M68K_SIZEOF_SCREEN'),
         (m68k / 'm68kemu_offsets.h', r'M68K_(WIN|LAYER)_\w+|M68K_RP_(LAYER|BITMAP)|'
@@ -74,6 +77,7 @@ def prepare(source, output):
     gfx = (native / 'graphics/gfx.h').read_text(encoding='latin-1')
     constants.append(re.search(r'(?m)^typedef .*\bPLANEPTR;', gfx)[0])
     for text, name in ((gfx, 'BitMap'), (header.read_text(), 'M68KFileHandle'),
+                       (header.read_text(), 'M68KProgramLayer'),
                        (thunk_text, 'M68KBitMapView')):
         constants.append(re.search(r'(?m)^struct ' + name + r'\s*\{[^}]*\};', text)[0])
     # Use the generated rp field and its real pointer conversion on the small copy.
@@ -114,7 +118,8 @@ def prepare(source, output):
         'm68k_layer_borrowed', 'child_window_copy', 'layer_bounds_out', 'layer_links_out', 'layer_fields',
         'screen_bar_ref', 'm68k_rp_remove', 'layer_links_drop',
         'm68k_layer_release', 'm68k_layer_disown', 'm68k_method_rp', 'm68k_layer_refresh', 'layer_owned',
-        'layer_supersede', 'm68k_layer_shadow',
+        'layer_supersede', 'layer_pair_new', 'm68k_layer_shadow',
+        'm68k_program_layer_shadow', 'm68k_program_layers_dead',
         'window_layer_copy', 'window_refresh_flags', 'layer_clips_out', 'window_refresh',
         'window_layer_box_out', 'window_box_out', 'imsg_window_out',
         'setup_window_shadow', 'window_close_native', 'm68k_window_shadow', 'sync_window_box',
@@ -153,13 +158,30 @@ def prepare(source, output):
     parts.extend(extract_function(thunks, name) for name in (
         'screen_forget', 'workbench_screen', 'thunk_intuition_CloseScreen',
         'thunk_intuition_CloseWorkBench_m', 'thunk_intuition_GetScreenData_m'))
-    layers = thunk_text.split('m68kemu_thunks_layers_manual[] = {', 1)[1].split('};', 1)[0]
-    vectors = dict(re.findall(r'\{\s*(\d+),\s*(\w+)\s*\}', layers))
+    parts.append(extract_function(runtime, 'm68k_native_out'))
+    parts.extend(extract_function(shadow, name) for name in (
+        'm68k_to_native_taglist_typed', 'm68k_to_native_taglist'))
+    parts.extend(extract_function(m68k / 'm68kemu_tags.c', name) for name in (
+        'item_ok', 'next_item', 'm68k_next_tag'))
     parts.append(re.search(r'(?m)^struct M68KLayerBitMaps\b[^\n]*', thunk_text)[0])
     parts.extend(extract_function(thunks, name) for name in (
-        'layer_info', 'layer_native_bitmap', 'layer_screen_bitmap', 'layer_bitmaps'))
-    for slot in ('36', '60', '90', '132', '168'):
-        parts.append(extract_function(thunks, vectors[slot]))
+        'layer_program_hook', 'layer_backfill',
+        'layer_info', 'layer_native_bitmap', 'layer_screen_bitmap', 'layer_bitmaps',
+        'layer_program_bytes', 'layer_own_list', 'layer_screen_list'))
+    parts.append(re.search(r'(?m)^struct M68KNewLayer\s*\{[^}]*\};', thunk_text)[0])
+    parts.extend(extract_function(thunks, name) for name in (
+        'layer_begin', 'layer_start', 'layer_finish', 'layer_previous',
+        'layer_hook_tag', 'layer_tag_begin', 'layer_tags'))
+    for library, slots in (
+        ('layers', (36, 42, 48, 54, 60, 66, 72, 78, 84, 90, 96, 102, 108, 114, 120, 132, 138,
+                    150, 156, 162, 168, 174, 180, 186, 192, 198, 204, 210, 222, 228, 234, 240,
+                    246, 258, 264)),
+        ('graphics', (432, 438, 444, 450, 654))):
+        table = installed(m68k, library)
+        for slot in slots:
+            path, name = table[slot]
+            parts.append(extract_function(path, name))
+            parts.append(f'#define {library}_{slot} {name}')
     parts.append(re.search(r'(?m)^struct screen_req\b[^}]*\};', thunk_text)[0])
     parts.append(extract_function(thunks, 'open_screen'))
 

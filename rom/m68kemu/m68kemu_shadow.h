@@ -11,7 +11,7 @@
 /* Manual shadow types used by the Intuition open thunks. */
 #define M68K_SHADOW_WINDOW 1
 #define M68K_SHADOW_SCREEN 5
-/* A borrowed Layer followed by its RastPort. The generated Layer stands alone. */
+/* A Layer of a pair, followed by its RastPort. The generated Layer stands alone. */
 #define M68K_SHADOW_LAYER 401
 
 /* Field types */
@@ -43,6 +43,7 @@ struct M68KStructLayout {
 
 struct M68KEmuContext;
 struct Layer;
+struct Layer_Info;
 struct Screen;
 struct MsgPort;
 struct Process;
@@ -67,6 +68,8 @@ void shadow_destroy(struct M68KEmuContext *ctx,
                     ULONG m68k_addr);
 
 ULONG m68k_layer_shadow(struct M68KEmuContext *ctx, struct Layer *layer, ULONG owner);
+ULONG m68k_program_layer_shadow(struct M68KEmuContext *ctx, struct Layer *layer);
+void m68k_program_layers_dead(struct M68KEmuContext *ctx, const struct Layer_Info *li);
 void m68k_layer_release(struct M68KEmuContext *ctx, ULONG addr);
 void m68k_layer_disown(struct M68KEmuContext *ctx, ULONG addr);
 ULONG m68k_layer_pair(struct M68KEmuContext *ctx, const struct Layer *l);

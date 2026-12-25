@@ -100,7 +100,8 @@ struct ColorMap;
 struct ViewPort { struct ColorMap *ColorMap; };
 struct RastPort { struct BitMap *BitMap; };
 struct Screen { WORD LeftEdge, TopEdge, Width, Height; UWORD Flags; STRPTR Title;
-                struct ViewPort ViewPort; struct RastPort RastPort; };
+                struct ViewPort ViewPort; struct RastPort RastPort;
+                struct Layer_Info { int unused; } LayerInfo; };
 struct Window { ULONG Flags; };
 struct M68KStructLayout { UWORD shadow_type; };
 struct Cpu { ULONG d[8], a[8]; };
@@ -277,6 +278,7 @@ static void m68k_sem_init(const struct M68KEmuContext *c, ULONG ss) {}
 static void m68k_screen_extras(struct M68KEmuContext *ctx, ULONG ms, struct Screen *s) {}
 static void note_screen_in_bases(struct M68KEmuContext *ctx, ULONG ms, BOOL opened) {}
 static void pens_forget(struct M68KEmuContext *ctx, struct ColorMap *cm) {}
+static void m68k_program_layers_dead(const struct M68KEmuContext *ctx, const struct Layer_Info *li) {}
 static void rp_state_out(struct M68KEmuContext *ctx, ULONG mrp, struct RastPort *rp, BOOL font) {}
 static ULONG m68k_next_tag(struct M68KEmuContext *ctx, ULONG *state)
 {

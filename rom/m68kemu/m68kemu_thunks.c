@@ -7172,6 +7172,7 @@ static IPTR thunk_intuition_CloseScreen(struct M68KEmuContext *ctx, void *cpu)
     if (scr)
     {
         struct ColorMap *cm = scr->ViewPort.ColorMap;
+        const struct Layer_Info *li = &scr->LayerInfo;
         BOOL ok = CloseScreen(scr);
         if (ctx->trace_calls)
             bug("[m68kemu] CloseScreen %08lx -> %d\n", (unsigned long)ms, (int)ok);
@@ -7187,6 +7188,7 @@ static IPTR thunk_intuition_CloseScreen(struct M68KEmuContext *ctx, void *cpu)
                 M68KEmu_HeapFree(ctx, ctx->plane_base, ctx->plane_size * ctx->plane_depth);
             ctx->plane_base = 0; ctx->plane_screen = NULL;
         }
+        m68k_program_layers_dead(ctx, li);
         screen_forget(ctx, scr);
         return (IPTR)ok;
     }
@@ -7239,10 +7241,12 @@ static IPTR thunk_intuition_CloseWorkBench_m(struct M68KEmuContext *ctx, void *c
     struct Screen *scr = workbench_screen(&cm);
     if (!scr)
         return FALSE;
+    const struct Layer_Info *li = &scr->LayerInfo;
     LONG closed = CloseWorkBench();
     if (closed)
     {
         pens_forget(ctx, cm);
+        m68k_program_layers_dead(ctx, li);
         screen_forget(ctx, scr);
     }
     return (IPTR)closed;
@@ -7941,7 +7945,7 @@ ULONG m68k_layer_pair(struct M68KEmuContext *ctx, const struct Layer *l)
     return 0;
 }
 
-/* Only a borrowed Layer has space for a RastPort after it. */
+/* Only a Layer of a pair has space for a RastPort after it. */
 static BOOL m68k_layer_borrowed(const struct M68KEmuContext *ctx, ULONG ml)
 {
     for (UWORD i = 0; i < ctx->num_shadows; i++)
@@ -7960,8 +7964,9 @@ static void layer_links_out(struct M68KEmuContext *ctx, ULONG ml)
 
 /* The caller has the layer from this very call. The links to the
    window, the Layer_Info, a SuperBitMap and the layers in front and behind
-   stay zero: what they name can go while the pair stays. Two exceptions
-   have writers of their own: layer_answer() and m68k_screen_bar(). */
+   stay zero: what they name can go while the pair stays. Three exceptions
+   have writers of their own: layer_answer(), m68k_screen_bar() and, for the
+   Layer_Info and SuperBitMap of a program's own layer, layer_finish(). */
 static void layer_fields(struct M68KEmuContext *ctx, ULONG ml, const struct Layer *l)
 {
     ULONG mrp = ml + M68K_SIZEOF_LAYER_SHADOW;
@@ -8071,42 +8076,93 @@ static void layer_clips_out(struct M68KEmuContext *ctx, const struct Layer *l,
 }
 
 /* Both addresses live in one allocation. Only the native layer owns the
-   actual RastPort. Seed the pen state once, preserving later program writes. */
+   actual RastPort. Seed the pen state once, preserving later program writes.
+   With no owner the new pair is its own. */
+static ULONG layer_pair_new(struct M68KEmuContext *ctx, struct Layer *layer, ULONG owner)
+{
+    ULONG size = M68K_SIZEOF_LAYER_SHADOW + M68K_SIZEOF_RASTPORT;
+    UWORD type = M68K_SHADOW_LAYER;
+    ULONG ml = M68KEmu_HeapAlloc(ctx, size, MEMF_CLEAR);
+    if (!ml)
+        return 0;
+    /* A draw after close may have made a twin in this free block. */
+    m68k_own_rps_freed(ctx, ml, ml + size);
+    ULONG mrp = ml + M68K_SIZEOF_LAYER_SHADOW;
+    if (!shadow_register(ctx, ml, layer, type) ||
+        !shadow_register(ctx, mrp, layer->rp, SHADOW_NATIVE_RP))
+    {
+        shadow_remove(ctx, ml);
+        M68KEmu_HeapFree(ctx, ml, size);
+        return 0;
+    }
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == ml)
+        {
+            ctx->shadow_map[i].layer_owner = owner ? owner : ml;
+            ctx->shadow_map[i].child_window = child_window_copy(ctx, owner);
+        }
+    layer_supersede(ctx, layer, ml);
+    rp_state_out(ctx, mrp, layer->rp, TRUE);
+    layer_links_out(ctx, ml);
+    /* Private to the program. Only here: a refresh may find it held. */
+    m68k_sem_init(ctx, ml + M68K_LAYER_LOCK);
+    return ml;
+}
+
 ULONG m68k_layer_shadow(struct M68KEmuContext *ctx, struct Layer *layer, ULONG owner)
 {
     if (!owner || !layer || !layer->rp)
         return 0;
     ULONG ml = layer_owned(ctx, layer, owner);
-    if (!ml)
-    {
-        ULONG size = M68K_SIZEOF_LAYER_SHADOW + M68K_SIZEOF_RASTPORT;
-        UWORD type = M68K_SHADOW_LAYER;
-        if (!(ml = M68KEmu_HeapAlloc(ctx, size, MEMF_CLEAR)))
-            return 0;
-        /* A draw after close may have made a twin in this free block. */
-        m68k_own_rps_freed(ctx, ml, ml + size);
-        ULONG mrp = ml + M68K_SIZEOF_LAYER_SHADOW;
-        if (!shadow_register(ctx, ml, layer, type) ||
-            !shadow_register(ctx, mrp, layer->rp, SHADOW_NATIVE_RP))
-        {
-            shadow_remove(ctx, ml);
-            M68KEmu_HeapFree(ctx, ml, size);
-            return 0;
-        }
-        for (UWORD i = 0; i < ctx->num_shadows; i++)
-            if (ctx->shadow_map[i].m68k_addr == ml)
-            {
-                ctx->shadow_map[i].layer_owner = owner;
-                ctx->shadow_map[i].child_window = child_window_copy(ctx, owner);
-            }
-        layer_supersede(ctx, layer, ml);
-        rp_state_out(ctx, mrp, layer->rp, TRUE);
-        layer_links_out(ctx, ml);
-        /* Private to the program. Only here: a refresh may find it held. */
-        m68k_sem_init(ctx, ml + M68K_LAYER_LOCK);
-    }
+    if (!ml && !(ml = layer_pair_new(ctx, layer, owner)))
+        return 0;
     layer_fields(ctx, ml, layer);
     return ml;
+}
+
+/* The pair of a layer that the program made just now. m68k_layer_release()
+   with the address of the pair ends it. */
+ULONG m68k_program_layer_shadow(struct M68KEmuContext *ctx, struct Layer *layer)
+{
+    ULONG ml = layer_pair_new(ctx, layer, 0);
+    if (ml)
+        layer_fields(ctx, ml, layer);
+    return ml;
+}
+
+/* The Layer_Info goes and leaves these layers of the program behind. They
+   cannot be used any more, but the program can still have their addresses.
+   The copy keeps its block and gives no native layer, the port becomes one
+   of the program's own over an empty BitMap, made of the zeros in the copy.
+   rp goes on naming it, or a program that draws through the layer would
+   write to address zero. Another task can hold or wait for the Lock of the
+   copy: it stays. The record goes, as a new Layer_Info can get the same
+   native address. */
+void m68k_program_layers_dead(struct M68KEmuContext *ctx, const struct Layer_Info *li)
+{
+    struct M68KProgramLayer **link = &ctx->program_layers, *layer;
+
+    while ((layer = *link))
+    {
+        ULONG ml = layer->ml, mrp = ml + M68K_SIZEOF_LAYER_SHADOW;
+
+        if (layer->li != li)
+        {
+            link = &layer->next;
+            continue;
+        }
+        layer_retire(ctx, ml);
+        for (UWORD i = 0; i < ctx->num_shadows; i++)
+            if (ctx->shadow_map[i].m68k_addr == ml)
+                ctx->shadow_map[i].native_ptr = NULL;
+        m68k_rp_remove(ctx, mrp);
+        m68k_write32(ctx, mrp + M68K_RP_LAYER, 0);
+        m68k_write32(ctx, mrp + M68K_RP_BITMAP, ml + M68K_LAYER_WINDOW);
+        memset(ctx->mem + ml, 0, M68K_LAYER_LOCK);
+        m68k_write32(ctx, ml + M68K_LAYER_RP, mrp);
+        *link = layer->next;
+        FreeVec(layer);
+    }
 }
 
 /* Count the visitors of a foreign screen. The last one to go takes the bar
@@ -14603,6 +14659,119 @@ static BOOL layer_bitmaps(struct M68KEmuContext *ctx, void *cpu,
     return maps->bm != NULL;
 }
 
+static BOOL layer_program_bytes(const struct M68KEmuContext *ctx, const void *native)
+{
+    const UBYTE *p = (const UBYTE *)native;
+
+    return p >= ctx->mem && p < ctx->mem + ctx->mem_size;
+}
+
+/* A Layer_Info from NewLayerInfo(). The program holds a handle. */
+static BOOL layer_own_list(ULONG info)
+{
+    return info >= M68KEMU_HANDLE_BASE;
+}
+
+/* The Layer_Info of a Screen copy: its address has a record. */
+static BOOL layer_screen_list(const struct M68KEmuContext *ctx, ULONG info)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == info)
+            return !ctx->shadow_map[i].saved_addr_only &&
+                ctx->shadow_map[i].type == shadow_find_layout("Layer_Info")->shadow_type;
+    return FALSE;
+}
+
+/* A creator's call. On a Layer_Info of native code the new layer gets a
+   pair: a copy with the RastPort to draw through. Two kinds of layers keep
+   the plain copy without a port. On a Layer_Info that the program set up
+   with InitLayers() nothing tells the bridge when the layers end. And where
+   layer_bitmaps() passed the program's own bytes on, native code cannot
+   draw with them. */
+struct M68KNewLayer
+{
+    struct M68KLayerBitMaps maps;
+    struct M68KProgramLayer *record;
+    ULONG super;        /* address of the second BitMap */
+    BOOL pair;
+};
+
+/* Decides without writing anything. FALSE: the call returns zero. */
+static BOOL layer_begin(struct M68KEmuContext *ctx, void *cpu,
+    struct M68KNewLayer *n, ULONG super, ULONG hook)
+{
+    ULONG info = THUNK_A(0), bm = THUNK_A(1);
+
+    memset(n, 0, sizeof(*n));
+    n->super = super;
+    if (!m68k_to_host_or_shadow(ctx, info))
+        return FALSE;
+    if (!layer_bitmaps(ctx, cpu, &n->maps, super, hook))
+    {
+        if (layer_own_list(info) && m68k_in_mem(ctx, bm, 40))
+            m68k_log(ctx, "layer with flags %08lx refused on list %08lx: second BitMap %08lx, "
+                "BitMap %08lx has BytesPerRow %u, Rows %u, "
+                "Flags %02x, Depth %u, planes %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx",
+                (unsigned long)THUNK_D(4), (unsigned long)info, (unsigned long)super, (unsigned long)bm,
+                (unsigned)m68k_read16(ctx, bm), (unsigned)m68k_read16(ctx, bm + 2),
+                (unsigned)ctx->mem[bm + 4], (unsigned)ctx->mem[bm + 5],
+                (unsigned long)m68k_read32(ctx, bm + 8), (unsigned long)m68k_read32(ctx, bm + 12),
+                (unsigned long)m68k_read32(ctx, bm + 16), (unsigned long)m68k_read32(ctx, bm + 20),
+                (unsigned long)m68k_read32(ctx, bm + 24), (unsigned long)m68k_read32(ctx, bm + 28),
+                (unsigned long)m68k_read32(ctx, bm + 32), (unsigned long)m68k_read32(ctx, bm + 36));
+        return FALSE;
+    }
+    n->pair = (layer_own_list(info) || layer_screen_list(ctx, info)) &&
+        !layer_program_bytes(ctx, n->maps.bm);
+    return TRUE;
+}
+
+/* The last step before the native call. FALSE: do not make it. */
+static BOOL layer_start(struct M68KNewLayer *n)
+{
+    if (n->pair)
+        n->record = (struct M68KProgramLayer *)AllocVec(sizeof(*n->record), MEMF_CLEAR);
+    return !n->pair || n->record;
+}
+
+/* The program's address for the layer that the native call made. Without
+   space for a pair the layer goes again, and nothing may be filled on the
+   way: the program sees a call that failed. */
+static IPTR layer_finish(struct M68KEmuContext *ctx, void *cpu,
+    struct M68KNewLayer *n, struct Layer *l)
+{
+    struct M68KProgramLayer *record = n->record;
+    ULONG info = THUNK_A(0);
+    struct Layer_Info *li = (struct Layer_Info *)m68k_to_host_or_shadow(ctx, info);
+
+    if (!l)
+    {
+        FreeVec(record);
+        return 0;
+    }
+    record->li = li;
+    record->native = l;
+    record->ml = m68k_program_layer_shadow(ctx, l);
+    if (!record->ml)
+    {
+        BOOL own = layer_own_list(info);
+        struct Hook *hook = own ? InstallLayerInfoHook(li, LAYERS_NOBACKFILL) : NULL;
+
+        InstallLayerHook(l, LAYERS_NOBACKFILL);
+        DeleteLayer(0, l);
+        if (own)
+            InstallLayerInfoHook(li, hook);
+        FreeVec(record);
+        return 0;
+    }
+    m68k_write32(ctx, record->ml + M68K_SIZEOF_LAYER_SHADOW + M68K_RP_BITMAP, THUNK_A(1));
+    m68k_write32(ctx, record->ml + M68K_LAYER_INFO, info);
+    m68k_write32(ctx, record->ml + M68K_LAYER_SUPERBITMAP, n->maps.super ? n->super : 0);
+    record->next = ctx->program_layers;
+    ctx->program_layers = record;
+    return record->ml;
+}
+
 static IPTR layer_previous(struct M68KEmuContext *ctx, const struct Hook *hook)
 {
     if (hook == LAYERS_NOBACKFILL)
@@ -14619,8 +14788,11 @@ static IPTR thunk_layers_InstallLayerHook_m(struct M68KEmuContext *ctx, void *cp
 
 static IPTR thunk_layers_InstallLayerInfoHook_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    return layer_previous(ctx, InstallLayerInfoHook(layer_info(ctx, THUNK_A(0)),
-        layer_backfill(ctx, THUNK_A(1))));
+    struct Layer_Info *li = layer_info(ctx, THUNK_A(0));
+
+    if (!li)
+        return 0;
+    return layer_previous(ctx, InstallLayerInfoHook(li, layer_backfill(ctx, THUNK_A(1))));
 }
 
 static IPTR thunk_layers_DoHookClipRects_m(struct M68KEmuContext *ctx, void *cpu)
@@ -14634,51 +14806,59 @@ static IPTR thunk_layers_DoHookClipRects_m(struct M68KEmuContext *ctx, void *cpu
 
 static IPTR thunk_layers_CreateUpfrontLayer_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct M68KLayerBitMaps maps;
+    struct M68KNewLayer n;
     struct Layer *l;
 
-    if (!layer_bitmaps(ctx, cpu, &maps, THUNK_A(2), 0))
+    if (!layer_begin(ctx, cpu, &n, THUNK_A(2), 0) || !layer_start(&n))
         return 0;
-    l = CreateUpfrontLayer(layer_info(ctx, THUNK_A(0)), maps.bm,
-        THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), maps.super);
+    l = CreateUpfrontLayer(layer_info(ctx, THUNK_A(0)), n.maps.bm,
+        THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), n.maps.super);
+    if (n.pair)
+        return layer_finish(ctx, cpu, &n, l);
     return l ? shadow_create_by_name(ctx, "Layer", l) : 0;
 }
 
 static IPTR thunk_layers_CreateBehindLayer_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct M68KLayerBitMaps maps;
+    struct M68KNewLayer n;
     struct Layer *l;
 
-    if (!layer_bitmaps(ctx, cpu, &maps, THUNK_A(2), 0))
+    if (!layer_begin(ctx, cpu, &n, THUNK_A(2), 0) || !layer_start(&n))
         return 0;
-    l = CreateBehindLayer(layer_info(ctx, THUNK_A(0)), maps.bm,
-        THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), maps.super);
+    l = CreateBehindLayer(layer_info(ctx, THUNK_A(0)), n.maps.bm,
+        THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), n.maps.super);
+    if (n.pair)
+        return layer_finish(ctx, cpu, &n, l);
     return l ? shadow_create_by_name(ctx, "Layer", l) : 0;
 }
 
 static IPTR thunk_layers_CreateUpfrontHookLayer_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct M68KLayerBitMaps maps;
+    struct M68KNewLayer n;
     struct Layer *l;
 
-    if (!layer_bitmaps(ctx, cpu, &maps, THUNK_A(2), THUNK_A(3)))
+    if (!layer_begin(ctx, cpu, &n, THUNK_A(2), THUNK_A(3)) || !layer_start(&n))
         return 0;
-    l = CreateUpfrontHookLayer(layer_info(ctx, THUNK_A(0)), maps.bm,
+    l = CreateUpfrontHookLayer(layer_info(ctx, THUNK_A(0)), n.maps.bm,
         THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4),
-        layer_backfill(ctx, THUNK_A(3)), maps.super);
+        layer_backfill(ctx, THUNK_A(3)), n.maps.super);
+    if (n.pair)
+        return layer_finish(ctx, cpu, &n, l);
     return l ? shadow_create_by_name(ctx, "Layer", l) : 0;
 }
 
 static IPTR thunk_layers_CreateBehindHookLayer_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct M68KLayerBitMaps maps;
+    struct M68KNewLayer n;
     struct Layer *l;
 
-    if (!layer_bitmaps(ctx, cpu, &maps, THUNK_A(2), THUNK_A(3)))
+    if (!layer_begin(ctx, cpu, &n, THUNK_A(2), THUNK_A(3)) || !layer_start(&n))
         return 0;
-    l = CreateBehindHookLayer(layer_info(ctx, THUNK_A(0)), maps.bm,
+    l = CreateBehindHookLayer(layer_info(ctx, THUNK_A(0)), n.maps.bm,
         THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4),
-        layer_backfill(ctx, THUNK_A(3)), maps.super);
+        layer_backfill(ctx, THUNK_A(3)), n.maps.super);
+    if (n.pair)
+        return layer_finish(ctx, cpu, &n, l);
     return l ? shadow_create_by_name(ctx, "Layer", l) : 0;
 }
 
@@ -14690,12 +14870,11 @@ static BOOL layer_hook_tag(ULONG tag)
 
 /* The same decision for a tag call. As in layers the last item of a kind
    counts, among the 256 that the list conversion takes. */
-static BOOL layer_tag_bitmaps(struct M68KEmuContext *ctx, void *cpu,
-    struct M68KLayerBitMaps *maps)
+static BOOL layer_tag_begin(struct M68KEmuContext *ctx, void *cpu, struct M68KNewLayer *n)
 {
     ULONG list = THUNK_A(2), super = 0, hook = 0, ti;
 
-    for (int n = 0; n < 256 && (ti = m68k_next_tag(ctx, &list)); n++)
+    for (int i = 0; i < 256 && (ti = m68k_next_tag(ctx, &list)); i++)
     {
         ULONG tag = m68k_read32(ctx, ti);
 
@@ -14704,7 +14883,7 @@ static BOOL layer_tag_bitmaps(struct M68KEmuContext *ctx, void *cpu,
         else if (tag == LA_SuperBitMap)
             super = m68k_read32(ctx, ti + 4);
     }
-    return layer_bitmaps(ctx, cpu, maps, super, hook);
+    return layer_begin(ctx, cpu, n, super, hook);
 }
 
 static struct TagItem *layer_tags(struct M68KEmuContext *ctx, ULONG addr, struct BitMap *super)
@@ -14728,39 +14907,43 @@ static struct TagItem *layer_tags(struct M68KEmuContext *ctx, ULONG addr, struct
 
 static IPTR thunk_layers_CreateUpfrontLayerTagList_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct M68KLayerBitMaps maps;
+    struct M68KNewLayer n;
     struct TagItem *tags;
     struct Layer *l;
 
-    if (!layer_tag_bitmaps(ctx, cpu, &maps))
+    if (!layer_tag_begin(ctx, cpu, &n))
         return 0;
     /* without its list the call would lose the hook that was checked */
-    tags = layer_tags(ctx, THUNK_A(2), maps.super);
+    tags = layer_tags(ctx, THUNK_A(2), n.maps.super);
     if (THUNK_A(2) && !tags)
         return 0;
-    l = CreateUpfrontLayerTagList(layer_info(ctx, THUNK_A(0)), maps.bm,
+    l = !layer_start(&n) ? NULL : CreateUpfrontLayerTagList(layer_info(ctx, THUNK_A(0)), n.maps.bm,
         THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), tags);
 
     if (tags) FreeVec(tags);
+    if (n.pair)
+        return layer_finish(ctx, cpu, &n, l);
     return m68k_native_out(ctx, l);
 }
 
 static IPTR thunk_layers_CreateBehindLayerTagList_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct M68KLayerBitMaps maps;
+    struct M68KNewLayer n;
     struct TagItem *tags;
     struct Layer *l;
 
-    if (!layer_tag_bitmaps(ctx, cpu, &maps))
+    if (!layer_tag_begin(ctx, cpu, &n))
         return 0;
     /* without its list the call would lose the hook that was checked */
-    tags = layer_tags(ctx, THUNK_A(2), maps.super);
+    tags = layer_tags(ctx, THUNK_A(2), n.maps.super);
     if (THUNK_A(2) && !tags)
         return 0;
-    l = CreateBehindLayerTagList(layer_info(ctx, THUNK_A(0)), maps.bm,
+    l = !layer_start(&n) ? NULL : CreateBehindLayerTagList(layer_info(ctx, THUNK_A(0)), n.maps.bm,
         THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), tags);
 
     if (tags) FreeVec(tags);
+    if (n.pair)
+        return layer_finish(ctx, cpu, &n, l);
     return m68k_native_out(ctx, l);
 }
 
@@ -14769,6 +14952,8 @@ static IPTR thunk_layers_ChangeLayerShape_m(struct M68KEmuContext *ctx, void *cp
     if (THUNK_A(2))
         return 0;
     struct Layer *l = THUNK_PTR(0);
+    if (!l)
+        return 0;
     APTR previous = ChangeLayerShape(l, THUNK_PTR(1), NULL);
     m68k_layer_refresh(ctx, l);
     return m68k_native_out(ctx, previous);
@@ -14784,6 +14969,8 @@ static IPTR thunk_layers_CollectPixelsLayer_m(struct M68KEmuContext *ctx, void *
 static IPTR thunk_layers_UpfrontLayer_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *l = THUNK_PTR(1);
+    if (!l)
+        return 0;
     IPTR result = UpfrontLayer(THUNK_A(0), l);
     m68k_layer_refresh(ctx, l);
     return result;
@@ -14792,6 +14979,8 @@ static IPTR thunk_layers_UpfrontLayer_m(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_layers_BehindLayer_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *l = THUNK_PTR(1);
+    if (!l)
+        return 0;
     IPTR result = BehindLayer(THUNK_A(0), l);
     m68k_layer_refresh(ctx, l);
     return result;
@@ -14800,6 +14989,8 @@ static IPTR thunk_layers_BehindLayer_m(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_layers_MoveLayer_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *l = THUNK_PTR(1);
+    if (!l)
+        return 0;
     IPTR result = MoveLayer(THUNK_A(0), l, THUNK_D(0), THUNK_D(1));
     m68k_layer_refresh(ctx, l);
     return result;
@@ -14808,6 +14999,8 @@ static IPTR thunk_layers_MoveLayer_m(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_layers_SizeLayer_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *l = THUNK_PTR(1);
+    if (!l)
+        return 0;
     IPTR result = SizeLayer(THUNK_A(0), l, THUNK_D(0), THUNK_D(1));
     m68k_layer_refresh(ctx, l);
     return result;
@@ -14816,6 +15009,8 @@ static IPTR thunk_layers_SizeLayer_m(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_layers_ScrollLayer_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *l = THUNK_PTR(1);
+    if (!l)
+        return 0;
     ScrollLayer(THUNK_A(0), l, THUNK_D(0), THUNK_D(1));
     m68k_layer_refresh(ctx, l);
     return 0;
@@ -14824,6 +15019,8 @@ static IPTR thunk_layers_ScrollLayer_m(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_layers_BeginUpdate_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *l = THUNK_PTR(0);
+    if (!l)
+        return 0;
     IPTR result = BeginUpdate(l);
     layer_clips_out(ctx, l, result ? l->ClipRect : NULL);
     m68k_layer_refresh(ctx, l);
@@ -14833,10 +15030,12 @@ static IPTR thunk_layers_BeginUpdate_m(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_layers_EndUpdate_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *l = THUNK_PTR(0);
+    if (!l)
+        return 0;
     /* A failed BeginUpdate, or a failed restart in InstallClipRegion, has
        already unlocked the layer and dropped the saved ClipRects. Ending
        that update would drop the layer's regular ClipRects as well. */
-    if (l && (l->Flags & LAYERUPDATING))
+    if (l->Flags & LAYERUPDATING)
         EndUpdate(l, THUNK_D(0));
     layer_clips_out(ctx, l, NULL);
     m68k_layer_refresh(ctx, l);
@@ -14845,9 +15044,48 @@ static IPTR thunk_layers_EndUpdate_m(struct M68KEmuContext *ctx, void *cpu)
 
 static IPTR thunk_layers_DeleteLayer_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    if (m68k_layer_borrowed(ctx, THUNK_A(1)))
+    ULONG ml = THUNK_A(1);
+    struct Layer *l = THUNK_PTR(1);
+
+    for (struct M68KProgramLayer **link = &ctx->program_layers; *link; link = &(*link)->next)
+    {
+        struct M68KProgramLayer *layer = *link;
+
+        if (layer->ml != ml)
+            continue;
+        /* A newer layer at the native address has retired this pair: the
+           older layer went away unseen. */
+        if (m68k_layer_pair(ctx, layer->native) != ml)
+        {
+            *link = layer->next;
+            FreeVec(layer);
+            return FALSE;
+        }
+        /* a layer that others are children of stays */
+        if (!DeleteLayer(THUNK_A(0), layer->native))
+            return FALSE;
+        *link = layer->next;
+        FreeVec(layer);
+        m68k_layer_release(ctx, ml);
+        return TRUE;
+    }
+    if (!l || layer_program_bytes(ctx, l) || m68k_layer_borrowed(ctx, ml))
         return FALSE;
-    return (IPTR)DeleteLayer(THUNK_A(0), THUNK_PTR(1));
+    return (IPTR)DeleteLayer(THUNK_A(0), l);
+}
+
+/* layers -150: DisposeLayerInfo(A0=li). The handle goes too, so a later
+   call with it finds no Layer_Info. */
+static IPTR thunk_layers_DisposeLayerInfo_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer_Info *li = THUNK_PTR(0);
+
+    if (!li)
+        return 0;
+    m68k_program_layers_dead(ctx, li);
+    DisposeLayerInfo(li);
+    m68k_bptr_drop(ctx, THUNK_A(0));
+    return 0;
 }
 
 /* layers -132: WhichLayer(A0=li, D0=x, D1=y): words, where the native
@@ -14855,12 +15093,14 @@ static IPTR thunk_layers_DeleteLayer_m(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_layers_WhichLayer_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer_Info *li = THUNK_PTR(0);
+    if (!li)
+        return 0;
     struct Layer *l = WhichLayer(li, (WORD)THUNK_D(0), (WORD)THUNK_D(1));
     ULONG ml = m68k_layer_pair(ctx, l);
     /* A GimmeZeroZero border or a requester names its window. That one can
        have closed unseen, so its address is only compared. They get the plain
-       copy, which has no port, and a program's own layer keeps the plain copy
-       its creator made. */
+       copy, which has no port, and a program's layer without a pair keeps the
+       plain copy its creator made. */
     if (l && !ml)
     {
         UWORD type = shadow_find_layout("Layer")->shadow_type;
@@ -14883,7 +15123,10 @@ static IPTR thunk_layers_WhichLayer_m(struct M68KEmuContext *ctx, void *cpu)
    their signs matter. */
 static IPTR thunk_layers_SortLayerCR_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    SortLayerCR(THUNK_PTR(0), (WORD)THUNK_D(0), (WORD)THUNK_D(1));
+    struct Layer *l = THUNK_PTR(0);
+    if (!l)
+        return 0;
+    SortLayerCR(l, (WORD)THUNK_D(0), (WORD)THUNK_D(1));
     return 0;
 }
 
@@ -14891,6 +15134,8 @@ static IPTR thunk_layers_MoveLayerInFrontOf_m(struct M68KEmuContext *ctx, void *
 {
     struct Layer *l = THUNK_PTR(0);
     struct Layer *other = THUNK_PTR(1);
+    if (!l || !other)
+        return 0;
     IPTR result = MoveLayerInFrontOf(l, other);
     m68k_layer_refresh(ctx, l);
     m68k_layer_refresh(ctx, other);
@@ -14909,6 +15154,8 @@ static IPTR thunk_layers_SwapBitsRastPortClipRect_m(struct M68KEmuContext *ctx, 
 static IPTR thunk_layers_InstallClipRegion_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *l = THUNK_PTR(0);
+    if (!l)
+        return 0;
     /* InstallClipRegion can end and restart an update. Hold a lock
        across the call and snapshot, even if the restart fails. */
     LockLayer(0, l);
@@ -14922,6 +15169,8 @@ static IPTR thunk_layers_InstallClipRegion_m(struct M68KEmuContext *ctx, void *c
 static IPTR thunk_layers_MoveSizeLayer_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *l = THUNK_PTR(0);
+    if (!l)
+        return 0;
     IPTR result = MoveSizeLayer(l, THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3));
     m68k_layer_refresh(ctx, l);
     return result;
@@ -14930,6 +15179,8 @@ static IPTR thunk_layers_MoveSizeLayer_m(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_layers_ScaleLayer_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *l = THUNK_PTR(0);
+    if (!l)
+        return 0;
     struct TagItem *tags = m68k_to_native_taglist(ctx, THUNK_A(1));
     IPTR result = ScaleLayer(l, tags);
     if (tags) FreeVec(tags);
@@ -14940,6 +15191,8 @@ static IPTR thunk_layers_ScaleLayer_m(struct M68KEmuContext *ctx, void *cpu)
 static IPTR thunk_layers_ChangeLayerVisibility_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *l = THUNK_PTR(0);
+    if (!l)
+        return 0;
     IPTR result = ChangeLayerVisibility(l, THUNK_D(0));
     m68k_layer_refresh(ctx, l);
     return result;
@@ -14958,6 +15211,7 @@ const struct M68KThunkEntry m68kemu_thunks_layers_manual[] = {
     { 90, thunk_layers_DeleteLayer_m },
     { 126, thunk_layers_SwapBitsRastPortClipRect_m },
     { 132, thunk_layers_WhichLayer_m },
+    { 150, thunk_layers_DisposeLayerInfo_m },
     { 168, thunk_layers_MoveLayerInFrontOf_m },
     { 174, thunk_layers_InstallClipRegion_m },
     { 180, thunk_layers_MoveSizeLayer_m },

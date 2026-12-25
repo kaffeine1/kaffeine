@@ -2425,14 +2425,42 @@ cleanup for `CloseScreen` and `CloseWorkBench`, NextScreen repair,
 allocation failure and a pending pen edit across short locks. The public
 list fixture also checks the bar holds released at list teardown.
 
-The layer hit cases distinguish a plain generated copy from a window
-pair at a reused native address. They guard the bytes after the short
+The layer hit cases distinguish the plain copy of a layer on a
+`Layer_Info` in program memory from a window pair at a reused native
+address. They guard the bytes after the short
 copy. A hit on a window gives the address in `Window.WLayer`. A hit on a
 GimmeZeroZero border or on a requester gives another one, whose `rp` is
 zero, and does not read the window, which can be closed. A relative move
 updates both pairs. A hit on a layer without a known owner creates no
 copy, nor does a bar hit before a visitor arrives or after the last
 unlock.
+
+A context of its own holds layers that the program makes. All six
+constructors run on a `Layer_Info` handle and on that of a Screen copy.
+Each layer has a port that leads to the native one, the addresses that the
+program gave, zero in `front` and `back` and a free lock, and `WhichLayer`
+gives the same address. `DeleteLayer` leaves no entry, block or record.
+The native double refuses to delete a layer that has a child: that layer
+works on and goes after the child. With no memory for the record, no space
+for the pair or no free entry for one of its halves, the call returns zero
+and the layer is deleted with no backfill on it or on the list, whose own
+hook comes back.
+A layer over the program's own bytes gets no port, on either list, and a
+list in program memory gives the plain copy or a handle as before. A
+refused BitMap is described in the log if the list is a handle, and not on
+the other lists.
+A layer that went away unseen loses its pair to a new one at the same
+native address. `DeleteLayer` on the old address reaches no double, and the
+new layer works on.
+
+After `DisposeLayerInfo`, and after `CloseScreen` and `CloseWorkBench` with
+a layer left, no layer is deleted. Every vector that takes a layer or a
+list is called on the live one first and must reach a double, and on the
+old address must reach none and return zero. The `rp` of the old copy
+still leads to the old port, which draws into an empty BitMap. A held
+lock with a waiting task goes on to that task and can be taken again. A
+new list and a new screen at the same native address do not find the old
+layer. A refused close changes nothing.
 
 ## Layer updates
 
@@ -4159,7 +4187,9 @@ opened and for a locked public one, and is refused with another
 `Layer_Info`, with `LAYERSUPER` and without a live Screen record.
 The tag calls also get a hook behind the 256 items that the list conversion
 takes, and a conversion without memory. `test-rastport-fields-in` checks the
-`sc_BitMap` with the real records of a Screen copy.
+`sc_BitMap` with the real records of a Screen copy, and the port and the
+end of a layer that the program made. Here a double stands for the pair,
+and the fixture checks which layers get one with a record.
 Without the layers overrides the doubles receive program hooks
 and the generated pointer conversion also changes the value one.
 

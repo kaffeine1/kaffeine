@@ -29,6 +29,7 @@ struct M68KEmuContext
     IPTR *handles;
     struct { ULONG m68k_addr; APTR native_ptr; UWORD type; BOOL saved_addr_only; } shadow_map[8];
     BOOL low_guard, trace_calls;
+    struct M68KProgramLayer *program_layers;
 };
 struct Registers { ULONG a[8], d[8]; };
 static UBYTE arena[0x20000];

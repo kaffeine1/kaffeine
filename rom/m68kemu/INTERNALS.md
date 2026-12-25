@@ -1336,7 +1336,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `m68kemu_thunks_gadtools_manual` | gadtools.library | 17 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_utility_manual` | utility.library | 22 | `m68kemu_thunks.c`, `m68kemu_tags.c` |
 | `m68kemu_thunks_locale_manual` | locale.library | 5 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_layers_manual` | layers.library | 27 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_layers_manual` | layers.library | 28 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_diskfont_manual` | diskfont.library | 4 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_iffparse_manual` | iffparse.library | 38 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_asl_manual` | asl.library | 8 | `m68kemu_thunks.c` |
@@ -1350,7 +1350,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `boopsi_tab` | "boopsi" pseudo-library | 1 | `m68kemu_boopsi.c` |
 | `clib_plain`, `clib_layout`, `clib_nodes`, `clib_listbrowser` | class libraries | 1, 3, 5, 6 | `m68kemu_boopsi.c` |
 
-The library tables together hold 512 entries.
+The library tables together hold 513 entries.
 The manual DOS entry at -204 takes precedence over the generated
 `WaitForChar()` entry.
 
@@ -1822,8 +1822,29 @@ copied check image. A class still owns its window and can retry through
 
 Before registering either address, `m68k_layer_shadow()` evicts twins
 created by late draws in the recycled block. A copied port resolves its
-Layer only through a borrowed or generated Layer entry. `DeleteLayer`
-refuses a borrowed address.
+Layer only through a paired or generated Layer entry. `DeleteLayer`
+refuses the address of a borrowed layer.
+
+A layer that the program makes on a `Layer_Info` from `NewLayerInfo()`,
+or on the one in a Screen copy, gets such a pair as well. It owns itself:
+`m68k_program_layer_shadow()` records the pair's own address as its
+owner, so no window or screen finds or releases it. `layer_finish()`
+writes the addresses that the program gave into `LayerInfo`,
+`SuperBitMap` and the port's `BitMap`, once. A second BitMap that native
+code did not get reads zero, and so do `front` and `back`. All six
+constructors return the address of the pair. A record in
+`ctx->program_layers` holds the native layer and its native `Layer_Info`,
+which is only compared. `DeleteLayer` makes the native call for such a
+layer and ends the pair and the record only if layers deleted it: a layer
+with children is refused and works on. If there is no space for the pair,
+the constructor deletes the new layer again, without a backfill on the
+layer or on a `Layer_Info` from `NewLayerInfo()`, and returns zero.
+
+Two kinds of layers have no pair and no record, and keep the plain copy or
+the handle that they had before: every layer on a `Layer_Info` that the
+program set up with `InitLayers()`, and a layer over the program's own
+bytes, for which see the exception for `LAYERS_NOBACKFILL` under
+[Known Limitations](#known-limitations).
 
 `m68k_layer_shadow()` seeds the drawing state once. `layer_fields()`
 refreshes the bounds, flags and scroll offsets, for a layer that the
@@ -1831,7 +1852,8 @@ caller has from the same call. The port's BitMap is the one in the copy
 of the window's screen, or of the screen whose title bar it is, set with
 the pair. These two links lead out of a pair. `Layer.Window`, LayerInfo,
 SuperBitMap and the layers in front and behind read zero, as their
-copies can go while the pair stays. There are two exceptions. `front`
+copies can go while the pair stays. There are two exceptions in a
+borrowed pair. `front`
 answers a depth call until the next library call, below. The title bar of
 a screen that the program opened names the Layer_Info in the program's
 Screen copy, which goes at the same time. Library calls on that address
@@ -1938,9 +1960,9 @@ As at open, the bridge subtracts the extra border space from the outer
 size. `ChangeWindowBox` passes the requested dimensions through unchanged,
 so reusing the reported size after each message can shrink a grown window.
 
-`CloseWindow` and `FreeSysRequest` release the pair before they destroy
-the window's copy. `m68k_layer_release()` finds it by the recorded
-program address of the window. No other close releases one. When
+`CloseWindow` and `FreeSysRequest` release a window's pair before they
+destroy the window's copy. `m68k_layer_release()` finds it by the recorded
+program address of the window. No other close releases it. When
 `window.class` has closed a window in `WM_CLOSE`, `WM_ICONIFY` or
 disposal, `window_unmap()` destroys the window's copy, but a program
 dispatcher around that call can still read the pair through addresses it
@@ -1967,6 +1989,24 @@ title bar has a screen as its owner and is not held to that rule: it is
 released with the screen's hold on it. The window record has no such
 mark, so that lookup still finds the old window copy first, and an
 object's answer gives that copy.
+
+`DisposeLayerInfo`, and a `CloseScreen` or `CloseWorkBench` that
+succeeds, can leave layers of the program behind. Native code keeps them,
+as nothing deletes them. `m68k_program_layers_dead()` retires their pairs
+and also takes the native pointer out of the entry of the Layer, so the
+program's address gives no native layer, and never the bytes there. The
+thunks that take a layer then return zero without a native call. The
+port loses its entry and becomes a RastPort of the program over an empty
+BitMap. The copy keeps its block, its Lock, which another task can hold
+or wait for, and in `rp` the address of that port. A program that goes on
+drawing through the layer then draws nothing. The rest of the copy reads
+zero. The record is freed, since the next `Layer_Info` can have the same
+native address. `DisposeLayerInfo` also drops the handle, so the thunks
+that take a `Layer_Info` get NULL for it and return zero too.
+
+If a layer went away unseen and the program made a new one at the same
+native address, the new pair has retired the old one. `DeleteLayer` on the
+old address only drops its record and returns zero.
 
 Limit: `native_to_m68k()` with type 0, for a pointer that an attribute
 or a method returns, has a bare address and cannot tell that it is a
@@ -2044,7 +2084,7 @@ native close and retires the identified screen on success.
 **layers.library** (`m68kemu_thunks.c`)
 
 The manual depth, move, size, scroll, clip, shape, scale, visibility
-and BeginUpdate/EndUpdate calls refresh the borrowed copy after the
+and BeginUpdate/EndUpdate calls refresh the paired copy after the
 native call, unless it belongs to a child window.
 `MoveLayerInFrontOf` refreshes both arguments. A refused
 shape callback still returns zero without a native call. No refresh walks
@@ -2060,9 +2100,9 @@ the layer is only compared with the entries: the window can have closed
 where the bridge did not see it. A hit on an unmapped window, on a bar
 without a live pair or on any other layer the bridge cannot place
 returns zero. Nothing tells the bridge when to retire a plain copy.
-Creation and native deletion of a program's own layers are unchanged.
-Their standalone copies receive no paired writes, and a hit on such a
-layer returns the copy its creator made.
+A hit on a layer that the program made returns the address its creator
+gave. The standalone copy of a layer without a pair receives no paired
+writes.
 
 **graphics.library** (`m68kemu_thunks.c`)
 
@@ -2404,10 +2444,10 @@ are set through `ts->ccr_val`.
 
 ### Auto-Generated Thunk Type Translations
 
-`m68kemu_thunks_gen.c` holds 743 thunks for 17 libraries
+`m68kemu_thunks_gen.c` holds 742 thunks for 17 libraries
 (`m68kemu_all_gen_libs_count`): asl 8, commodities 29, cybergraphics 22,
 datatypes 30, diskfont 3, dos 111, exec 72, expansion 22, gadtools 15, graphics
-164, icon 21, iffparse 40, intuition 122, keymap 4, layers 15, locale 24,
+164, icon 21, iffparse 40, intuition 122, keymap 4, layers 14, locale 24,
 utility 41. The generator (`m68kemu_thunkgen.py`) classifies each parameter from
 the NDK prototype:
 
@@ -2427,8 +2467,10 @@ Return values: the 425 names in `VOID_FUNCTIONS` return 0; the 21 functions in
 `LockPubScreen`, `CreateGadgetA`, `CreateMenusA`, ...) wrap the result with
 `shadow_create_by_name()`; a `BPTR` result goes through `m68k_bptr_out()`;
 anything else is cast to IPTR and translated by the dispatcher. `SKIP_LIBRARIES`
-(78 names) and `SKIP_FUNCTIONS` (199 names, the manually implemented and the
-private ones) are left out.
+(78 names) and `SKIP_FUNCTIONS` (200 names, the manually implemented and the
+private ones) are left out. `CHECKED_ARGS` names the calls that take a layer
+or a `Layer_Info` which can be gone while the program still has its address:
+their thunk returns zero when the argument gives no native object.
 
 A generated thunk passes a scalar with all 32 bits of the register, and the
 native prototype decides how many count. AmigaOS reads some arguments as a byte
@@ -2493,9 +2535,9 @@ A flat array in `M68KEmuContext`:
 struct {
     ULONG m68k_addr; void *native_ptr; UWORD type;
     UBYTE streams_valid;        /* a Process entry: its streams were written once */
-    UBYTE saved_addr_only;      /* the older Task, port or borrowed Layer after native address reuse */
+    UBYTE saved_addr_only;      /* the older Task, port or paired Layer after native address reuse */
     UBYTE child_window;         /* a Window with a parent, or a Layer copy of one */
-    ULONG layer_owner;          /* owner address of a borrowed Layer */
+    ULONG layer_owner;          /* owner address of a paired Layer, its own for a program's */
     ULONG window_layer;         /* the Layer copy made for this Window */
     ULONG clip_addr, clip_bytes; /* program heap block for refresh rectangles */
     ULONG bar_refs;             /* visitors of a foreign Screen */
@@ -2592,7 +2634,7 @@ Hand-assigned type tags: 1 Window, 3 RastPort, 4 MsgPort, 5 Screen, 6 ViewPort,
 9 DrawInfo pen table, 12 DosList copy, 13 font glyph block, 14 program-owned
 RastPort twin, 17 ExecBase list, 18 ExAllControl, 19 port twin, 31 BOOPSI object,
 32 BOOPSI class, 33 BOOPSI label node, 34 DiskObject, 36 DevProc, 40 AreaInfo,
-41 TmpRas, 42 TextAttr, 401 borrowed Layer. The generated Layer (172)
+41 TmpRas, 42 TextAttr, 401 paired Layer. The generated Layer (172)
 has room only for the Layer itself. The generated layouts are numbered
 20–316 in table order (`gen_shadow_layouts.py` reserves 0–19). Some
 manual tags still share numbers with generated layouts (31 `AreaInfo`,
@@ -3902,7 +3944,7 @@ stub remaining installed for that level).
   Translations](#auto-generated-thunk-type-translations); without a prototype the
   generator falls back to register class (A registers are pointers, D registers
   scalars unless listed in `DPTR_OVERRIDES`)
-- **Skip lists**: `SKIP_LIBRARIES` (78), `SKIP_FUNCTIONS` (199), `VOID_FUNCTIONS`
+- **Skip lists**: `SKIP_LIBRARIES` (78), `SKIP_FUNCTIONS` (200), `VOID_FUNCTIONS`
   (425)
 
 ### gen_offset_extractor.py and gen_shadow_layouts.py
@@ -4210,7 +4252,13 @@ Messages the code prints mark the first group.
   `Layer_Info` of that same screen. On another `Layer_Info` the layer could
   outlive the screen and its native BitMap, so the call returns zero. A
   layer on a screen's own `Layer_Info` must be deleted before the screen
-  closes, as on AmigaOS. The bridge does not track it.
+  closes, as on AmigaOS. A layer that is left there cannot be used
+  afterwards, and native code never frees it. The same holds for the layers
+  of a `Layer_Info` from `NewLayerInfo` that the program disposes of first.
+- Each live layer of the program with a pair takes two entries of the shadow
+  registry, one for the copy and one for the port. If two are not free, the
+  constructor returns zero. A layer left behind keeps one, and its port
+  takes the other again when the program draws through it.
 - `LAYERSUPER` needs two native BitMaps, and `sc_BitMap` is refused as
   either of them. On a screen that the program did not open, the call used
   to return a layer whose super BitMap never showed. It returns zero now.
@@ -4219,8 +4267,8 @@ Messages the code prints mark the first group.
   `LAYERSUPER`, the four constructors that take a hook still pass on a
   BitMap that is refused otherwise, as the address of the program's bytes.
   Native code reads a wrong size from it and must not draw through the
-  layer. At most the layer clips what the program draws through a RastPort
-  of its own.
+  layer, so the layer has no port: its `rp` reads zero. At most the layer
+  clips what the program draws through a RastPort of its own.
   Native code can fault when a later layer comes in front of a smart
   refresh layer over that BitMap, because it saves the covered pixels, and
   in `DeleteLayer`, which clears with the hook of the `Layer_Info`, unless

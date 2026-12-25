@@ -244,6 +244,16 @@ struct M68KReadArgs
     BOOL temporary; /* native copy of a structure built by the program */
 };
 
+/* A layer that the program made on a Layer_Info of native code, for as long
+   as the layer can be used. li is only compared: it can be gone. */
+struct M68KProgramLayer
+{
+    struct M68KProgramLayer *next;
+    const struct Layer_Info *li;
+    struct Layer *native;
+    ULONG ml;       /* the pair in program memory */
+};
+
 struct M68KEmuContext
 {
     UBYTE  *mem;
@@ -559,7 +569,7 @@ struct M68KEmuContext
         UBYTE streams_valid;
         UBYTE saved_addr_only;
         UBYTE child_window;         /* a Window with a parent, or a Layer copy of one */
-        ULONG layer_owner;          /* Window or Screen that owns the borrowed Layer */
+        ULONG layer_owner;          /* Window or Screen of a paired Layer, or the pair itself for a program's */
         ULONG window_layer;         /* the Layer copy made for this Window */
         ULONG clip_addr, clip_bytes; /* reusable ClipRect storage for this Layer */
         ULONG bar_refs;             /* visitors of a foreign Screen */
@@ -574,6 +584,7 @@ struct M68KEmuContext
         ULONG child_stack_lower, child_stack_upper;   /* a 68k child's allocated stack */
     } shadow_map[M68KEMU_MAX_SHADOWS];
     UWORD num_shadows;
+    struct M68KProgramLayer *program_layers;
 
     struct IntuiMessage *publishing;   /* protects requester gadgets during conversion */
     struct M68KSysRequestText *sysrequest_texts;
