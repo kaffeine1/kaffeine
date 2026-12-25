@@ -4216,3 +4216,20 @@ buffer boundary, NULL clears, both private rendering results and the
 cybergraphics drawing hook.
 Without these filters the video, driver, rendering, pixel and
 drawing doubles receive program addresses.
+
+## Byte and word arguments
+
+Run from the repository root.
+
+```sh
+make -C developer/debug/test/m68kemu_host test-register-widths
+make -C developer/debug/test/m68kemu_host test-register-widths-sanitize
+```
+
+A 68k program loads a byte or word argument with `MOVE.B` or `MOVE.W`, and
+the rest of the register keeps an old value. The runner takes each thunk
+that the library's manual table names for a vector, and the fixture calls it
+with such registers. The native calls are doubles with the argument types of
+the AROS prototypes, which are often wider than what AmigaOS reads. They
+record what they get. `REGISTER_WIDTHS_ARGS` passes runner options such as
+`--source-root PATH`.

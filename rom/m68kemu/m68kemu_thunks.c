@@ -7321,7 +7321,7 @@ static IPTR thunk_intuition_FreeScreenDrawInfo_m(struct M68KEmuContext *ctx, voi
    The program's buffer is an m68k Screen: copy the screen's shadow into it. */
 static IPTR thunk_intuition_GetScreenData_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    ULONG buf = THUNK_A(0), size = THUNK_D(0), type = THUNK_D(1), ms;
+    ULONG buf = THUNK_A(0), size = (UWORD)THUNK_D(0), type = (UWORD)THUNK_D(1), ms;
     struct Screen *scr, *locked = NULL;
 
     if (!buf || buf >= ctx->mem_size || !size)

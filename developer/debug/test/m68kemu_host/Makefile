@@ -1267,6 +1267,18 @@ test-maprawkey-sanitize:
 
 .PHONY: test-maprawkey test-maprawkey-sanitize
 
+# Byte and word arguments with old values in the rest of the register.
+REGISTER_WIDTHS_ARGS ?=
+test: test-register-widths test-register-widths-sanitize
+
+test-register-widths:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_register_widths.py" --cc "$(CC)" $(REGISTER_WIDTHS_ARGS)
+
+test-register-widths-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_register_widths.py" --cc "$(CC)" --sanitize $(REGISTER_WIDTHS_ARGS)
+
+.PHONY: test-register-widths test-register-widths-sanitize
+
 # bsdsocket.library for 68k programs, TCP subset: ordinary fixture in test, sanitizer optional.
 
 # IPv4 bsdsocket.library for 68k programs: ordinary fixtures in test, sanitizers optional.
