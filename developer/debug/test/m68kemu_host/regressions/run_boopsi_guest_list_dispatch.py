@@ -109,6 +109,8 @@ PARTS = {
         ('function', 'head_in_ram'),
         ('function', 'previous_in'),
         ('function', 'previous_out'),
+        ('function', 'user_data_in'),
+        ('function', 'user_data_out'),
         ('function', 'guest_in_new'),
         ('function', 'thunk_boopsi_dispatch'),
         ('function', 'm68k_NewObjectA'),

@@ -112,7 +112,8 @@ def prepare(args, output):
         if re.search(r'^static [^\n]*\b' + name + r'\s*\(', boopsi, re.M)
     ]
     dispatch = boopsi_fns.index('thunk_boopsi_dispatch')
-    boopsi_fns[dispatch:dispatch] = ['m68k_tag_item', 'head_in_ram', 'previous_in', 'previous_out']
+    boopsi_fns[dispatch:dispatch] = ['m68k_tag_item', 'head_in_ram', 'previous_in', 'previous_out',
+                                     'm68k_gadget_object', 'user_data_in', 'user_data_out']
     boopsi_parts += [extract_function(boopsi, n, 'm68kemu_boopsi.c') for n in boopsi_fns]
     boopsi_parts.append(extract_struct(boopsi, 'MethodShadows', 'm68kemu_boopsi.c'))
     boopsi_parts.append(extract_hook(boopsi, 'm68k_class_hook', 'm68kemu_boopsi.c'))

@@ -99,7 +99,8 @@ def run(args, output):
                 ' Object *o, ULONG mmsg)\n{\n' + dispatch + '\n}\n')
 
     body.extend(extract_function(boopsi, name) for name in (
-        'm68k_object_new', 'shadow_typed', 'm68k_tag_item', 'head_in_ram', 'previous_in', 'previous_out'))
+        'm68k_object_new', 'shadow_typed', 'm68k_tag_item', 'head_in_ram', 'previous_in', 'previous_out',
+        'm68k_gadget_object', 'user_data_in', 'user_data_out'))
     if manual_table:
         body.append(extract_function(boopsi, 'dt_native'))
     if vector(manual_table, 66):

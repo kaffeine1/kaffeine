@@ -37,7 +37,7 @@ DEFINES = {
                                              'STRING_KIND', 'GENERIC_KIND'),
     'rom/m68kemu/m68kemu_offsets.h': ('M68K_SIZEOF_NODE', 'M68K_SIZEOF_STRINGINFO'),
     'rom/m68kemu/m68kemu_intern.h': ('M68KEMU_HANDLE_BASE', 'M68KEMU_HEAP_BASE'),
-    'rom/m68kemu/m68kemu_thunks.c': ('M68K_GAD_FLAGS', 'GT_MIRROR_FLAGS', 'M68K_SIZEOF_GADGET'),
+    'rom/m68kemu/m68kemu_thunks.c': ('M68K_GAD_NEXT', 'M68K_GAD_FLAGS', 'GT_MIRROR_FLAGS', 'M68K_SIZEOF_GADGET'),
 }
 LISTVIEW = ('gt_labels_walk', 'gt_labels_in', 'gt_labels_slot', 'gt_labels_drop',
             'gt_tags_done', 'gt_show_selected')

@@ -238,7 +238,7 @@ static std::vector<IPTR> native_results;   /* what native NewObjectA got from th
 static IPTR m68k_class_hook(struct Hook *h, Object *o, Msg msg);
 struct Window;
 struct Requester;
-struct Gadget { int unused; };
+struct Gadget { APTR UserData; };
 
 using PLANEPTR = UBYTE *;
 struct BitMap { UWORD BytesPerRow, Rows; UBYTE Flags, Depth; UWORD pad; PLANEPTR Planes[8]; };
@@ -347,6 +347,8 @@ static Object *link_gadget(TagItem *tags)
 {
     for (TagItem *ti; (ti = NextTagItem(&tags)); )
     {
+        if (ti->ti_Tag == GA_UserData)
+            reinterpret_cast<Gadget *>(link_result)->UserData = reinterpret_cast<APTR>(ti->ti_Data);
         if (ti->ti_Tag != GA_Previous || !ti->ti_Data)
             continue;
         auto *previous = reinterpret_cast<void *>(ti->ti_Data);
@@ -358,7 +360,7 @@ static Object *link_gadget(TagItem *tags)
 
 static IPTR CoerceMethodA(Class *cl, APTR o, Msg msg)
 {
-    if (cl == &link_class && msg->MethodID == OM_NEW)
+    if (cl == &link_class && (msg->MethodID == OM_NEW || msg->MethodID == OM_SET || msg->MethodID == OM_UPDATE))
         return reinterpret_cast<IPTR>(link_gadget(reinterpret_cast<opUpdate *>(msg)->opu_AttrList));
     if (cl == &string_class)
     {
@@ -462,6 +464,7 @@ static BOOL method_out(M68KEmuContext *, ULONG, Msg, MethodShadows *);
 static void method_done(M68KEmuContext *, const MethodShadows *);
 /* No window.class objects in this fixture. */
 struct WindowClose { int unused; };
+static void m68k_gadget_detach(M68KEmuContext *, ULONG, APTR) {}
 static IPTR window_close_method(M68KEmuContext *, ULONG, APTR, ULONG, Class *, WindowClose *) { return TRUE; }
 static BOOL window_close_finish(M68KEmuContext *, const WindowClose *) { return TRUE; }
 static BOOL window_super_ready(M68KEmuContext *, ULONG, APTR, ULONG, Class *, WindowClose *) { return TRUE; }
@@ -697,6 +700,45 @@ static void test_previous()
     standins.erase(&a);
     link_result = nullptr;
     test_invalid_previous(tags, head);
+}
+
+/* A 68k class gives GA_UserData to its superclass in a message of its own. */
+static void test_user_data(Class *subclass)
+{
+    constexpr ULONG tags = 0x3800, message = 0x3840, mo = 0x31020, address = 0x21000;
+    static Class gadgetclass = { {}, nullptr, "gadgetclass", 0 };
+    struct { _Object head = {}; ExtGadget g = {}; } o;
+
+    link_class.cl_Super = &gadgetclass;
+    o.head.o_Class = subclass;
+    subclass->cl_Super = &link_class;
+    link_result = &o.g;
+    standins[&o.g] = mo;
+    add_shadow(link_class.m68k, &link_class, SHADOW_BCLASS);
+    add_shadow(mo, &o.g, SHADOW_BOBJ);
+    w32(mo - 4, subclass->m68k);
+    w32(mo + G_USERDATA, 0);
+    w32(tags, GA_UserData);
+    w32(tags + 4, address);
+    w32(tags + 8, TAG_DONE);
+    w32(message + 4, tags);
+    FakeCpu cpu = {{}, {link_class.m68k, message, link_class.m68k}};
+    w32(message, OM_NEW);
+    CHECK(thunk_boopsi_dispatch(&ctx, &cpu) == mo && m68k_read32(&ctx, mo + G_USERDATA) == address);
+    cpu.a[2] = mo;
+    w32(message, OM_SET);
+    w32(tags + 4, 0xc0de0001);
+    CHECK(thunk_boopsi_dispatch(&ctx, &cpu) && m68k_read32(&ctx, mo + G_USERDATA) == 0xc0de0001);
+    w32(message, OM_UPDATE);
+    w32(tags + 4, address + 8);
+    CHECK(thunk_boopsi_dispatch(&ctx, &cpu) && m68k_read32(&ctx, mo + G_USERDATA) == address + 8);
+
+    remove_shadow(mo);
+    remove_shadow(link_class.m68k);
+    standins.erase(&o.g);
+    link_result = nullptr;
+    link_class.cl_Super = nullptr;
+    subclass->cl_Super = nullptr;
 }
 
 static bool forward_edit_hook(Class *subclass, ULONG attrs, ULONG hook)
@@ -1480,6 +1522,7 @@ int main()
     CHECK(native_results.size() == native_before + depth_limit && super_calls == super_before);
     dispatchers[0x9000] = dispatch_g;
     test_edit_hook(h);
+    test_user_data(h);
     test_native_hooks();
     CHECK(the_ts->msgdepth == 0 && call(m68k_GetAttr, pending, 0x3000, 1) == 0);
     CHECK(new_object(0x0e00) != 0);

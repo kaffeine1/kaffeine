@@ -92,6 +92,12 @@ struct NewGadget {
 
 #define IDCMP_IDCMPUPDATE (1UL << 23)
 #define update_tags_out(ctx, imsg, w) 0   /* under test in intuimessage-reply-port */
+#define M68K_GADGET_WALK 256
+static struct Gadget button_object;   /* a gadget object of the program, and its stand-in */
+static ULONG button_addr;
+#define gadget_boopsi_native(ctx, mg) ((mg) && (mg) == button_addr ? &button_object : NULL)
+#define m68k_gadget_object gadget_boopsi_native
+#define message_gadget_m68k(ctx, imsg, mw) gadget_m68k(ctx, (imsg)->IAddress)   /* under test in gadget-objects */
 #include "declarations.inc"
 
 struct M68KEmuContext {
@@ -586,6 +592,20 @@ int main(void)
     ULONG mbtn = (ULONG)thunk_gadtools_CreateGadgetA_g(&ctx, &cpu);
     CHECK(mbtn != 0 && m68k_read32(&ctx, mbtn + M68K_GAD_SPECIAL) == 0,
           "BUTTON_KIND keeps SpecialInfo == 0");
+
+    /* A gadget can follow an object of the program. */
+    button_addr = M68KEmu_HeapAlloc(&ctx, M68K_SIZEOF_GADGET, MEMF_CLEAR);
+    cpu.a[0] = button_addr;
+    ULONG mnext = (ULONG)thunk_gadtools_CreateGadgetA_g(&ctx, &cpu);
+    CHECK(mnext && button_object.NextGadget == gadget_native(&ctx, mnext) &&
+          m68k_read32(&ctx, button_addr) == mnext,
+          "CreateGadgetA links a gadget behind an object, native and in the program");
+    cpu.a[0] = mnext;
+    thunk_gadtools_FreeGadgets_g(&ctx, &cpu);
+    M68KEmu_HeapFree(&ctx, button_addr, M68K_SIZEOF_GADGET);
+    button_addr = 0;
+    cpu.a[0] = 0x20;
+    CHECK(!thunk_gadtools_CreateGadgetA_g(&ctx, &cpu), "and refuses a predecessor it does not know");
 
     /* GT_SetGadgetAttrsA updates mirrored StringInfo immediately. */
     m68k_write32(&ctx, mtags + 0, GTIN_Number); m68k_write32(&ctx, mtags + 4, (ULONG)(LONG)-42);

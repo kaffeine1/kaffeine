@@ -80,6 +80,7 @@ static TagItem *NextTagItem(TagItem **tp)
 struct Hook { void *h_Entry; void *h_Data; };
 struct IClass { Hook cl_Dispatcher; IClass *cl_Super; const char *cl_ID; ULONG m68k; };
 typedef struct IClass Class;
+struct Gadget { APTR UserData; };
 struct _Object { void *o_Node[2]; Class *o_Class; };
 typedef struct _Object Object;
 #define OCLASS(o) ((reinterpret_cast<_Object *>(o) - 1)->o_Class)
@@ -296,6 +297,7 @@ static BOOL method_out(M68KEmuContext *, ULONG, Msg, struct MethodShadows *) { r
 static void method_done(M68KEmuContext *, const struct MethodShadows *) {}
 /* No window.class objects in this fixture. */
 struct WindowClose { int unused; };
+static void m68k_gadget_detach(M68KEmuContext *, ULONG, APTR) {}
 static IPTR window_close_method(M68KEmuContext *, ULONG, APTR, ULONG, Class *, WindowClose *) { return TRUE; }
 static BOOL window_close_finish(M68KEmuContext *, const WindowClose *) { return TRUE; }
 static BOOL window_super_ready(M68KEmuContext *, ULONG, APTR, ULONG, Class *, WindowClose *) { return TRUE; }

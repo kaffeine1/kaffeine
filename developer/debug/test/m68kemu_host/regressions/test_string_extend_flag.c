@@ -18,6 +18,13 @@ typedef int BOOL;
 
 #include "gadget_layout.inc"
 
+#define TRUE 1
+#define FALSE 0
+#define M68K_GADGET_WALK M68KEMU_MAX_GADGETS
+/* No object is in the lists here. */
+#define m68k_gadget_object(ctx, mg) ((struct Gadget *)NULL)
+#define gadget_attached(ctx, g) FALSE
+
 struct M68KEmuContext
 {
     UBYTE *mem;

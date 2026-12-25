@@ -276,6 +276,10 @@ static void gt_disp_drop(struct M68KEmuContext *ctx, const struct Gadget *g)
     (void)g;
 }
 
+/* No object is in the lists here. */
+#define m68k_gadget_object(ctx, mg) ((struct Gadget *)NULL)
+#define M68K_GADGET_WALK 2
+
 #include "gtlv_thunks.inc"
 
 static void check(BOOL condition, unsigned lvo, ULONG labels, const char *what)

@@ -774,6 +774,17 @@ test-gadget-lists-sanitize:
 
 .PHONY: test-gadget-lists test-gadget-lists-sanitize
 
+# Gadget objects in the lists of a program's windows.
+test: test-gadget-objects test-gadget-objects-sanitize
+
+test-gadget-objects:
+	CC="$(CC)" $(PYTHON) -B "$(TEST_DIR)/regressions/run_gadget_objects.py"
+
+test-gadget-objects-sanitize:
+	CC="$(CC)" $(PYTHON) -B "$(TEST_DIR)/regressions/run_gadget_objects.py" --sanitize
+
+.PHONY: test-gadget-objects test-gadget-objects-sanitize
+
 # GadTools INTEGER_KIND and STRING_KIND StringInfo mirroring.
 GADTOOLS_STRINGINFO_ARGS ?=
 test: test-gadtools-stringinfo test-gadtools-stringinfo-sanitize

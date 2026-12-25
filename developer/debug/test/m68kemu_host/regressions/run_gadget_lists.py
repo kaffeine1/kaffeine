@@ -23,7 +23,7 @@ def prepare(root, output):
     intuition = (include / 'intuition/intuition.h').read_text(encoding='latin-1')
     layout = []
     for path, names in (
-        (intern, r'M68KEMU_(?:MAX_GADGETS|MAX_SHADOWS|VECTORS_SIZE|ROM_\w+)'),
+        (intern, r'M68KEMU_(?:MAX_GADGETS|MAX_BOBJS|MAX_SHADOWS|VECTORS_SIZE|ROM_\w+)'),
         (thunks, r'M68K_GAD_\w+'),
         (emu / 'm68kemu_shadow.h', 'M68K_SHADOW_WINDOW|M68K_SHADOW_SCREEN'),
         (emu / 'm68kemu_offsets.h', r'M68K_SI_\w+|M68K_WIN_FIRSTGADGET|M68K_SIZEOF_INTUITEXT'),

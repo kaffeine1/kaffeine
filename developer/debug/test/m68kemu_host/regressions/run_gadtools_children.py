@@ -23,7 +23,7 @@ def prepare(root, output):
     intuition = (include / 'intuition/intuition.h').read_text(encoding='latin-1')
     layout = []
     for path, names in (
-        (intern, 'M68KEMU_MAX_GADGETS'),
+        (intern, 'M68KEMU_MAX_(?:GADGETS|BOBJS)'),
         (thunks, r'M68K_GAD_\w+|M68K_SIZEOF_GADGET|GT_MIRROR_FLAGS'),
         (emu / 'm68kemu_offsets.h', r'M68K_SI_\w+|M68K_SIZEOF_STRINGINFO|M68K_WIN_FIRSTGADGET'),
         (include / 'intuition/intuition.h', r'GTYP_\w+|GFLG_\w+|GACT_STRINGEXTEND|AUTOKNOB'),

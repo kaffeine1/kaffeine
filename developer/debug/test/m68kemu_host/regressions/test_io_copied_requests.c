@@ -2674,8 +2674,16 @@ static IPTR DoMethod(Object *o, ULONG id)
     }
     return TRUE;
 }
+/* An object leaves its window's list right before the native disposal. */
+static unsigned detached;
+void m68k_gadget_detach(struct M68KEmuContext *ctx, ULONG mo, APTR o)
+{
+    CHECK(shadow_lookup(ctx, mo) == o, "the object still has its stand-in");
+    detached++;
+}
 static void DisposeObject(Object *o)
 {
+    CHECK(detached, "the object has left its window's list");
     if (o->window)
         CHECK(shadow_lookup(o->ctx, WIN) == o->window &&
               shadow_lookup(o->ctx, WIN + 768) == o->window,
@@ -3125,6 +3133,7 @@ static void test_console_super(ULONG id, BOOL own, BOOL stall, BOOL reuse)
     reuse_window = reuse;
     ignore_abort = stall;
     dispatcher = reopen_in_dispatch;
+    detached = 0;
     const IPTR result = do_method(&ctx, mo, &o, msg, NULL, NULL, FALSE);
     CHECK(!dispatcher && !method_task.window_dispose, "dispatcher and disposal scope returned");
     if (stall)

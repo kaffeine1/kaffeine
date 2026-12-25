@@ -2,7 +2,8 @@
 """Compile the 68k class layout of m68kemu_boopsi.c, wired through NewObjectA, SetAttrsA and DisposeObject."""
 # Copyright (C) 2026, The AROS Development Team. All rights reserved.
 # class_body, mirror_free, native_base, sync_gadget, m68k_object_of,
-# forget_object, NewObjectA, SetAttrsA and DisposeObject come verbatim from
+# forget_object, NewObjectA, SetAttrsA, SetGadgetAttrsA, DisposeObject and
+# the OM_SET part of do_method come verbatim from
 # m68kemu_boopsi.c (the readers from m68kemu_intern.h); the test checks that m68k_MakeClass still derives a
 # class's instance offset and body from class_body as the fixture does.
 # No AROS SDK, Moira checkout or emulated machine is needed.
@@ -75,8 +76,13 @@ def run(args, output):
                                                          'object_dispose_active', 'm68k_object_new',
                                                          'm68k_tag_item', 'head_in_ram',
                                                          'previous_in', 'previous_out',
+                                                         'm68k_gadget_object', 'user_data_in', 'user_data_out',
                                                          'm68k_NewObjectA',
-                                                         'm68k_DisposeObject', 'm68k_SetAttrsA')]
+                                                         'm68k_DisposeObject', 'm68k_SetAttrsA', 'm68k_SetGadgetAttrsA')]
+    method = extract_function(source, 'do_method')
+    text += ['static IPTR set_method(M68KEmuContext *ctx, ULONG mo, Object *o, ULONG mmsg,',
+             '                       Window *win, Requester *req)', '{', '    IPTR r = 0;', '    switch (m68k_read32(ctx, mmsg))', '    {',
+             method[method.index('    case OM_SET:'):method.index('    case OM_GET:')], '    }', '    return r;', '}']
     output.mkdir(parents=True, exist_ok=True)
     write_previous(args.source_root, output)
     write_guest_new_fields(intern, output)

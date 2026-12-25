@@ -23,6 +23,7 @@ typedef int BOOL;
 #define MEMF_ANY 0
 #define MEMF_CLEAR 1
 #define M68KEMU_MAX_SHADOWS 8
+#define M68KEMU_MAX_BOBJS 512
 
 struct __attribute__((__may_alias__)) Node { struct Node *ln_Succ, *ln_Pred; };
 struct __attribute__((__may_alias__)) List { struct Node *lh_Head, *lh_Tail, *lh_TailPred; };
@@ -42,6 +43,7 @@ struct Window
 {
     struct Requester *FirstRequest;
     struct Requester *DMRequest;
+    struct Gadget *FirstGadget;
     struct MsgPort *UserPort, *WindowPort;
     WORD MouseX, MouseY;
 };
@@ -57,7 +59,7 @@ struct M68KEmuContext
     struct { ULONG cia_trace; } chipset;
     IPTR *handles;
     UWORD num_shadows;
-    struct { ULONG m68k_addr; void *native_ptr; UWORD type; UBYTE idcmp_owed; ULONG idcmp_port; } shadow_map[M68KEMU_MAX_SHADOWS];
+    struct { ULONG m68k_addr; void *native_ptr; UWORD type; UBYTE idcmp_owed; ULONG idcmp_port; BOOL program_window, saved_addr_only; } shadow_map[M68KEMU_MAX_SHADOWS];
     ULONG num_gadmap;
     struct { ULONG m68k; APTR native; struct Gadget *first; UWORD children, gt; ULONG msi; UWORD msi_maxc; void *msi_buffer, *msi_undo; } gadmap[M68KEMU_MAX_GADGETS];
     ULONG num_menumap;
@@ -445,6 +447,8 @@ static void imsg_window_out(struct M68KEmuContext *ctx, ULONG mw, const struct I
 
 #define IDCMP_IDCMPUPDATE (1UL << 23)
 #define update_tags_out(ctx, imsg, w) 0   /* under test in intuimessage-reply-port */
+#define m68k_gadget_object(ctx, mg) ((struct Gadget *)NULL)   /* no object is in the lists here */
+#define message_gadget_m68k(ctx, imsg, mw) gadget_m68k(ctx, (imsg)->IAddress)   /* under test in gadget-objects */
 #include "request_classic_thunks.inc"
 
 static IPTR fx_call_regs(ULONG lvo, ULONG *regs)

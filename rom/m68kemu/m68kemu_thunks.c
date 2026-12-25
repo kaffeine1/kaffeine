@@ -65,9 +65,14 @@
 #include "m68kemu_thunks.h"
 
 static ULONG gadget_m68k(struct M68KEmuContext *ctx, APTR native);
+static ULONG gadget_object_m68k(const struct M68KEmuContext *ctx, const struct Gadget *g);
+static BOOL window_has_gadget(const struct Window *w, const struct Gadget *g);
+static BOOL window_names_gadget(struct M68KEmuContext *ctx, ULONG mw, ULONG mg);
+static void gadget_state_out(struct M68KEmuContext *ctx, ULONG mg, const struct Gadget *g, ULONG class);
 static void gadgets_sync_back(struct M68KEmuContext *ctx);
 static void gt_strinfo_sync_one(struct M68KEmuContext *ctx, ULONG i);
 static struct Gadget *gadgets_from_m68k(struct M68KEmuContext *ctx, ULONG mg, LONG n);
+static ULONG gadget_index(const struct M68KEmuContext *ctx, const struct Gadget *g);
 static struct Image *image_from_m68k(struct M68KEmuContext *ctx, ULONG mi, int depth_left);
 static void image_free(struct Image *im);
 static void requesters_close_window(struct M68KEmuContext *ctx, ULONG mw);
@@ -2242,7 +2247,7 @@ static void grow_forget(struct M68KEmuContext *ctx, struct Window *w)
 }
 
 /* NewWindow fields as tags; title and screen strings point into m68k memory */
-static int newwindow_tags(struct M68KEmuContext *ctx, ULONG nw, struct TagItem *t)
+static int newwindow_tags(struct M68KEmuContext *ctx, ULONG nw, struct TagItem *t, BOOL gadgets)
 {
     ULONG m68k_title  = m68k_read32(ctx, nw + M68K_NW_TITLE);
     ULONG m68k_screen = m68k_read32(ctx, nw + M68K_NW_SCREEN);
@@ -2266,7 +2271,7 @@ static int newwindow_tags(struct M68KEmuContext *ctx, ULONG nw, struct TagItem *
     t[n].ti_Tag = WA_MinHeight; t[n++].ti_Data = (IPTR)(WORD)m68k_read16(ctx, nw + M68K_NW_MINHEIGHT);
     t[n].ti_Tag = WA_MaxWidth;  t[n++].ti_Data = m68k_read16(ctx, nw + M68K_NW_MAXWIDTH);
     t[n].ti_Tag = WA_MaxHeight; t[n++].ti_Data = m68k_read16(ctx, nw + M68K_NW_MAXHEIGHT);
-    if ((m68k_gadgets = m68k_read32(ctx, nw + M68K_NW_FIRSTGADGET)) && (g = gadgets_from_m68k(ctx, m68k_gadgets, -1)))
+    if (gadgets && (m68k_gadgets = m68k_read32(ctx, nw + M68K_NW_FIRSTGADGET)) && (g = gadgets_from_m68k(ctx, m68k_gadgets, -1)))
     {
         t[n].ti_Tag = WA_Gadgets; t[n++].ti_Data = (IPTR)g;
     }
@@ -2278,14 +2283,29 @@ static int newwindow_tags(struct M68KEmuContext *ctx, ULONG nw, struct TagItem *
     return n;
 }
 
+/* The program's address of the first gadget in the tags of a new window */
+static ULONG window_tags_gadget(struct M68KEmuContext *ctx, struct TagItem *tags)
+{
+    struct TagItem *ti = tags ? FindTagItem(WA_Gadgets, tags) : NULL;
+    struct Gadget *g = ti ? (struct Gadget *)ti->ti_Data : NULL;
+    ULONG i;
+
+    if (!g) return 0;
+    i = gadget_index(ctx, g);
+    return i < ctx->num_gadmap ? ctx->gadmap[i].m68k : gadget_object_m68k(ctx, g);
+}
+
 /* Only the program's OpenWindow and OpenWindowTagList vectors come here.
-   BOOPSI uses setup_window_shadow. The Window is registered first. */
-static ULONG program_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
+   BOOPSI uses setup_window_shadow. The Window is registered first. The
+   program's first gadget goes in the copy. */
+static ULONG program_window_shadow(struct M68KEmuContext *ctx, struct Window *w, ULONG first)
 {
     UWORD slot = ctx->num_shadows;
     ULONG mw = m68k_window_shadow(ctx, w);
     if (mw && slot < ctx->num_shadows && ctx->shadow_map[slot].m68k_addr == mw)
         ctx->shadow_map[slot].program_window = TRUE;
+    /* The gadgets keep the links the program gave them. */
+    if (mw && first) m68k_write32(ctx, mw + M68K_WIN_FIRSTGADGET, first);
     return mw;
 }
 
@@ -2297,7 +2317,7 @@ static IPTR thunk_intuition_OpenWindow(struct M68KEmuContext *ctx, void *cpu)
     struct Window *w;
 
     if (!nw) return 0;
-    newwindow_tags(ctx, nw, t);
+    newwindow_tags(ctx, nw, t, TRUE);
     classic_grow(ctx, t);
     w = OpenWindowTagList(NULL, t);
     grow_note(ctx, w);
@@ -2311,7 +2331,7 @@ static IPTR thunk_intuition_OpenWindow(struct M68KEmuContext *ctx, void *cpu)
             w->WScreen->WBorLeft, w->WScreen->WBorTop, w->WScreen->WBorRight, w->WScreen->WBorBottom,
             w->WScreen->BarHeight, w->WScreen->Font ? w->WScreen->Font->ta_YSize : -1);
     if (!w) return 0;
-    return (IPTR)program_window_shadow(ctx, w);
+    return (IPTR)program_window_shadow(ctx, w, window_tags_gadget(ctx, t));
 }
 
 /* Close a window this bridge opened, with the size and image records
@@ -2615,13 +2635,15 @@ static IPTR thunk_intuition_OpenWindowTagList(struct M68KEmuContext *ctx, void *
     struct TagItem *ht = window_tags_from_m68k(ctx, THUNK_A(1));
     struct TagItem t[20];
     struct Window *w;
+    ULONG first;
 
     /* an extended NewWindow: its fields, then the tags, which win */
     if (THUNK_A(0))
     {
-        int n = newwindow_tags(ctx, THUNK_A(0), t);
+        /* A gadget object can be in one list only: leave alone the list that loses. */
+        int n = newwindow_tags(ctx, THUNK_A(0), t, !ht || !FindTagItem(WA_Gadgets, ht));
         for (int i = 0; i < n; i++)
-            if ((t[i].ti_Tag == WA_Gadgets || t[i].ti_Tag == WA_Checkmark) && ht && FindTagItem(t[i].ti_Tag, ht))
+            if (t[i].ti_Tag == WA_Checkmark && ht && FindTagItem(t[i].ti_Tag, ht))
                 t[i].ti_Tag = TAG_IGNORE;
         t[n].ti_Tag = ht ? TAG_MORE : TAG_DONE;
         t[n].ti_Data = (IPTR)ht;
@@ -2634,6 +2656,7 @@ static IPTR thunk_intuition_OpenWindowTagList(struct M68KEmuContext *ctx, void *
         w = OpenWindowTagList(NULL, ht);
     }
     grow_note(ctx, w);
+    first = window_tags_gadget(ctx, THUNK_A(0) ? t : ht);
     if (ht) FreeVec(ht);
     if (ctx->trace_calls)
     {
@@ -2652,7 +2675,7 @@ static IPTR thunk_intuition_OpenWindowTagList(struct M68KEmuContext *ctx, void *
                 w->WScreen->BarHeight, w->WScreen->Font ? w->WScreen->Font->ta_YSize : -1);
     }
     if (!w) return 0;
-    return (IPTR)program_window_shadow(ctx, w);
+    return (IPTR)program_window_shadow(ctx, w, first);
 }
 
 static ULONG idcmp_head(struct M68KEmuContext *ctx, struct MsgPort *port, BOOL take);
@@ -2971,6 +2994,25 @@ static ULONG update_tags_out(struct M68KEmuContext *ctx, struct IntuiMessage *im
     return mi + layout->m68k_size;
 }
 
+/* The program's address of the gadget a message names. A gadget object that
+   has left the window since keeps its address until it is disposed. If it
+   is in the window's list, the program's list must name it too: otherwise
+   it can be a gadget of the system's own where an object of the program used
+   to be. The state the message stands for goes into the object's stand-in. */
+static ULONG message_gadget_m68k(struct M68KEmuContext *ctx, const struct IntuiMessage *imsg, ULONG mw)
+{
+    ULONG mg = gadget_m68k(ctx, imsg->IAddress);
+
+    if (!mg && mw && imsg->IAddress && (mg = gadget_object_m68k(ctx, imsg->IAddress)) &&
+        window_has_gadget(imsg->IDCMPWindow, imsg->IAddress))
+    {
+        if (!window_names_gadget(ctx, mw, mg))
+            return 0;
+        gadget_state_out(ctx, mg, imsg->IAddress, imsg->Class);
+    }
+    return mg;
+}
+
 /* the program's view of a message: IntuiMessage layout, window and gadget
    named by their m68k addresses; ReplyMsg/GT_ReplyIMsg drop it again */
 static ULONG imsg_to_m68k(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
@@ -3010,7 +3052,7 @@ static ULONG imsg_to_m68k(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
     /* IAddress (offset 28): a gadget message names the program's own
        gadget, an update message its tags */
     {
-        ULONG mg = update ? mtags : gadget_m68k(ctx, imsg->IAddress);
+        ULONG mg = update ? mtags : message_gadget_m68k(ctx, imsg, m68k_win);
         if (mg || update) m68k_write32(ctx, mi + 28, mg);
         if (ctx->num_gadmap && !ctx->publishing) gadgets_sync_back(ctx);
         if ((imsg->Class == IDCMP_MENUPICK || imsg->Class == IDCMP_MENUVERIFY) && ctx->num_menumap)
@@ -8636,13 +8678,6 @@ static IPTR thunk_intuition_DrawBorder(struct M68KEmuContext *ctx, void *cpu)
 #define M68K_GAD_ID        38
 #define M68K_GAD_USERDATA  40
 
-static BOOL window_has_gadget(const struct Window *w, const struct Gadget *g)
-{
-    for (const struct Gadget *i = w->FirstGadget; i; i = i->NextGadget)
-        if (i == g) return TRUE;
-    return FALSE;
-}
-
 static struct Gadget *gadget_native(struct M68KEmuContext *ctx, ULONG mg)
 {
     ULONG i;
@@ -8666,6 +8701,28 @@ static ULONG gadget_m68k(struct M68KEmuContext *ctx, APTR native)
     ULONG i;
     for (i = 0; i < ctx->num_gadmap; i++)
         if (ctx->gadmap[i].native == native) return ctx->gadmap[i].m68k;
+    return 0;
+}
+
+#define GAD_SHADOW_BOBJ 31   /* SHADOW_BOBJ in m68kemu_boopsi.c: the shadow of a BOOPSI object */
+
+/* the native object behind a BOOPSI gadget's stand-in; the type keeps any
+   other shadow at the same address from being taken for a gadget */
+static struct Gadget *gadget_boopsi_native(struct M68KEmuContext *ctx, ULONG mg)
+{
+    for (UWORD i = 0; mg && i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == mg && ctx->shadow_map[i].type == GAD_SHADOW_BOBJ)
+            return (struct Gadget *)ctx->shadow_map[i].native_ptr;
+    return NULL;
+}
+
+/* The program's address of an object, by its native address. The object can
+   have died without the bridge. */
+static ULONG gadget_object_m68k(const struct M68KEmuContext *ctx, const struct Gadget *g)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].native_ptr == g && ctx->shadow_map[i].type == GAD_SHADOW_BOBJ)
+            return ctx->shadow_map[i].m68k_addr;
     return 0;
 }
 
@@ -8722,7 +8779,7 @@ static ULONG gadget_index(const struct M68KEmuContext *ctx, const struct Gadget 
 static struct Gadget *gadget_first(const struct M68KEmuContext *ctx, const struct Gadget *g)
 {
     ULONG i = gadget_index(ctx, g);
-    if (i == ctx->num_gadmap) return NULL;
+    if (i == ctx->num_gadmap) return (struct Gadget *)g;    /* an object */
     return ctx->gadmap[i].first ? ctx->gadmap[i].first : (struct Gadget *)ctx->gadmap[i].native;
 }
 
@@ -8757,9 +8814,52 @@ static struct Window *gadget_window(struct M68KEmuContext *ctx, ULONG mw)
     return mw == 0xffffffff ? NULL : m68k_windowptr_in(ctx, mw);
 }
 
-/* Link the mapped gadgets, in native order, from the program's
-   Window.FirstGadget or Requester.ReqGadget field. */
-static void gadget_links_sync(struct M68KEmuContext *ctx, ULONG link, const struct Gadget *g)
+static BOOL window_has_gadget(const struct Window *w, const struct Gadget *g)
+{
+    for (const struct Gadget *i = w->FirstGadget; i; i = i->NextGadget)
+        if (i == g) return TRUE;
+    return FALSE;
+}
+
+/* Whether an object is in the list of a window that the program opened */
+static BOOL gadget_attached(const struct M68KEmuContext *ctx, const struct Gadget *g)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].program_window && !ctx->shadow_map[i].saved_addr_only &&
+            window_has_gadget((const struct Window *)ctx->shadow_map[i].native_ptr, g))
+            return TRUE;
+    return FALSE;
+}
+
+/* Bound for a walk over the links in the program's memory */
+#define M68K_GADGET_WALK (M68KEMU_MAX_GADGETS + M68KEMU_MAX_BOBJS)
+
+static BOOL window_names_gadget(struct M68KEmuContext *ctx, ULONG mw, ULONG mg)
+{
+    ULONG m = m68k_read32(ctx, mw + M68K_WIN_FIRSTGADGET);
+
+    for (ULONG guard = 0; m && m != mg && guard < M68K_GADGET_WALK && m68k_in_mem(ctx, m, 4); guard++)
+        m = m68k_read32(ctx, m + M68K_GAD_NEXT);
+    return mg && m == mg;
+}
+
+/* Collect the gadget objects among up to n gadgets of a program's list. */
+static ULONG gadget_objects_named(struct M68KEmuContext *ctx, ULONG mg, LONG n, ULONG *names, ULONG count)
+{
+    for (ULONG guard = 0; mg && n && guard < M68K_GADGET_WALK && m68k_in_mem(ctx, mg, 4); guard++)
+    {
+        if (count < M68KEMU_MAX_BOBJS && gadget_boopsi_native(ctx, mg))
+            names[count++] = mg;
+        if (n > 0) n--;
+        mg = m68k_read32(ctx, mg + M68K_GAD_NEXT);
+    }
+    return count;
+}
+
+/* Link the mapped gadgets and the named objects, in native order, from the
+   program's Window.FirstGadget or Requester.ReqGadget field. */
+static void gadget_links_sync(struct M68KEmuContext *ctx, ULONG link, const struct Gadget *g,
+                              const ULONG *names, ULONG count)
 {
     /* A window's list, with its system gadgets, has no fixed length. */
     for (; g; g = g->NextGadget)
@@ -8771,6 +8871,16 @@ static void gadget_links_sync(struct M68KEmuContext *ctx, ULONG link, const stru
             m68k_write32(ctx, link, mg);
             link = mg + M68K_GAD_NEXT;
             g = (const struct Gadget *)ctx->gadmap[i].native;
+        }
+        else if (count)
+        {
+            ULONG mg = gadget_object_m68k(ctx, g);
+            for (i = 0; mg && i < count && names[i] != mg; i++) ;
+            if (mg && i < count)
+            {
+                m68k_write32(ctx, link, mg);
+                link = mg + M68K_GAD_NEXT;
+            }
         }
     }
     m68k_write32(ctx, link, 0);
@@ -8877,22 +8987,34 @@ static struct Gadget *gadget_copy(struct M68KEmuContext *ctx, ULONG mg)
     return g;
 }
 
-/* Translate up to n gadgets of an m68k list (n < 0: all), linked natively */
-static struct Gadget *gadgets_from_m68k(struct M68KEmuContext *ctx, ULONG mg, LONG n)
+/* Translate up to n gadgets of an m68k list (n < 0: all), linked natively.
+   In a window's list a gadget object stands for itself. It ends the list if
+   it is there already or still in a window: AmigaOS clears the last link of
+   the gadgets it removes, so that they no longer lead back to it. */
+static struct Gadget *gadget_list_in(struct M68KEmuContext *ctx, ULONG mg, LONG n, BOOL objects)
 {
     struct Gadget *first = NULL, *prev = NULL;
     UBYTE seen[M68KEMU_MAX_GADGETS] = { 0 };
 
-    for (ULONG guard = 0; mg && n != 0 && guard < M68KEMU_MAX_GADGETS; guard++)
+    for (ULONG guard = 0; mg && n != 0 && guard < M68K_GADGET_WALK; guard++)
     {
-        struct Gadget *g = gadget_native(ctx, mg), *head;
-        ULONG i;
-        if (!g && !(g = gadget_copy(ctx, mg))) break;
-        i = gadget_index(ctx, g);
-        if (i == ctx->num_gadmap || seen[i]) break;
-        seen[i] = 1;
+        struct Gadget *g = objects ? m68k_gadget_object(ctx, mg) : NULL, *head = g;
+        if (g)
+        {
+            struct Gadget *linked = first;
+            while (linked && linked != g) linked = linked->NextGadget;
+            if (linked || gadget_attached(ctx, g)) break;
+        }
+        else
+        {
+            ULONG i;
+            if (!(g = gadget_native(ctx, mg)) && !(g = gadget_copy(ctx, mg))) break;
+            i = gadget_index(ctx, g);
+            if (i == ctx->num_gadmap || seen[i]) break;
+            seen[i] = 1;
+            head = ctx->gadmap[i].first ? ctx->gadmap[i].first : g;
+        }
         g->NextGadget = NULL;
-        head = ctx->gadmap[i].first ? ctx->gadmap[i].first : g;
         if (prev) prev->NextGadget = head;
         else first = head;
         prev = g;
@@ -8900,6 +9022,11 @@ static struct Gadget *gadgets_from_m68k(struct M68KEmuContext *ctx, ULONG mg, LO
         mg = m68k_read32(ctx, mg + M68K_GAD_NEXT);
     }
     return first;
+}
+
+static struct Gadget *gadgets_from_m68k(struct M68KEmuContext *ctx, ULONG mg, LONG n)
+{
+    return gadget_list_in(ctx, mg, n, TRUE);
 }
 
 /* Classic m68k Requester: 112 bytes, with two-byte alignment. */
@@ -9409,7 +9536,7 @@ static struct Requester *requester_create(struct M68KEmuContext *ctx, ULONG m, U
     r->RelTop   = (WORD)m68k_read16(ctx, m + M68K_REQ_RELTOP);
     r->Flags    = flags & ~REQACTIVE;
     r->BackFill = ctx->mem[m + M68K_REQ_BACKFILL];
-    r->ReqGadget = gadgets_from_m68k(ctx, mg, count);
+    r->ReqGadget = gadget_list_in(ctx, mg, count, FALSE);
     if (ctx->num_gadmap - mapped != (ULONG)count)
         goto failed;
     for (struct Gadget *g = r->ReqGadget; g; g = g->NextGadget)
@@ -9561,6 +9688,26 @@ static void gadgets_sync_back(struct M68KEmuContext *ctx)
     requesters_drop_ended(ctx);
 }
 
+/* What a message tells about the state of the gadget object it names. A
+   toggle-select gadget is in its new state on both gadget messages. Any other
+   is selected only while it is held. It has been released when it sends
+   IDCMP_GADGETUP, although the user may hold it again by now. A class of the
+   program can have written the flags of its objects itself. It does not run
+   for input, so only the native toggle is newer than what it wrote. */
+static void gadget_state_out(struct M68KEmuContext *ctx, ULONG mg, const struct Gadget *g, ULONG class)
+{
+    const BOOL toggle = (g->Activation & GACT_TOGGLESELECT) && (class & (IDCMP_GADGETDOWN | IDCMP_GADGETUP));
+    UWORD copied = toggle ? GFLG_SELECTED : 0, cleared = 0;
+
+    if (!m68k_object_of_program(ctx, g))
+    {
+        copied |= GFLG_DISABLED;
+        if (class == IDCMP_GADGETUP) cleared = GFLG_SELECTED;
+    }
+    cleared |= copied;
+    m68k_write16(ctx, mg + M68K_GAD_FLAGS, (UWORD)((m68k_read16(ctx, mg + M68K_GAD_FLAGS) & ~cleared) | (g->Flags & copied)));
+}
+
 /* Programs walk Window->FirstGadget themselves: link the mirrors of the
    window's gadgets in native order (system gadgets have none, left out) */
 static void gadget_strinfo_sync(struct M68KEmuContext *ctx)
@@ -9611,7 +9758,7 @@ static IPTR requester_add_glist(struct M68KEmuContext *ctx, struct Window *w,
     if (!(sources = AllocMem(REQ_SOURCES(total) * sizeof(ULONG), MEMF_ANY)))
         return (IPTR)-1;
 
-    g = gadgets_from_m68k(ctx, mg, count);
+    g = gadget_list_in(ctx, mg, count, FALSE);
     if (ctx->num_gadmap - mapped != (ULONG)count ||
         (result = AddGList(w, g, pos, count, r)) == (UWORD)-1)
     {
@@ -9621,7 +9768,7 @@ static IPTR requester_add_glist(struct M68KEmuContext *ctx, struct Window *w,
         return (IPTR)-1;
     }
 
-    gadget_links_sync(ctx, m + M68K_REQ_GADGET, r->ReqGadget);
+    gadget_links_sync(ctx, m + M68K_REQ_GADGET, r->ReqGadget, NULL, 0);
     requester_sources(ctx, m, sources, total, TRUE);
     FreeMem(twin->sources, REQ_SOURCES(twin->num_gadgets) * sizeof(ULONG));
     twin->sources = sources;
@@ -9629,9 +9776,38 @@ static IPTR requester_add_glist(struct M68KEmuContext *ctx, struct Window *w,
     return (IPTR)result;
 }
 
-static void window_gadgets_sync(struct M68KEmuContext *ctx, ULONG mw, const struct Window *w)
+/* Write the program's list of a window after a change, which can have added
+   the n gadgets from mg. An object is linked only if the program's old list
+   or the new gadgets name it: its native address alone does not tell
+   whether it is still the one the program made. */
+static void window_gadgets_sync(struct M68KEmuContext *ctx, ULONG mw, const struct Window *w,
+                                ULONG mg, LONG n)
 {
-    gadget_links_sync(ctx, mw + M68K_WIN_FIRSTGADGET, w->FirstGadget);
+    ULONG names[M68KEMU_MAX_BOBJS], count;
+
+    count = gadget_objects_named(ctx, m68k_read32(ctx, mw + M68K_WIN_FIRSTGADGET), -1, names, 0);
+    count = gadget_objects_named(ctx, mg, n, names, count);
+    gadget_links_sync(ctx, mw + M68K_WIN_FIRSTGADGET, w->FirstGadget, names, count);
+}
+
+/* The program is about to dispose an object. One that is still in a window
+   leaves it first, or the window's list would lead into freed memory.
+   Intuition ends its input as in any removal. */
+void m68k_gadget_detach(struct M68KEmuContext *ctx, ULONG mo, APTR object)
+{
+    if (!mo || m68k_gadget_object(ctx, mo) != object) return;
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+    {
+        ULONG mw = ctx->shadow_map[i].m68k_addr;
+        struct Window *w = ctx->shadow_map[i].native_ptr;
+
+        if (ctx->shadow_map[i].program_window && !ctx->shadow_map[i].saved_addr_only &&
+            window_names_gadget(ctx, mw, mo) && RemoveGadget(w, object) != (UWORD)-1)
+        {
+            window_gadgets_sync(ctx, mw, w, 0, 0);
+            return;
+        }
+    }
 }
 
 /* -438: AddGList(A0=window, A1=gadget, D0=position, D1=numGad, A2=requester) */
@@ -9655,7 +9831,7 @@ static IPTR thunk_intuition_AddGList_t(struct M68KEmuContext *ctx, void *cpu)
     if (!g) return (IPTR)-1;
     pos = gadget_units(ctx, w->FirstGadget, pos, TRUE);
     r = AddGList(w, g, pos, gadget_units(ctx, g, n, TRUE), NULL);
-    window_gadgets_sync(ctx, THUNK_A(0), w);
+    window_gadgets_sync(ctx, THUNK_A(0), w, THUNK_A(1), n);
     return (IPTR)gadget_units(ctx, w->FirstGadget, r, FALSE);
 }
 
@@ -9669,7 +9845,7 @@ static IPTR thunk_intuition_AddGadget_t(struct M68KEmuContext *ctx, void *cpu)
     pos = gadget_units(ctx, w->FirstGadget, (WORD)THUNK_D(0), TRUE);
     n = gadget_units(ctx, g, 1, TRUE);
     r = n == 1 ? AddGadget(w, g, pos) : AddGList(w, g, pos, n, NULL);
-    window_gadgets_sync(ctx, THUNK_A(0), w);
+    window_gadgets_sync(ctx, THUNK_A(0), w, THUNK_A(1), 1);
     return (IPTR)gadget_units(ctx, w->FirstGadget, r, FALSE);
 }
 
@@ -9697,12 +9873,23 @@ static IPTR thunk_intuition_RefreshGadgets_t(struct M68KEmuContext *ctx, void *c
     return 0;
 }
 
+/* The native gadget in the window's list for a program's address. Nothing is
+   read from the gadget before it is found there. */
+static struct Gadget *window_gadget(struct M68KEmuContext *ctx, const struct Window *w, ULONG mg)
+{
+    struct Gadget *g = gadget_boopsi_native(ctx, mg);
+
+    if (g && window_has_gadget(w, g)) return g;
+    g = gadget_native(ctx, mg);
+    return g && window_has_gadget(w, g) ? g : NULL;
+}
+
 static IPTR remove_gadgets(struct M68KEmuContext *ctx, ULONG mw, ULONG mg, LONG n, BOOL single)
 {
     struct Window *w = (struct Window *)shadow_lookup(ctx, mw);
-    struct Gadget *g = gadget_native(ctx, mg), *prev = NULL;
+    struct Gadget *g = w ? window_gadget(ctx, w, mg) : NULL, *prev = NULL;
     LONG count, r;
-    if (!w || !g) return (IPTR)-1;
+    if (!g) return (IPTR)-1;
     g = gadget_first(ctx, g);
     count = gadget_units(ctx, g, n, TRUE);
     r = single && count == 1 ? RemoveGadget(w, g) : RemoveGList(w, g, count);
@@ -9710,7 +9897,8 @@ static IPTR remove_gadgets(struct M68KEmuContext *ctx, ULONG mw, ULONG mg, LONG 
 
     /* Intuition leaves the last removed link intact. Keep the removed
        GadTools groups together for FreeGadgets, skipping classic copies
-       as we release them and stopping before the remaining window list. */
+       as we release them and stopping before the remaining window list.
+       An object must not lead to a copy that is released here. */
     for (ULONG guard = 0; g && n && guard < M68KEMU_MAX_GADGETS; guard++)
     {
         ULONG i = gadget_index(ctx, g);
@@ -9722,12 +9910,14 @@ static IPTR remove_gadgets(struct M68KEmuContext *ctx, ULONG mw, ULONG mg, LONG 
             prev = last;
             prev->NextGadget = NULL;
         }
+        else if (gadget_object_m68k(ctx, last))
+            last->NextGadget = NULL;
         else
             gadget_unmap(ctx, last);
         g = next;
         if (n > 0) n--;
     }
-    window_gadgets_sync(ctx, mw, w);
+    window_gadgets_sync(ctx, mw, w, 0, 0);
     return (IPTR)gadget_units(ctx, w->FirstGadget, r, FALSE);
 }
 
@@ -9780,18 +9970,6 @@ static IPTR thunk_intuition_OffGadget_t(struct M68KEmuContext *ctx, void *cpu)
     struct Window *w = (struct Window *)shadow_lookup(ctx, THUNK_A(1));
     if (g) { OffGadget(g, w, requester_of_call(ctx, THUNK_A(2))); gadgets_sync_back(ctx); }
     return 0;
-}
-
-#define GAD_SHADOW_BOBJ 31   /* SHADOW_BOBJ in m68kemu_boopsi.c: the shadow of a BOOPSI object */
-
-/* the native object behind a BOOPSI gadget's stand-in; the type keeps any
-   other shadow at the same address from being taken for a gadget */
-static struct Gadget *gadget_boopsi_native(struct M68KEmuContext *ctx, ULONG mg)
-{
-    for (UWORD i = 0; mg && i < ctx->num_shadows; i++)
-        if (ctx->shadow_map[i].m68k_addr == mg && ctx->shadow_map[i].type == GAD_SHADOW_BOBJ)
-            return (struct Gadget *)ctx->shadow_map[i].native_ptr;
-    return NULL;
 }
 
 /* -462: ActivateGadget(A0=gadget, A1=window, A2=requester) */
@@ -10827,7 +11005,8 @@ static ULONG gt_mirror(struct M68KEmuContext *ctx, struct Gadget *g, ULONG mprev
        the last object. Save the prefix now, while previous is still known. */
     if (mprev)
     {
-        const struct Gadget *prev = gadget_native(ctx, mprev);
+        const struct Gadget *object = gadget_boopsi_native(ctx, mprev);
+        const struct Gadget *prev = object ? object : gadget_native(ctx, mprev);
         struct Gadget *first = prev ? prev->NextGadget : NULL;
         struct Gadget *item = first;
         UWORD children = 0;
@@ -11346,7 +11525,8 @@ static IPTR thunk_gadtools_CreateContext_g(struct M68KEmuContext *ctx, void *cpu
    TextAttr 12, GadgetID 16, Flags 18, VisualInfo 22, UserData 26 */
 static IPTR thunk_gadtools_CreateGadgetA_g(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct Gadget *prev = gadget_native(ctx, THUNK_A(0)), *g;
+    struct Gadget *object = m68k_gadget_object(ctx, THUNK_A(0)), *g;
+    struct Gadget *prev = object ? object : gadget_native(ctx, THUNK_A(0));
     struct GTDisplay *display = NULL;
     ULONG mng = THUNK_A(1), mg;
     struct NewGadget ng;
@@ -11394,35 +11574,49 @@ static IPTR thunk_gadtools_CreateGadgetA_g(struct M68KEmuContext *ctx, void *cpu
     return mg;
 }
 
-/* -36: FreeGadgets(A0=glist) */
+/* -36: FreeGadgets(A0=glist)
+   The program's links tell which gadgets are freed. A native link can lead
+   to an object that the program has disposed since, after the window closed.
+   Only GadTools gadgets belong to GadTools: others are stepped over. A
+   gadget taken out of a window has no native successor, while its program
+   link still names the gadget behind it. */
 static IPTR thunk_gadtools_FreeGadgets_g(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct Gadget *g = gt_gadget_native(ctx, THUNK_A(0)), *item;
+    ULONG mg = THUNK_A(0);
+    struct Gadget *first = NULL, *last = NULL;
 
-    if (!g) return 0;
-    /* Drop the mirrors for the list that native FreeGadgets will walk. */
-    g = gadget_first(ctx, g);
-    item = g;
-    for (ULONG guard = 0; item && guard < M68KEMU_MAX_GADGETS; guard++)
+    if (!gt_gadget_native(ctx, mg)) return 0;
+    for (ULONG guard = 0; mg && guard < M68K_GADGET_WALK && m68k_in_mem(ctx, mg, 4); guard++)
     {
-        ULONG i = gadget_index(ctx, item);
+        ULONG next = m68k_read32(ctx, mg + M68K_GAD_NEXT), i;
+        for (i = 0; i < ctx->num_gadmap; i++)
+            if (ctx->gadmap[i].m68k == mg && ctx->gadmap[i].gt) break;
         if (i < ctx->num_gadmap)
-            item = (struct Gadget *)ctx->gadmap[i].native;
-        gt_labels_drop(ctx, item);
-        gt_disp_drop(ctx, item);
-        if (i < ctx->num_gadmap && ctx->gadmap[i].gt)
         {
+            struct Gadget *g = (struct Gadget *)ctx->gadmap[i].native;
+            struct Gadget *item = gadget_first(ctx, g);
+
+            if (last) last->NextGadget = item;
+            else first = item;
+            last = g;
+            for (; item; item = item == g ? NULL : item->NextGadget)
+            {
+                gt_labels_drop(ctx, item);
+                gt_disp_drop(ctx, item);
+            }
             if (ctx->gadmap[i].gt == GENERIC_KIND + 1)
-                gt_generic_free(item);
+                gt_generic_free(g);
             if (ctx->gadmap[i].msi)
                 M68KEmu_HeapFree(ctx, ctx->gadmap[i].msi,
                                  M68K_SIZEOF_STRINGINFO + gt_strinfo_stride(ctx->gadmap[i].msi_maxc) * 2);
-            M68KEmu_HeapFree(ctx, ctx->gadmap[i].m68k, M68K_SIZEOF_GADGET);
+            M68KEmu_HeapFree(ctx, mg, M68K_SIZEOF_GADGET);
             ctx->gadmap[i] = ctx->gadmap[--ctx->num_gadmap];
+            if (!g->NextGadget) break;
         }
-        item = item->NextGadget;
+        mg = next;
     }
-    FreeGadgets(g);
+    last->NextGadget = NULL;
+    FreeGadgets(first);
     return 0;
 }
 

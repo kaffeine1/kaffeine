@@ -279,6 +279,7 @@ static IPTR DoMethod(const Object *o, ULONG id)
     }
     return class_result;
 }
+static void m68k_gadget_detach(const struct M68KEmuContext *ctx, ULONG mo, const Object *o) { (void)ctx; (void)mo; (void)o; }
 static void DisposeObject(const Object *o) { DoMethod(o, OM_DISPOSE); }
 static void finish_object_dispose(struct M68KEmuContext *ctx, ULONG mo, const Object *o);
 static struct M68KBoopsiObj *bobj_of(const struct M68KEmuContext *ctx, ULONG mo)

@@ -17,6 +17,7 @@ typedef int BOOL;
 #define IDCMP_MENUVERIFY (1UL << 13)
 #define IDCMP_IDCMPUPDATE (1UL << 23)
 #define update_tags_out(ctx, imsg, w) 0   /* under test in intuimessage-reply-port */
+#define message_gadget_m68k(ctx, imsg, mw) gadget_m68k(ctx, (imsg)->IAddress)   /* under test in gadget-objects */
 #define MENUHOT 1
 #define MENUCANCEL 2
 #define M68K_IMSG_IDCMPWINDOW 44

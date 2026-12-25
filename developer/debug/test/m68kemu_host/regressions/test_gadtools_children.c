@@ -27,6 +27,8 @@ struct M68KEmuContext
     ULONG mem_size, num_gadmap;
     BOOL low_guard, trace_calls;
     struct { ULONG cia_trace; } chipset;
+    UWORD num_shadows;
+    struct { ULONG m68k_addr; void *native_ptr; UWORD type; BOOL program_window, saved_addr_only; } shadow_map[1];
     GADMAP_DECL
 };
 
@@ -141,6 +143,9 @@ static UWORD RemoveGList(const struct Window *w, const struct Gadget *g, LONG n)
 
 #define AddGadget(w, g, pos) AddGList(w, g, pos, 1, NULL)
 #define RemoveGadget(w, g) RemoveGList(w, g, 1)
+/* No object is in the lists here. */
+#define m68k_gadget_object(ctx, mg) ((struct Gadget *)NULL)
+void m68k_gadget_detach(struct M68KEmuContext *ctx, ULONG mo, APTR object);
 
 static void RefreshGList(const struct Gadget *g, const struct Window *w,
                          const struct Requester *r, LONG n)

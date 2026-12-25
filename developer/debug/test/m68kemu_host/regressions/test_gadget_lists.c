@@ -28,7 +28,7 @@ struct M68KEmuContext
     ULONG mem_size, num_gadmap;
     BOOL low_guard, trace_calls, shadow_full_logged;
     UWORD num_shadows, num_requesters, num_ended_requesters;
-    struct { ULONG m68k_addr; void *native_ptr; UWORD type; } shadow_map[M68KEMU_MAX_SHADOWS];
+    struct { ULONG m68k_addr; void *native_ptr; UWORD type; BOOL program_window, saved_addr_only; } shadow_map[M68KEMU_MAX_SHADOWS];
     GADMAP_DECL
 };
 
@@ -92,6 +92,10 @@ static const struct M68KStructLayout *shadow_find_layout(const char *name)
     return &layout;
 }
 #define AddGadget(w, g, pos) AddGList(w, g, pos, 1, NULL)
+static UWORD RemoveGadget(const struct Window *w, const struct Gadget *g) { abort(); }
+/* No object is in the lists here. */
+#define m68k_gadget_object(ctx, mg) ((struct Gadget *)NULL)
+void m68k_gadget_detach(struct M68KEmuContext *ctx, ULONG mo, APTR object);
 
 #include "lists_thunks.inc"
 

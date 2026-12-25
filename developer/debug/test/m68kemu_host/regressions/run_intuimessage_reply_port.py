@@ -15,7 +15,8 @@ import tempfile
 TABLE = ('shadow_register', 'shadow_lookup', 'shadow_remove')
 REQUIRED = ('window_layer_copy', 'child_window_copy', 'layer_bounds_out', 'window_refresh_flags', 'm68k_window_flags_in',
             'grow_of', 'window_box_out', 'window_layer_box_out', 'imsg_window_out',
-            'update_number_tag', 'update_pointer_tag', 'update_value_out', 'update_text', 'update_tags_out', 'imsg_to_m68k',
+            'update_number_tag', 'update_pointer_tag', 'update_value_out', 'update_text', 'update_tags_out', 'gadget_object_m68k',
+            'window_names_gadget', 'gadget_state_out', 'message_gadget_m68k', 'imsg_to_m68k',
             'thunk_exec_ReplyMsg', 'thunk_exec_PutMsg_m', 'thunk_exec_FreeVec', 'thunk_exec_FreeMem')
 GADGETS = ('gt_gadget_native', 'gadget_m68k', 'gadget_index', 'gadget_first', 'gadgets_sync_back',
            'gt_generic_free', 'thunk_gadtools_FreeGadgets_g')
@@ -27,11 +28,11 @@ OFFSETS = ('M68K_IMSG_IDCMPWINDOW', 'M68K_WIN_MOUSEY', 'M68K_WIN_MOUSEX', 'M68K_
            'M68K_LAYER_BOUNDS', 'M68K_WIN_LEFTEDGE', 'M68K_WIN_TOPEDGE', 'M68K_WIN_WIDTH',
            'M68K_WIN_HEIGHT', 'M68K_WIN_GZZWIDTH', 'M68K_WIN_GZZHEIGHT', 'M68K_WIN_GZZMOUSEX',
            'M68K_WIN_GZZMOUSEY', 'M68K_WIN_BORDERLEFT', 'M68K_WIN_BORDERTOP',
-           'M68K_WIN_BORDERRIGHT', 'M68K_WIN_BORDERBOTTOM')
+           'M68K_WIN_BORDERRIGHT', 'M68K_WIN_BORDERBOTTOM', 'M68K_WIN_FIRSTGADGET')
 CONSTANTS = (('m68kemu_shadow.h', ('M68K_SHADOW_WINDOW',)),
              ('m68kemu_intern.h', ('SIGB_M68KEMU', 'SIGF_M68KEMU')),
              ('m68kemu_devices.c', ('SHADOW_PORT_TWIN',)),
-             ('m68kemu_thunks.c', ('ML_NATIVE', 'SHADOW_CLASSIC_REQUESTER')))
+             ('m68kemu_thunks.c', ('ML_NATIVE', 'SHADOW_CLASSIC_REQUESTER', 'GAD_SHADOW_BOBJ', 'M68K_GADGET_WALK')))
 BRIDGE = (('../intuition/sysrequest_intern.c', ('sysreqhandler_getmsg',)),
           ('m68kemu_devices.c', ('port_shadow_type', 'm68k_port_twin', 'm68k_port_has_twin', 'm68k_port_is_twin', 'm68k_port_twin_pin',
                                  'io_port_signal', 'io_port_task', 'm68k_port_twins_freed')),

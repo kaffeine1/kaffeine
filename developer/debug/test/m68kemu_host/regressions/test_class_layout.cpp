@@ -15,7 +15,9 @@
     68k data, and both are disposed and forgotten as before. An object made
     at the address of one that died unseen gets a new stand-in, except when
     its own 68k class made that stand-in during the construction. A button
-    that a 68k class answers with keeps its stand-in and tag data.
+    that a 68k class answers with keeps its stand-in and tag data. The
+    GA_UserData a program gives is in the gadget's stand-in as it was given,
+    and what the program stores there itself stays.
 */
 #include <cstdarg>
 #include <cstddef>
@@ -50,6 +52,7 @@ using CONST_STRPTR = const char *;
 #define OM_DISPOSE 0x102UL
 #define OM_SET 0x103UL
 #define OM_GET 0x104UL
+#define OM_UPDATE 0x109UL
 #define THUNK_A(n) M68KEmu_GetA(cpu, n)
 #define THUNK_D(n) M68KEmu_GetD(cpu, n)
 
@@ -59,7 +62,7 @@ typedef struct IClass Class;
 struct _Object { void *o_Node[2]; Class *o_Class; };
 typedef struct _Object Object;
 #define OCLASS(o) ((reinterpret_cast<_Object *>(o) - 1)->o_Class)   /* as AROS: the header is before the object */
-struct Gadget { WORD LeftEdge, TopEdge, Width, Height; UWORD Flags; UWORD GadgetID; };
+struct Gadget { WORD LeftEdge, TopEdge, Width, Height; UWORD Flags; UWORD GadgetID; APTR UserData; };
 
 struct M68KBoopsiObj { ULONG m68k; APTR native; ULONG strbuf, strsize, boxbuf, boxsize; APTR owned[8];
                        ULONG dt_bmh, dt_colors, dt_colorsize, dt_bm[2];
@@ -172,10 +175,28 @@ static Object *next_native;
 static bool own_method_in_new;   /* the constructor calls a method of the object's own 68k class */
 static ULONG seen_in_new;
 static ULONG m68k_object_of(M68KEmuContext *, Object *);
+static inline ULONG m68k_read32(M68KEmuContext *, ULONG);
+static inline void m68k_write32(M68KEmuContext *, ULONG, ULONG);
 /* What the constructor of a 68k class does, if it makes no object of its own. */
 static Object *(*answer)();
-static Object *NewObjectA(Class *, unsigned char *, TagItem *)
+/* gadgetclass takes GA_UserData. A 68k class above it can write to the
+   object's gadget structure in the same call. */
+static bool ignored;
+static ULONG class_stores;
+static void gadget_set(Object *o, const TagItem *t)
 {
+    Class *cl = o ? OCLASS(o) : nullptr;
+    while (cl && !(cl->cl_ID && !std::strcmp(cl->cl_ID, "gadgetclass")))
+        cl = cl->cl_Super;
+    for (; cl && !ignored && t && t->ti_Tag != TAG_DONE; t++)
+        if (t->ti_Tag == GA_UserData)
+            reinterpret_cast<Gadget *>(o)->UserData = reinterpret_cast<APTR>(t->ti_Data);
+    if (class_stores)
+        m68k_write32(&ctx, m68k_object_of(&ctx, o) + G_USERDATA, class_stores);
+}
+static Object *NewObjectA(Class *, unsigned char *, const TagItem *t)
+{
+    gadget_set(next_native, t);
     if (answer)
         return answer();
     if (own_method_in_new)
@@ -185,9 +206,34 @@ static Object *NewObjectA(Class *, unsigned char *, TagItem *)
     }
     return next_native;
 }
-static void DisposeObject(Object *) { native_dispose++; }
-static IPTR SetAttrsA(Object *, TagItem *) { return ++native_setattrs; }
-static TagItem *tags_in(M68KEmuContext *, ULONG, ULONG) { return static_cast<TagItem *>(std::calloc(1, sizeof(TagItem))); }
+/* An object leaves its window before the class sees OM_DISPOSE. */
+static decltype(native_dispose) detached;
+static bool detached_late;
+static void m68k_gadget_detach(M68KEmuContext *, ULONG mo, APTR o)
+{
+    detached_late |= !mo || !o || detached != native_dispose;
+    detached++;
+}
+static void DisposeObject(Object *) { native_dispose++; detached_late |= detached != native_dispose; }
+static IPTR SetAttrsA(Object *o, const TagItem *t) { gadget_set(o, t); return ++native_setattrs; }
+struct Window;
+struct Requester;
+static int gadget_sets;
+static IPTR SetGadgetAttrsA(Gadget *g, Window *, Requester *, const TagItem *t) { gadget_sets++; return SetAttrsA(reinterpret_cast<Object *>(g), t); }
+/* A plain list, with the program's addresses as native ones. */
+static TagItem *tags_in(M68KEmuContext *c, ULONG list, ULONG)
+{
+    auto *t = static_cast<TagItem *>(std::calloc(8, sizeof(TagItem)));
+    if (!t)
+        std::abort();
+    for (int n = 0; list && n < 7 && m68k_read32(c, list + 8 * n) != TAG_DONE; n++)
+    {
+        const ULONG v = m68k_read32(c, list + 8 * n + 4);
+        t[n].ti_Tag = m68k_read32(c, list + 8 * n);
+        t[n].ti_Data = v && v < c->mem_size ? reinterpret_cast<IPTR>(c->mem + v) : v;
+    }
+    return t;
+}
 static void native_bitmap_tags(M68KEmuContext *, TagItem *) {}   /* no bitmap attributes in this fixture */
 static AnyPtr AllocVec(size_t n, ULONG) { return AnyPtr(std::calloc(1, n)); }
 static void FreeVec(void *p) { std::free(p); }
@@ -244,12 +290,13 @@ static Object *native_object(Class *cl, size_t n, const void *init = nullptr)
     return reinterpret_cast<Object *>(h + 1);
 }
 
-static IPTR thunk(IPTR (*f)(M68KEmuContext *, void *), ULONG a0, ULONG a1 = 0, ULONG a2 = 0)
+static IPTR thunk(IPTR (*f)(M68KEmuContext *, void *), ULONG a0, ULONG a1 = 0, ULONG a2 = 0, ULONG a3 = 0)
 {
     FakeCpu c = {};
     c.a[0] = a0;
     c.a[1] = a1;
     c.a[2] = a2;
+    c.a[3] = a3;
     return f(&ctx, &c);
 }
 
@@ -268,6 +315,57 @@ static Object *new_button()
     m68k_write32(&ctx, inner, 0x1234);
     return static_cast<Object *>(shadow_lookup(&ctx, inner).p);
 }
+/* A tag list with GA_UserData, or with an attribute no class here knows. */
+static ULONG user_list(ULONG value, bool user = true)
+{
+    constexpr ULONG list = 0x2480;
+    m68k_write32(&ctx, list, GA_UserData);
+    m68k_write32(&ctx, list + 4, 0x1111);
+    m68k_write32(&ctx, list + 8, user ? GA_UserData : TAG_USER + 1);
+    m68k_write32(&ctx, list + 12, value);
+    m68k_write32(&ctx, list + 16, TAG_DONE);
+    return user ? list : list + 8;
+}
+
+static void check_user_data(const Class *cl)
+{
+    constexpr ULONG address = 0x2600, number = 0xc0de0001, own = 0x77, message = 0x2500;
+    Gadget *g = reinterpret_cast<Gadget *>(next_native);
+    const ULONG mo = (ULONG)thunk(m68k_NewObjectA, cl->m68k, 0, user_list(address));
+    auto field = [&] { return m68k_read32(&ctx, mo + G_USERDATA); };
+
+    CHECK(mo && field() == address && g->UserData == arena + address);
+    thunk(m68k_SetAttrsA, mo, user_list(number));
+    CHECK(field() == number);
+    thunk(m68k_SetGadgetAttrsA, mo, 0, 0, user_list(address));
+    CHECK(field() == address && gadget_sets == 1);
+    for (ULONG method : { OM_SET, OM_UPDATE })
+    {
+        const ULONG value = method == OM_SET ? number : address + 8;
+
+        m68k_write32(&ctx, message, method);
+        m68k_write32(&ctx, message + 4, user_list(value));
+        set_method(&ctx, mo, next_native, message, nullptr, nullptr);
+        CHECK(field() == value);
+    }
+
+    /* What the program stores there itself stays, */
+    m68k_write32(&ctx, mo + G_USERDATA, own);
+    thunk(m68k_SetAttrsA, mo, user_list(address, false));
+    CHECK(field() == own);
+    /* and so does what its class stores in the call, or a value the native
+       class did not take. */
+    class_stores = own + 1;
+    thunk(m68k_SetAttrsA, mo, user_list(address));
+    class_stores = 0;
+    CHECK(field() == own + 1 && g->UserData == arena + address);
+    ignored = true;
+    thunk(m68k_SetAttrsA, mo, user_list(number));
+    ignored = false;
+    CHECK(field() == own + 1);
+    thunk(m68k_DisposeObject, mo);
+}
+
 static Object *same_button() { return static_cast<Object *>(shadow_lookup(&ctx, inner).p); }
 
 int main()
@@ -307,7 +405,7 @@ int main()
     CHECK(m68k_read32(&ctx, (ULONG)mo - 4) == 0x0e80 && shadow_lookup(&ctx, (ULONG)mo).p == next_native);
     std::memset(arena + mo, 0xa5, 56);                                 /* the 68k classes' instance data, as their dispatchers write it */
     std::memset(arena + mo + 56, 0x5a, 16);                            /* past the stand-in */
-    CHECK(thunk(m68k_SetAttrsA, (ULONG)mo, 0x2400) == 1 && native_setattrs == 1);
+    CHECK(thunk(m68k_SetAttrsA, (ULONG)mo, user_list(0x2600)) == 1 && native_setattrs == 1);
     CHECK(all((ULONG)mo, 56, 0xa5) && all((ULONG)mo + 56, 16, 0x5a)); /* no mirror write touched it */
     thunk(m68k_DisposeObject, (ULONG)mo);
     CHECK(native_dispose == 1 && !shadow_lookup(&ctx, (ULONG)mo) && !bobj_of(&ctx, (ULONG)mo));
@@ -318,7 +416,7 @@ int main()
     std::free(reinterpret_cast<_Object *>(next_native) - 1);
 
     /* the same for a native gadget of a 68k gadget class: the mirror is written, the 68k data behind it kept */
-    Gadget gd = { 10, 20, 100, 30, 0x0004, 42 };
+    Gadget gd = { 10, 20, 100, 30, 0x0004, 42, nullptr };
     next_native = native_object(&mygad, sizeof(Gadget), &gd);
     mo = thunk(m68k_NewObjectA, 0x0f00, 0, 0x2000);
     CHECK(mo && last_alloc == O_HEADER + 72);
@@ -376,6 +474,7 @@ int main()
     }
     thunk(m68k_DisposeObject, dead);
     CHECK(ctx.num_shadows == known);
+    CHECK(native_dispose == 4 && detached == 4 && !detached_late);
 
     /* A method that reaches the 68k class during construction makes the
        stand-in, and the data written there stays. */
@@ -413,6 +512,13 @@ int main()
     }
     thunk(m68k_DisposeObject, inner);
     CHECK(last_freed == inner - O_HEADER && ctx.num_shadows == known);
+
+    for (Class *cl : { &button, &mygad })
+    {
+        gadget_sets = 0;
+        OCLASS(next_native) = cl;
+        check_user_data(cl);
+    }
     std::free(reinterpret_cast<_Object *>(next_native) - 1);
     for (int i = 0; i < M68KEMU_GOBJ_BLOCKS - 1; i++) { FreeVec(ctx.gobj_more[i]); ctx.gobj_more[i] = nullptr; }
     std::printf("m68kemu class layout: %u checks, 0 failed\n", checks);

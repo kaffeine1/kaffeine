@@ -117,6 +117,7 @@ static void bug(const char *format, ...) { abort(); }
 #define m68k_port_twin(c, addr, own) ((void)(own), abort(), (struct MsgPort *)NULL)
 #define m68k_port_twin_pin(c, port) ((void)(port))
 #define shadow_create_by_name(c, name, ptr) 0
+#define window_tags_gadget(ctx, tags) 0   /* no gadgets here */
 static struct Gadget *gadgets_from_m68k(struct M68KEmuContext *c, ULONG addr, LONG limit) { return NULL; }
 static struct Image *image_from_m68k(struct M68KEmuContext *c, ULONG addr, int depth) { return NULL; }
 static IPTR M68KEmu_GuestValue(struct M68KEmuContext *c, ULONG v, IPTR translated) { return translated; }

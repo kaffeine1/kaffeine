@@ -32,6 +32,7 @@ typedef intptr_t IPTR; typedef void *APTR; typedef int BOOL;
 #define IDCMP_IDCMPUPDATE 0x800000
 #define TAG_DONE 0
 #define TAG_IGNORE 1
+#define M68KEMU_MAX_BOBJS 512
 #define GENERIC_KIND 0
 #define M68KEMU_MAX_GADGETS 4
 #define M68K_SIZEOF_GADGET 44
@@ -45,6 +46,7 @@ typedef intptr_t IPTR; typedef void *APTR; typedef int BOOL;
 #define GFLG_GADGIMAGE 0x0004
 #define GFLG_SELECTED 0x0080
 #define GFLG_DISABLED 0x0100
+#define GACT_TOGGLESELECT 0x0100
 
 struct __attribute__((__may_alias__)) Node { struct Node *ln_Succ, *ln_Pred; UBYTE ln_Type; BYTE ln_Pri; char *ln_Name; };
 struct __attribute__((__may_alias__)) List { struct Node *lh_Head, *lh_Tail, *lh_TailPred; UBYTE lh_Type, l_pad; };
@@ -88,7 +90,7 @@ struct IntuiMessage
 struct Gadget
 {
     struct Gadget *NextGadget;
-    UWORD Flags, GadgetType;
+    UWORD Flags, Activation, GadgetType;
     APTR GadgetRender, SelectRender, SpecialInfo;
 };
 struct PropInfo { UWORD HorizPot, VertPot, HorizBody, VertBody; };
@@ -242,6 +244,8 @@ static void m68k_reply(struct M68KEmuContext *ctx, ULONG m) { (void)ctx; (void)m
 static BOOL m68k_wbstartup_reply(struct M68KEmuContext *ctx, ULONG m) { (void)ctx; (void)m; return FALSE; }
 static BOOL m68k_fh_putmsg(struct M68KEmuContext *ctx, ULONG port, ULONG m) { (void)ctx; (void)port; (void)m; return FALSE; }
 
+static BOOL m68k_object_of_program(const struct M68KEmuContext *ctx, const void *o) { (void)ctx; (void)o; return FALSE; }
+static BOOL window_has_gadget(const struct Window *w, const struct Gadget *g);
 static unsigned released_gadgets, released_renders;
 static void image_free(struct Image *render) { (void)render; released_renders++; }
 static void border_free(struct Border *render) { (void)render; released_renders++; }
@@ -608,6 +612,8 @@ static void check_cut_gadget_chain(void)
         ctx.gadmap[i].gt = GENERIC_KIND + 1;
         ctx.num_gadmap++;
     }
+    ctx.gadmap[1].first = &helper;
+    ctx.gadmap[1].children = 1;
     ULONG head_addr = ctx.gadmap[0].m68k, tail_addr = ctx.gadmap[1].m68k;
     ULONG other_addr = ctx.gadmap[2].m68k;
     m68k_write32(&ctx, head_addr + M68K_GAD_NEXT, tail_addr);
@@ -617,11 +623,16 @@ static void check_cut_gadget_chain(void)
     m68k_write32(&ctx, head_addr + M68K_GAD_NEXT, 0);
     regs_a[0] = head_addr;
     thunk_gadtools_FreeGadgets_g(&ctx, NULL);
+    CHECK(released_gadgets == 1 && !released_renders && ctx.num_gadmap == 2 &&
+          heap_is_free(head_addr) && !heap_is_free(tail_addr),
+          "a link the program has cut ends the list it frees");
+    regs_a[0] = tail_addr;
+    thunk_gadtools_FreeGadgets_g(&ctx, NULL);
     CHECK(released_gadgets == 3 && released_renders == 1 && tail.GadgetRender == NULL,
-          "native list and its rendered imagery are released across the cut mirror link");
+          "the rest is released with its rendered imagery and the child before it");
     CHECK(ctx.num_gadmap == 1 && ctx.gadmap[0].native == &other &&
           heap_is_free(head_addr) && heap_is_free(tail_addr) && !heap_is_free(other_addr),
-          "only mirrors in the released native list are removed and freed");
+          "only the mirrors of the released gadgets are removed and freed");
 
     native_msg(&msg, NULL);
     msg.IAddress = &other;
@@ -691,7 +702,7 @@ static void setup_port(enum PortKind kind)
         if (kind != TWIN && kind != OWNED) win[i].UserPort = &user_port;
         if (kind == SYSTEM_REQUEST) mw[i] = setup_window_shadow(&ctx, &win[i]);
         else if (kind == CLASS_WINDOW) mw[i] = m68k_window_shadow(&ctx, &win[i]);
-        else mw[i] = program_window_shadow(&ctx, &win[i]);
+        else mw[i] = program_window_shadow(&ctx, &win[i], 0);
         if (win[i].UserPort)
             mp = m68k_read32(&ctx, mw[i] + M68K_WIN_USERPORT);
         else
@@ -711,7 +722,7 @@ static void check_shared_copy(void)
     {
         setup_port(COPIED);
         win[1].WindowPort = &intui_port;
-        mw[1] = program_window_shadow(&ctx, &win[1]);
+        mw[1] = program_window_shadow(&ctx, &win[1], 0);
         m68k_write32(&ctx, mw[1] + M68K_WIN_USERPORT, mp);
         CHECK(change(1, IDCMP_MOUSEBUTTONS) && win[1].UserPort == win[0].UserPort &&
               !ctx.num_port_twins && !ctx.num_owned_ports, "both windows use Intuition's port");
@@ -889,7 +900,7 @@ static void check_native_readers(void)
     ReplyMsg(&msg_a.ExecMessage);
 
     setup_port(CLASS_WINDOW);
-    mw[0] = program_window_shadow(&ctx, &win[0]);
+    mw[0] = program_window_shadow(&ctx, &win[0], 0);
     mp = m68k_read32(&ctx, mw[0] + M68K_WIN_USERPORT);
     enqueue(&msg_a);
     thunk_gfx_WaitTOF_m(&ctx, NULL);
@@ -1275,6 +1286,46 @@ static void check_gadget_state(void)
     ctx.num_gadmap = 0;
     reply_msg(mi);
     CHECK(string_syncs == 1 && replies_of(&msg_a) == 1, "the reply does not copy it again");
+}
+
+/* A program can wait for the state of a gadget object with Delay() or
+   WaitTOF() and leave the messages in its port. */
+static void check_object_state(void)
+{
+    struct Gadget gadget = { .Flags = GFLG_SELECTED };
+    setup_port(COPIED);
+    const ULONG mg = M68KEmu_HeapAlloc(&ctx, M68K_SIZEOF_GADGET, 0);
+    shadow_register(&ctx, mg, &gadget, GAD_SHADOW_BOBJ);
+    win[0].FirstGadget = &gadget;
+    m68k_write32(&ctx, mw[0] + M68K_WIN_FIRSTGADGET, mg);
+    m68k_write16(&ctx, mg + M68K_GAD_FLAGS, GFLG_SELECTED);
+    msg_a.Class = IDCMP_GADGETUP;
+    msg_b.Class = IDCMP_GADGETDOWN;
+    msg_a.IAddress = msg_b.IAddress = &gadget;
+    enqueue(&msg_a); enqueue(&msg_b);
+    thunk_gfx_WaitTOF_m(&ctx, NULL);
+    ULONG mi = head();
+    CHECK(shadow_lookup(&ctx, mi) == &msg_a && !m68k_read16(&ctx, mg + M68K_GAD_FLAGS),
+          "a published release shows the button released, also when it is held again");
+    CHECK(get() == mi && m68k_read32(&ctx, mi + 28) == mg && !m68k_read16(&ctx, mg + M68K_GAD_FLAGS),
+          "and it stays so when the program takes the message");
+    reply_msg(mi);
+    mi = get();
+    CHECK(mi && m68k_read32(&ctx, mi + 28) == mg && !m68k_read16(&ctx, mg + M68K_GAD_FLAGS),
+          "or the press behind it");
+    reply_msg(mi);
+
+    native_msg(&msg_a, &intui_port); msg_a.IDCMPWindow = &win[0];
+    gadget.Activation = GACT_TOGGLESELECT;
+    msg_a.Class = IDCMP_GADGETDOWN;
+    msg_a.IAddress = &gadget;
+    enqueue(&msg_a);
+    thunk_gfx_WaitTOF_m(&ctx, NULL);
+    CHECK(shadow_lookup(&ctx, head()) == &msg_a && m68k_read16(&ctx, mg + M68K_GAD_FLAGS) == GFLG_SELECTED,
+          "a published press shows a toggle-select gadget's new state");
+    reply_msg(get());
+    win[0].FirstGadget = NULL;
+    close_window(0);
 }
 
 static void check_retry(void)
@@ -1809,6 +1860,7 @@ int main(void)
     check_class_detach();
     check_guards();
     check_gadget_state();
+    check_object_state();
     check_retry();
     check_notify();
     check_filter();

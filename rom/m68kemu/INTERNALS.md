@@ -1610,7 +1610,38 @@ The manual DOS entry at -204 takes precedence over the generated
   refresh in `NewModifyProp`. Negative counts retain their Intuition meaning.
   Add positions expand on entry and add and remove positions contract on
   return. System gadgets keep their native positions in the count.
-  `window_gadgets_sync()` writes only mapped addresses into the program's list.
+  `window_gadgets_sync()` writes only the program's addresses into its list.
+
+  A gadget object has no copy. In a window's list it stands for itself, and
+  its stand-in carries the program's `NextGadget` link. An open writes only
+  `Window.FirstGadget`; the links are the program's own. After an add or a
+  removal `window_gadgets_sync()` writes the links in native order. It links
+  an object only if the program's old list or the added gadgets name it,
+  because the address of an object that died without the bridge can belong
+  to a gadget of the system's now. `message_gadget_m68k()` asks the same of
+  a gadget that is in the window. One that has left it since the message was
+  sent keeps its address until it is disposed; after that `IAddress` is 0.
+  A list ends at an object that is there already or still in a window of the
+  program. Requesters still take copies.
+
+  `sync_gadget()` copies box, flags and ID of an object into its stand-in at
+  creation and after `SetAttrs`, `SetGadgetAttrs` and `DoGadgetMethod`. It
+  does not run for `SetDTAttrs`, nor for an `OM_SET` that the program sends
+  with its own `DoMethod()` or to a superclass. For an object in the window,
+  `gadget_state_out()` also writes two flags with a message that names it.
+  `GFLG_DISABLED` is copied for an object of a native class. `GFLG_SELECTED`
+  is copied with `IDCMP_GADGETDOWN` and `IDCMP_GADGETUP` of a toggle-select
+  gadget, and cleared with `IDCMP_GADGETUP` of any other. An object of a
+  program's class gets only the toggle: that class may have written the flags
+  itself, but it does not run on the input task, where its native superclass
+  takes the click.
+  `user_data_out()` stores a `GA_UserData` that the class took, as the program
+  gave it. Nothing else writes `UserData`, because the program may.
+
+  An object that the program disposes while it is in a window it has opened
+  is taken out first by `m68k_gadget_detach()`, before any class sees
+  `OM_DISPOSE`. If the object is active, this waits for the mouse button
+  like any `RemoveGadget`.
 
   With a requester of the window in A2, shown or installed by
   `SetDMRequest`, and `GTYP_REQGADGET` on the first gadget, `AddGList` adds
@@ -1689,7 +1720,9 @@ For a four-byte list head in the program, the bridge gives the class a
 temporary native predecessor whose `NextGadget` is NULL or the mapped old
 head. If the class links the new gadget and mapping succeeds, the bridge
 mirrors its successor at offset zero and writes the new 68k address to the
-head as one big-endian long. Failure leaves the head alone. This applies to
+head as one big-endian long. Failure leaves the head alone. If the
+predecessor is an object, the program's links of both are spliced in the
+same way. This applies to
 `NewObjectA`, including superclass dispatch, and to `NewDTObjectA`, which
 forwards its tags to `NewObjectA`. Gadgetclass ignores `GA_Previous` on
 `OM_SET` from `SetAttrsA` and `SetGadgetAttrsA`.
@@ -2085,7 +2118,11 @@ has its own mirror. Relinking moves each prefix with its owner and cuts
 the link after the last requested owner. Classic copies have no prefix.
 Removal keeps detached GadTools groups linked across released classic
 copies and cuts the link back into the window. `FreeGadgets` follows the
-native list, starting at the first child if present.
+program's links from the given gadget. It collects the GadTools groups,
+joins them for the native call and steps over classic gadgets and objects,
+which are not GadTools' to free. A native link may lead to an object that
+the program has disposed since. The walk ends at a gadget without a native
+successor, where a removal cut the list.
 
 For `SLIDER_KIND`, `gt_tags_in()` reserves a 68k gadget before installing
 the native bridge for `GTSL_DispFunc`. During `CreateGadgetA` the bridge
@@ -4176,7 +4213,8 @@ Further limitations visible in the code:
 - The Window copy leaves `NextWindow`, `FirstRequest`, `DMRequest`,
   `BorderRPort`, `Parent`, `Descendant`, `Pointer`, `WindowPort`, `MessageKey`,
   `CheckMark`, `ScreenTitle`, `ExtData` and `IFont` untranslated and initially
-  zero. `FirstGadget` starts at zero until a gadget add or removal updates it.
+  zero. `FirstGadget` starts at the program's first gadget and changes with
+  each gadget add or removal.
   `UserData` starts at zero and belongs to the program. Size limits, requester
   count, pens, pointer dimensions and offsets, and `MoreFlags` are snapshots at
   open, while the bridge updates GZZ mouse coordinates on every converted window
@@ -4184,17 +4222,66 @@ Further limitations visible in the code:
   `IDCMP_REFRESHWINDOW` messages.
   A native class that calls `ModifyIDCMP` directly, such as
   `window.class` setting `WA_IDCMP` on an open window, bypasses the mask update.
-- Walks over a program's gadget list, and the count and position
-  conversions, stop at `M68KEMU_MAX_GADGETS` (256) groups. A repeated
+- The gadget map holds `M68KEMU_MAX_GADGETS` (256) groups, and the count
+  and position conversions stop there. So do the count for a requester, the
+  walk that finishes `GENERIC_KIND` gadgets and the one that cleans up after a
+  removal. The other walks over a program's gadget list stop at 768 gadgets.
+  One list call links at most 512 gadget objects that the program's lists
+  name. An object beyond that is missing from the program's list, gets no
+  `IAddress`, and is not taken out of the window when it is disposed.
+  A repeated
   program address ends conversion. Only native children recorded during
   creation move with a mirror. Adding a list that is still attached to a
-  window relinks it, as on a classic system. Classic `Requester.ReqGadget`
+  window relinks it, as on a classic system, up to the first gadget object
+  that is still attached. Classic `Requester.ReqGadget`
   lists require fresh, unmapped gadgets and cannot include GadTools
   mirrors, also when `AddGList` adds to a requester. It returns -1 for them,
   for a requester of another window, for an ended requester that is kept for
   queued messages, and for one whose gadget list, texts, images or
   `StringInfo` the program has replaced since it was shown.
   `RemoveGList` searches the window's list only.
+- The program's `NextGadget` of the last gadget that a call removes stays as
+  it is; AROS' Intuition does not clear it either. After removing two
+  neighbours one by one and disposing the second, adding the first with a
+  count of -1, or opening a window with it, follows its old link to a gadget
+  that is gone. Clear the link, or give the count when adding.
+- The `Flags` of a gadget object do not show `GFLG_SELECTED` while a gadget
+  without `GACT_TOGGLESELECT` is held, or a string gadget is active. If its
+  native class keeps the flag set after the release, the program reads 0.
+  `SetAttrs`, `SetGadgetAttrs` and `DoGadgetMethod` copy all flags, so one
+  made while the gadget is held can leave `GFLG_SELECTED` set in the
+  program's structure until the next `IDCMP_GADGETUP`. What the program itself
+  writes into the structure of an object, apart from `NextGadget`, does not
+  reach the object.
+- Intuition sends `IDCMP_GADGETDOWN` before the class changes the flags. If
+  the program takes the message before that, the structure of a toggle-select
+  object shows the old `GFLG_SELECTED` until its `IDCMP_GADGETUP`, another
+  gadget message or one of the three calls above.
+- A class of the program does not run for input, which arrives on the input
+  task: its native superclass handles that alone. A toggle-select object
+  whose class keeps `GFLG_SELECTED` itself loses that value with
+  `IDCMP_GADGETDOWN` and `IDCMP_GADGETUP`. For any other object of a program's
+  class `IDCMP_GADGETUP` does not clear the flag, so a `SetAttrs` call while
+  it is held leaves `GFLG_SELECTED` set until the next of the three calls.
+- A gadget object that a native class puts in the window by itself, such as
+  the children of a page, clicktab or layout gadget or a datatype object
+  attached with `AddDTObject`, is not in the program's list. Its messages
+  arrive with an `IAddress` of 0, although the object is alive.
+- A gadget object that native code disposes while it is in an open window
+  leaves the window's list with a link into freed memory. This happens to a
+  member of a group that is disposed while attached, and to the page or the
+  children that a page, clicktab or layout gadget puts in the window by
+  itself. Close the window first. A program that ends without closing its
+  window leaves its gadget objects in it. Those of a class of the program
+  have no class behind them any more, and those of a native class still
+  point to texts, buffers and targets in the program's memory.
+- `FreeGadgets` trusts the program's links. If one still names a gadget
+  that is gone and that memory has been used again, gadgets behind it may
+  not be freed, and a live GadTools gadget found there would be.
+- `GA_Next` sets only the native link of an object. The next list call or
+  open takes the program's links instead.
+- `GA_Previous` cannot name a classic or GadTools gadget that has a
+  successor other than an object.
 - `WaitPort` returns the address of the port, not of the message, when
   the first message is a native one that has no copy yet and is no
   device reply. Take the message with `GetMsg`.

@@ -80,7 +80,7 @@ typedef struct IClass Class;
 struct _Object { APTR o_Node[2]; Class *o_Class; };
 typedef struct _Object Object;
 #define OCLASS(o) ((((struct _Object *)(o)) - 1)->o_Class)
-struct Gadget { WORD LeftEdge, TopEdge, Width, Height; UWORD Flags, GadgetID; };
+struct Gadget { WORD LeftEdge, TopEdge, Width, Height; UWORD Flags, GadgetID; APTR UserData; };
 typedef struct { ULONG MethodID; } *Msg;
 struct gpLayout { ULONG MethodID; APTR gpl_GInfo; LONG gpl_Initial; };
 struct BitMapHeader { UWORD bmh_Width, bmh_Height; WORD bmh_Left, bmh_Top; UBYTE bmh_Depth, bmh_Masking, bmh_Compression, bmh_Pad;
@@ -242,7 +242,7 @@ static struct TagItem *m68k_to_native_taglist(struct M68KEmuContext *c, ULONG p)
 }
 
 /* datatypes doubles: one picture object, its native class chain, its attributes */
-static Class rootcl = { .cl_ID = "rootclass" }, dtcl = { .cl_Super = &rootcl, .cl_ID = "datatypesclass" }, piccl = { .cl_Super = &dtcl, .cl_ID = "picture.datatype" };
+static Class rootcl = { .cl_ID = "rootclass" }, gadcl = { .cl_Super = &rootcl, .cl_ID = "gadgetclass" }, dtcl = { .cl_Super = &gadcl, .cl_ID = "datatypesclass" }, piccl = { .cl_Super = &dtcl, .cl_ID = "picture.datatype" };
 static struct { struct _Object hdr; struct Gadget gadget; } nobj = {
     .gadget = { .LeftEdge = -7, .TopEdge = 12, .Width = 320, .Height = 200,
                 .Flags = 0x1234, .GadgetID = 0x5678 }
@@ -322,12 +322,16 @@ static APTR NewDTObjectA(const void *name, struct TagItem *t)
     for (; t && t->ti_Tag != TAG_DONE && n < 15; t++) new_tags[n++] = *t;
     new_tags[n].ti_Tag = TAG_DONE;
     if (!strcmp(new_name, "missing")) return NULL;
+    nobj.gadget.UserData = (APTR)GetTagData(GA_UserData, 0, new_tags);
     picture_bitmap = (struct BitMap *)GetTagData(PDTA_BitMap, 0, new_tags);
     nobj.hdr.o_Class = &piccl;
     return (Object *)(&nobj.hdr + 1);
 }
+static unsigned detached, detached_at_dispose;
+static void m68k_gadget_detach(const struct M68KEmuContext *c, ULONG mo, const void *o) { if (mo && o == (const void *)(&nobj.hdr + 1)) detached++; }
 static void DisposeDTObject(APTR o)
 {
+    detached_at_dispose = detached;
     if (o == (APTR)(&nobj.hdr + 1))
     {
         disposed++;
@@ -377,7 +381,11 @@ static ULONG SetDTAttrsA(APTR o, struct Window *w, struct Requester *r, struct T
     set_calls++;
     if (o != (APTR)(&nobj.hdr + 1)) return 0;
     picture_bitmap = (struct BitMap *)GetTagData(PDTA_BitMap, (IPTR)picture_bitmap, t);
-    for (; t && t->ti_Tag != TAG_DONE; t++) if (t->ti_Tag == DTA_UserData) userdata = t->ti_Data;
+    for (; t && t->ti_Tag != TAG_DONE; t++)
+    {
+        if (t->ti_Tag == DTA_UserData) userdata = t->ti_Data;
+        if (t->ti_Tag == GA_UserData) nobj.gadget.UserData = (APTR)t->ti_Data;
+    }
     return 1;
 }
 static IPTR DoMethodA(Object *o, Msg m)
@@ -435,8 +443,8 @@ static ULONG new_object(void)
     const ULONG scr = 0x4000;
     shadow_register(&ctx, scr, &screen, 5);
     strcpy((char *)memory + 0x1000, "RAM:sample.iff");
-    ULONG t[] = { DTA_GroupID, 0x70696374, PDTA_Remap, 1, PDTA_DestMode, 1, PDTA_UseFriendBitMap, 1, PDTA_Screen, scr, PDTA_FreeSourceBitMap, 1 };
-    regs_d[0] = 0x1000; regs_a[0] = tags(0x1100, t, 6);
+    ULONG t[] = { DTA_GroupID, 0x70696374, PDTA_Remap, 1, PDTA_DestMode, 1, PDTA_UseFriendBitMap, 1, PDTA_Screen, scr, PDTA_FreeSourceBitMap, 1, GA_UserData, 0x2600 };
+    regs_d[0] = 0x1000; regs_a[0] = tags(0x1100, t, 7);
     return (ULONG)thunk_dt_NewDTObjectA(&ctx, NULL);
 }
 
@@ -717,6 +725,7 @@ int main(void)
           m68k_read16(&ctx, mo + 8) == 320 && m68k_read16(&ctx, mo + 10) == 200 &&
           m68k_read16(&ctx, mo + 12) == 0x1234 && m68k_read16(&ctx, mo + G_GADGETID) == 0x5678,
           "the returned stand-in mirrors the native Gadget fields");
+    CHECK(get32(mo + G_USERDATA) == 0x2600, "NewDTObjectA stores GA_UserData in it");
 
     CHECK(mo && bobj_of(&ctx, mo) && bobj_of(&ctx, mo)->native == (APTR)(&nobj.hdr + 1), "NewDTObjectA returns a BOOPSI stand-in for the native object");
     CHECK(mo < MEM_SIZE && shadow_lookup(&ctx, mo) == (APTR)(&nobj.hdr + 1), "the stand-in is in the program's memory and resolves to the object");
@@ -836,6 +845,13 @@ int main(void)
         regs_a[2] = 0x1a00;
         CHECK(thunk_dt_GetDTAttrsA(&ctx, NULL) == 1 && get32(0x1360) == 0x33333333 && get32(0x1364) == 0x00a0b0c0, "TAG_SKIP, TAG_IGNORE and TAG_MORE are followed as tag lists are");
     }
+    /* GA_UserData goes into the gadget the program reads */
+    {
+        const ULONG t[] = { GA_UserData, 0x2468 };
+        regs_a[0] = mo; regs_a[1] = 0; regs_a[2] = 0; regs_a[3] = tags(0x1b00, t, 1);
+        thunk_dt_SetDTAttrsA(&ctx, NULL);
+        CHECK(get32(mo + G_USERDATA) == 0x2468, "SetDTAttrsA stores GA_UserData in the stand-in");
+    }
     /* SetDTAttrsA DTA_UserData is the program's own value */
     {
         ULONG t[] = { DTA_UserData, 0x2468 };
@@ -857,8 +873,10 @@ int main(void)
         ULONG live = heap_live;
         UWORD shadows = ctx.num_shadows;
         regs_a[0] = mo;
+        detached = 0;
         thunk_dt_DisposeDTObject(&ctx, NULL);
         CHECK(disposed == 1 && !bobj_of(&ctx, mo) && !shadow_lookup(&ctx, mo), "DisposeDTObject disposes the native object and forgets the stand-in");
+        CHECK(detached_at_dispose == 1, "after the object has left its window");
         CHECK(!shadow_lookup(&ctx, get32(0x1300)) && !shadow_lookup(&ctx, get32(0x1330)) && ctx.num_shadows == shadows - 3,
               "both BitMap stand-ins leave the shadow table with it (native code freed the bitmaps)");
         CHECK(heap_live == live - 5, "the object, two BitMap stand-ins, header and pen table are freed");

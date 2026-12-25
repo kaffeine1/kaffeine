@@ -24,13 +24,13 @@ def prepare(root, output):
     headers[gt] = tuple(dict.fromkeys((*headers[gt], 'SLIDER_KIND', 'GTSL_DispFunc',
                                        'GTSL_MaxLevelLen')))
     definitions = read_defines(root, headers)
-    definitions.extend(re.findall(r'^#define (?:M68K_GAD_\w+|GT_MIRROR_FLAGS|M68K_SIZEOF_GADGET)\b.*',
+    definitions.extend(re.findall(r'^#define (?:M68K_GAD_\w+|GT_MIRROR_FLAGS|M68K_SIZEOF_GADGET|GAD_SHADOW_BOBJ|M68K_GADGET_WALK)\b.*',
                                   source, re.M))
     (output / 'slider_tags.inc').write_text('\n'.join(definitions) + '\n')
 
     body = [extract_function(emu / 'm68kemu_shadow.c', 'm68k_to_native_taglist_typed')]
     body.extend(extract_function(thunks, name) for name in (
-        'shadow_lookup', 'gadget_native', 'gt_gadget_native', 'gadget_m68k', 'gt_strinfo_stride',
+        'shadow_lookup', 'gadget_native', 'gt_gadget_native', 'gadget_m68k', 'gadget_boopsi_native', 'gt_strinfo_stride',
         'gadget_index', 'gadget_first', 'gt_mirror', 'gt_numeric_tag'))
     # Take the entire tag conversion section, including its private callback state.
     start = source.index('static IPTR gt_show_selected(')

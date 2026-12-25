@@ -97,16 +97,18 @@ def write_previous(root, output):
     parts = []
     for path, names in (
         (headers / 'utility/tagitem.h', ('TAG_USER',)),
-        (headers / 'intuition/gadgetclass.h', ('GA_Dummy', 'GA_Previous')),
+        (headers / 'intuition/gadgetclass.h', ('GA_Dummy', 'GA_Previous', 'GA_UserData')),
         (emu / 'm68kemu_intern.h', ('M68KEMU_HEAP_BASE', 'M68KEMU_ROM_BASE',
                                   'M68KEMU_ROM_SIZE', 'M68KEMU_ROM_END')),
         (emu / 'm68kemu_chipset.h', ('M68KEMU_CIA_BASE', 'M68KEMU_CIA_END',
                                    'M68KEMU_CUSTOM_BASE', 'M68KEMU_CUSTOM_END')),
+        (emu / 'm68kemu_boopsi.c', ('G_USERDATA',)),
     ):
         source = path.read_text(encoding='latin-1')
         parts.extend(extract_define(source, name, path.name) for name in names)
     for path, name in ((headers / 'intuition/intuition.h', 'ExtGadget'),
-                       (emu / 'm68kemu_boopsi.c', 'GadgetHead')):
+                       (emu / 'm68kemu_boopsi.c', 'GadgetHead'),
+                       (emu / 'm68kemu_boopsi.c', 'GadgetUserData')):
         parts.append(extract_struct(path.read_text(encoding='latin-1'), name, path.name))
     (output / 'previous.inc').write_text(''.join(parts), encoding='latin-1')
 
@@ -135,6 +137,9 @@ PARTS = {
                                         ('function', 'head_in_ram'),
                                         ('function', 'previous_in'),
                                         ('function', 'previous_out'),
+                                        ('function', 'm68k_gadget_object'),
+                                        ('function', 'user_data_in'),
+                                        ('function', 'user_data_out'),
                                         ('function', 'thunk_boopsi_dispatch'), ('function', 'm68k_NewObjectA'),
                                         ('function', 'm68k_DisposeObject'), ('function', 'm68k_SetAttrsA'), ('function', 'm68k_GetAttr'),
                                         ('function', 'tags_out'), ('hook', 'm68k_class_hook')]),

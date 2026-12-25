@@ -1466,6 +1466,30 @@ On a tree without requester insertion the native call receives a null
 requester and the program's window links change. The fixture reports each
 failure and exits with failure status.
 
+## Gadget objects in window lists
+
+```sh
+make -C developer/debug/test/m68kemu_host test-gadget-objects
+make -C developer/debug/test/m68kemu_host test-gadget-objects-sanitize
+```
+
+The C fixture models Intuition's lists with heap blocks and runs the
+bridge's list, message, `FreeGadgets`, `GA_Previous` and disposal code on
+objects, classic copies and GadTools gadgets together. It checks the
+native order and the program's links after an open with either or both
+lists, after each add and removal, and after a disposal in an open window.
+A message must name an object that is or was in the window and nothing of
+the system's at the address of a dead object. The program's gadget must show
+the new state of a toggle-select object with the press and the release, no
+other object as selected while it is held or after its release, and no other
+flag. What a class of the program wrote there stays, except the selected flag
+of a toggle-select object. `FreeGadgets` runs with a
+disposed object in the native list, after a refused close, after a removal
+and on a ring. The sanitizer target reports a link followed into freed
+memory. The doubles draw nothing and no input handler runs. The class, method
+and datatype fixtures check that an object leaves its window before its
+class sees `OM_DISPOSE`.
+
 ## GadTools menu strips
 
 ```sh
@@ -1601,7 +1625,8 @@ target; the sanitizer target adds ASan and UBSan without recovery.
 
 The runner extracts `mirror_free`, `native_base`, `class_body`,
 `m68k_object_of`, `sync_gadget`, `forget_object`, `m68k_NewObjectA`,
-`m68k_DisposeObject` and `m68k_SetAttrsA` (plus `native_to_m68k`, `bobj_of`
+`m68k_DisposeObject`, `m68k_SetAttrsA`, `m68k_SetGadgetAttrsA` and the
+`OM_SET` part of `do_method` (plus `native_to_m68k`, `bobj_of`
 and the memory accessors from `m68kemu_intern.h`) verbatim from
 `rom/m68kemu/m68kemu_boopsi.c`, and checks that `m68k_MakeClass` derives each
 class's instance offset and body size from `class_body`.
@@ -1616,7 +1641,10 @@ the address of one that died unseen, of the same class, another class and a
 68k class, with `m68k_object_new`: each gets a new stand-in, one made by the
 object's own class during construction stays, and the memory of one whose 68k
 destructor still runs is not freed. An object of another class that a 68k class
-answers with, new or shared, keeps its stand-in and its tag data. Sanitized runs disable leak
+answers with, new or shared, keeps its stand-in and its tag data.
+`GA_UserData` given to `NewObjectA`, `SetAttrsA`, `SetGadgetAttrsA` or an
+`OM_SET` method must be in the stand-in as the program gave it, and a value
+stored there by the program or its class must stay. Sanitized runs disable leak
 detection by default; `ASAN_OPTIONS` can override it. These focused checks do
 not run native `intuition.library` or any 68k code.
 
@@ -1920,7 +1948,8 @@ a shared twin and an owned port. The requester case uses Intuition's
 `WM_HANDLEINPUT`. The fixture covers verify requests, signal and task
 guards, message order, program removal, device refusal and teardown.
 A published gadget message must have its state copied back once, when
-the program takes or replies it, and `GT_GetIMsg` must filter it before
+the program takes or replies it, while the state of a gadget object is
+there with the publication, and `GT_GetIMsg` must filter it before
 its requester ends. A nearly full table publishes nothing and leaves
 `GetMsg` the last entry. A program port survives a window whose
 `UserPort` was overwritten.

@@ -166,6 +166,9 @@ static void FreeGadgets(const Gadget *g)
     root.NextGadget = nullptr;
 }
 
+/* No object is in the lists here. */
+Gadget *m68k_gadget_object(M68KEmuContext *, ULONG) { return nullptr; }
+
 #include "slider_thunks.inc"
 
 int main()
