@@ -1327,7 +1327,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 
 | Table | Library | Entries | File |
 |-------|---------|---------|------|
-| `m68kemu_thunks_exec` | exec.library | 96 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_exec` | exec.library | 98 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_dos` | dos.library | 83 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_intuition_manual` | intuition.library | 59 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_graphics_manual` | graphics.library | 47 | `m68kemu_thunks.c` |
@@ -1348,7 +1348,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `boopsi_tab` | "boopsi" pseudo-library | 1 | `m68kemu_boopsi.c` |
 | `clib_plain`, `clib_layout`, `clib_nodes`, `clib_listbrowser` | class libraries | 1, 3, 5, 6 | `m68kemu_boopsi.c` |
 
-The library tables together hold 505 entries.
+The library tables together hold 507 entries.
 The manual DOS entry at -204 takes precedence over the generated
 `WaitForChar()` entry.
 
@@ -1387,7 +1387,8 @@ The manual DOS entry at -204 takes precedence over the generated
   `FindSemaphore` thunk: the program's own first, then exec's, which take
   exec's locks; `IntrList`, `TaskReady` and `TaskWait` are empty lists)
 - Tasks: `FindTask`, `Forbid`/`Permit`/`Disable`/`Enable`, `Wait`, `SetSignal`,
-  `Signal`, `SetTaskPri`, `StackSwap`, `SuperState`/`UserState`, `Supervisor`,
+  `SetExcept`, `AllocSignal`, `Signal`, `SetTaskPri`, `StackSwap`, `SuperState`/`UserState`,
+  `Supervisor`,
   `AllocTrap`/`FreeTrap` (on the task's own mask, see Missing Structs);
   `AddTask` validates the 68k `Task` and stack in program memory (defaulting a
   cleared `ln_Type` to `NT_TASK`), sets up its trap defaults, and runs it in
@@ -2376,9 +2377,9 @@ are set through `ts->ccr_val`.
 
 ### Auto-Generated Thunk Type Translations
 
-`m68kemu_thunks_gen.c` holds 745 thunks for 17 libraries
+`m68kemu_thunks_gen.c` holds 743 thunks for 17 libraries
 (`m68kemu_all_gen_libs_count`): asl 8, commodities 29, cybergraphics 22,
-datatypes 30, diskfont 3, dos 111, exec 74, expansion 22, gadtools 15, graphics
+datatypes 30, diskfont 3, dos 111, exec 72, expansion 22, gadtools 15, graphics
 164, icon 21, iffparse 40, intuition 122, keymap 4, layers 15, locale 24,
 utility 41. The generator (`m68kemu_thunkgen.py`) classifies each parameter from
 the NDK prototype:
@@ -2399,7 +2400,7 @@ Return values: the 425 names in `VOID_FUNCTIONS` return 0; the 21 functions in
 `LockPubScreen`, `CreateGadgetA`, `CreateMenusA`, ...) wrap the result with
 `shadow_create_by_name()`; a `BPTR` result goes through `m68k_bptr_out()`;
 anything else is cast to IPTR and translated by the dispatcher. `SKIP_LIBRARIES`
-(78 names) and `SKIP_FUNCTIONS` (197 names, the manually implemented and the
+(78 names) and `SKIP_FUNCTIONS` (199 names, the manually implemented and the
 private ones) are left out.
 
 ## Shadow Struct Engine
@@ -2582,8 +2583,8 @@ RastPort, Layer_Info, BarLayer, ColorMap, BitMap), `m68k_drawinfo_extras()` (pen
 ## Shadow Struct Layouts
 
 `m68kemu_shadow_layouts.h` is generated and holds 297 layouts
-(`SHADOW_GEN_LAYOUT_COUNT`) with 3,163 field mappings; on a 64-bit target 1,290
-are `SF_PTR`, 574 `SF_LONG`, 751 `SF_WORD` and 548 `SF_BYTE`. Only the m68k
+(`SHADOW_GEN_LAYOUT_COUNT`) with 3,161 field mappings; on a 64-bit target 1,290
+are `SF_PTR`, 572 `SF_LONG`, 751 `SF_WORD` and 548 `SF_BYTE`. Only the m68k
 offsets are numbers. Each row is `SHADOW_FIELD(m68k offset, m68k size, Struct,
 member)`, and the compiler of the target fills in the native side: the offset by
 `offsetof()`, and for a 4-byte field whether the native member has 8 bytes and
@@ -2599,7 +2600,7 @@ them) thereby has the layout of the build. Format of the header comments: Name
 | GfxBase | 552B | 102 | graphics |
 | ExecBase | 632B | 63 | exec |
 | Screen | 346B | 62 | intuition |
-| Process | 228B | 51 | exec |
+| Process | 228B | 50 | exec |
 | Preferences | 232B | 48 | intuition |
 | Locale | 168B | 42 | locale |
 | ConUnit | 296B | 42 | devices, dedicated one-way copy for console units |
@@ -2607,7 +2608,7 @@ them) thereby has the layout of the build. Format of the header comments: Name
 | PrtInfo | 128B | 37 | devices |
 | PrinterData | 6842B | 31 | devices |
 | ColorTextFont | 96B | 29 | graphics |
-| Task | 92B | 23 | exec |
+| Task | 92B | 22 | exec |
 
 ### Complete List
 
@@ -2616,8 +2617,8 @@ The full list is the `shadow_gen_layouts[]` table at the end of
 
 ### Missing Structs
 
-`m68k_offsets.txt` describes 298 structs in 3,318 field lines. 3,163 of them name
-a native member and are mapped. The other 155 include the six of
+`m68k_offsets.txt` describes 298 structs in 3,318 field lines. 3,161 of them name
+a native member and are mapped. The other 157 include the six of
 **RegionRectangle**, the one struct without a layout.
 
 The program owns `tc_TrapData`, `tc_TrapCode` and `tc_UserData` in its Task and
@@ -2643,6 +2644,9 @@ for an AddTask runner created with that mask. Native AROS chooses the lowest fre
 Allocation requests of 16 or above return -1. Freeing a number outside
 0 to 15 has no effect, and freeing 15 clears its initial reservation.
 Trap dispatch does not consult the mask.
+
+The bridge owns `tc_SigExcept` in the program's Task and Process. The field
+has no layout row in either structure and starts at zero.
 
 ## 68k Libraries and Relocations
 
@@ -3843,7 +3847,7 @@ stub remaining installed for that level).
   Translations](#auto-generated-thunk-type-translations); without a prototype the
   generator falls back to register class (A registers are pointers, D registers
   scalars unless listed in `DPTR_OVERRIDES`)
-- **Skip lists**: `SKIP_LIBRARIES` (78), `SKIP_FUNCTIONS` (197), `VOID_FUNCTIONS`
+- **Skip lists**: `SKIP_LIBRARIES` (78), `SKIP_FUNCTIONS` (199), `VOID_FUNCTIONS`
   (425)
 
 ### gen_offset_extractor.py and gen_shadow_layouts.py
@@ -3869,10 +3873,10 @@ native member is 8 bytes wide, so on a 32-bit target no field would be one;
 
 The checked-in file is not one run of the extractor. 41 of its lines were rows
 of the header before they were lines of the file, and 143 lines name no member
-because the header never carried them; the `tc_UserData`, `tc_TrapData`,
-`tc_TrapCode`, `tc_TrapAlloc` and `tc_TrapAble` lines of `Task` and `Process`
-and the `TaskTrapCode` and `TaskTrapAlloc` lines of `ExecBase` name none on
-purpose (see Missing Structs). New lines are merged into it; a plain
+because the header never carried them; the `tc_SigExcept`, `tc_UserData`,
+`tc_TrapData`, `tc_TrapCode`, `tc_TrapAlloc` and `tc_TrapAble` lines of `Task`
+and `Process` and the `TaskTrapCode` and `TaskTrapAlloc` lines of `ExecBase`
+name none on purpose (see Missing Structs). New lines are merged into it; a plain
 replacement would change which fields a program sees.
 
 The three `DrawInfo` lines after `dri_Depth` (`dri_Resolution.X`,
@@ -4259,6 +4263,12 @@ Further limitations visible in the code:
   to pass on, so an exit tag after them is missed. If `NP_ExitCode` or
   `NP_ExitData` appears twice, the last value counts. Native dos uses the
   first.
+- `SetExcept()` keeps the mask in the bridge for each task and mirrors it
+  in the program's `tc_SigExcept`. The bridge never calls the program's
+  exception code (`tc_ExceptCode`). An armed signal stays an ordinary
+  pending signal. `AllocSignal()` and `CreateMsgPort()` clear the bit of the
+  signal they allocate from the mask. A signal that another native call
+  allocates for itself, such as that of a window's `UserPort`, keeps its bit.
 - The Window copy leaves `NextWindow`, `FirstRequest`, `DMRequest`,
   `BorderRPort`, `Parent`, `Descendant`, `Pointer`, `WindowPort`, `MessageKey`,
   `CheckMark`, `ScreenTitle`, `ExtData` and `IFont` untranslated and initially

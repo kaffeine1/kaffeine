@@ -978,6 +978,7 @@ static void DeleteMsgPort(struct MsgPort *port)
     FreeVec(port);
 }
 static void DeleteIORequest(APTR p) { abort(); }
+static void m68k_signal_allocated(struct M68KEmuContext *ctx, BYTE signal) { (void)ctx; (void)signal; }
 #include "io_copy_lifecycle.inc"
 
 static void reset(struct M68KEmuContext *ctx, struct Cpu *cpu)

@@ -415,6 +415,8 @@ static void test_userdata(void) {
     struct M68KEmuContext ctx;unsigned before=failures;ULONG a,b,c;
     reset(&ctx);heap_dirty=TRUE;strcpy(ctx.program_name,"io-fixture");initial_process_projection(&ctx,0x80);a=ctx.m68k_proc;
     check(a&&read32(&ctx,a+M68K_TC_USERDATA)==0,"the root Process starts with 0 in a block the heap did not clear");
+    check(a && read32(&ctx, a + M68K_TC_SIGEXCEPT) == 0,
+          "the main Process starts with an empty tc_SigExcept mask on a dirty heap");
     release(&ctx);
     a=start(&ctx);heap_dirty=TRUE;
     m68k_write32(&ctx,a+M68K_TC_USERDATA,0x13572468);

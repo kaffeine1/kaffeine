@@ -616,6 +616,7 @@ static void run_case(ULONG final, BOOL remove, BOOL fault, BOOL parent_exits, UL
         m68k_write16(&ctx, TASK + M68K_TC_TRAPALLOC, 1u << 3);
         m68k_write16(&ctx, TASK + M68K_TC_TRAPABLE, 1u << 4);
     }
+    m68k_write32(&ctx, TASK + M68K_TC_SIGEXCEPT, SIGNAL);
     IPTR result = addtask(cpu, TASK, ENTRY, final);
     check(result == TASK, "AddTask returns the original A1 in D0");
     check(creates == 1 && native_entry && ctx.num_children == 1 && ctx.alive == 2 && !entries,
@@ -626,6 +627,8 @@ static void run_case(ULONG final, BOOL remove, BOOL fault, BOOL parent_exits, UL
         m68k_gil_release(&ctx);
         return;
     }
+    check(m68k_read32(&ctx, TASK + M68K_TC_SIGEXCEPT) == 0,
+          "AddTask starts the child with an empty tc_SigExcept mask");
     check_trap_defaults(trap_code);
     check(shadow_lookup(&ctx, TASK) == &worker.pr_Task && worker.pr_Task.tc_Node.ln_Pri == PRI &&
           arena[TASK + M68K_TASK_PRI] == static_cast<UBYTE>(PRI), "A1 maps to the native task at the supplied priority");

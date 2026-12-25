@@ -316,6 +316,17 @@ test-semaphore-routing-sanitize:
 
 .PHONY: test-semaphore-routing test-semaphore-routing-sanitize
 
+SETEXCEPT_ARGS ?=
+test: test-setexcept
+
+test-setexcept:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_setexcept.py" --cc "$(CC)" $(SETEXCEPT_ARGS)
+
+test-setexcept-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_setexcept.py" --cc "$(CC)" --sanitize $(SETEXCEPT_ARGS)
+
+.PHONY: test-setexcept test-setexcept-sanitize
+
 # Initial Process arguments: ordinary fixture in test, sanitizer optional.
 INITIAL_ARGUMENTS_ARGS ?=
 test: test-initial-arguments

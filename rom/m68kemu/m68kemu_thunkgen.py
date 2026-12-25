@@ -54,7 +54,7 @@ SKIP_FUNCTIONS = {
     # Graphics and cybergraphics callbacks
     "SetDisplayDriverCallback", "DoRenderFunc", "DoPixelFunc",
     "DoCDrawMethodTagList",
-    "AddPort", "AllocMem", "AllocPooled", "AllocVec", "AllocVecPooled",
+    "AddPort", "AllocMem", "AllocPooled", "AllocSignal", "AllocVec", "AllocVecPooled",
     "AvailMem", "CacheClearU", "Close", "CloseLibrary", "CloseScreen",
     "CloseWindow", "CopyMem", "CreatePool", "CurrentDir", "Delay",
     "DeleteFile", "DeletePool", "Draw", "Examine", "FPuts", "FindName",
@@ -64,7 +64,7 @@ SKIP_FUNCTIONS = {
     "OpenLibrary", "OpenScreen", "OpenWindowTagList", "Output", "Permit",
     "PutStr", "RawDoFmt", "Read", "ReadArgs", "RectFill",
     "ReleaseSemaphore", "RemPort", "Rename", "ReplyMsg", "ScrollRaster",
-    "Seek", "SetABPenDrMd", "SetAPen", "SetBPen", "SetDrMd", "SetFont",
+    "Seek", "SetABPenDrMd", "SetAPen", "SetBPen", "SetDrMd", "SetExcept", "SetFont",
     "SetIoErr", "SetProgramDir", "SetSignal", "Signal", "Text", "TextLength", "TypeOfMem", "UnLock",
     "VPrintf", "WaitPort", "Write",
     # AROS keeps these LVOs private - no public C prototype exists for them

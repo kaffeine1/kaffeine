@@ -3323,6 +3323,50 @@ static IPTR thunk_exec_SetSignal(struct M68KEmuContext *ctx, void *cpu)
     return (IPTR)(SetSignal(THUNK_D(0) & mask, THUNK_D(1) & mask) & mask);
 }
 
+/* Keep a task's exception mask here and in the program's copy of the task. */
+static void set_sig_except(struct M68KEmuContext *ctx, struct M68KTaskState *ts, ULONG mask)
+{
+    ULONG task = m68k_task_shadow(ctx, ts->task);
+
+    ts->sig_except = mask;
+    if (m68k_in_mem(ctx, task, M68K_TC_SIGEXCEPT + sizeof(ts->sig_except)))
+        m68k_write32(ctx, task + M68K_TC_SIGEXCEPT, mask);
+}
+
+/* Exec clears the exception bit of a signal it has just allocated. */
+void m68k_signal_allocated(struct M68KEmuContext *ctx, BYTE signal)
+{
+    struct M68KTaskState *ts = m68k_ts(ctx);
+
+    if (signal >= 0 && (ts->sig_except & (1UL << signal)))
+        set_sig_except(ctx, ts, ts->sig_except & ~(1UL << signal));
+}
+
+/* exec -312: SetExcept(D0=newSignals, D1=signalSet) -> D0=old mask.
+   The native task has no handler for the program's signal exceptions. */
+static IPTR thunk_exec_SetExcept(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct M68KTaskState *ts = m68k_ts(ctx);
+    ULONG signals = THUNK_D(0), mask = THUNK_D(1);
+    ULONG old;
+
+    if (ts == &ctx->orphan)
+        return 0;
+    old = ts->sig_except;
+    set_sig_except(ctx, ts, (old & ~mask) | (signals & mask));
+    return old;
+}
+
+/* exec -330: AllocSignal(D0=signalNum) -> D0=signal number or -1.
+   A newly allocated signal is no longer armed for an exception. */
+static IPTR thunk_exec_AllocSignal(struct M68KEmuContext *ctx, void *cpu)
+{
+    BYTE signal = AllocSignal(THUNK_D(0));
+
+    m68k_signal_allocated(ctx, signal);
+    return (IPTR)signal;
+}
+
 /* exec -324: Signal(A1=task, D0=signalSet) */
 static IPTR thunk_exec_Signal(struct M68KEmuContext *ctx, void *cpu)
 {
@@ -3730,7 +3774,9 @@ const struct M68KThunkEntry m68kemu_thunks_exec[] = {
     { 372, thunk_exec_GetMsg },
     { 378, thunk_exec_ReplyMsg },
     { 306, thunk_exec_SetSignal },
+    { 312, thunk_exec_SetExcept },
     { 324, thunk_exec_Signal },
+    { 330, thunk_exec_AllocSignal },
     { 276, thunk_exec_FindName },
     { 522, thunk_exec_RawDoFmt },
     { 558, thunk_exec_InitSemaphore },

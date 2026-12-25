@@ -100,6 +100,7 @@ def prepare(source, output):
         'M68K_TC_TRAPALLOC', 'M68K_TC_TRAPABLE',
         'M68K_TC_TRAPDATA', 'M68K_TC_TRAPCODE',
         'M68K_TC_USERDATA', 'M68K_DEFAULT_TRAPALLOC',
+        'M68K_TC_SIGEXCEPT',
     )))
     # The rows of the actual generated Task layout. The fixture's sync
     # writes these m68k fields and no other byte, as the engine does.
