@@ -14570,7 +14570,9 @@ const struct M68KThunkEntry m68kemu_thunks_keymap_manual[] = {
 const ULONG m68kemu_thunks_keymap_manual_count = 1;
 
 /* layers.library. Zero and one are backfill controls in both directions.
-   A program hook gets the same default as WA_BackFill. A native hook
+   A program hook gets the same default as WA_BackFill, but on a
+   Layer_Info from NewLayerInfo() (own) no backfill: a program that has its
+   own hook there keeps the picture under its layers. A native hook
    that an installer returned comes back as a handle and stays native.
    Below the handles every other value is the program's, also where an
    old shadow entry gives that address to a native object. */
@@ -14579,12 +14581,12 @@ static BOOL layer_program_hook(ULONG value)
     return value > 1 && value < M68KEMU_HANDLE_BASE;
 }
 
-static struct Hook *layer_backfill(struct M68KEmuContext *ctx, ULONG value)
+static struct Hook *layer_backfill(struct M68KEmuContext *ctx, ULONG value, BOOL own)
 {
     if (value == 1)
         return LAYERS_NOBACKFILL;
     if (layer_program_hook(value))
-        return LAYERS_BACKFILL;
+        return own ? LAYERS_NOBACKFILL : LAYERS_BACKFILL;
     return (struct Hook *)m68k_to_host_or_shadow(ctx, value);
 }
 
@@ -14699,6 +14701,7 @@ struct M68KNewLayer
     struct Layer_Info *own;     /* the list, if it is from NewLayerInfo() */
     struct BitMap header;       /* over the program's planes, when maps.bm is this */
     ULONG super;        /* address of the second BitMap */
+    ULONG hook;         /* the backfill hook as the program gave it */
     BOOL pair;
 };
 
@@ -14793,6 +14796,7 @@ static BOOL layer_begin(struct M68KEmuContext *ctx, void *cpu,
 
     memset(n, 0, sizeof(*n));
     n->super = super;
+    n->hook = hook;
     if (!m68k_to_host_or_shadow(ctx, info))
         return FALSE;
     if (layer_own_list(info))
@@ -14828,6 +14832,7 @@ static BOOL layer_start(struct M68KEmuContext *ctx, struct M68KNewLayer *n)
         return FALSE;
     if (!n->own)
         return TRUE;
+    n->record->hook = layer_program_hook(n->hook) ? n->hook : 0;
     list = layer_list_make(ctx, n->own);
     if (list && n->maps.bm == &n->header && !list->header)
         list->header = (struct BitMap *)AllocVec(sizeof(*list->header), MEMF_CLEAR);
@@ -14899,17 +14904,38 @@ static IPTR layer_previous(struct M68KEmuContext *ctx, const struct Hook *hook)
 static IPTR thunk_layers_InstallLayerHook_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer *layer = (struct Layer *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
+    struct M68KProgramLayer *record = ctx->program_layers;
+    ULONG hook = THUNK_A(1), old = 0;
 
-    return layer_previous(ctx, InstallLayerHook(layer, layer_backfill(ctx, THUNK_A(1))));
+    while (record && record->ml != THUNK_A(0))
+        record = record->next;
+    BOOL own = record && layer_list(ctx, record->li);
+    if (own)
+    {
+        old = record->hook;
+        record->hook = layer_program_hook(hook) ? hook : 0;
+    }
+    IPTR previous = layer_previous(ctx, InstallLayerHook(layer, layer_backfill(ctx, hook, own)));
+    return old ? old : previous;
 }
 
 static IPTR thunk_layers_InstallLayerInfoHook_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer_Info *li = layer_info(ctx, THUNK_A(0));
 
+    BOOL own = layer_own_list(THUNK_A(0));
+    ULONG hook = THUNK_A(1), old = 0;
+
     if (!li)
         return 0;
-    return layer_previous(ctx, InstallLayerInfoHook(li, layer_backfill(ctx, THUNK_A(1))));
+    struct M68KProgramList *list = own ? layer_list_make(ctx, li) : NULL;
+    if (list)
+    {
+        old = list->hook;
+        list->hook = layer_program_hook(hook) ? hook : 0;
+    }
+    IPTR previous = layer_previous(ctx, InstallLayerInfoHook(li, layer_backfill(ctx, hook, own)));
+    return old ? old : previous;
 }
 
 static IPTR thunk_layers_DoHookClipRects_m(struct M68KEmuContext *ctx, void *cpu)
@@ -14917,7 +14943,7 @@ static IPTR thunk_layers_DoHookClipRects_m(struct M68KEmuContext *ctx, void *cpu
     ULONG hook = THUNK_A(0);
 
     if (!layer_program_hook(hook))
-        DoHookClipRects(layer_backfill(ctx, hook), resolve_rp(ctx, THUNK_A(1)), THUNK_PTR(2));
+        DoHookClipRects(layer_backfill(ctx, hook, FALSE), resolve_rp(ctx, THUNK_A(1)), THUNK_PTR(2));
     return 0;
 }
 
@@ -14958,7 +14984,7 @@ static IPTR thunk_layers_CreateUpfrontHookLayer_m(struct M68KEmuContext *ctx, vo
         return 0;
     l = CreateUpfrontHookLayer(layer_info(ctx, THUNK_A(0)), n.maps.bm,
         THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4),
-        layer_backfill(ctx, THUNK_A(3)), n.maps.super);
+        layer_backfill(ctx, THUNK_A(3), n.own != NULL), n.maps.super);
     if (n.pair)
         return layer_finish(ctx, cpu, &n, l);
     return l ? shadow_create_by_name(ctx, "Layer", l) : 0;
@@ -14973,7 +14999,7 @@ static IPTR thunk_layers_CreateBehindHookLayer_m(struct M68KEmuContext *ctx, voi
         return 0;
     l = CreateBehindHookLayer(layer_info(ctx, THUNK_A(0)), n.maps.bm,
         THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4),
-        layer_backfill(ctx, THUNK_A(3)), n.maps.super);
+        layer_backfill(ctx, THUNK_A(3), n.own != NULL), n.maps.super);
     if (n.pair)
         return layer_finish(ctx, cpu, &n, l);
     return l ? shadow_create_by_name(ctx, "Layer", l) : 0;
@@ -15003,7 +15029,7 @@ static BOOL layer_tag_begin(struct M68KEmuContext *ctx, void *cpu, struct M68KNe
     return layer_begin(ctx, cpu, n, super, hook);
 }
 
-static struct TagItem *layer_tags(struct M68KEmuContext *ctx, ULONG addr, struct BitMap *super)
+static struct TagItem *layer_tags(struct M68KEmuContext *ctx, ULONG addr, const struct M68KNewLayer *n)
 {
     struct TagItem *tags = m68k_to_native_taglist_typed(ctx, addr, layer_hook_tag);
 
@@ -15015,9 +15041,9 @@ static struct TagItem *layer_tags(struct M68KEmuContext *ctx, ULONG addr, struct
             t->ti_Data = 0;
         }
         if (t->ti_Tag == LA_BackfillHook)
-            t->ti_Data = (IPTR)layer_backfill(ctx, t->ti_Data);
+            t->ti_Data = (IPTR)layer_backfill(ctx, t->ti_Data, n->own != NULL);
         if (t->ti_Tag == LA_SuperBitMap)
-            t->ti_Data = (IPTR)super;
+            t->ti_Data = (IPTR)n->maps.super;
     }
     return tags;
 }
@@ -15031,7 +15057,7 @@ static IPTR thunk_layers_CreateUpfrontLayerTagList_m(struct M68KEmuContext *ctx,
     if (!layer_tag_begin(ctx, cpu, &n))
         return 0;
     /* without its list the call would lose the hook that was checked */
-    tags = layer_tags(ctx, THUNK_A(2), n.maps.super);
+    tags = layer_tags(ctx, THUNK_A(2), &n);
     if (THUNK_A(2) && !tags)
         return 0;
     l = !layer_start(ctx, &n) ? NULL : CreateUpfrontLayerTagList(layer_info(ctx, THUNK_A(0)), n.maps.bm,
@@ -15052,7 +15078,7 @@ static IPTR thunk_layers_CreateBehindLayerTagList_m(struct M68KEmuContext *ctx, 
     if (!layer_tag_begin(ctx, cpu, &n))
         return 0;
     /* without its list the call would lose the hook that was checked */
-    tags = layer_tags(ctx, THUNK_A(2), n.maps.super);
+    tags = layer_tags(ctx, THUNK_A(2), &n);
     if (THUNK_A(2) && !tags)
         return 0;
     l = !layer_start(ctx, &n) ? NULL : CreateBehindLayerTagList(layer_info(ctx, THUNK_A(0)), n.maps.bm,

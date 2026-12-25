@@ -4205,6 +4205,12 @@ the size of the first creation, also of one that fails, and stops the test
 if a later layer with planes is smaller. Native BitMaps and the program's
 own are refused in turn. The header goes with the list after the native
 call, and stays for a layer left behind. Each allocation fails once.
+
+A program hook on such a `Layer_Info` reaches native code as no backfill,
+and the byte under a new layer stays. Both installers give the program's
+address back, before the first layer, between native hooks and after a
+creation that failed. On a screen's `Layer_Info` it is the default as
+before, and a new list has no hook from the last one.
 Without the layers overrides the doubles receive program hooks
 and the generated pointer conversion also changes the value one.
 

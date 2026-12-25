@@ -1854,6 +1854,11 @@ left, and one with planes only if neither value is below the largest.
 `DisposeLayerInfo` frees the header after the native call, unless a layer
 is left: that one still names it.
 
+A program's own backfill hook on such a list becomes `LAYERS_NOBACKFILL`,
+for the layer and for the list, so the picture under a new layer stays. The
+records keep the program's address, and `InstallLayerHook` and
+`InstallLayerInfoHook` return it as the previous hook.
+
 Two kinds of layers have no pair and no record, and keep the plain copy or
 the handle that they had before: every layer on a `Layer_Info` that the
 program set up with `InitLayers()`, and a layer over the program's own
@@ -4244,14 +4249,18 @@ Messages the code prints mark the first group.
   backfill, and the window bridge drops `WA_SuperBitMap`. A new screen is
   cleared once whatever its backfill, since `SA_BitMap` is not passed on
   (`m68kemu_thunks.c`).
-- `InstallLayerHook`, `InstallLayerInfoHook`, `CreateUpfrontHookLayer` and
+- A program's backfill hook is never called. On a `Layer_Info` from
+  `NewLayerInfo` it stands for no backfill: nothing paints the areas that
+  become visible, also where the hook would have.
+- On the `Layer_Info` of a screen or one from `InitLayers`,
+  `InstallLayerHook`, `InstallLayerInfoHook`, `CreateUpfrontHookLayer` and
   `CreateBehindHookLayer` use the default backfill for a program hook.
   `CreateUpfrontLayerTagList` and `CreateBehindLayerTagList` do the same
-  for `LA_BackfillHook` and drop a program's `LA_ShapeHook`.
+  for `LA_BackfillHook`. On every list they drop a program's `LA_ShapeHook`.
   `LAYERS_BACKFILL`, `LAYERS_NOBACKFILL` and a native hook that an
-  installer returned pass unchanged, in both directions. After a program
-  hook the installers return `LAYERS_BACKFILL` as the previous hook, not
-  the program's address. A new layer whose hook is the program's own is
+  installer returned pass unchanged, in both directions. There, after a
+  program hook, the installers return `LAYERS_BACKFILL` as the previous
+  hook, not the program's address. A new layer whose hook is the program's own is
   cleared, so a picture that was already in the bitmap at that place is
   lost. With `LAYERS_NOBACKFILL` it stays.
 - On a `Layer_Info` from `NewLayerInfo`, a BitMap that the program built

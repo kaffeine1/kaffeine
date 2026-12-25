@@ -252,6 +252,7 @@ struct M68KProgramLayer
     const struct Layer_Info *li;
     struct Layer *native;
     ULONG ml;       /* the pair in program memory */
+    ULONG hook;     /* the program's own backfill hook, not called */
 };
 
 /* A Layer_Info from NewLayerInfo() on which the program made a layer. */
@@ -262,6 +263,7 @@ struct M68KProgramList
     struct BitMap *header;      /* native one over the program's own planes, for all its layers */
     BOOL native_bm;             /* a native BitMap was used */
     UWORD max_bpr, max_rows;    /* largest values of the program's BitMaps so far */
+    ULONG hook;                 /* the program's own backfill hook, not called */
 };
 
 struct M68KEmuContext

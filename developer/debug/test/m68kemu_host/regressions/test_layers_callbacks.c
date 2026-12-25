@@ -80,20 +80,22 @@ static APTR shadow_lookup(const struct M68KEmuContext *ctx, ULONG addr)
 #define m68k_log(...) ((void)0)
 
 /* A Layer_Info from NewLayerInfo() and what native code got for it. */
-enum { OWN_INFO = 0x7f000008, PAIRS = 0x17000 };
+enum { OWN_INFO = 0x7f000008, PAIRS = 0x17000, BM_A = 0x19000 };
 static struct Layer_Info own_info;
 static struct Layer own_layers[8];
 static int natives, deletions;
 static BOOL native_fails, delete_refused, no_pair;
 static const struct BitMap *own_bm;
 static const struct Layer *last_layer;
+static struct Hook *layer_hook;        /* of the last layer */
 
-static struct Layer *own_native(const struct BitMap *bm)
+static struct Layer *own_native(const struct BitMap *bm, struct Hook *hook)
 {
     struct Layer *made = native_fails ? NULL : &own_layers[natives++ % 8];
 
     own_bm = bm;
     last_layer = made;
+    layer_hook = hook;
     if (!own_info.back)
     {
         own_info.back = bm;
@@ -103,7 +105,11 @@ static struct Layer *own_native(const struct BitMap *bm)
     /* A layer never reaches past its planes. */
     for (int i = 0; i < bm->Depth; i++)
         if (bm->Planes[i] >= arena && bm->Planes[i] < arena + sizeof(arena))
+        {
             CHECK(bm->BytesPerRow >= own_info.back_bpr && bm->Rows >= own_info.back_rows);
+            if (hook == LAYERS_BACKFILL)
+                *bm->Planes[i] = 0;
+        }
     return made;
 }
 
@@ -148,10 +154,13 @@ static void DisposeLayerInfo(const struct Layer_Info *li)
 static struct Hook *install(const void *object, const struct Hook *hook)
 {
     calls++;
-    if (object == last_layer)
+    /* the last layer, as native code has it or by the address of its pair */
+    if (object == last_layer || (object >= (const void *)(arena + PAIRS) && object < (const void *)(arena + BM_A)))
     {
-        CHECK(hook == LAYERS_NOBACKFILL);   /* the layer goes at once */
-        return NULL;
+        struct Hook *old = layer_hook;
+
+        layer_hook = (struct Hook *)hook;
+        return old;
     }
     CHECK(object == arena + OBJECT);
     CHECK((IPTR)hook == expected);
@@ -207,7 +216,7 @@ static struct Layer *create_hook(BOOL upfront, const void *li, const void *bm,
     calls++;
     CHECK(upfront == front && (IPTR)hook == expected);
     if (li == &own_info)
-        return own_native(bm);
+        return own_native(bm, (struct Hook *)expected);
     CHECK(bm == want_bm && bm2 == want_super);
     CHECK(blank_hook(li) == root);
     return &layer;
@@ -239,7 +248,7 @@ static struct Layer *create_tags(BOOL upfront, const void *li, const void *bm,
     CHECK(GetTagData(LA_Hidden, 0, tags) == 1);
     CHECK(last_tag(LA_BackfillHook, 0, tags) == expected);
     if (li == &own_info)
-        return own_native(bm);
+        return own_native(bm, (struct Hook *)expected);
     CHECK(bm == want_bm && last_tag(LA_SuperBitMap, 0, tags) == (IPTR)want_super);
     CHECK(blank_hook(li) == root);
     return (struct Layer *)(arena + OBJECT);
@@ -381,8 +390,9 @@ static ULONG construct(int i, ULONG bm, ULONG super, ULONG hook, ULONG flags)
 {
     calls = allocations = objects = pairs = 0;
     front = !(i & 1);
-    root = NULL;
-    expected = i < 2 || hook != 1 ? 0 : hook;
+    root = program_info == OWN_INFO ? own_info.BlankHook : NULL;
+    /* the program's own hook fills nothing on its own list */
+    expected = i >= 2 && (hook == 1 || (program_info == OWN_INFO && layer_program_hook(hook)));
     regs.a[0] = program_info;
     regs.a[1] = bm;
     regs.a[2] = i < 4 ? super : LIST;
@@ -596,7 +606,7 @@ static void check_screen_bitmaps(void)
 
 /* ── The program's own BitMaps on a Layer_Info from NewLayerInfo() ── */
 
-enum { BM_A = 0x19000, BM_B = 0x19100, BM_C = 0x19200, PLANE_A = 0x2000, PLANE_B = 0xa000,
+enum { BM_B = 0x19100, BM_C = 0x19200, PLANE_A = 0x2000, PLANE_B = 0xa000,
        OUTSIDE = sizeof(arena) + 0x1000 };
 
 static void put_bitmap(ULONG addr, UWORD bpr, UWORD rows, UBYTE flags, UBYTE depth, ULONG plane)
@@ -616,16 +626,21 @@ static void new_list(void)
     program_info = OWN_INFO;
 }
 
-static ULONG own_create(int i, ULONG bm)
+static ULONG own_create_hook(int i, ULONG bm, ULONG hook)
 {
     static int next;
 
     pair_addr = PAIRS + 0x200 * (next++ & 7);
-    const ULONG ml = construct(i, bm, 0, 0, 0);
+    const ULONG ml = construct(i, bm, 0, hook, 0);
     CHECK(!ml || ml == pair_addr);
     pair_addr = OBJECT;
     living = state.program_layers;
     return ml;
+}
+
+static ULONG own_create(int i, ULONG bm)
+{
+    return own_create_hook(i, bm, 0);
 }
 
 static ULONG own_delete(ULONG ml)
@@ -779,6 +794,7 @@ static void check_own_sizes(int i)
         deletions = 0;
         CHECK(fails ? !own_create(i, BM_A) : own_cycle(i, BM_A));
         CHECK(!state.program_layers && deletions == (fails != 1) && own_info.back_bpr == 80);
+        CHECK(fails != 2 || layer_hook == LAYERS_NOBACKFILL);
         native_fails = no_pair = FALSE;
         CHECK(own_cycle(i, BM_B) && own_bm == own_info.back);
         check_refused(i, BM_C, 0, 0, 0);
@@ -831,7 +847,65 @@ static void check_own_ends(int i)
     }
 }
 
-static void check_own_lists(void)
+/* An installer's call, and the hook that native code has after it. */
+static BOOL installs(Vector vector, ULONG object, ULONG hook, ULONG old, IPTR native)
+{
+    regs.a[0] = object;
+    regs.a[1] = hook;
+    const ULONG result = CALL(vector);
+    return result == old && (IPTR)(vector == layers_198 ? layer_hook : own_info.BlankHook) == native;
+}
+
+/* The program's hook is not called. It prevents the clearing and comes back
+   from the installers. */
+static void check_own_hooks(int i, ULONG handle)
+{
+    enum { FIRST = CODE, SECOND = CODE + 0x20 };
+
+    put_bitmap(BM_A, 80, 400, 0, 1, PLANE_A);
+    new_list();
+    CHECK(installs(layers_204, OWN_INFO, FIRST, 0, 1));     /* before any layer */
+    CHECK(installs(layers_204, OWN_INFO, SECOND, FIRST, 1));
+    CHECK(installs(layers_204, OWN_INFO, 1, SECOND, 1));
+    CHECK(installs(layers_204, OWN_INFO, 0, 1, 0));
+    CHECK(installs(layers_204, OWN_INFO, handle, 0, (IPTR)&old_hook));
+    CHECK(installs(layers_204, OWN_INFO, FIRST, handle, 1));
+
+    arena[PLANE_A] = 0x5a;
+    const ULONG ml = own_create_hook(i, BM_A, SECOND);
+    CHECK(ml && arena[PLANE_A] == (i < 2 ? 0 : 0x5a));      /* no hook argument */
+    CHECK(installs(layers_198, ml, FIRST, i < 2 ? 0 : SECOND, 1));
+    CHECK(installs(layers_198, ml, 1, FIRST, 1));
+    CHECK(installs(layers_198, ml, 0, 1, 0));
+    CHECK(installs(layers_198, ml, SECOND, 0, 1));
+    CHECK(installs(layers_198, ml, handle, SECOND, (IPTR)&old_hook));
+    CHECK(installs(layers_198, ml, SECOND, handle, 1));
+    CHECK(installs(layers_204, OWN_INFO, SECOND, FIRST, 1));
+    no_pair = TRUE;
+    CHECK(!own_create_hook(i, BM_A, FIRST));
+    no_pair = FALSE;
+    CHECK(installs(layers_204, OWN_INFO, FIRST, SECOND, 1));
+    CHECK(own_delete(ml));
+    CHECK(own_cycle(i, BM_A));
+    CHECK(installs(layers_204, OWN_INFO, SECOND, FIRST, 1));
+    own_dispose();
+    new_list();
+    CHECK(installs(layers_204, OWN_INFO, 0, 0, 0));
+    own_dispose();
+
+    /* on a screen's list the default stays */
+    add_record(OPENED + M68K_SCR_LAYERINFO, &screen.LayerInfo, INFO_TYPE);
+    program_info = OPENED + M68K_SCR_LAYERINFO;
+    const ULONG other = own_create_hook(i, BITMAP, SECOND);
+    layer_hook = LAYERS_BACKFILL;
+    CHECK(installs(layers_198, other, FIRST, 0, 0) && installs(layers_198, other, 1, 0, 1));
+    CHECK(other && installs(layers_198, other, 0, 1, 0));
+    m68k_program_layers_dead(&state, &screen.LayerInfo);
+    living = NULL;
+    state.num_shadows--;
+}
+
+static void check_own_lists(ULONG handle)
 {
     memset(arena + BM_A, 0, 0x300);
     for (int i = 0; i < 6; i++)
@@ -839,6 +913,7 @@ static void check_own_lists(void)
         check_own_headers(i);
         check_own_sizes(i);
         check_own_ends(i);
+        check_own_hooks(i, handle);
     }
     program_info = OBJECT;
 }
@@ -872,7 +947,7 @@ int main(void)
     check_backfill(handle, (IPTR)&old_hook);
     check_bitmaps(handle);
     check_screen_bitmaps();
-    check_own_lists();
+    check_own_lists(handle);
     state.handles[1] = 0;
     check_backfill(handle, 0);
     regs.a[0] = OBJECT;
