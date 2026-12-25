@@ -156,6 +156,11 @@ static void RefreshGList(const struct Gadget *g, const struct Window *w, APTR r,
     refresh_count = n;
 }
 
+/* Both calls change the flag, as gadgetclass does on GA_Disabled. */
+#define OnGadget(g, w, r) ((g)->Flags &= ~GFLG_DISABLED)
+#define OffGadget(g, w, r) ((g)->Flags |= GFLG_DISABLED)
+#define gadgets_sync_back(...) ((void)0)
+
 static void FreeGadgets(struct Gadget *g)
 {
     while (g)
@@ -554,6 +559,36 @@ static void lists(void)
     check(m68k_gadget_object(&ctx, o2) == native(o2), "a class without a name is looked through");
 }
 
+static void calls(void)
+{
+    ULONG o1, o2, c, mw, other;
+
+    begin("calls on an object in a window");
+    o1 = object(&buttongclass, 0); o2 = object(&buttongclass, 0); c = classic();
+    link_to(o1, c);
+    mw = open_window(0, o1);
+    other = open_window(0, 0);
+    check(refreshes(mw, o1, 1) && refreshes(mw, o1, 2) && refreshes(mw, o1, -1), "it is refreshed itself");
+    check(!refreshes(other, o1, 1) && !refreshes(other, o1, -1) && !refreshed, "but not through another window");
+    check(!refreshes(mw, o2, 1) && !refreshed, "nor when it is in none");
+
+    m68k_write16(&ctx, o1 + M68K_GAD_FLAGS, GFLG_RELWIDTH);
+    a[0] = o1; a[1] = mw; a[2] = 0;
+    thunk_intuition_OffGadget_t(&ctx, NULL);
+    check((native(o1)->Flags & GFLG_DISABLED) &&
+          m68k_read16(&ctx, o1 + M68K_GAD_FLAGS) == (GFLG_DISABLED | GFLG_RELWIDTH),
+          "OffGadget disables it and the program sees that");
+    thunk_intuition_OnGadget_t(&ctx, NULL);
+    check(!(native(o1)->Flags & GFLG_DISABLED) && m68k_read16(&ctx, o1 + M68K_GAD_FLAGS) == GFLG_RELWIDTH,
+          "and OnGadget enables it");
+    a[1] = other;
+    thunk_intuition_OffGadget_t(&ctx, NULL);
+    check(!(native(o1)->Flags & GFLG_DISABLED), "not through another window");
+    a[0] = c; a[1] = mw;
+    thunk_intuition_OffGadget_t(&ctx, NULL);
+    check(gadget_native(&ctx, c)->Flags & GFLG_DISABLED, "a copy as before");
+}
+
 static void addresses(void)
 {
     ULONG o1, o2, mw;
@@ -734,6 +769,7 @@ int main(void)
 {
     opening();
     lists();
+    calls();
     addresses();
     disposal();
     freeing();

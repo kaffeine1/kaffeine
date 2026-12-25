@@ -1478,6 +1478,8 @@ bridge's list, message, `FreeGadgets`, `GA_Previous` and disposal code on
 objects, classic copies and GadTools gadgets together. It checks the
 native order and the program's links after an open with either or both
 lists, after each add and removal, and after a disposal in an open window.
+Refresh, `OnGadget` and `OffGadget` must reach an object through the window
+it is in and through no other.
 A message must name an object that is or was in the window and nothing of
 the system's at the address of a dead object. The program's gadget must show
 the new state of a toggle-select object with the press and the release, no

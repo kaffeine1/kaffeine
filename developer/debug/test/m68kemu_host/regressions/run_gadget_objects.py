@@ -62,6 +62,7 @@ def prepare(root, output):
     body.extend(extract_function(thunks, name) for name in (
         'gadget_state_out', 'message_gadget_m68k', 'newwindow_tags', 'window_tags_gadget', 'program_window_shadow',
         'thunk_intuition_OpenWindow', 'thunk_intuition_OpenWindowTagList',
+        'gadget_disabled_out', 'thunk_intuition_OnGadget_t', 'thunk_intuition_OffGadget_t',
         'gt_generic_in', 'gt_generic_free', 'gt_strinfo_stride', 'gt_mirror', 'thunk_gadtools_FreeGadgets_g'))
     (output / 'objects_thunks.inc').write_text('\n'.join(body))
 

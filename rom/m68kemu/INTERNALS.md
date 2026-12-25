@@ -1638,6 +1638,11 @@ The manual DOS entry at -204 takes precedence over the generated
   `user_data_out()` stores a `GA_UserData` that the class took, as the program
   gave it. Nothing else writes `UserData`, because the program may.
 
+  The refresh calls, `OnGadget` and `OffGadget` act on the object if it is
+  in the list of the window they name, and otherwise on the copy. The new
+  `GFLG_DISABLED` goes into the stand-in. `ModifyProp` and `NewModifyProp`
+  work on copies and GadTools gadgets only.
+
   An object that the program disposes while it is in a window it has opened
   is taken out first by `m68k_gadget_detach()`, before any class sees
   `OM_DISPOSE`. If the object is active, this waits for the mouse button

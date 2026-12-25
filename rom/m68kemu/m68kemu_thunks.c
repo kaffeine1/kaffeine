@@ -9790,6 +9790,13 @@ static void window_gadgets_sync(struct M68KEmuContext *ctx, ULONG mw, const stru
     gadget_links_sync(ctx, mw + M68K_WIN_FIRSTGADGET, w->FirstGadget, names, count);
 }
 
+/* The native object for a program's address, if it is in the window's list */
+static struct Gadget *window_object(struct M68KEmuContext *ctx, const struct Window *w, ULONG mg)
+{
+    struct Gadget *g = gadget_boopsi_native(ctx, mg);
+    return g && w && window_has_gadget(w, g) ? g : NULL;
+}
+
 /* The program is about to dispose an object. One that is still in a window
    leaves it first, or the window's list would lead into freed memory.
    Intuition ends its input as in any removal. */
@@ -9802,8 +9809,9 @@ void m68k_gadget_detach(struct M68KEmuContext *ctx, ULONG mo, APTR object)
         struct Window *w = ctx->shadow_map[i].native_ptr;
 
         if (ctx->shadow_map[i].program_window && !ctx->shadow_map[i].saved_addr_only &&
-            window_names_gadget(ctx, mw, mo) && RemoveGadget(w, object) != (UWORD)-1)
+            window_names_gadget(ctx, mw, mo) && window_object(ctx, w, mo))
         {
+            RemoveGadget(w, object);
             window_gadgets_sync(ctx, mw, w, 0, 0);
             return;
         }
@@ -9849,11 +9857,20 @@ static IPTR thunk_intuition_AddGadget_t(struct M68KEmuContext *ctx, void *cpu)
     return (IPTR)gadget_units(ctx, w->FirstGadget, r, FALSE);
 }
 
-/* -432: RefreshGList(A0=gadgets, A1=window, A2=requester, D0=numGad) */
+/* -432: RefreshGList and the calls after it work on gadgets in place.
+   The gadget such a call names: an object of the window, or else the copy,
+   which can also be a requester's. */
+static struct Gadget *called_gadget(struct M68KEmuContext *ctx, const struct Window *w, ULONG mg)
+{
+    struct Gadget *g = window_object(ctx, w, mg);
+    return g ? g : gadget_native(ctx, mg);
+}
+
+/* RefreshGList(A0=gadgets, A1=window, A2=requester, D0=numGad) */
 static IPTR thunk_intuition_RefreshGList_t(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct Gadget *g = gadget_native(ctx, THUNK_A(0));
     struct Window *w = (struct Window *)shadow_lookup(ctx, THUNK_A(1));
+    struct Gadget *g = called_gadget(ctx, w, THUNK_A(0));
     struct Requester *r = requester_of_call(ctx, THUNK_A(2));
     LONG n = (WORD)THUNK_D(0);
     /* -2 on a requester gadget refreshes the requester's list: Intuition
@@ -9867,8 +9884,8 @@ static IPTR thunk_intuition_RefreshGList_t(struct M68KEmuContext *ctx, void *cpu
 /* -222: RefreshGadgets(A0=gadgets, A1=window, A2=requester) */
 static IPTR thunk_intuition_RefreshGadgets_t(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct Gadget *g = gadget_native(ctx, THUNK_A(0));
     struct Window *w = (struct Window *)shadow_lookup(ctx, THUNK_A(1));
+    struct Gadget *g = called_gadget(ctx, w, THUNK_A(0));
     if (g && w) RefreshGList(gadget_first(ctx, g), w, requester_of_call(ctx, THUNK_A(2)), -1);
     return 0;
 }
@@ -9877,9 +9894,9 @@ static IPTR thunk_intuition_RefreshGadgets_t(struct M68KEmuContext *ctx, void *c
    read from the gadget before it is found there. */
 static struct Gadget *window_gadget(struct M68KEmuContext *ctx, const struct Window *w, ULONG mg)
 {
-    struct Gadget *g = gadget_boopsi_native(ctx, mg);
+    struct Gadget *g = window_object(ctx, w, mg);
 
-    if (g && window_has_gadget(w, g)) return g;
+    if (g) return g;
     g = gadget_native(ctx, mg);
     return g && window_has_gadget(w, g) ? g : NULL;
 }
@@ -9956,19 +9973,28 @@ static IPTR thunk_intuition_NewModifyProp_t(struct M68KEmuContext *ctx, void *cp
     return 0;
 }
 
+/* An object's stand-in shows the new state like a classic gadget. */
+static void gadget_disabled_out(struct M68KEmuContext *ctx, ULONG mg, const struct Gadget *g)
+{
+    if (gadget_index(ctx, g) == ctx->num_gadmap)
+        m68k_write16(ctx, mg + M68K_GAD_FLAGS, (UWORD)((m68k_read16(ctx, mg + M68K_GAD_FLAGS) & ~GFLG_DISABLED) |
+                                                      (g->Flags & GFLG_DISABLED)));
+    gadgets_sync_back(ctx);
+}
+
 /* -186 OnGadget / -174 OffGadget (A0=gadget, A1=window, A2=req) */
 static IPTR thunk_intuition_OnGadget_t(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct Gadget *g = gadget_native(ctx, THUNK_A(0));
     struct Window *w = (struct Window *)shadow_lookup(ctx, THUNK_A(1));
-    if (g) { OnGadget(g, w, requester_of_call(ctx, THUNK_A(2))); gadgets_sync_back(ctx); }
+    struct Gadget *g = called_gadget(ctx, w, THUNK_A(0));
+    if (g) { OnGadget(g, w, requester_of_call(ctx, THUNK_A(2))); gadget_disabled_out(ctx, THUNK_A(0), g); }
     return 0;
 }
 static IPTR thunk_intuition_OffGadget_t(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct Gadget *g = gadget_native(ctx, THUNK_A(0));
     struct Window *w = (struct Window *)shadow_lookup(ctx, THUNK_A(1));
-    if (g) { OffGadget(g, w, requester_of_call(ctx, THUNK_A(2))); gadgets_sync_back(ctx); }
+    struct Gadget *g = called_gadget(ctx, w, THUNK_A(0));
+    if (g) { OffGadget(g, w, requester_of_call(ctx, THUNK_A(2))); gadget_disabled_out(ctx, THUNK_A(0), g); }
     return 0;
 }
 
