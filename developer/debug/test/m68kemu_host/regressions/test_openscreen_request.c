@@ -326,6 +326,7 @@ static ULONG M68KEmu_HeapAlloc(struct M68KEmuContext *ctx, ULONG size, ULONG req
     return a;
 }
 static ULONG shadow_register(struct M68KEmuContext *ctx, ULONG a, void *p, UWORD type) { (void)ctx; (void)a; (void)p; (void)type; CHECK(fx_open_ok); return 0; }
+static void m68k_sem_init(struct M68KEmuContext *ctx, ULONG ss) { (void)ctx; (void)ss; CHECK(fx_open_ok); }
 static void m68k_screen_extras(struct M68KEmuContext *ctx, ULONG ms, struct Screen *s) { (void)ctx; (void)ms; (void)s; CHECK(fx_open_ok); }
 static void note_screen_in_bases(struct M68KEmuContext *ctx, ULONG ms, BOOL opened) { (void)ctx; (void)ms; CHECK(fx_open_ok && opened); fx_seen.screens_noted++; }
 static void rp_state_out(struct M68KEmuContext *ctx, ULONG mrp, struct RastPort *rp, BOOL font) { (void)ctx; (void)mrp; (void)rp; (void)font; CHECK(fx_open_ok); }

@@ -845,13 +845,17 @@ static BOOL links_zero(struct M68KEmuContext *ctx, ULONG ml)
 
 /* The lock in a layer copy as InitSemaphore() leaves one: free, no queue. */
 enum { LOCK_SIZE = 46 };
-static BOOL lock_free(struct M68KEmuContext *ctx, ULONG ml)
+static BOOL sem_free(struct M68KEmuContext *ctx, ULONG ss)
 {
-    ULONG ss = ml + M68K_LAYER_LOCK, queue = ss + SS_WAITQUEUE;
-    return ml && ctx->mem[ss + LN_TYPE] == NT_SIGNALSEM && (WORD)m68k_read16(ctx, ss + SS_QUEUECOUNT) == -1 &&
+    ULONG queue = ss + SS_WAITQUEUE;
+    return ctx->mem[ss + LN_TYPE] == NT_SIGNALSEM && (WORD)m68k_read16(ctx, ss + SS_QUEUECOUNT) == -1 &&
            !m68k_read16(ctx, ss + SS_NESTCOUNT) && !m68k_read32(ctx, ss + SS_OWNER) &&
            m68k_read32(ctx, queue) == queue + 4 && !m68k_read32(ctx, queue + 4) &&
            m68k_read32(ctx, queue + 8) == queue;
+}
+static BOOL lock_free(struct M68KEmuContext *ctx, ULONG ml)
+{
+    return ml && sem_free(ctx, ml + M68K_LAYER_LOCK);
 }
 
 static void check_window_layer(struct M68KEmuContext *ctx, ULONG ms)
@@ -1969,6 +1973,70 @@ static void check_window_hits(struct M68KEmuContext *ctx, ULONG ms)
     hit = NULL;
 }
 
+/* The Layer_Info in the Screen that OpenScreen() gives the program. It is
+   set up once, in a block that held other bytes. */
+static void check_screen_lock(struct M68KEmuContext *ctx, ULONG ms)
+{
+    ULONG li = ms + M68K_SCR_LAYERINFO, lock = ms + M68K_SCR_LAYERINFO_LOCK;
+    struct native a = { 0 };
+    ULONG start = heap_next, set = 0;
+    check(M68K_SCR_LAYERINFO_SIZE == shadow_find_layout("Layer_Info")->m68k_size, "all of the Layer_Info is covered");
+    for (ULONG i = 0; i < M68K_SCR_LAYERINFO_SIZE; i++)
+        if ((li + i < lock || li + i >= lock + LOCK_SIZE) && ctx->mem[li + i]) set++;
+    check(!set, "the fields of the screen's Layer_Info read zero");
+    check(sem_free(ctx, lock), "its lock is free");
+    check(shadow_lookup(ctx, li) == &screen.LayerInfo && !shadow_lookup(ctx, lock),
+          "a library call on its address reaches the native one");
+
+    lock_waits = 0;
+    check(m68k_sem_obtain(ctx, lock, FALSE, FALSE) && !lock_waits &&
+          m68k_read32(ctx, lock + SS_OWNER) == first_task.process, "the program obtains that lock without a wait");
+    running = &second_task;
+    check(!m68k_sem_obtain(ctx, lock, TRUE, TRUE), "another task does not get it while it is held");
+    running = &first_task;
+    UBYTE held[M68K_SCR_LAYERINFO_SIZE];
+    memcpy(held, ctx->mem + li, sizeof(held));
+    native_open(&a);
+    struct copy c = copy_of(ctx, m68k_window_shadow(ctx, a.w));
+    struct FakeCPU at = { .a = { li } }, win = { .a = { c.mw }, .d = { 4, 5 } };
+    for (int i = 0; i < 9; i++)
+    {
+        struct FakeCPU scr = { .a = { ms, ms } }, data = { .a = { 0x1600, ms }, .d = { M68K_SIZEOF_SCREEN, CUSTOMSCREEN } };
+        switch (i)
+        {
+        case 0: m68k_screen_bar(ctx, &screen); break;
+        case 1: shadow_create_by_name(ctx, "Screen", &screen); break;
+        case 2: hit = a.l; thunk_layers_WhichLayer_m(ctx, &at); hit = NULL; break;
+        case 3: thunk_intuition_MoveWindow_w(ctx, &win); break;
+        case 4: thunk_intuition_SizeWindow_w(ctx, &win); break;
+        case 5: thunk_intuition_GetScreenData_m(ctx, &data); break;
+        case 6:
+            public_screen = &screen;
+            thunk_intuition_LockPubScreen_m(ctx, &scr);
+            break;
+        case 7:
+            scr.a[0] = 0;
+            thunk_intuition_UnlockPubScreen_m(ctx, &scr);
+            public_screen = NULL;
+            break;
+        case 8: allow_close = FALSE; thunk_intuition_CloseScreen(ctx, &scr); break;
+        }
+        if (memcmp(held, ctx->mem + li, sizeof(held))) fprintf(stderr, "path %d: ", i);
+        check(!memcmp(held, ctx->mem + li, sizeof(held)), "no call that touches the screen writes its Layer_Info");
+    }
+    m68k_sem_release(ctx, lock);
+    check(sem_free(ctx, lock), "the release frees the lock");
+    drop_copy(ctx, c);
+    native_close(&a);
+    /* The generated copy that cases 1, 5 and 6 made goes as well. */
+    ULONG alias = native_to_m68k(ctx, &screen, shadow_find_layout("Screen")->shadow_type);
+    check(alias && alias != ms, "the calls used another copy of the screen");
+    shadow_destroy(ctx, shadow_find_layout("Screen"), alias);
+    /* The bar's pair can be a new one: it stays in the heap. */
+    heap_next = start;
+    m68k_screen_bar(ctx, &screen);
+}
+
 static void check_bar_hit(struct M68KEmuContext *ctx, ULONG ms, ULONG expected)
 {
     struct FakeCPU cpu = { .a = { ms + M68K_SCR_LAYERINFO, expected } };
@@ -2287,6 +2355,7 @@ int main(void)
             check_child_untouched(&ctx, ms);
             check_scrolled(&ctx);
             check_layer_lock(&ctx, ms);
+            check_screen_lock(&ctx, ms);
             check_window_hits(&ctx, ms);
             for (int i = 0; i < 4; i++)
                 check_no_links(&ctx, i & 1, (i & 2) ? WM_ICONIFY : 0);

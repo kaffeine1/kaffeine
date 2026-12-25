@@ -2228,7 +2228,11 @@ in `WLayer` and on what `WhichLayer` returns. A held lock stays as it is
 through a move, a refresh and a layer hit. A pair made later at the same
 program address starts with a free lock. The doubles for the native
 semaphore calls stop the test, and a request that would wait is counted
-instead.
+instead. The Layer_Info in the Screen that `open_screen()` made gets the
+same check: a free lock, zero in all other fields although the heap hands
+out old bytes, and no change while a task holds the lock through the calls
+that touch the screen or its copies. Its address still gives the native
+Layer_Info to a library call.
 
 No pair gives a link to its window, its Layer_Info, a SuperBitMap or
 another layer. The port of a window's pair and that of a title bar still

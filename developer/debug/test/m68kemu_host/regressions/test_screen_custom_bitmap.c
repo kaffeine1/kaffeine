@@ -273,6 +273,7 @@ static void shadow_destroy(struct M68KEmuContext *ctx, const struct M68KStructLa
             ctx->shadow_map[o++] = ctx->shadow_map[i];
     ctx->num_shadows = o;
 }
+static void m68k_sem_init(const struct M68KEmuContext *c, ULONG ss) {}
 static void m68k_screen_extras(struct M68KEmuContext *ctx, ULONG ms, struct Screen *s) {}
 static void note_screen_in_bases(struct M68KEmuContext *ctx, ULONG ms, BOOL opened) {}
 static void pens_forget(struct M68KEmuContext *ctx, struct ColorMap *cm) {}

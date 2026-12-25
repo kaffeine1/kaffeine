@@ -254,6 +254,8 @@
 #define M68K_SCR_RASTPORT           84
 #define M68K_SCR_BARLAYER           334
 #define M68K_SCR_LAYERINFO          224
+#define M68K_SCR_LAYERINFO_SIZE     102
+#define M68K_SCR_LAYERINFO_LOCK     248
 #define M68K_SCR_BITMAP            184
 
 /* ── IntuiText struct offsets (m68k) ─────────────────────────────── */

@@ -1743,6 +1743,14 @@ semaphore behind it, so it works among the tasks of the program only. It
 goes with the pair, for a window at `CloseWindow()`. Tasks that are queued
 on it then are not woken.
 
+The Layer_Info in the Screen copy that `OpenScreen()` gives the program
+works the same way. `open_screen()` clears it and sets up its `Lock` as a
+free 68k semaphore, private to the program. All its other fields are zero
+and stay zero, and nothing writes there later. A library call such as
+`LockLayerInfo()` on its address reaches the native Layer_Info, so it does
+not take this lock. The generated copy of a screen is different: each
+refresh writes a snapshot of the native fields there, the lock included.
+
 The layer copy of a child window, one with a parent, is left as the open
 made it: `rp`, the bounds, the lock, and zero in all other fields. The
 child's layer is placed in its parent's layer, which the child's fields do not
@@ -4311,6 +4319,10 @@ Further limitations visible in the code:
   window closes where the bridge does not see it, and a new window that the
   bridge has not copied gets both native addresses, of the window and of its
   layer, the old copy answers for it with the lock as the program left it.
+- `Screen.LayerInfo.Lock` in the copy that `OpenScreen()` gave the program
+  is private to the program too. `ObtainSemaphore()` on it does not exclude
+  Intuition or a task that uses `LockLayerInfo()`. The other fields of that
+  Layer_Info read zero, `top_layer` among them.
 - `FindSemaphore` on a system semaphore returns a handle whose fields the
   program cannot read.
 - A 68k seglist that `CreateNewProc` copied for a child started with

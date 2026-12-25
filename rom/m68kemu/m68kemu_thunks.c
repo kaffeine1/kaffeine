@@ -6801,6 +6801,12 @@ static ULONG open_screen(struct M68KEmuContext *ctx, const struct screen_req *r,
     memset(ctx->mem + ms + M68K_SCR_RASTPORT, 0, M68K_SIZEOF_RASTPORT);
     shadow_register(ctx, ms + M68K_SCR_RASTPORT, &scr->RastPort, 3);
     rp_state_out(ctx, ms + M68K_SCR_RASTPORT, &scr->RastPort, TRUE);
+
+    /* Embedded Layer_Info: m68k_screen_extras() registers it. A library call
+       reaches the native one. Its fields here stay zero, but for a lock that
+       the program's tasks can share. Nothing writes them after this. */
+    memset(ctx->mem + ms + M68K_SCR_LAYERINFO, 0, M68K_SCR_LAYERINFO_SIZE);
+    m68k_sem_init(ctx, ms + M68K_SCR_LAYERINFO_LOCK);
     m68k_screen_extras(ctx, ms, scr);
 
     /* sc_BitMap (offset 184): the program's own BitMap when it gave one,

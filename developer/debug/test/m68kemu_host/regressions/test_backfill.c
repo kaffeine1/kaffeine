@@ -128,6 +128,7 @@ static void UnlockPubScreen(const char *name, struct Screen *s) {}
 static ULONG GetVPModeID(struct ViewPort *vp) { return INVALID_ID; }
 static ULONG GetBitMapAttr(struct BitMap *bm, ULONG attr) { return 8; }
 static BOOL CloseScreen(struct Screen *s) { return TRUE; }
+static void m68k_sem_init(const struct M68KEmuContext *c, ULONG ss) {}
 static void m68k_screen_extras(struct M68KEmuContext *c, ULONG addr, struct Screen *s) {}
 static ULONG m68k_layer_shadow(const struct M68KEmuContext *c, const struct Layer *l, ULONG owner)
 {
