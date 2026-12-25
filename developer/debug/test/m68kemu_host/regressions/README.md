@@ -2241,6 +2241,12 @@ pair is made, after each call that writes one, and after the window
 closed unseen and its screen closed as well. It does so for a plain and
 for a child window.
 
+`ShowTitle` changes `SHOWTITLE`, and no other flag, in the copy that
+`OpenScreen` gave the program. The native double leaves its flag as it
+is, as Intuition changes it later: an old native flag must not come back
+through the generated copy. D0 is read as a `BOOL`, and a screen without
+a title bar keeps its flag.
+
 For screen bars it draws through the title port and follows the pair
 across a second Screen address, nested visitors, a named unlock and bar
 replacement. A window alone holds no bar. It checks refusal and successful

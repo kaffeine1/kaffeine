@@ -43,7 +43,7 @@ def prepare(source, output):
     constants.append(re.search(r'(?m)^#\s+define MKBADDR\b.*', fast)[0])
     for path, names in (
         (native / 'utility/tagitem.h', r'TAG_(DONE|IGNORE|MORE|USER)'),
-        (native / 'intuition/screens.h', r'SA_\w+|CUSTOMBITMAP|CUSTOMSCREEN|WBENCHSCREEN'),
+        (native / 'intuition/screens.h', r'SA_\w+|SHOWTITLE|CUSTOMBITMAP|CUSTOMSCREEN|WBENCHSCREEN'),
         (native / 'reaction/reaction.h', r'REACTION_Dummy'),
         (native / 'classes/window.h', r'WINDOW_(Dummy|Window)|WM_(CLOSE|ICONIFY)'),
         (native / 'intuition/classusr.h', r'OM_(Dummy|DISPOSE|GET)'),
@@ -144,7 +144,7 @@ def prepare(source, output):
         parts.append(extract_function(thunks, table[slot]))
         parts.append(f'#define CALL_{api} {table[slot]}')
     parts.append(extract_function(thunks, 'sysrequest_window'))
-    for slot in ('72', '372', '510', '516'):
+    for slot in ('72', '282', '372', '510', '516'):
         parts.append(extract_function(thunks, entries[slot]))
     parts.extend(extract_function(thunks, name) for name in (
         'screen_forget', 'workbench_screen', 'thunk_intuition_CloseScreen',

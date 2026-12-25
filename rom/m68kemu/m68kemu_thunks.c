@@ -6929,6 +6929,27 @@ static IPTR thunk_intuition_CloseScreen(struct M68KEmuContext *ctx, void *cpu)
     return FALSE;
 }
 
+/* intuition -282: ShowTitle(A0=screen, D0=showIt). Intuition changes the
+   native flag later, on a task of its own. Nothing else writes the Flags of
+   the copy that OpenScreen() gave the program, so they follow here. */
+static IPTR thunk_intuition_ShowTitle_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Screen *scr = (struct Screen *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
+    UWORD show = (UWORD)THUNK_D(0);     /* a BOOL */
+    BOOL bar = scr && scr->BarLayer;    /* without one the call does nothing */
+
+    ShowTitle(scr, show);
+    for (UWORD i = 0; bar && i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].type == M68K_SHADOW_SCREEN && ctx->shadow_map[i].native_ptr == scr &&
+            !ctx->shadow_map[i].saved_addr_only)
+        {
+            ULONG at = ctx->shadow_map[i].m68k_addr + M68K_SCR_FLAGS;
+            UWORD flags = m68k_read16(ctx, at) & ~SHOWTITLE;
+            m68k_write16(ctx, at, show ? flags | SHOWTITLE : flags);
+        }
+    return 0;
+}
+
 /* OpenWorkBench publishes the screen under the public list lock. Release
    it before CloseWorkBench asks the desktop to close its windows. */
 static struct Screen *workbench_screen(struct ColorMap **cm)
@@ -11781,6 +11802,7 @@ const struct M68KThunkEntry m68kemu_thunks_intuition_manual[] = {
     { 606, thunk_intuition_OpenWindowTagList },
     { 72, thunk_intuition_CloseWindow },
     { 198, thunk_intuition_OpenScreen },
+    { 282, thunk_intuition_ShowTitle_m },
     { 612, thunk_intuition_OpenScreenTagList },
     { 66, thunk_intuition_CloseScreen },
     { 78, thunk_intuition_CloseWorkBench_m },

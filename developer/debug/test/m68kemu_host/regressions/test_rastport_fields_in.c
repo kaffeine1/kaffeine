@@ -542,6 +542,16 @@ static void SizeWindow(struct Window *w, WORD dx, WORD dy)
     w->GZZHeight += dy;
 }
 
+/* Intuition changes the flag of the screen on its own task, after the call. */
+static unsigned title_calls;
+static UWORD title_shown;
+static void ShowTitle(const struct Screen *s, UWORD show)
+{
+    if (s != &screen) abort();
+    title_calls++;
+    title_shown = show;
+}
+
 static struct Layer created, *hit;
 static struct RastPort paint;
 static unsigned deletions;
@@ -1973,6 +1983,12 @@ static void check_window_hits(struct M68KEmuContext *ctx, ULONG ms)
     hit = NULL;
 }
 
+static void show_title(struct M68KEmuContext *ctx, ULONG ms, ULONG show)
+{
+    struct FakeCPU cpu = { .a = { ms }, .d = { show } };
+    thunk_intuition_ShowTitle_m(ctx, &cpu);
+}
+
 /* The Layer_Info in the Screen that OpenScreen() gives the program. It is
    set up once, in a block that held other bytes. */
 static void check_screen_lock(struct M68KEmuContext *ctx, ULONG ms)
@@ -1980,6 +1996,7 @@ static void check_screen_lock(struct M68KEmuContext *ctx, ULONG ms)
     ULONG li = ms + M68K_SCR_LAYERINFO, lock = ms + M68K_SCR_LAYERINFO_LOCK;
     struct native a = { 0 };
     ULONG start = heap_next, set = 0;
+    UWORD flags = m68k_read16(ctx, ms + M68K_SCR_FLAGS);
     check(M68K_SCR_LAYERINFO_SIZE == shadow_find_layout("Layer_Info")->m68k_size, "all of the Layer_Info is covered");
     for (ULONG i = 0; i < M68K_SCR_LAYERINFO_SIZE; i++)
         if ((li + i < lock || li + i >= lock + LOCK_SIZE) && ctx->mem[li + i]) set++;
@@ -1999,7 +2016,7 @@ static void check_screen_lock(struct M68KEmuContext *ctx, ULONG ms)
     native_open(&a);
     struct copy c = copy_of(ctx, m68k_window_shadow(ctx, a.w));
     struct FakeCPU at = { .a = { li } }, win = { .a = { c.mw }, .d = { 4, 5 } };
-    for (int i = 0; i < 9; i++)
+    for (int i = 0; i < 10; i++)
     {
         struct FakeCPU scr = { .a = { ms, ms } }, data = { .a = { 0x1600, ms }, .d = { M68K_SIZEOF_SCREEN, CUSTOMSCREEN } };
         switch (i)
@@ -2020,10 +2037,12 @@ static void check_screen_lock(struct M68KEmuContext *ctx, ULONG ms)
             public_screen = NULL;
             break;
         case 8: allow_close = FALSE; thunk_intuition_CloseScreen(ctx, &scr); break;
+        case 9: show_title(ctx, ms, !(flags & SHOWTITLE)); break;
         }
         if (memcmp(held, ctx->mem + li, sizeof(held))) fprintf(stderr, "path %d: ", i);
         check(!memcmp(held, ctx->mem + li, sizeof(held)), "no call that touches the screen writes its Layer_Info");
     }
+    m68k_write16(ctx, ms + M68K_SCR_FLAGS, flags);
     m68k_sem_release(ctx, lock);
     check(sem_free(ctx, lock), "the release frees the lock");
     drop_copy(ctx, c);
@@ -2035,6 +2054,41 @@ static void check_screen_lock(struct M68KEmuContext *ctx, ULONG ms)
     /* The bar's pair can be a new one: it stays in the heap. */
     heap_next = start;
     m68k_screen_bar(ctx, &screen);
+}
+
+/* SHOWTITLE in the copy from OpenScreen(). The native flag lags behind. */
+static void check_show_title(struct M68KEmuContext *ctx, ULONG ms)
+{
+    enum { OTHER = CUSTOMSCREEN | CUSTOMBITMAP };
+    ULONG at = ms + M68K_SCR_FLAGS;
+    UWORD saved = m68k_read16(ctx, at), native = screen.Flags;
+    m68k_write16(ctx, at, OTHER);
+    title_calls = 0;
+    show_title(ctx, ms, TRUE);
+    check(title_calls == 1 && title_shown == TRUE && m68k_read16(ctx, at) == (OTHER | SHOWTITLE),
+          "ShowTitle(TRUE) sets SHOWTITLE in the program's Screen and no other flag");
+    show_title(ctx, ms, 0x10000);
+    check(title_calls == 2 && !title_shown && m68k_read16(ctx, at) == OTHER,
+          "ShowTitle() takes a BOOL: only the low word of D0 counts");
+    show_title(ctx, ms, 0x10);
+    check(m68k_read16(ctx, at) == (OTHER | SHOWTITLE), "any BOOL that is not zero shows the title");
+
+    /* A lock returns the generated copy with the native flag. */
+    screen.Flags = SHOWTITLE;
+    ULONG alias = shadow_create_by_name(ctx, "Screen", &screen);
+    show_title(ctx, ms, FALSE);
+    check(alias && alias != ms && shadow_create_by_name(ctx, "Screen", &screen) == alias &&
+          m68k_read16(ctx, at) == OTHER, "a native flag that is still old does not come back");
+    show_title(ctx, alias, TRUE);
+    check(m68k_read16(ctx, at) == (OTHER | SHOWTITLE), "a call with the generated copy reaches the program's own");
+
+    struct Layer *bar = screen.BarLayer;
+    screen.BarLayer = NULL;
+    show_title(ctx, ms, FALSE);
+    check(title_calls == 6 && m68k_read16(ctx, at) == (OTHER | SHOWTITLE), "without a title bar the call changes nothing");
+    screen.BarLayer = bar;
+    screen.Flags = native;
+    m68k_write16(ctx, at, saved);
 }
 
 static void check_bar_hit(struct M68KEmuContext *ctx, ULONG ms, ULONG expected)
@@ -2357,6 +2411,7 @@ int main(void)
             check_layer_lock(&ctx, ms);
             check_screen_lock(&ctx, ms);
             check_window_hits(&ctx, ms);
+            check_show_title(&ctx, ms);
             for (int i = 0; i < 4; i++)
                 check_no_links(&ctx, i & 1, (i & 2) ? WM_ICONIFY : 0);
             check_bar_layer(&ctx, ms);

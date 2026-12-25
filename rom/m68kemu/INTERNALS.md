@@ -1312,7 +1312,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 |-------|---------|---------|------|
 | `m68kemu_thunks_exec` | exec.library | 96 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_dos` | dos.library | 83 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_intuition_manual` | intuition.library | 56 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_intuition_manual` | intuition.library | 57 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_graphics_manual` | graphics.library | 47 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_gadtools_manual` | gadtools.library | 17 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_utility_manual` | utility.library | 20 | `m68kemu_thunks.c`, `m68kemu_tags.c` |
@@ -1331,7 +1331,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `boopsi_tab` | "boopsi" pseudo-library | 1 | `m68kemu_boopsi.c` |
 | `clib_plain`, `clib_layout`, `clib_nodes`, `clib_listbrowser` | class libraries | 1, 3, 5, 6 | `m68kemu_boopsi.c` |
 
-The library tables together hold 502 entries.
+The library tables together hold 503 entries.
 The manual DOS entry at -204 takes precedence over the generated
 `WaitForChar()` entry.
 
@@ -1883,6 +1883,13 @@ on the screen: the window can close where nothing tells the bridge, and
 the pair would then outlive the screen. `m68k_same_screen()` matches the
 owner of a pair among the copies of a screen, and never a window that was
 once at the screen's address.
+
+`ShowTitle` sets or clears `SHOWTITLE` in the `Flags` of the copy that
+`OpenScreen` gave the program, from the `BOOL` in D0. Intuition changes
+the native flag later on a task of its own, and nothing else writes that
+field after the open. The generated copy of a screen takes the native
+flag each time a call returns the screen. A `ShowTitle` by another
+program is not seen in the program's own copy.
 
 `CloseScreen` preserves mappings on refusal. On success,
 `screen_forget()` splices each alias out of the published NextScreen
