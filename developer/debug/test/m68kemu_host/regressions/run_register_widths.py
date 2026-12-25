@@ -16,6 +16,7 @@ from run_bitmap_result import extract_function
 TABLES = {
     'intuition_manual': (426, 432, 438, 444),
     'exec': (336,),
+    'utility_manual': (174, 180),
 }
 
 

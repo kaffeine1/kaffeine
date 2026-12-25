@@ -13379,6 +13379,19 @@ IPTR thunk_icon_FindToolType_m(struct M68KEmuContext *ctx, void *cpu)
     return 0;
 }
 
+/* -174: ToUpper(D0=character), -180: ToLower(D0=character): a byte, where
+   the native prototypes have a long */
+static IPTR thunk_utility_ToUpper_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    (void)ctx;
+    return (IPTR)ToUpper((UBYTE)THUNK_D(0));
+}
+
+static IPTR thunk_utility_ToLower_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    (void)ctx;
+    return (IPTR)ToLower((UBYTE)THUNK_D(0));
+}
 
 const struct M68KThunkEntry m68kemu_thunks_utility_manual[] = {
     { 30, m68k_utility_FindTagItem },
@@ -13401,6 +13414,8 @@ const struct M68KThunkEntry m68kemu_thunks_utility_manual[] = {
     { 120, thunk_utility_Amiga2Date_m },
     { 126, thunk_utility_Date2Amiga_m },
     { 132, thunk_utility_CheckDate_m },
+    { 174, thunk_utility_ToUpper_m },
+    { 180, thunk_utility_ToLower_m },
 };
 const ULONG m68kemu_thunks_utility_manual_count = sizeof(m68kemu_thunks_utility_manual) / sizeof(m68kemu_thunks_utility_manual[0]);
 

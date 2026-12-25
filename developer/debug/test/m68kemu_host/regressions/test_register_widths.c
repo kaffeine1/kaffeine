@@ -202,6 +202,19 @@ static void FreeSignal(LONG signal)
     freed = signal;
 }
 
+static ULONG character;
+static UBYTE ToUpper(ULONG c)
+{
+    character = c;
+    return c == 'a' ? 'A' : c == 0xE4 ? 0xC4 : 0;
+}
+
+static UBYTE ToLower(ULONG c)
+{
+    character = c;
+    return c == 'A' ? 'a' : c == 0xC4 ? 0xE4 : 0;
+}
+
 #include "register-widths.inc"
 
 static ULONG call(const struct M68KThunkEntry *table, ULONG lvo, struct Cpu *cpu)
@@ -274,11 +287,25 @@ static void check_signals(void)
     check(freed == -1, "FreeSignal takes $FF in the low byte as no signal");
 }
 
+static void check_characters(void)
+{
+    struct Cpu cpu = { .d = { 0x12345600 | 'a' } };
+
+    check(call(utility_manual, 174, &cpu) == 'A' && character == 'a', "ToUpper reads the character as a byte");
+    cpu.d[0] = 0xFFFFFF00 | 'A';
+    check(call(utility_manual, 180, &cpu) == 'a' && character == 'A', "ToLower reads the character as a byte");
+    cpu.d[0] = 0xFFFFFFE4;
+    check(call(utility_manual, 174, &cpu) == 0xC4 && character == 0xE4, "ToUpper reads the byte without a sign");
+    cpu.d[0] = 0x123456C4;
+    check(call(utility_manual, 180, &cpu) == 0xE4 && character == 0xC4, "ToLower reads the byte without a sign");
+}
+
 int main(void)
 {
     check_screen_data();
     check_gadget_lists();
     check_signals();
+    check_characters();
     printf("register widths: %u checks, %u failures\n", checks, failures);
     return failures != 0;
 }

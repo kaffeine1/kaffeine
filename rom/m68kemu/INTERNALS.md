@@ -1334,7 +1334,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `m68kemu_thunks_intuition_manual` | intuition.library | 59 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_graphics_manual` | graphics.library | 47 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_gadtools_manual` | gadtools.library | 17 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_utility_manual` | utility.library | 20 | `m68kemu_thunks.c`, `m68kemu_tags.c` |
+| `m68kemu_thunks_utility_manual` | utility.library | 22 | `m68kemu_thunks.c`, `m68kemu_tags.c` |
 | `m68kemu_thunks_locale_manual` | locale.library | 5 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_layers_manual` | layers.library | 26 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_diskfont_manual` | diskfont.library | 4 | `m68kemu_thunks.c` |
@@ -1350,7 +1350,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `boopsi_tab` | "boopsi" pseudo-library | 1 | `m68kemu_boopsi.c` |
 | `clib_plain`, `clib_layout`, `clib_nodes`, `clib_listbrowser` | class libraries | 1, 3, 5, 6 | `m68kemu_boopsi.c` |
 
-The library tables together hold 508 entries.
+The library tables together hold 510 entries.
 The manual DOS entry at -204 takes precedence over the generated
 `WaitForChar()` entry.
 
@@ -2334,7 +2334,7 @@ requesters are released by `m68k_asl_cleanup()` on context teardown.
 12 functions in `m68kemu_tags.c`) work directly on tag lists in the program's
 memory; `CallHookPkt` calls a 68k hook; `SDivMod32`, `UDivMod32`, `SMult64`,
 `UMult64` return their second result in D1; `Amiga2Date`, `Date2Amiga`,
-`CheckDate` translate `ClockData`.
+`CheckDate` translate `ClockData`; `ToUpper` and `ToLower` read a byte.
 
 **locale.library**: `FormatDate` and `FormatString` use the character-hook
 mechanism (the native call collects the characters; a 68k stub run through
@@ -2427,7 +2427,8 @@ A generated thunk passes a scalar with all 32 bits of the register, and the
 native prototype decides how many count. AmigaOS reads some arguments as a byte
 or a word where the native prototype has a long. `AllocSignal` and
 `WriteChunkyPixels` cut the value in the native function. For others a manual
-thunk cuts the register, among them `MapRawKey`, `FreeSignal`.
+thunk cuts the register, among them `MapRawKey`, `FreeSignal`,
+`ToUpper`, `ToLower`.
 
 ## Shadow Struct Engine
 
