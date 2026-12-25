@@ -12,7 +12,10 @@
     object of a rootclass-based 68k class gets a compact stand-in whose 68k
     instance data no mirror write touches (and no native Gadget field is
     read), a native gadget of a 68k gadget class keeps its mirror and its
-    68k data, and both are disposed and forgotten as before.
+    68k data, and both are disposed and forgotten as before. An object made
+    at the address of one that died unseen gets a new stand-in, except when
+    its own 68k class made that stand-in during the construction. A button
+    that a 68k class answers with keeps its stand-in and tag data.
 */
 #include <cstdarg>
 #include <cstddef>
@@ -166,7 +169,22 @@ static void M68KEmu_HeapFree(M68KEmuContext *, ULONG address, ULONG)
 }
 
 static Object *next_native;
-static Object *NewObjectA(Class *, unsigned char *, TagItem *) { return next_native; }
+static bool own_method_in_new;   /* the constructor calls a method of the object's own 68k class */
+static ULONG seen_in_new;
+static ULONG m68k_object_of(M68KEmuContext *, Object *);
+/* What the constructor of a 68k class does, if it makes no object of its own. */
+static Object *(*answer)();
+static Object *NewObjectA(Class *, unsigned char *, TagItem *)
+{
+    if (answer)
+        return answer();
+    if (own_method_in_new)
+    {
+        seen_in_new = m68k_object_of(&ctx, next_native);
+        std::memset(arena + seen_in_new + 64, 0xc3, 8);
+    }
+    return next_native;
+}
 static void DisposeObject(Object *) { native_dispose++; }
 static IPTR SetAttrsA(Object *, TagItem *) { return ++native_setattrs; }
 static TagItem *tags_in(M68KEmuContext *, ULONG, ULONG) { return static_cast<TagItem *>(std::calloc(1, sizeof(TagItem))); }
@@ -236,6 +254,21 @@ static IPTR thunk(IPTR (*f)(M68KEmuContext *, void *), ULONG a0, ULONG a1 = 0, U
 }
 
 static bool all(ULONG a, ULONG n, UBYTE v) { for (ULONG i = 0; i < n; i++) if (arena[a + i] != v) return false; return true; }
+
+/* A 68k class that answers OM_NEW with a button: a new one, or the one it
+   made before. */
+static ULONG inner;
+static Object *new_button()
+{
+    answer = nullptr;
+    inner = (ULONG)thunk(m68k_NewObjectA, 0x0f40);
+    M68KBoopsiObj *b = bobj_of(&ctx, inner);
+    if (b)
+        b->owned[0] = std::calloc(1, 16);
+    m68k_write32(&ctx, inner, 0x1234);
+    return static_cast<Object *>(shadow_lookup(&ctx, inner).p);
+}
+static Object *same_button() { return static_cast<Object *>(shadow_lookup(&ctx, inner).p); }
 
 int main()
 {
@@ -320,6 +353,67 @@ int main()
     std::free(reinterpret_cast<_Object *>(borrowed) - 1);
     std::free(reinterpret_cast<_Object *>(ic) - 1);
     std::free(reinterpret_cast<_Object *>(bare) - 1);
+    /* An object that dies without the bridge leaves its stand-in. The next
+       object at the same address gets one of its own. */
+    static Class button = { &gadgetclass, "buttongclass", 0x0f40 }, prop = { &gadgetclass, "propgclass", 0x0f80 };
+    shadow_register(&ctx, 0x0f40, &button, 32);
+    shadow_register(&ctx, 0x0f80, &prop, 32);
+    next_native = native_object(&button, sizeof(Gadget), &gd);
+    ULONG dead = (ULONG)thunk(m68k_NewObjectA, 0x0f40);
+    const UWORD known = ctx.num_shadows - 1;
+    for (Class *cl : { &prop, &prop, &mygad })
+    {
+        CHECK(dead && bobj_of(&ctx, dead));
+        m68k_write32(&ctx, dead, 0x1234);                              /* its NextGadget */
+        OCLASS(next_native) = cl;
+        last_freed = 0;
+        ULONG born = (ULONG)thunk(m68k_NewObjectA, cl->m68k);
+        CHECK(born && born != dead && last_freed == dead - O_HEADER);
+        CHECK(!shadow_lookup(&ctx, dead) && !bobj_of(&ctx, dead) && ctx.num_shadows == known + 1);
+        CHECK(shadow_lookup(&ctx, born).p == next_native && bobj_of(&ctx, born)->native == next_native);
+        CHECK(m68k_read32(&ctx, born - 4) == cl->m68k && !m68k_read32(&ctx, born));
+        dead = born;
+    }
+    thunk(m68k_DisposeObject, dead);
+    CHECK(ctx.num_shadows == known);
+
+    /* A method that reaches the 68k class during construction makes the
+       stand-in, and the data written there stays. */
+    own_method_in_new = true;
+    last_freed = 0;
+    mo = thunk(m68k_NewObjectA, 0x0f00);
+    CHECK(mo == seen_in_new && last_freed == 0 && all((ULONG)mo + 64, 8, 0xc3) && ctx.num_shadows == known + 1);
+    own_method_in_new = false;
+
+    /* The 68k destructor of the old object still runs: its memory stays. */
+    struct { ULONG MethodID; } dispose = { OM_DISPOSE };
+    ts.msgstack[0].native = &dispose;
+    ts.msgstack[0].obj = next_native;
+    ts.msgdepth = 1;
+    OCLASS(next_native) = &button;
+    ULONG born = (ULONG)thunk(m68k_NewObjectA, 0x0f40);
+    ts.msgdepth = 0;
+    CHECK(born && born != (ULONG)mo && last_freed == 0 && !shadow_lookup(&ctx, (ULONG)mo));
+    finish_object_dispose(&ctx, (ULONG)mo, next_native);
+    CHECK(last_freed == 0 && shadow_lookup(&ctx, born).p == next_native);
+
+    /* The class asked for is a 68k one and answers with a button. The dead
+       object still known at its address goes, the button's record stays. */
+    for (int shared = 0; shared < 2; shared++)
+    {
+        last_freed = 0;
+        answer = shared ? same_button : new_button;
+        mo = thunk(m68k_NewObjectA, 0x0f00);
+        answer = nullptr;
+        CHECK(mo && mo == inner && last_freed == (shared ? 0 : born - O_HEADER));
+        const M68KBoopsiObj *b = bobj_of(&ctx, inner);
+        CHECK(b && b->owned[0] && b->native == next_native && ctx.num_shadows == known + 1);
+        CHECK(shadow_lookup(&ctx, inner).p == next_native && m68k_read32(&ctx, inner) == 0x1234);
+        CHECK(m68k_read32(&ctx, inner - 4) == button.m68k);
+    }
+    thunk(m68k_DisposeObject, inner);
+    CHECK(last_freed == inner - O_HEADER && ctx.num_shadows == known);
+    std::free(reinterpret_cast<_Object *>(next_native) - 1);
     for (int i = 0; i < M68KEMU_GOBJ_BLOCKS - 1; i++) { FreeVec(ctx.gobj_more[i]); ctx.gobj_more[i] = nullptr; }
     std::printf("m68kemu class layout: %u checks, 0 failed\n", checks);
 }

@@ -404,6 +404,8 @@ static IPTR DoDTMethodA(Object *o, struct Window *win, struct Requester *req, Ms
     return m->MethodID == DTM_PROCLAYOUT ? DoMethodA(o, m) : 0x321;
 }
 
+#define m68k_ts(ctx) NULL
+#define object_dispose_active(ts, o) FALSE   /* no 68k destructor runs here */
 #include "rdt1.inc"
 
 static unsigned checks, failed;
@@ -862,6 +864,16 @@ int main(void)
         CHECK(heap_live == live - 5, "the object, two BitMap stand-ins, header and pen table are freed");
         thunk_dt_DisposeDTObject(&ctx, NULL);
         CHECK(disposed == 1, "a second DisposeDTObject of the same address does nothing");
+    }
+    /* an object that native code disposed leaves its stand-in: a new object at that address gets another */
+    {
+        reset();
+        ULONG old = new_object();
+        ULONG live = heap_live;
+        UWORD shadows = ctx.num_shadows;
+        mo = new_object();
+        CHECK(mo && mo != old && !bobj_of(&ctx, old) && !shadow_lookup(&ctx, old), "a new datatype object does not get the stand-in of a dead one");
+        CHECK(bobj_of(&ctx, mo) && heap_live == live && ctx.num_shadows == shadows + 1, "and the old stand-in is freed (the screen is known twice)");
     }
     /* RDT2: the classic planar PDTA_BitMap as the ILBM class makes it (270 x 34, 5 planes) */
     {

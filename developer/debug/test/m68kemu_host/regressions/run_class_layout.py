@@ -72,6 +72,7 @@ def run(args, output):
         text += [extract_function(source, name) for name in ('reads_attrs', 'object_tags_in')]
     text += [extract_function(source, name) for name in ('native_to_m68k', 'bobj_of', 'mirror_free', 'native_base', 'class_body',
                                                          'm68k_object_of', 'sync_gadget', 'forget_object', 'finish_object_dispose',
+                                                         'object_dispose_active', 'm68k_object_new',
                                                          'm68k_tag_item', 'head_in_ram',
                                                          'previous_in', 'previous_out',
                                                          'm68k_NewObjectA',

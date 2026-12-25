@@ -35,6 +35,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -219,11 +220,19 @@ static void remove_shadow(ULONG a)
     for (UWORD i = 0; i < ctx.num_shadows; i++)
         if (ctx.shadow_map[i].m68k_addr == a) { ctx.shadow_map[i] = ctx.shadow_map[--ctx.num_shadows]; return; }
 }
-static std::vector<M68KClassRec> recs;
+static std::deque<M68KClassRec> recs;   /* the hooks keep pointers to them */
 static M68KClassRec *class_rec(M68KEmuContext *, Class *cl) { for (auto &r : recs) if (r.native == cl) return &r; return nullptr; }
 static ULONG m68k_class_of(M68KEmuContext *, Class *cl) { return cl ? cl->m68k : 0; }
 static std::map<void *, ULONG> standins;   /* native object -> its m68k stand-in */
 static ULONG m68k_object_of(M68KEmuContext *, Object *o) { auto i = standins.find(o); return i == standins.end() ? 0 : i->second; }
+static const Object *constructed;   /* the last result a constructor handed over */
+static const Class *constructed_class;   /* and the class it was making, if that is a 68k one */
+static ULONG m68k_object_new(M68KEmuContext *c, Object *o, const Class *made)
+{
+    constructed = o;
+    constructed_class = made;
+    return m68k_object_of(c, o);
+}
 static int native_dispose, native_setattrs, native_getattr, super_calls, keep_discards, keep_adopts, forgets;
 static std::vector<IPTR> native_results;   /* what native NewObjectA got from the class hook */
 static IPTR m68k_class_hook(struct Hook *h, Object *o, Msg msg);
@@ -604,6 +613,7 @@ static void test_invalid_previous(ULONG tags, ULONG head)
 static void test_previous()
 {
     constexpr ULONG tags = 0x3800, message = 0x3840, head = 0x30000, canary = 0x00bf5326;
+    const Class *in_super = nullptr;
     constexpr ULONG first = 0x31020, second = 0x32040, third = 0x33060;
     ExtGadget a = {}, b = {}, c = {};
     add_shadow(link_class.m68k, &link_class, SHADOW_BCLASS);
@@ -654,8 +664,31 @@ static void test_previous()
     cpu.a[1] = message;
     link_result = &a;
     w32(head, 0);
+    constructed = nullptr;
     CHECK(thunk_boopsi_dispatch(&ctx, &cpu) == first && m68k_read32(&ctx, head) == first &&
-          m68k_read32(&ctx, head + 4) == canary);
+          m68k_read32(&ctx, head + 4) == canary &&
+          constructed == reinterpret_cast<const Object *>(&a) && !constructed_class);
+
+    /* m68k_object_new() hears which class a 68k constructor was making: the
+       one asked for, whichever superclass gets the message. */
+    Class *subclass = make(0x5400, 0x15400);
+    subclass->cl_Dispatcher.h_Data = class_rec(&ctx, subclass);
+    add_shadow(first, &a, SHADOW_BOBJ);
+    dispatchers[0x15400] = [&](const ULONG *regs) -> ULONG {
+        FakeCpu forward = {{}, {link_class.m68k, regs[9], regs[10]}};
+        thunk_boopsi_dispatch(&ctx, &forward);
+        in_super = constructed_class;
+        return first;
+    };
+    link_result = &a;
+    CHECK(new_object(subclass->m68k) == first && !in_super && constructed_class == subclass);
+    recs.push_back({ &ctx, link_class.m68k, &link_class, 0, nullptr });
+    CHECK(new_object(subclass->m68k) == first && in_super == subclass);
+    cpu.a[2] = subclass->m68k;
+    CHECK(thunk_boopsi_dispatch(&ctx, &cpu) == first && constructed_class == subclass);
+    recs.pop_back();
+    dispatchers.erase(0x15400);
+    remove_shadow(first);
 
     remove_shadow(second);
     remove_shadow(link_class.m68k);
@@ -680,10 +713,11 @@ static bool forward_edit_hook(Class *subclass, ULONG attrs, ULONG hook)
         FakeCpu cpu = {{}, {string_class.m68k, regs[9], regs[10]}};
         return static_cast<ULONG>(thunk_boopsi_dispatch(&ctx, &cpu));
     };
+    constructed = string_object;
     new_object(subclass->m68k, attrs);
     dispatchers.erase(entry);
     subclass->cl_Super = super;
-    return intact && m68k_read32(&ctx, attrs + 8) == STRINGA_EditHook &&
+    return intact && !constructed && m68k_read32(&ctx, attrs + 8) == STRINGA_EditHook &&
         m68k_read32(&ctx, attrs + 12) == hook;
 }
 

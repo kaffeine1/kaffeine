@@ -348,6 +348,33 @@ static BOOL object_dispose_active(const struct M68KTaskState *ts, APTR object)
     return FALSE;
 }
 
+/* The stand-in of an object that its constructor has just returned. If one
+   is known for this address already, its object died without the bridge
+   seeing it, as the members of a disposed group do, and it goes first. An
+   object of a 68k class can have got its stand-in while it was being
+   built: that one names the object's class, and stays. The memory of a
+   stand-in whose 68k destructor still runs is left to that destructor.
+   made: the class of the new object if a 68k class constructed it, else
+   NULL. A 68k class can answer with a live object of another class, which
+   the program got from a constructor of its own: that one is known. */
+static ULONG m68k_object_new(struct M68KEmuContext *ctx, Object *o, Class *made)
+{
+    ULONG mo = o ? native_to_m68k(ctx, o, SHADOW_BOBJ) : 0;
+
+    if (mo && (!made || OCLASS(o) == made))
+    {
+        struct M68KClassRec *rec = class_rec(ctx, OCLASS(o));
+
+        if (!rec || m68k_read32(ctx, mo - 4) != rec->m68k)
+        {
+            forget_object(ctx, mo);
+            if (!object_dispose_active(m68k_ts(ctx), o))
+                M68KEmu_HeapFree(ctx, mo - O_HEADER, 0);
+        }
+    }
+    return m68k_object_of(ctx, o);
+}
+
 /* a native value read back by the program */
 static ULONG value_to_m68k(struct M68KEmuContext *ctx, IPTR v)
 {
@@ -1635,7 +1662,7 @@ static IPTR thunk_boopsi_dispatch(struct M68KEmuContext *ctx, void *cpu)
         r = CoerceMethodA(super, no, nmsg);
         window_super_finish(ctx, mo, no, method, &closed);
         if (method == OM_NEW)
-            return m68k_object_of(ctx, (Object *)r);
+            return m68k_object_new(ctx, (Object *)r, class_rec(ctx, super) ? (Class *)no : NULL);
         return (ULONG)r;
     }
     /* a 68k dispatcher's own method for a superclass of the object's class */
@@ -1679,7 +1706,7 @@ static IPTR thunk_boopsi_dispatch(struct M68KEmuContext *ctx, void *cpu)
                 FreeVec(t);
                 if (id == OM_NEW && r)
                 {
-                    mo = m68k_object_of(ctx, (Object *)r);
+                    mo = m68k_object_new(ctx, (Object *)r, class_rec(ctx, super) ? (Class *)no : NULL);
                     previous_out(ctx, &head, mo, (Object *)r);
                     return mo;
                 }
@@ -2054,7 +2081,7 @@ static IPTR thunk_dt_NewDTObjectA(struct M68KEmuContext *ctx, void *cpu)
     FreeVec(t);
     if (!o)
         return 0;
-    if (!(mo = m68k_object_of(ctx, o)) || !(b = bobj_of(ctx, mo)))
+    if (!(mo = m68k_object_new(ctx, o, NULL)) || !(b = bobj_of(ctx, mo)))
     {
         DisposeDTObject(o);
         if (mo)
@@ -2332,7 +2359,7 @@ IPTR m68k_NewObjectA(struct M68KEmuContext *ctx, void *cpu)
         }
         return 0;
     }
-    mo = m68k_object_of(ctx, o);
+    mo = m68k_object_new(ctx, o, rec ? req : NULL);
     if (!mo)
     {
         DisposeObject(o);

@@ -1143,7 +1143,8 @@ The runner accepts `--source-root`, `--build-dir` and `--prepare-only`.
 `NewDTObjectA()`, including first-use initialization of its dispatcher
 and synchronization of the Gadget fields. It also checks filename
 validation, clipboard units, sources with no filename, and disposal.
-It checks that a truncated `GA_Previous` head is refused before native construction.
+It checks that a truncated `GA_Previous` head is refused before native construction,
+and that an object made at the address of one disposed unseen gets its own stand-in.
 The optional sanitizer
 target runs the same fixture with ASan and UBSan.
 
@@ -1605,12 +1606,17 @@ and the memory accessors from `m68kemu_intern.h`) verbatim from
 `rom/m68kemu/m68kemu_boopsi.c`, and checks that `m68k_MakeClass` derives each
 class's instance offset and body size from `class_body`.
 
-The 25 checks cover native base body sizes (`rootclass` at offset 0;
+The checks cover native base body sizes (`rootclass` at offset 0;
 `gadgetclass`, `icclass`, `imageclass`, non-`rootclass` roots and `NULL` at
 `O_BODY`), a three-level 68k class chain directly on `rootclass`, a 68k
 gadget subclass keeping its mirror body, compact stand-in allocation without
 `Gadget` mirror reads or writes through `NewObjectA`/`SetAttrsA`/`DisposeObject`,
-and bare `rootclass` vs `icclass` native objects. Sanitized runs disable leak
+and bare `rootclass` vs `icclass` native objects. They also make objects at
+the address of one that died unseen, of the same class, another class and a
+68k class, with `m68k_object_new`: each gets a new stand-in, one made by the
+object's own class during construction stays, and the memory of one whose 68k
+destructor still runs is not freed. An object of another class that a 68k class
+answers with, new or shared, keeps its stand-in and its tag data. Sanitized runs disable leak
 detection by default; `ASAN_OPTIONS` can override it. These focused checks do
 not run native `intuition.library` or any 68k code.
 

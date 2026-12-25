@@ -179,6 +179,7 @@ static M68KClassRec *class_rec(M68KEmuContext *, Class *cl)
 static ULONG m68k_class_of(M68KEmuContext *, Class *cl) { return cl ? cl->m68k : 0; }
 static std::map<void *, ULONG> standins;
 static ULONG m68k_object_of(M68KEmuContext *, Object *o) { auto i = standins.find(o); return i == standins.end() ? 0 : i->second; }
+static ULONG m68k_object_new(M68KEmuContext *c, Object *o, const Class *) { return m68k_object_of(c, o); }
 
 static int do_method_calls = 0;
 static ULONG last_do_method_mo = 0, last_do_method_id = 0;

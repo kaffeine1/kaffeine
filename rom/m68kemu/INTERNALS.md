@@ -1694,6 +1694,18 @@ head as one big-endian long. Failure leaves the head alone. This applies to
 forwards its tags to `NewObjectA`. Gadgetclass ignores `GA_Previous` on
 `OM_SET` from `SetAttrsA` and `SetGadgetAttrsA`.
 
+Native code can dispose an object of the program without the bridge
+seeing it, as a group does with its members. The stand-in then outlives
+the object. When a constructor returns, `m68k_object_new()` drops the
+stand-in that still names the address and makes a new one, with the new
+object's class and a zeroed gadget copy. A stand-in that the object's own
+68k class received during the construction names that class, and stays.
+If the 68k destructor of the old object is still running, the memory of
+its stand-in is left to it and is not freed later. This takes for granted
+that a native constructor never returns an object that is already in use.
+A 68k class may do so: if it answers `OM_NEW` with an object of another
+class, that object keeps its stand-in and everything recorded for it.
+
 For native calls to a program's class, `m68k_class_hook` passes the tag list
 and `GadgetInfo` for `OM_NEW`, `OM_SET`, `OM_UPDATE` and `OM_NOTIFY`, the flags
 for the latter pair, and the attribute and result storage for `OM_GET`.

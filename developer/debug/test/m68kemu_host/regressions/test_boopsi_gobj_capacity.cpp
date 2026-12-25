@@ -198,6 +198,7 @@ static M68KClassRec *class_rec(M68KEmuContext *, Class *cl)
 }
 static ULONG m68k_class_of(M68KEmuContext *, Class *cl) { return cl ? cl->m68k : 0; }
 static ULONG m68k_object_of(M68KEmuContext *, Object *) { return 0; }
+static ULONG m68k_object_new(M68KEmuContext *c, Object *o, const Class *) { return m68k_object_of(c, o); }
 static IPTR do_method(M68KEmuContext *, ULONG, Object *, ULONG, Window *, Requester *, BOOL) { return 0; }
 static IPTR CoerceMethodA(Class *, APTR, Msg) { return 0; }
 static IPTR CoerceMethod(Class *, APTR, ULONG) { return 0; }
