@@ -3181,7 +3181,7 @@ AROS_UFH3(static IPTR, m68k_class_hook,
 /* intuition -678: MakeClass(A0=classID, A1=superClassID, A2=superClassPtr, D0=instSize, D1=flags) */
 IPTR m68k_MakeClass(struct M68KEmuContext *ctx, void *cpu)
 {
-    ULONG mid = THUNK_A(0), msid = THUNK_A(1), size = THUNK_D(0), mc;
+    ULONG mid = THUNK_A(0), msid = THUNK_A(1), size = (UWORD)THUNK_D(0), mc;
     Class *super = THUNK_A(2) ? shadow_lookup(ctx, THUNK_A(2)) : NULL, *cl;
     struct M68KClassRec *rec;
     char *id = NULL;
