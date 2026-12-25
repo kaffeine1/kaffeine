@@ -14,7 +14,7 @@ from run_bitmap_result import extract_function
 
 # manual table -> the vectors the fixture calls
 TABLES = {
-    'intuition_manual': (426,),
+    'intuition_manual': (426, 432, 438, 444),
 }
 
 
@@ -31,10 +31,13 @@ def prepare(source, output):
     text = thunks.read_text()
     definitions = '\n'.join(path.read_text(encoding='latin1') for path in (
         intern, m68k / 'm68kemu_offsets.h', m68k / 'm68kemu_thunks.h', thunks,
-        source / 'compiler/include/intuition/screens.h'))
+        source / 'compiler/include/intuition/screens.h',
+        source / 'compiler/include/intuition/intuition.h'))
     parts = [re.search(r'(?m)^[ \t]*(#define[ \t]+' + name + r'\b[^\n]*)', definitions)[1]
-             for name in ('THUNK_A', 'THUNK_D', 'M68K_SIZEOF_SCREEN', 'WBENCHSCREEN')]
-    parts.append(extract_function(intern, 'm68k_in_mem'))
+             for name in ('THUNK_A', 'THUNK_D', 'M68K_SIZEOF_SCREEN', 'M68K_GAD_TYPE',
+                          'WBENCHSCREEN', 'GTYP_REQGADGET')]
+    parts += [extract_function(intern, name) for name in (
+        'm68k_in_mem', 'm68k_read16')]
     for table, vectors in TABLES.items():
         entries = table_entries(text, table)
         parts += [extract_function(thunks, entries[lvo]) for lvo in vectors]

@@ -40,7 +40,7 @@ struct Cpu { ULONG d[8], a[8]; };
 static ULONG M68KEmu_GetD(void *cpu, int n) { return ((struct Cpu *)cpu)->d[n]; }
 static ULONG M68KEmu_GetA(void *cpu, int n) { return ((struct Cpu *)cpu)->a[n]; }
 
-enum { MEM_SIZE = 0x1000, SCREEN = 0x100, BUFFER = 0x400 };
+enum { MEM_SIZE = 0x1000, SCREEN = 0x100, BUFFER = 0x400, WINDOW = 0x800, GADGETS = 0x900, REQUESTER = 0x980 };
 static UBYTE memory[MEM_SIZE];
 static unsigned checks, failures;
 
@@ -57,12 +57,20 @@ static void check(BOOL ok, const char *what)
 struct Screen { int unused; };
 static struct Screen workbench;
 static unsigned screens_locked;
+struct Gadget;
+struct Window { struct Gadget *FirstGadget; };
+struct Requester { int unused; };
+struct Gadget { UWORD GadgetType; };
+static struct Window window;
+static struct Requester requester;
+static struct Gadget gadget;
+static LONG converted, listed, placed;
+static unsigned native_calls;
 
 static void *shadow_lookup(struct M68KEmuContext *ctx, ULONG addr)
 {
     (void)ctx;
-    (void)addr;
-    return NULL;
+    return addr == WINDOW ? &window : NULL;
 }
 
 static ULONG shadow_create_by_name(struct M68KEmuContext *ctx, const char *name, const void *native)
@@ -83,6 +91,109 @@ static void UnlockPubScreen(CONST_STRPTR name, const struct Screen *screen)
     (void)name;
     if (screen == &workbench)
         screens_locked--;
+}
+
+/* The helpers of the gadget thunks, which take the count as it was read */
+static struct Window *gadget_window(struct M68KEmuContext *ctx, ULONG addr)
+{
+    return shadow_lookup(ctx, addr);
+}
+
+static struct Gadget *called_gadget(struct M68KEmuContext *ctx, const struct Window *w, ULONG addr)
+{
+    (void)ctx;
+    (void)w;
+    return addr == GADGETS ? &gadget : NULL;
+}
+
+static struct Gadget *gt_gadget_native(struct M68KEmuContext *ctx, ULONG addr)
+{
+    (void)ctx;
+    (void)addr;
+    return NULL;
+}
+
+static void gt_generic_in(struct M68KEmuContext *ctx, ULONG addr)
+{
+    (void)ctx;
+    (void)addr;
+}
+
+static struct Gadget *gadgets_from_m68k(struct M68KEmuContext *ctx, ULONG addr, LONG n)
+{
+    converted = n;
+    return called_gadget(ctx, NULL, addr);
+}
+
+static struct Gadget *gadget_first(const struct M68KEmuContext *ctx, struct Gadget *g)
+{
+    (void)ctx;
+    return g;
+}
+
+static LONG gadget_units(const struct M68KEmuContext *ctx, const struct Gadget *g, LONG n, BOOL to_native)
+{
+    (void)ctx;
+    (void)g;
+    (void)to_native;
+    return n;
+}
+
+static void window_gadgets_sync(struct M68KEmuContext *ctx, ULONG addr, const struct Window *w, ULONG first, LONG n)
+{
+    (void)ctx;
+    (void)addr;
+    (void)w;
+    (void)first;
+    (void)n;
+}
+
+static struct Requester *requester_of_call(struct M68KEmuContext *ctx, ULONG addr)
+{
+    (void)ctx;
+    return addr == REQUESTER ? &requester : NULL;
+}
+
+static IPTR requester_add_glist(struct M68KEmuContext *ctx, const struct Window *w, const struct Requester *r,
+                                ULONG m, ULONG first, LONG position, LONG n)
+{
+    (void)ctx;
+    (void)w;
+    (void)m;
+    (void)first;
+    check(r == &requester, "AddGList names the requester");
+    placed = position;
+    listed = n;
+    return 0;
+}
+
+static IPTR remove_gadgets(struct M68KEmuContext *ctx, ULONG w, ULONG first, LONG n, BOOL single)
+{
+    (void)ctx;
+    (void)w;
+    (void)first;
+    (void)single;
+    listed = n;
+    return 0;
+}
+
+static UWORD AddGList(struct Window *w, struct Gadget *first, LONG position, LONG n, struct Requester *r)
+{
+    (void)w;
+    (void)first;
+    (void)r;
+    placed = position;
+    listed = n;
+    return 0;
+}
+
+static void RefreshGList(struct Gadget *first, struct Window *w, struct Requester *r, LONG n)
+{
+    (void)first;
+    (void)w;
+    (void)r;
+    listed = n;
+    native_calls++;
 }
 
 #include "register-widths.inc"
@@ -113,9 +224,43 @@ static void check_screen_data(void)
           "GetScreenData with a size of zero in the low word copies nothing");
 }
 
+static void check_gadget_lists(void)
+{
+    struct Cpu cpu = { .a = { WINDOW, GADGETS }, .d = { 0x12340003, 0x00070002 } };
+
+    call(intuition_manual, 438, &cpu);
+    check(placed == 3 && listed == 2 && converted == 2, "AddGList reads the position and the count as words");
+    cpu.d[0] = cpu.d[1] = 0x1234FFFF;
+    call(intuition_manual, 438, &cpu);
+    check(placed == -1 && listed == -1 && converted == -1, "AddGList takes -1 in the low words");
+    cpu.a[2] = REQUESTER;
+    cpu.d[0] = 0x12340003;
+    cpu.d[1] = 0x00070002;
+    memory[GADGETS + M68K_GAD_TYPE] = GTYP_REQGADGET >> 8;
+    call(intuition_manual, 438, &cpu);
+    check(placed == 3 && listed == 2 && converted == -1,
+          "AddGList reads both as words when it adds to a requester");
+
+    cpu.d[0] = 0x00070002;
+    call(intuition_manual, 444, &cpu);
+    check(listed == 2, "RemoveGList reads the count as a word");
+    cpu.d[0] = 0x1234FFFF;
+    call(intuition_manual, 444, &cpu);
+    check(listed == -1, "RemoveGList takes -1 in the low word");
+
+    cpu = (struct Cpu){ .a = { GADGETS, WINDOW }, .d = { 0x12340002 } };
+    call(intuition_manual, 432, &cpu);
+    check(native_calls == 1 && listed == 2, "RefreshGList reads the count as a word");
+    gadget.GadgetType = GTYP_REQGADGET;
+    cpu.d[0] = 0x1234FFFE;
+    call(intuition_manual, 432, &cpu);
+    check(native_calls == 1, "RefreshGList finds -2 in the low word on a requester gadget");
+}
+
 int main(void)
 {
     check_screen_data();
+    check_gadget_lists();
     printf("register widths: %u checks, %u failures\n", checks, failures);
     return failures != 0;
 }
