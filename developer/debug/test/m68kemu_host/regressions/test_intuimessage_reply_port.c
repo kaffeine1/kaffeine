@@ -24,6 +24,7 @@ typedef intptr_t IPTR; typedef void *APTR; typedef int BOOL;
 #define NT_MSGPORT 4
 #define IDCMP_SIZEVERIFY 0x1
 #define IDCMP_GADGETUP 0x40
+#define IDCMP_GADGETDOWN 0x20
 #define IDCMP_REQVERIFY 0x800
 #define IDCMP_MENUPICK 0x100
 #define IDCMP_MENUVERIFY 0x2000
@@ -392,25 +393,21 @@ static struct TagItem *NextTagItem(struct TagItem **state)
     return *state && (*state)->ti_Tag != TAG_DONE ? (*state)++ : NULL;
 }
 static int ends_at_filter;
+static const struct Gadget *gadget_down;
+static UWORD gadget_type;
 static struct IntuiMessage *GT_FilterIMsg(struct IntuiMessage *im)
 {
     filtered = im;
     ends_at_filter = gadget_ends;
+    if (im->Class == IDCMP_GADGETDOWN)
+    {
+        gadget_down = im->IAddress;
+        gadget_type = gadget_down->GadgetType;   /* as GadTools, which trusts the message */
+    }
     if (im == consumed) return NULL;
     replacement = *im;
     replacement.Code++;
     return &replacement;
-}
-static struct IntuiMessage *GT_GetIMsg(struct MsgPort *port)
-{
-    struct IntuiMessage *im;
-    while ((im = (struct IntuiMessage *)GetMsg(port)))
-    {
-        struct IntuiMessage *result = GT_FilterIMsg(im);
-        if (result) return result;
-        ReplyMsg(&im->ExecMessage);
-    }
-    return NULL;
 }
 static void GT_ReplyIMsg(const struct IntuiMessage *im)
 {
@@ -1470,6 +1467,62 @@ static void check_notify(void)
     reply_msg(mi);
 }
 
+/* GadTools reads the gadget of a GADGETDOWN message. One that has left its
+   window, or has been freed, must not reach it. */
+static void check_gone_gadget(void)
+{
+    static struct Gadget listed = { .GadgetType = 0x105 }, child = { .GadgetType = 0x105 };
+    static struct Gadget scroller = { .GadgetType = 0x105 }, copy = { .GadgetType = 1 };
+    struct { struct Gadget *gadget; BOOL shown; const char *what; } cases[] = {
+        { NULL, FALSE, "GadTools does not see a gadget that has been freed" },
+        { &listed, TRUE, "GadTools sees a gadget of the window" },
+        { &copy, TRUE, "GadTools sees a mapped gadget that is in no window, as a requester's" },
+        { &child, TRUE, "GadTools sees the child of a group taken out of the window" },
+    };
+
+    for (int form = 0; form < 3; form++)
+        for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        {
+            struct Gadget *g = cases[i].gadget, *dead = malloc(sizeof(*dead));
+            if (!dead) abort();
+            dead->GadgetType = 0x105;
+            if (!g) g = dead;
+            setup_port(COPIED);
+            child.NextGadget = &scroller;
+            scroller.NextGadget = dead;            /* a link nobody may follow */
+            win[0].FirstGadget = &listed;
+            ctx.gadmap[0].m68k = 0x480; ctx.gadmap[0].native = &copy; ctx.gadmap[0].first = NULL;
+            ctx.gadmap[1].m68k = 0x4c0; ctx.gadmap[1].native = &scroller; ctx.gadmap[1].first = &child;
+            ctx.num_gadmap = 2;
+            msg_a.Class = IDCMP_GADGETDOWN;
+            msg_a.IAddress = g;
+            enqueue(&msg_a);
+            free(dead);
+            ULONG mi, original = 0;
+            if (form == 1) thunk_gfx_WaitTOF_m(&ctx, NULL);
+            if (form == 2)
+            {
+                original = get();
+                regs_a[1] = original;
+                mi = thunk_gadtools_GT_FilterIMsg_m(&ctx, NULL);
+            }
+            else
+            {
+                regs_a[0] = mp;
+                mi = thunk_gadtools_GT_GetIMsg_t(&ctx, NULL);
+            }
+            CHECK(mi && filtered == &msg_a && (gadget_down == g) == cases[i].shown &&
+                  (cases[i].shown || !gadget_type), cases[i].what);
+            CHECK(msg_a.IAddress == g && replacement.IAddress == g && shadow_lookup(&ctx, mi) == &replacement,
+                  "and the message and its copy keep naming it");
+            ctx.num_gadmap = 0;
+            regs_a[1] = mi;
+            if (form == 2) reply_msg(original);
+            else thunk_gadtools_GT_ReplyIMsg_t(&ctx, NULL);
+            win[0].FirstGadget = NULL;
+        }
+}
+
 /* An update message shows its attributes as tags of the program's own, which
    end with the copy. Published or not, and met again, it shows the same. */
 static void check_update_message(void)
@@ -1759,6 +1812,7 @@ int main(void)
     check_retry();
     check_notify();
     check_filter();
+    check_gone_gadget();
     check_update_message();
     check_update_text();
     CHECK(!bad_frees && !lock_depth, "balanced native locks and valid frees");

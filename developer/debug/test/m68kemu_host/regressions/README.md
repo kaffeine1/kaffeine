@@ -1933,6 +1933,8 @@ one of the program's the item is `TAG_IGNORE`. The text of a string gadget
 follows the tags while the gadget is in the window; otherwise its tag is 0,
 also for an address below 4 GB. Message, tags and text are one block that the
 reply frees.
+The filter double reads the gadget of an `IDCMP_GADGETDOWN` message as
+GadTools does; one that is neither in the window nor mapped must not reach it.
 The program clears the second window's `UserPort` while its input is
 still on the native queue, then closes it with or without first calling
 `ModifyIDCMP(window, 0)`. Only the first window's input remains on the

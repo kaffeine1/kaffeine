@@ -45,7 +45,8 @@ BRIDGE = (('../intuition/sysrequest_intern.c', ('sysreqhandler_getmsg',)),
               'thunk_exec_GetMsg', 'thunk_exec_WaitPort', 'thunk_exec_Wait_m', 'thunk_exec_SetSignal',
               'thunk_gfx_WaitTOF_m', 'thunk_dos_Delay', 'thunk_dos_Delay_m',
               'thunk_intuition_ModifyIDCMP_p', 'thunk_intuition_CloseWindow',
-              'thunk_gadtools_GT_GetIMsg_t', 'thunk_gadtools_GT_ReplyIMsg_t')),
+              'window_has_gadget', 'gadget_mapped', 'gt_filter',
+              'thunk_gadtools_GT_GetIMsg_t', 'thunk_gadtools_GT_ReplyIMsg_t', 'thunk_gadtools_GT_FilterIMsg_m')),
           ('m68kemu_shadow.c', ('msgport_invalidate_aliases', 'm68k_msgport_own', 'm68k_msgport_destroy')))
 
 

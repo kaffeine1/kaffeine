@@ -3439,6 +3439,13 @@ this mechanism.
    reuse. Discarding a queued verify request clears its window, code
    and qualifier as in Intuition's close drain.
 
+`GT_FilterIMsg()` reads the gadget of an `IDCMP_GADGETDOWN` message, and
+a program can remove and free that gadget while the message is queued.
+`gt_filter()` lets GadTools see the gadget only if it is in the window's
+list or in the gadget map, and otherwise shows it an empty one for the
+duration of the call. `GT_GetIMsg` runs the same loop as the native
+function, `GetMsg`, filter, `ReplyMsg`, so that each message is checked.
+
 An `IDCMP_IDCMPUPDATE` message carries the attributes of an object with
 `ICTARGET_IDCMP` as a tag list in `IAddress`, which Intuition frees after
 the reply. `update_tags_out()` makes the copy of such a message with room

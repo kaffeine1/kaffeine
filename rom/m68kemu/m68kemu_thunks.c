@@ -8636,6 +8636,13 @@ static IPTR thunk_intuition_DrawBorder(struct M68KEmuContext *ctx, void *cpu)
 #define M68K_GAD_ID        38
 #define M68K_GAD_USERDATA  40
 
+static BOOL window_has_gadget(const struct Window *w, const struct Gadget *g)
+{
+    for (const struct Gadget *i = w->FirstGadget; i; i = i->NextGadget)
+        if (i == g) return TRUE;
+    return FALSE;
+}
+
 static struct Gadget *gadget_native(struct M68KEmuContext *ctx, ULONG mg)
 {
     ULONG i;
@@ -10628,17 +10635,53 @@ static IPTR thunk_gadtools_FreeMenus_t(struct M68KEmuContext *ctx, void *cpu)
     return 0;
 }
 
+/* A copy in the gadget map lives, and so do the children GadTools made
+   before it. */
+static BOOL gadget_mapped(const struct M68KEmuContext *ctx, const struct Gadget *g)
+{
+    for (ULONG i = 0; i < ctx->num_gadmap; i++)
+        for (const struct Gadget *item = ctx->gadmap[i].first ? ctx->gadmap[i].first :
+                 (const struct Gadget *)ctx->gadmap[i].native; item; item = item->NextGadget)
+        {
+            if (item == g) return TRUE;
+            if (item == ctx->gadmap[i].native) break;
+        }
+    return FALSE;
+}
+
+/* GT_FilterIMsg() reads the gadget of an IDCMP_GADGETDOWN message. The
+   program can have removed it, and freed it, since the message was sent.
+   GadTools has nothing to do for a gadget of no kind, so show it one. */
+static struct IntuiMessage *gt_filter(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
+{
+    static struct Gadget gone;
+    APTR gadget = imsg->IAddress;
+    struct IntuiMessage *r;
+
+    if (imsg->Class != IDCMP_GADGETDOWN || gadget_mapped(ctx, gadget) ||
+        window_has_gadget(imsg->IDCMPWindow, gadget))
+        return GT_FilterIMsg(imsg);
+    imsg->IAddress = &gone;
+    r = GT_FilterIMsg(imsg);
+    imsg->IAddress = gadget;
+    if (r) r->IAddress = gadget;
+    return r;
+}
+
 /* -72: GT_GetIMsg(A0=port) / -78: GT_ReplyIMsg(A1=imsg): GadTools filters
    its own gadget traffic, then the message reaches the program like GetMsg */
 static IPTR thunk_gadtools_GT_GetIMsg_t(struct M68KEmuContext *ctx, void *cpu)
 {
     struct MsgPort *port = (struct MsgPort *)shadow_lookup(ctx, THUNK_A(0));
-    struct IntuiMessage *imsg;
+    struct IntuiMessage *imsg, *mod = NULL;
     if (!port) return 0;
     idcmp_retire(ctx, port, TRUE);
-    imsg = GT_GetIMsg(port);
-    ULONG mi = imsg ? imsg_to_m68k(ctx, imsg) : 0;
-    if (imsg && !mi) GT_ReplyIMsg(imsg);
+    /* As native GT_GetIMsg(), with a look at each gadget first. */
+    while (!mod && (imsg = (struct IntuiMessage *)GetMsg(port)))
+        if (!(mod = gt_filter(ctx, imsg)))
+            ReplyMsg(&imsg->ExecMessage);
+    ULONG mi = mod ? imsg_to_m68k(ctx, mod) : 0;
+    if (mod && !mi) GT_ReplyIMsg(mod);
     return mi;
 }
 
@@ -11260,7 +11303,7 @@ static void gt_generic_free(struct Gadget *g)
 static IPTR thunk_gadtools_GT_FilterIMsg_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct IntuiMessage *imsg = (struct IntuiMessage *)shadow_lookup(ctx, THUNK_A(1));
-    struct IntuiMessage *r = imsg ? GT_FilterIMsg(imsg) : NULL;
+    struct IntuiMessage *r = imsg ? gt_filter(ctx, imsg) : NULL;
 
     if (!r) return 0;
     return r == imsg ? THUNK_A(1) : imsg_to_m68k(ctx, r);
