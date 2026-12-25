@@ -255,7 +255,7 @@ and native AROS C functions. There are two kinds:
   RastPort resolution (61 uses), and `shadow_create_by_name` for return values
   that need shadow wrapping (28 uses).
 
-- **Manual thunks** (~150) for functions needing special handling:
+- **Manual thunks** (~152) for functions needing special handling:
   - **exec**: `OpenLibrary` (fake base creation + m68k library fallback),
     `AllocMem`/`FreeMem`/`AllocVec`/`FreeVec` (containment heap),
     `CreatePool`/`AllocPooled`/`FreePooled` (fake pool handle),
@@ -401,15 +401,23 @@ A program can draw through `Window.WLayer->rp` or `Window.RPort`. Both
 name the same RastPort. The Layer and RastPort go together when
 `CloseWindow` or `FreeSysRequest` closes the window. When window.class
 closes it, both stay until the program ends. The Window and LayerInfo
-fields of the Layer read zero. `DeleteLayer` refuses to delete a
-borrowed layer. The Lock of the Layer starts free and works among the
-program's own tasks. It does not exclude Intuition or a task that uses
-`LockLayer`.
+fields of the Layer read zero. So do `front` and `back`, but for one case:
+after `WindowToBack` or `WindowToFront` on a backdrop window of the
+program, on its own screen, `front` names the title bar if the title is
+shown, until the next library call of that task. It is not the order of
+the layers. A program must keep the pointer it read, and some waits for a
+change of `front` do not end: `INTERNALS.md` lists them. `DeleteLayer`
+refuses to delete a borrowed layer. The Lock of the Layer starts free and
+works among the program's own tasks. It does not exclude Intuition or a
+task that uses `LockLayer`.
 
 `Screen.BarLayer` supplies the title bar's drawing port through its
-`rp` field. On another program's screen the pair lasts while the program
-has the screen locked, and BarLayer is zero otherwise. Successful `CloseScreen`
-and `CloseWorkBench` retire the identified screen's copies.
+`rp` field. On the program's own screen it also names the Layer_Info of
+that screen, for library calls: its fields are zero there, and its lock is
+private to the program. On another program's screen the pair lasts while
+the program has the screen locked, and BarLayer is zero otherwise.
+Successful `CloseScreen` and `CloseWorkBench` retire the identified
+screen's copies.
 
 `WhichLayer` reuses these layers. The border of a mapped GimmeZeroZero
 window and a requester in a mapped window give a separate copy whose
@@ -490,7 +498,7 @@ The following 17 libraries are natively thunked (m68k calls → native AROS):
 |---------|------|--------|-------|-------------|
 | exec.library | 72 | 43 | 115 | Memory, tasks, signals, semaphores, messages, devices, libraries |
 | dos.library | 110 | 51 | 159 | File I/O, locks, CLI, pattern matching, ReadArgs, packets |
-| intuition.library | 125 | 16 | 138 | Windows, screens, gadgets, menus, IDCMP, requesters |
+| intuition.library | 125 | 18 | 138 | Windows, screens, gadgets, menus, IDCMP, requesters |
 | graphics.library | 169 | 15 | 184 | Rendering, text, blitting, layers, fonts, colors |
 | layers.library | 15 | 26 | 40 | Layer management |
 | utility.library | 42 | — | 42 | TagItem processing, hooks, date functions |
@@ -505,7 +513,7 @@ The following 17 libraries are natively thunked (m68k calls → native AROS):
 | iffparse.library | 40 | — | 40 | IFF file parsing |
 | keymap.library | 4 | — | 4 | Keyboard mapping |
 | locale.library | 33 | 1 | 34 | Localization |
-| **Total** | **767** | **~150** | **~911** | |
+| **Total** | **767** | **~152** | **~911** | |
 
 Libraries not in this list are loaded as m68k code and executed
 within the emulator.
@@ -673,7 +681,7 @@ within the emulator.
 | File | Description |
 |------|-------------|
 | `m68kemu_thunks.h` | THUNK_D/A/PTR/DPTR/SET_D/SET_A macros, thunk entry/table structs |
-| `m68kemu_thunks.c` | ~150 manual thunks, shadow registration, OpenLibrary with auto-registration |
+| `m68kemu_thunks.c` | ~152 manual thunks, shadow registration, OpenLibrary with auto-registration |
 | `m68kemu_thunks_gen.c` | 767 auto-generated type-aware thunks across 17 libraries |
 | `m68kemu_thunkgen.py` | Generator: reads FD files + NDK clib protos → emits C thunks with correct pointer translation |
 

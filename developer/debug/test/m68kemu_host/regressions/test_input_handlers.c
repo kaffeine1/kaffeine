@@ -45,7 +45,7 @@ struct M68KTaskState
     BOOL running;
     UWORD nstash;
     APTR stash[1];
-    ULONG handler_port[2];
+    ULONG handler_port[2], layer_answer;
 };
 struct SignalSemaphore { struct Task *ss_Owner; WORD ss_QueueCount; };
 #include "input_gil_type.inc"

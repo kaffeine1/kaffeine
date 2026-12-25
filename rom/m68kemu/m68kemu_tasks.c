@@ -649,6 +649,23 @@ BOOL m68k_port_remembered(struct M68KEmuContext *ctx, ULONG port)
     return found;
 }
 
+/* No task has an answer in this Layer copy any more: the copy goes, or
+   another task gets one there. A task without a state never has one. */
+void m68k_layer_answer_forget(struct M68KEmuContext *ctx, ULONG ml)
+{
+    ULONG at = ml + M68K_LAYER_FRONT;
+    struct M68KTaskState *ts;
+
+    for (int i = 0; i < M68KEMU_MAX_TASKS; i++)
+        if (ctx->tasks[i].layer_answer == at)
+            ctx->tasks[i].layer_answer = 0;
+    Forbid();
+    ForeachNode(&ctx->more_tasks, ts)
+        if (ts->layer_answer == at)
+            ts->layer_answer = 0;
+    Permit();
+}
+
 /* this task is done with the program: its CPUs and timers go */
 void m68k_ts_drop(struct M68KEmuContext *ctx)
 {
@@ -669,6 +686,7 @@ void m68k_ts_drop(struct M68KEmuContext *ctx)
     for (int i = 0; i < ts->nstash; i++)
         FreeVec(ts->stash[i]);
     memset(ts->handler_port, 0, sizeof(ts->handler_port));   /* its ports may go to a new Open() */
+    m68k_layer_answer_end(ctx, ts);
     ts->task = NULL;
     if ((IPTR)ts < (IPTR)ctx->tasks || (IPTR)ts >= (IPTR)(ctx->tasks + M68KEMU_MAX_TASKS))
     {

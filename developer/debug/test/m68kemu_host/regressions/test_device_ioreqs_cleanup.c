@@ -182,7 +182,7 @@ struct M68KTaskState {
     BOOL file_packet_out;
     int nstash;
     void *stash[4];
-    ULONG handler_port[2];   /* cleared by m68k_ts_drop() */
+    ULONG handler_port[2], layer_answer;   /* cleared by m68k_ts_drop() */
 };
 
 #include "constants.inc"

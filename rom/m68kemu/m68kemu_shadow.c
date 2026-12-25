@@ -479,12 +479,15 @@ void m68k_screen_bar(struct M68KEmuContext *ctx, struct Screen *scr)
 {
     UWORD screen = shadow_find_layout("Screen")->shadow_type;
     UWORD layer = M68K_SHADOW_LAYER;
-    ULONG owner = 0, bar = 0;
+    ULONG owner = 0, bar = 0, opened = 0;
     for (UWORD i = 0; i < ctx->num_shadows; i++)
     {
         UWORD type = ctx->shadow_map[i].type;
-        if (!ctx->shadow_map[i].saved_addr_only && ctx->shadow_map[i].native_ptr == scr &&
-            (type == M68K_SHADOW_SCREEN || (type == screen && ctx->shadow_map[i].bar_refs)))
+        if (ctx->shadow_map[i].saved_addr_only || ctx->shadow_map[i].native_ptr != scr)
+            continue;
+        if (type == M68K_SHADOW_SCREEN)
+            opened = ctx->shadow_map[i].m68k_addr;
+        if (type == M68K_SHADOW_SCREEN || (type == screen && ctx->shadow_map[i].bar_refs))
             owner = ctx->shadow_map[i].m68k_addr;
     }
     if (owner)
@@ -501,6 +504,11 @@ void m68k_screen_bar(struct M68KEmuContext *ctx, struct Screen *scr)
         bar = m68k_layer_shadow(ctx, scr->BarLayer, owner);
         if (bar)                    /* the bar's rp_BitMap = the screen's */
             m68k_write32(ctx, bar + M68K_SIZEOF_LAYER_SHADOW + M68K_RP_BITMAP, owner + M68K_SCR_BITMAP);
+        /* A program that finds the bar through a window's front can use this
+           address for library calls: they reach the native Layer_Info. The
+           fields there are zero. The screen's close releases both. */
+        if (bar && opened && shadow_lookup(ctx, opened + M68K_SCR_LAYERINFO))
+            m68k_write32(ctx, bar + M68K_LAYER_INFO, opened + M68K_SCR_LAYERINFO);
     }
     for (UWORD i = 0; i < ctx->num_shadows; i++)
         if (!ctx->shadow_map[i].saved_addr_only && ctx->shadow_map[i].native_ptr == scr &&

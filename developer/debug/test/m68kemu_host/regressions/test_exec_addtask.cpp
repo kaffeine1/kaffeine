@@ -30,7 +30,7 @@ struct M68KTaskState
     void *cur_cpu, *run_cpu;
     ULONG stk_lower, stk_upper;
     BPTR home_borrowed;
-    ULONG handler_port[2];
+    ULONG handler_port[2], layer_answer;
     BOOL running, exec_task;
     UWORD nest_depth;
     int semsig, nstash;

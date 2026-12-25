@@ -52,7 +52,7 @@ struct M68KTaskState {
     BOOL running, process;
     UWORD nstash;
     APTR stash[1];
-    ULONG handler_port[2];
+    ULONG handler_port[2], layer_answer;
 };
 struct M68KEmuContext {
     UBYTE mem[16384]; ULONG mem_size, bump, m68k_proc, seg_start, m68k_argptr;

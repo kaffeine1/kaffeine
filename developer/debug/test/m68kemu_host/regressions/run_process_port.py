@@ -113,6 +113,7 @@ def prepare(source, output):
         extract_startup_block(moira) +
         ''.join(extract_function(thunks, fn) for fn in message_thunks))
     (output / 'inline-caller.inc').write_text(
+        extract_function(header, 'm68k_layer_answer_end') +
         extract_function(tasks, 'm68k_ts_drop') +
         extract_function(header, 'm68k_to_host_or_shadow') +
         extract_function(thunks, 'm68k_native_task') +
@@ -124,7 +125,7 @@ def prepare(source, output):
         source_inputs={str(p): sha(p) for p in (header, offsets, shadow, thunks, tasks, moira, *native)},
         has_process_port=has_port,
         actual_functions=['m68k_process_of', 'm68k_in_mem', *task_functions, *message_thunks] +
-                         ['m68k_ts_drop', 'm68k_to_host_or_shadow', 'm68k_native_task', 'thunk_exec_Signal'] +
+                         ['m68k_layer_answer_end', 'm68k_ts_drop', 'm68k_to_host_or_shadow', 'm68k_native_task', 'thunk_exec_Signal'] +
                          (['m68k_process_port'] if has_port else []),
         actual_initializer='Complete Override ThisTask compound block of shadow_init_execbase',
         actual_startup='Complete running branch that queues startup in M68KEmu_Execute',

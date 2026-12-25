@@ -1936,6 +1936,10 @@ public:
                     inputThunk(*lib, lvo_offset);
                     return;
                 }
+                /* A handler that the program wrote into an autovector has
+                   the interrupt level in SR and nowhere else. */
+                if (ts->layer_answer && !(getSR() & 0x0700))
+                    m68k_layer_answer_call(ctx, ts);
                 /* The window cache is shared. Do not copy a change from
                    a nested call into the waiting Process. */
                 if (!ts->file_packet_out)

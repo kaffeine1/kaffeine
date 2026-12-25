@@ -204,6 +204,7 @@
 #define M68K_RP_TMPRAS              12
 #define M68K_RP_AREAINFO            16
 #define M68K_RP_AREAPTSZ            29
+#define M68K_LAYER_FRONT            0
 #define M68K_LAYER_CLIPRECT         8
 #define M68K_LAYER_RP               12
 #define M68K_LAYER_BOUNDS           16

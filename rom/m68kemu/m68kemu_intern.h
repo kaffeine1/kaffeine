@@ -180,6 +180,7 @@ struct M68KTaskState
     BOOL    process;                      /* the program's main process or a child it started, until its end: m68k_lock_in_use() reads its directories */
     ULONG   handler_port[2];              /* the fh_Type port this process last gave SetConsoleTask() [0] and SetFileSysTask() [1] ... */
     struct MsgPort *handler_native[2];    /* ... and the native port that went in its place */
+    ULONG   layer_answer;                 /* where Layer.front answers this task's last call, a depth call; 0: nowhere */
 };
 
 /* A copy LoadSeg() or NewLoadSeg() made for the program: its entry (the
@@ -678,6 +679,7 @@ BOOL  m68k_sendpkt_program(struct M68KEmuContext *ctx, ULONG packet, ULONG port,
 struct M68KFileHandle *m68k_fh_port(struct M68KEmuContext *ctx, ULONG port);
 struct MsgPort *m68k_port_in(struct M68KEmuContext *ctx, ULONG port);
 BOOL  m68k_port_remembered(struct M68KEmuContext *ctx, ULONG port);
+void  m68k_layer_answer_forget(struct M68KEmuContext *ctx, ULONG ml);
 ULONG m68k_native_out(struct M68KEmuContext *ctx, APTR p);
 void  m68k_low_write_trap(struct M68KEmuContext *ctx, ULONG addr, const char *who);
 void  m68k_planar_touch(struct M68KEmuContext *ctx, ULONG addr, ULONG nbytes);
@@ -945,6 +947,25 @@ static inline void m68k_write32(struct M68KEmuContext *ctx, ULONG addr, ULONG va
     p[1] = (UBYTE)(val >> 16);
     p[2] = (UBYTE)(val >> 8);
     p[3] = (UBYTE)(val);
+}
+
+/* A depth call answers through Layer.front of the window's copy, see
+   layer_answer() in m68kemu_thunks.c. The answer is over: back to zero. */
+static inline void m68k_layer_answer_end(struct M68KEmuContext *ctx, struct M68KTaskState *ts)
+{
+    if (!ts->layer_answer)
+        return;
+    m68k_write32(ctx, ts->layer_answer, 0);
+    ts->layer_answer = 0;
+}
+
+/* It lasts until the task's next library call. An interrupt of the program
+   that borrows the task can call one before the task has read the answer.
+   The caller has looked at the interrupt level in SR. */
+static inline void m68k_layer_answer_call(struct M68KEmuContext *ctx, struct M68KTaskState *ts)
+{
+    if (ts->layer_answer && !ts->cause_depth && !m68k_chipset_irq_active_for(&ctx->chipset, ts->task))
+        m68k_layer_answer_end(ctx, ts);
 }
 
 /* the emulator's own writes below 0x400: the guard is for the program's */

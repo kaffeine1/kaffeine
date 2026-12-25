@@ -33,7 +33,7 @@ struct M68KTaskState
     BYTE semsig;
     int nstash;
     APTR stash[1];
-    ULONG handler_port[2];   /* cleared by m68k_ts_drop() */
+    ULONG handler_port[2], layer_answer;   /* cleared by m68k_ts_drop() */
 };
 struct M68KEmuContext
 {
@@ -244,9 +244,15 @@ static void callback_wait(struct M68KEmuContext *ctx, ULONG worker_shadow)
 
 static void check_first_task_handoff(struct M68KEmuContext *ctx)
 {
+    /* A depth call was the last call of this task: Layer.front holds its answer. */
+    ULONG front = MAIN_SHADOW + M68K_TC_USERDATA, old = m68k_read32(ctx, front);
+    struct M68KTaskState *ts = m68k_ts_find(ctx, &main_process.pr_Task);
     current = &main_process.pr_Task;
     m68k_gil_obtain(ctx);
+    ts->layer_answer = front;
     m68k_ts_drop(ctx);
+    check(old && !m68k_read32(ctx, front) && !ts->layer_answer, "a task that ends takes its answer in a Layer copy along");
+    m68k_write32(ctx, front, old);
     m68k_gil_release(ctx);
 
     current = &worker.pr_Task;

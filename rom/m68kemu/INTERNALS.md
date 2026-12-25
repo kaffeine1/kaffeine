@@ -470,7 +470,9 @@ containing `auto` alongside `m68kjit.library`. Setting `M68KEMU_CPU` to
 2. If PC0 is `M68KEMU_FAULT_STUB`: log "unhandled exception N at PC", dump
    registers and the last instructions when tracing, stop the program
 3. Scan `ctx->libs[]` for the jump table containing PC; LVO = `lib->m68k_addr - pc`
-4. `m68k_sync_windowptr()` copies the program's `pr_WindowPtr` to the native process
+4. `m68k_layer_answer_call()` ends this task's answer to a depth call, unless an
+   interrupt of the program makes the call (see Depth calls).
+   `m68k_sync_windowptr()` copies the program's `pr_WindowPtr` to the native process
    unless this task has a file packet out. In that case `packetWaitAllows()`
    checks the call before either table, including calls to saved original entries.
 5. Search the manual table (`lib->thunks[]`), then the generated one
@@ -1312,7 +1314,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 |-------|---------|---------|------|
 | `m68kemu_thunks_exec` | exec.library | 96 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_dos` | dos.library | 83 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_intuition_manual` | intuition.library | 57 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_intuition_manual` | intuition.library | 59 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_graphics_manual` | graphics.library | 47 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_gadtools_manual` | gadtools.library | 17 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_utility_manual` | utility.library | 20 | `m68kemu_thunks.c`, `m68kemu_tags.c` |
@@ -1331,7 +1333,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `boopsi_tab` | "boopsi" pseudo-library | 1 | `m68kemu_boopsi.c` |
 | `clib_plain`, `clib_layout`, `clib_nodes`, `clib_listbrowser` | class libraries | 1, 3, 5, 6 | `m68kemu_boopsi.c` |
 
-The library tables together hold 503 entries.
+The library tables together hold 505 entries.
 The manual DOS entry at -204 takes precedence over the generated
 `WaitForChar()` entry.
 
@@ -1728,7 +1730,12 @@ caller has from the same call. The port's BitMap is the one in the copy
 of the window's screen, or of the screen whose title bar it is, set with
 the pair. These two links lead out of a pair. `Layer.Window`, LayerInfo,
 SuperBitMap and the layers in front and behind read zero, as their
-copies can go while the pair stays. `Screen.BarLayer` and the clip
+copies can go while the pair stays. There are two exceptions. `front`
+answers a depth call until the next library call, below. The title bar of
+a screen that the program opened names the Layer_Info in the program's
+Screen copy, which goes at the same time. Library calls on that address
+reach the native Layer_Info. Its fields are zero and its lock is private
+to the program, as said below. `Screen.BarLayer` and the clip
 rectangles of a refresh have owners of their own, below. The bridge
 leaves DamageList, ClipRegion, SuperClipRect and BackFill clear.
 Scroll offsets and the port's Layer and BitMap are one-way snapshots.
@@ -1890,6 +1897,39 @@ the native flag later on a task of its own, and nothing else writes that
 field after the open. The generated copy of a screen takes the native
 flag each time a call returns the screen. A `ShowTitle` by another
 program is not seen in the program's own copy.
+
+**Depth calls** (`layer_answer()` in `m68kemu_thunks.c`)
+
+Programs call `WindowToBack` or `WindowToFront` and then read
+`WLayer->front` in a loop until it changes. Intuition does not move a
+backdrop window, and the pair does not follow the order of the layers, so
+the call answers instead. For a backdrop window that the program opened on
+a screen that it opened, `front` becomes the pair of the title bar if
+`SHOWTITLE` is set in the program's Screen copy, else zero. Whether it is
+a backdrop window comes from the native flags that the bridge last wrote
+(`M68K_WIN_FLAGS_SYNC`), as programs edit the flag in their copy. Nothing
+native is read.
+
+The answer lasts until the next library call of the same task. Both CPU
+cores start one in `handleLineA()`, which calls `m68k_layer_answer_call()`.
+A call from an interrupt server or a software interrupt that borrows the
+task does not end it, as the task may not have read it yet. Nor does a call
+with an interrupt level in `SR`, as a handler that the program wrote into
+an autovector has no other mark. So the program's own calls at a raised
+level leave the answer too. Each task state has the address of the `front`
+that holds its answer, or zero:
+
+- The dispatcher ends the answer before a depth call starts, and
+  `layer_answer()` ends one that is still there, as in a depth call from an
+  interrupt. So a task has one at most.
+- `layer_answer()` makes every other task forget the pair first, also when
+  it writes zero. The task that asked last ends the answer.
+- `m68k_layer_release()` makes every task forget a pair that is about to
+  go, so the address never names a block with another use. It also clears
+  each `front` that leads to that pair, in kept pairs too.
+- `m68k_ts_drop()` ends the answer of a task that ends.
+
+A task without a state of its own gets no answer.
 
 `CloseScreen` preserves mappings on refusal. On success,
 `screen_forget()` splices each alias out of the published NextScreen
@@ -4330,6 +4370,34 @@ Further limitations visible in the code:
   is private to the program too. `ObtainSemaphore()` on it does not exclude
   Intuition or a task that uses `LockLayerInfo()`. The other fields of that
   Layer_Info read zero, `top_layer` among them.
+- `Layer.front` after `WindowToBack()` or `WindowToFront()` is an answer to
+  that call and not the order of the layers. It is there until the task's
+  next library call, and a wait ends only if the answer differs from what
+  the program compares it with. `Layer.back` is always zero. What follows
+  from that:
+  - `WindowToFront(w); while (w->WLayer->front) ;` does not end while the
+    title is shown. The program sees the title bar there also if another
+    window is in front.
+  - With the title unchanged two depth calls give the same answer. A wait
+    after the second one for a change since the first does not end.
+  - After `ShowTitle(FALSE)` `front` reads zero, and the answer to the next
+    depth call is zero too. A program that reads `front` between the two
+    calls and then waits for it to change does not go on. One that read it
+    before `ShowTitle()`, while it named the title bar, does.
+  - A wait that makes a library call before each compare, such as
+    `do Delay(1); while (w->WLayer->front == old);`, sees zero each time and
+    does not end if `old` is zero.
+  - A program must keep the pointer that it read. Two reads of `front` with
+    a library call between them do not agree. A lock taken through the first,
+    as with `LockLayer(0, w->WLayer->front)`, and released through the second
+    is not released: the second read gives zero.
+  - If the title bar has no pair, because the program's heap or the record
+    table is full, the answer is zero.
+  - A `ShowTitle()` of another program on the screen is not seen.
+  - `MoveWindowInFrontOf()` and the depth calls of `layers.library` give no
+    answer. Neither does a call on a window that is no backdrop window, on a
+    window of a class, on a requester, or on a screen that the program did
+    not open. `front` stays zero, and a wait for a change does not end.
 - `FindSemaphore` on a system semaphore returns a handle whose fields the
   program cannot read.
 - A 68k seglist that `CreateNewProc` copied for a child started with

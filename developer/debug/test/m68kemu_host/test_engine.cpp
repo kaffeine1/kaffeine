@@ -548,6 +548,93 @@ static void t_fpu_child_and_callbacks()
     OK();
 }
 
+/* A depth call answers through a longword that the program reads next. */
+static ULONG answer_at, answer_seen[4];
+
+static IPTR answering_thunk(struct M68KEmuContext *ctx, void *)
+{
+    answer_seen[0] = m68k_read32(ctx, answer_at);
+    m68k_write32(ctx, answer_at, 0x1234);
+    m68k_ts(ctx)->layer_answer = answer_at;
+    return 0;
+}
+
+static IPTR later_thunk(struct M68KEmuContext *ctx, void *cpu)
+{
+    answer_seen[1] = M68KEmu_GetD(cpu, 2);
+    answer_seen[2] = M68KEmu_GetD(cpu, 3);
+    answer_seen[3] = m68k_read32(ctx, answer_at);
+    return 0;
+}
+
+/* Who runs the calls: the task itself, or an interrupt that borrows it. */
+enum AnswerCaller { OWN_CALL, SOFT_INT, SERVER, SERVER_UNOWNED, SERVER_OF_OTHER, REPLY_INT, REPLY_INT_OF_OTHER, OWN_VECTOR };
+
+/* Both CPU cores call the library through one dispatcher. It ends the
+   answer to a depth call at the next call, not before, and not for a call
+   from an interrupt of the program. */
+static void t_layer_answer(const char *name, bool engine, AnswerCaller who)
+{
+    TEST(name);
+    struct M68KEmuLibBase base = {};
+    TestDomain d = {};
+    auto *ctx = engine ? with_engine(&base, &d, M68KCPU_ENGINE) : M68KEmu_CreateContext(&base);
+    CHK(ctx, "ctx null");
+    d.moveq = true;
+    /* MOVE #sr,SR; MOVE.L (A2),D2; JSR (A0); MOVE.L (A2),D3; MOVEQ #7,D5;
+       JSR (A1); MOVE.L (A2),D0; RTS */
+    const UWORD sr = who == OWN_VECTOR ? 0x2300 : 0x2000;
+    const UWORD code[] = {0x46FC, sr, 0x2412, 0x4E90, 0x2612, 0x7A07, 0x4E91, 0x2012, 0x4E75};
+    const UWORD vectors[] = {0xA000, 0, 0, 0xA000, 0, 0, 0};
+    const M68KThunkEntry thunks[] = {{6, answering_thunk}, {12, later_thunk}};
+    ULONG entry = words(ctx, code, 9), table = words(ctx, vectors, 7);
+    answer_at = M68KEmu_HeapAlloc(ctx, 4, 0);
+    CHK(entry && table && answer_at, "alloc failed");
+    memset(answer_seen, 0xFF, sizeof(answer_seen));
+    m68k_write32(ctx, answer_at, 0x5678);
+    ctx->num_libs = 1;
+    ctx->libs[0].jt_start = table;
+    ctx->libs[0].m68k_addr = table + 12;
+    ctx->libs[0].thunks = thunks;
+    ctx->libs[0].num_thunks = 2;
+    struct M68KTaskState *ts = m68k_ts(ctx);
+    struct Task *before = ts->task, *me = FindTask(NULL);
+    UBYTE other_storage;
+    struct Task *other = reinterpret_cast<struct Task *>(&other_storage);
+    struct M68KSoftOwner soft = {nullptr, who == REPLY_INT ? me : other};
+    ts->task = me;
+    ts->layer_answer = answer_at;
+    ts->cause_depth = who == SOFT_INT;
+    if (who == SERVER || who == SERVER_UNOWNED || who == SERVER_OF_OTHER)
+        ctx->chipset.irq_active = 1U << 3;
+    ctx->chipset.irq[3].owner = who == SERVER ? me : who == SERVER_OF_OTHER ? other : nullptr;
+    if (who == REPLY_INT || who == REPLY_INT_OF_OTHER)
+        ctx->chipset.soft_owners = &soft;
+    m68k_write16(ctx, M68KEMU_RTE_ADDR, 0x4E73);    /* a call returns by RTE */
+    m68k_gil_obtain(ctx);
+    ctx->running = TRUE;
+    ULONG regs[15] = {};
+    regs[8] = table + 6;
+    regs[9] = table;
+    regs[10] = answer_at;
+    ULONG last = M68KEmu_RunTask(ctx, entry, ctx->stack_top, regs);
+    bool kept = who != OWN_CALL && who != SERVER_OF_OTHER && who != REPLY_INT_OF_OTHER;
+    ULONG remembered = ts->layer_answer;
+    ts->layer_answer = ts->cause_depth = 0;
+    ts->task = before;
+    ctx->chipset.irq_active = 0;
+    ctx->chipset.irq[3].owner = nullptr;
+    ctx->chipset.soft_owners = nullptr;
+    CHK(answer_seen[1] == 0x5678, "an instruction ended the answer");
+    CHK(answer_seen[0] == (kept ? 0x5678 : 0), "the first call saw the wrong answer");
+    CHK(answer_seen[2] == 0x1234, "the program does not read the answer of its call");
+    CHK(answer_seen[3] == (kept ? 0x1234 : 0) && last == answer_seen[3], "the next call saw the wrong answer");
+    CHK(remembered == (kept ? answer_at : 0), "the task remembers the wrong answer");
+    CHK(engine ? d.runs && d.retired : !d.runs, "the wrong CPU core ran");
+    M68KEmu_DestroyContext(ctx);
+    OK();
+}
+
 class FPUCheckCPU : public AROSMoira
 {
 public:
@@ -1709,6 +1796,20 @@ int main()
     t_attnflags("AttnFlags: auto with FPU", M68KCPU_AUTO, false, fpu040);
     t_attnflags("AttnFlags: auto failed to attach", M68KCPU_AUTO, true, lc040);
     t_attnflags("AttnFlags: interpreter", M68KCPU_INTERPRETER, false, lc040);
+    t_layer_answer("Layer answer: interpreter", false, OWN_CALL);
+    t_layer_answer("Layer answer: engine", true, OWN_CALL);
+    t_layer_answer("Layer answer: interpreter, software interrupt", false, SOFT_INT);
+    t_layer_answer("Layer answer: engine, software interrupt", true, SOFT_INT);
+    t_layer_answer("Layer answer: interpreter, level of another task", false, SERVER_OF_OTHER);
+    t_layer_answer("Layer answer: engine, level of another task", true, SERVER_OF_OTHER);
+    t_layer_answer("Layer answer: interpreter, reply interrupt of another task", false, REPLY_INT_OF_OTHER);
+    t_layer_answer("Layer answer: engine, reply interrupt of another task", true, REPLY_INT_OF_OTHER);
+    t_layer_answer("Layer answer: interpreter, handler in an autovector", false, OWN_VECTOR);
+    t_layer_answer("Layer answer: engine, handler in an autovector", true, OWN_VECTOR);
+    /* These always run in the interpreter. */
+    t_layer_answer("Layer answer: interrupt server", false, SERVER);
+    t_layer_answer("Layer answer: interrupt level without an owner", false, SERVER_UNOWNED);
+    t_layer_answer("Layer answer: reply interrupt", false, REPLY_INT);
     t_fpu_root();
     t_fpu_child_and_callbacks();
     t_fpu_arbitration();

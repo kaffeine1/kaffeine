@@ -7689,7 +7689,8 @@ static void layer_links_out(struct M68KEmuContext *ctx, ULONG ml)
 
 /* The caller has the layer from this very call. The links to the
    window, the Layer_Info, a SuperBitMap and the layers in front and behind
-   stay zero: what they name can go while the pair stays. */
+   stay zero: what they name can go while the pair stays. Two exceptions
+   have writers of their own: layer_answer() and m68k_screen_bar(). */
 static void layer_fields(struct M68KEmuContext *ctx, ULONG ml, const struct Layer *l)
 {
     ULONG mrp = ml + M68K_SIZEOF_LAYER_SHADOW;
@@ -7887,6 +7888,17 @@ void m68k_layer_disown(struct M68KEmuContext *ctx, ULONG addr)
         }
 }
 
+/* This pair is about to go. Nothing may lead to its block afterwards: no
+   copy, also one that was kept after its window closed, and no task. */
+static void layer_links_drop(struct M68KEmuContext *ctx, ULONG ml)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].type == M68K_SHADOW_LAYER &&
+            m68k_read32(ctx, ctx->shadow_map[i].m68k_addr + M68K_LAYER_FRONT) == ml)
+            m68k_write32(ctx, ctx->shadow_map[i].m68k_addr + M68K_LAYER_FRONT, 0);
+    m68k_layer_answer_forget(ctx, ml);
+}
+
 /* Match the recorded owner without reading the closed window or
    following the program's writable pointers. Of a window only
    CloseWindow() and FreeSysRequest() end the pair. */
@@ -7902,12 +7914,67 @@ void m68k_layer_release(struct M68KEmuContext *ctx, ULONG addr)
         ULONG ml = ctx->shadow_map[slot].m68k_addr;
         ULONG clips = ctx->shadow_map[slot].clip_addr;
         ULONG bytes = ctx->shadow_map[slot].clip_bytes;
+        layer_links_drop(ctx, ml);
         m68k_rp_remove(ctx, ml + M68K_SIZEOF_LAYER_SHADOW);
         shadow_remove(ctx, ml);
         if (clips) M68KEmu_HeapFree(ctx, clips, bytes);
         M68KEmu_HeapFree(ctx, ml, M68K_SIZEOF_LAYER_SHADOW + M68K_SIZEOF_RASTPORT);
         i = 0;
     }
+}
+
+/* Programs wait for a depth call by reading WLayer->front until it changes.
+   Intuition does not move a backdrop window, so on a screen the program
+   opened the call answers instead: front is the title bar if the title is
+   shown, else zero. That is not the order of the layers. The answer lasts
+   until the next library call of this task, m68k_layer_answer_call(). The
+   flags are the native ones as the bridge last wrote them, as programs edit
+   WFLG_BACKDROP in their copy. Nothing native is read. */
+static void layer_answer(struct M68KEmuContext *ctx, ULONG mw)
+{
+    struct M68KTaskState *ts = m68k_ts(ctx);
+    ULONG ml = 0, ms = 0, bar = 0;
+
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == mw && ctx->shadow_map[i].program_window &&
+            !ctx->shadow_map[i].saved_addr_only && !ctx->shadow_map[i].child_window)
+            ml = ctx->shadow_map[i].window_layer;
+    if (!ml || ts == &ctx->orphan || !(m68k_read32(ctx, mw + M68K_WIN_FLAGS_SYNC) & WFLG_BACKDROP))
+        return;
+    const void *scr = shadow_lookup(ctx, m68k_read32(ctx, mw + M68K_WIN_WSCREEN));
+    for (UWORD i = 0; scr && i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].type == M68K_SHADOW_SCREEN && ctx->shadow_map[i].native_ptr == scr &&
+            !ctx->shadow_map[i].saved_addr_only)
+            ms = ctx->shadow_map[i].m68k_addr;
+    if (!ms)
+        return;
+    BOOL title = (m68k_read16(ctx, ms + M68K_SCR_FLAGS) & SHOWTITLE) != 0;
+    for (UWORD i = 0; title && i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].type == M68K_SHADOW_LAYER && !ctx->shadow_map[i].saved_addr_only &&
+            m68k_same_screen(ctx, ctx->shadow_map[i].layer_owner, ms))
+            bar = ctx->shadow_map[i].m68k_addr;
+    /* A call from an interrupt finds the task's last answer still there. */
+    m68k_layer_answer_end(ctx, ts);
+    /* Zero is an answer too: another task can still have one here. */
+    m68k_layer_answer_forget(ctx, ml);
+    m68k_write32(ctx, ml + M68K_LAYER_FRONT, bar);
+    ts->layer_answer = bar ? ml + M68K_LAYER_FRONT : 0;
+}
+
+/* intuition -306: WindowToBack(A0=window) */
+static IPTR thunk_intuition_WindowToBack_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    WindowToBack((struct Window *)m68k_to_host_or_shadow(ctx, THUNK_A(0)));
+    layer_answer(ctx, THUNK_A(0));
+    return 0;
+}
+
+/* intuition -312: WindowToFront(A0=window) */
+static IPTR thunk_intuition_WindowToFront_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    WindowToFront((struct Window *)m68k_to_host_or_shadow(ctx, THUNK_A(0)));
+    layer_answer(ctx, THUNK_A(0));
+    return 0;
 }
 
 /* graphics -240: Move(A1=rp, D0=x, D1=y) */
@@ -11803,6 +11870,8 @@ const struct M68KThunkEntry m68kemu_thunks_intuition_manual[] = {
     { 72, thunk_intuition_CloseWindow },
     { 198, thunk_intuition_OpenScreen },
     { 282, thunk_intuition_ShowTitle_m },
+    { 306, thunk_intuition_WindowToBack_m },
+    { 312, thunk_intuition_WindowToFront_m },
     { 612, thunk_intuition_OpenScreenTagList },
     { 66, thunk_intuition_CloseScreen },
     { 78, thunk_intuition_CloseWorkBench_m },

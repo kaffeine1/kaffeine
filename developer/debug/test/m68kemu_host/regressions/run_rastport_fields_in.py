@@ -24,7 +24,7 @@ def prepare(source, output):
     defines = '\n'.join((header.read_text(), (m68k / 'm68kemu_offsets.h').read_text(),
                          thunk_text))
     constants = []
-    for name in ('M68KEMU_MAX_SHADOWS', 'M68KEMU_HANDLE_BASE', 'SHADOW_OWNRP',
+    for name in ('M68KEMU_MAX_SHADOWS', 'M68KEMU_MAX_TASKS', 'M68KEMU_HANDLE_BASE', 'SHADOW_OWNRP',
                  'M68K_SIZEOF_RASTPORT', 'SHADOW_NATIVE_RP', 'M68KEMU_RP_SEEN_SIZE',
                  'M68KEMU_RP_SEEN_MAX', 'M68K_RP_FLAGS_PUBLIC'):
         match = re.search(r'(?m)^[ \t]*#define[ \t]+' + name + r'\b[^\n]*', defines)
@@ -96,6 +96,9 @@ def prepare(source, output):
     parts.append(re.search(r'(?m)^struct M68KOwnRP\b[^\n]*', thunk_text)[0])
     for name in ('m68k_layer_release', 'm68k_layer_disown', 'm68k_screen_bar', 'm68k_same_screen'):
         parts.append(re.search(r'(?m)^(?:void|BOOL) ' + name + r'\([^;]+;', types)[0])
+    parts.append(re.search(r'(?m)^void +m68k_layer_answer_forget\([^;]+;', header.read_text())[0])
+    parts.extend(extract_function(header, name) for name in (
+        'm68k_layer_answer_end', 'm68k_layer_answer_call'))
     parts.extend(extract_function(thunks, name) for name in (
         'shadow_register', 'shadow_lookup', 'shadow_remove'))
     parts.extend(extract_function(tasks, name) for name in (
@@ -109,7 +112,7 @@ def prepare(source, output):
         'own_rp_free', 'm68k_own_rps_freed',
         'layer_retire', 'm68k_layer_pair',
         'm68k_layer_borrowed', 'child_window_copy', 'layer_bounds_out', 'layer_links_out', 'layer_fields',
-        'screen_bar_ref', 'm68k_rp_remove',
+        'screen_bar_ref', 'm68k_rp_remove', 'layer_links_drop',
         'm68k_layer_release', 'm68k_layer_disown', 'm68k_method_rp', 'm68k_layer_refresh', 'layer_owned',
         'layer_supersede', 'm68k_layer_shadow',
         'window_layer_copy', 'window_refresh_flags', 'layer_clips_out', 'window_refresh',
@@ -144,7 +147,8 @@ def prepare(source, output):
         parts.append(extract_function(thunks, table[slot]))
         parts.append(f'#define CALL_{api} {table[slot]}')
     parts.append(extract_function(thunks, 'sysrequest_window'))
-    for slot in ('72', '282', '372', '510', '516'):
+    parts.append(extract_function(thunks, 'layer_answer'))
+    for slot in ('72', '282', '306', '312', '372', '510', '516'):
         parts.append(extract_function(thunks, entries[slot]))
     parts.extend(extract_function(thunks, name) for name in (
         'screen_forget', 'workbench_screen', 'thunk_intuition_CloseScreen',
@@ -168,6 +172,8 @@ def prepare(source, output):
 
     (output / 'constants.inc').write_text('\n'.join(constants) + '\n')
     (output / 'thunks.inc').write_text('\n'.join(parts) + '\n')
+    # Apart from the rest: it walks the task states, not the public screens.
+    (output / 'answers.inc').write_text(extract_function(tasks, 'm68k_layer_answer_forget') + '\n')
 
 
 def run(args, output):

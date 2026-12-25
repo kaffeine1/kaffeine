@@ -117,8 +117,20 @@ struct Window
 
 struct IntuiMessage { ULONG Class; struct Window *IDCMPWindow; };
 
+/* The state of a task of the program. Past the table they are linked. */
+struct M68KTaskState
+{
+    const struct Task *task;
+    struct WindowClose *window_dispose;
+    UBYTE cause_depth;
+    ULONG layer_answer;
+    struct M68KTaskState *next;
+};
+
 struct M68KEmuContext
 {
+    struct M68KTaskState orphan, tasks[M68KEMU_MAX_TASKS], *more_tasks;
+    const struct Task *chipset;     /* the task an interrupt of the program borrows */
     UBYTE *mem;
     ULONG mem_size;
     BOOL low_guard;
@@ -137,6 +149,7 @@ struct M68KEmuContext
         UWORD type;
         UBYTE saved_addr_only;
         UBYTE child_window;
+        UBYTE program_window;
         ULONG layer_owner;
         ULONG window_layer;
         ULONG clip_addr, clip_bytes;
@@ -201,9 +214,6 @@ static Class window_class = { "window.class", NULL };
 #define m68k_window_detach(ctx, w, closing, port, kept) ((void)(w), (void)(closing), TRUE)
 static BOOL port_busy;              /* a device request still replies to the port */
 #define idcmp_release_window(ctx, mw, w, port, closing) ((void)(port), !port_busy)
-struct M68KTaskState { struct WindowClose *window_dispose; };
-static struct M68KTaskState task_state;
-#define m68k_ts(ctx) ((void)(ctx), &task_state)
 /* Two tasks of the program use the lock of a layer copy. It is in the
    program's memory, so native Exec must never get it. A request that has to
    wait is counted and refused. */
@@ -211,7 +221,21 @@ static struct M68KTaskState task_state;
 struct Task { ULONG process; };
 struct SignalSemaphore;
 static struct Task first_task = { 0x1800 }, second_task = { 0x1900 }, *running = &first_task;
+/* A task past the table, and one that got no state. */
+static struct Task late_task, bare_task;
+static struct M68KTaskState late_state = { .task = &late_task };
 #define FindTask(name) ((void)(name), running)
+static struct M68KTaskState *m68k_ts(struct M68KEmuContext *ctx)
+{
+    if (running == &bare_task)
+        return &ctx->orphan;
+    if (running == &late_task)
+        return ctx->more_tasks = &late_state;
+    struct M68KTaskState *ts = &ctx->tasks[running == &second_task ? M68KEMU_MAX_TASKS - 1 : 0];
+    ts->task = running;
+    return ts;
+}
+#define m68k_chipset_irq_active_for(chip, t) (*(chip) == (t))
 #define m68k_process_of(ctx, task) ((void)(ctx), (task)->process)
 #define m68k_task_removed(ctx) ((void)(ctx), FALSE)
 #define m68k_gil_release(ctx) ((void)(ctx), abort())
@@ -552,6 +576,12 @@ static void ShowTitle(const struct Screen *s, UWORD show)
     title_shown = show;
 }
 
+/* Intuition moves no backdrop window. */
+static const struct Window *depth_window;
+static unsigned to_back, to_front;
+static void WindowToBack(const struct Window *w) { depth_window = w; to_back++; }
+static void WindowToFront(const struct Window *w) { depth_window = w; to_front++; }
+
 static struct Layer created, *hit;
 static struct RastPort paint;
 static unsigned deletions;
@@ -609,6 +639,11 @@ static LONG DeleteLayer(LONG dummy, const struct Layer *l)
 static void SetAPen(struct RastPort *rp, ULONG pen) { rp->FgPen = (BYTE)pen; }
 
 #include "thunks.inc"
+#undef ForeachNode
+#define ForeachNode(list, n) for ((n) = *(list); (n); (n) = (n)->next)
+#define Forbid() ((void)0)
+#define Permit() ((void)0)
+#include "answers.inc"
 
 static unsigned checks, failures;
 
@@ -2091,6 +2126,374 @@ static void check_show_title(struct M68KEmuContext *ctx, ULONG ms)
     m68k_write16(ctx, at, saved);
 }
 
+/* A library call of the running task, as handleLineA() starts one. The
+   dispatcher itself is under test in test_engine.cpp. */
+static void any_call(struct M68KEmuContext *ctx)
+{
+    m68k_layer_answer_call(ctx, m68k_ts(ctx));
+}
+static void call_show_title(struct M68KEmuContext *ctx, ULONG ms, ULONG show)
+{
+    any_call(ctx);
+    show_title(ctx, ms, show);
+}
+static void window_to_back(struct M68KEmuContext *ctx, ULONG mw)
+{
+    struct FakeCPU cpu = { .a = { mw } };
+    any_call(ctx);
+    thunk_intuition_WindowToBack_m(ctx, &cpu);
+}
+static void window_to_front(struct M68KEmuContext *ctx, ULONG mw)
+{
+    struct FakeCPU cpu = { .a = { mw } };
+    any_call(ctx);
+    thunk_intuition_WindowToFront_m(ctx, &cpu);
+}
+static ULONG front_of(struct M68KEmuContext *ctx, ULONG ml)
+{
+    return m68k_read32(ctx, ml + M68K_LAYER_FRONT);
+}
+/* A window that the program opened on the screen of native_open(). */
+static struct copy program_opens(struct M68KEmuContext *ctx, struct native *n, ULONG flags)
+{
+    native_open(n);
+    n->w->Flags = flags;
+    struct copy c = copy_of(ctx, m68k_window_shadow(ctx, n->w));
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == c.mw)
+            ctx->shadow_map[i].program_window = TRUE;
+    return c;
+}
+static UWORD record_of(const struct M68KEmuContext *ctx, ULONG addr)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == addr)
+            return i;
+    abort();
+}
+
+/* A depth call on a backdrop window answers with the bar or with zero, and
+   the answer ends with the next library call of the task. */
+static void check_depth_answer(struct M68KEmuContext *ctx, ULONG ms)
+{
+    struct native a = { 0 }, b = { 0 };
+    ULONG start = heap_next, bar = m68k_read32(ctx, ms + M68K_SCR_BARLAYER);
+    UWORD flags = m68k_read16(ctx, ms + M68K_SCR_FLAGS);
+    struct copy c = program_opens(ctx, &a, WFLG_BACKDROP), d = program_opens(ctx, &b, WFLG_BACKDROP);
+    show_title(ctx, ms, TRUE);
+    check(bar && links_zero(ctx, c.ml), "opening the window and ShowTitle() give no answer");
+    to_back = to_front = 0;
+    window_to_back(ctx, c.mw);
+    check(to_back == 1 && depth_window == a.w && front_of(ctx, c.ml) == bar, "WindowToBack() answers with the title bar");
+    m68k_write32(ctx, c.ml + M68K_LAYER_FRONT, 0);
+    check(links_zero(ctx, c.ml), "the answer is in front alone");
+    m68k_write32(ctx, c.ml + M68K_LAYER_FRONT, bar);
+    any_call(ctx);
+    check(!front_of(ctx, c.ml), "the next library call ends the answer");
+    window_to_front(ctx, c.mw);
+    check(to_front == 1 && depth_window == a.w && front_of(ctx, c.ml) == bar, "WindowToFront() answers with the title bar");
+    window_to_back(ctx, d.mw);
+    check(!front_of(ctx, c.ml) && front_of(ctx, d.ml) == bar, "a depth call on a second window ends the first answer");
+    any_call(ctx);
+    check(!front_of(ctx, d.ml), "and its own ends with the call after it");
+
+    call_show_title(ctx, ms, FALSE);
+    window_to_back(ctx, c.mw);
+    check(links_zero(ctx, c.ml), "with the title hidden WindowToBack() answers with zero");
+    window_to_front(ctx, c.mw);
+    check(links_zero(ctx, c.ml), "with the title hidden WindowToFront() answers with zero");
+    call_show_title(ctx, ms, TRUE);
+    /* The bridge knows what the window is. The program edits its copy. */
+    m68k_write32(ctx, c.mw + M68K_WIN_FLAGS, 0);
+    window_to_back(ctx, c.mw);
+    check(front_of(ctx, c.ml) == bar, "WFLG_BACKDROP cleared in the copy changes nothing");
+    any_call(ctx);
+    drop_copy(ctx, c);
+    drop_copy(ctx, d);
+    native_close(&a);
+    native_close(&b);
+    heap_next = start;
+    m68k_write16(ctx, ms + M68K_SCR_FLAGS, flags);
+}
+
+/* Every other window, and a screen without a pair for its bar. */
+static void check_depth_none(struct M68KEmuContext *ctx, ULONG ms)
+{
+    static const char *const what[] = {
+        "a window that is no backdrop window", "WFLG_BACKDROP that the program wrote",
+        "a window of a class", "a child window", "a window whose native one is gone",
+        "a screen that the program did not open", "a task without a state", "a bar without a pair",
+    };
+    struct native a = { 0 };
+    ULONG start = heap_next;
+    UWORD flags = m68k_read16(ctx, ms + M68K_SCR_FLAGS);
+    show_title(ctx, ms, TRUE);
+    for (unsigned i = 0; i < sizeof(what) / sizeof(what[0]); i++)
+    {
+        struct copy c = program_opens(ctx, &a, i < 2 ? 0 : WFLG_BACKDROP);
+        UWORD win = record_of(ctx, c.mw), scr = record_of(ctx, ms);
+        ULONG heap = heap_next;
+        switch (i)
+        {
+        case 1: m68k_write32(ctx, c.mw + M68K_WIN_FLAGS, WFLG_BACKDROP); break;
+        case 2: ctx->shadow_map[win].program_window = FALSE; break;
+        case 3: ctx->shadow_map[win].child_window = TRUE; break;
+        case 4: ctx->shadow_map[win].saved_addr_only = TRUE; break;
+        case 5: ctx->shadow_map[scr].type = shadow_find_layout("Screen")->shadow_type; break;
+        case 6: running = &bare_task; break;
+        case 7:
+            m68k_layer_release(ctx, ms);
+            heap_next = HEAP_END;
+            m68k_screen_bar(ctx, &screen);
+            check(!m68k_read32(ctx, ms + M68K_SCR_BARLAYER), "no memory for the pair of the bar");
+            heap_next = heap;
+            break;
+        }
+        window_to_back(ctx, c.mw);
+        BOOL zero = !front_of(ctx, c.ml) && !m68k_ts(ctx)->layer_answer;
+        window_to_front(ctx, c.mw);
+        zero = zero && !front_of(ctx, c.ml) && !m68k_ts(ctx)->layer_answer;
+        if (!zero) fprintf(stderr, "%s: ", what[i]);
+        check(zero, "no other depth call gives an answer");
+        running = &first_task;
+        any_call(ctx);
+        ctx->shadow_map[scr].type = M68K_SHADOW_SCREEN;
+        ctx->shadow_map[win].saved_addr_only = ctx->shadow_map[win].child_window = FALSE;
+        drop_copy(ctx, c);
+        native_close(&a);
+        heap_next = start;
+    }
+    m68k_screen_bar(ctx, &screen);      /* its pair stays from here on */
+    check(m68k_read32(ctx, ms + M68K_SCR_BARLAYER), "the bar has a pair again");
+    m68k_write16(ctx, ms + M68K_SCR_FLAGS, flags);
+}
+
+/* The program's tasks run in turn, between any two of its instructions. */
+static void check_depth_tasks(struct M68KEmuContext *ctx, ULONG ms)
+{
+    static struct Task *const others[] = { &second_task, &late_task };
+    struct native a = { 0 }, b = { 0 };
+    ULONG start = heap_next, bar = m68k_read32(ctx, ms + M68K_SCR_BARLAYER);
+    UWORD flags = m68k_read16(ctx, ms + M68K_SCR_FLAGS);
+    struct copy c = program_opens(ctx, &a, WFLG_BACKDROP), d = program_opens(ctx, &b, WFLG_BACKDROP);
+    show_title(ctx, ms, TRUE);
+    for (int i = 0; i < 2; i++)
+    {
+        window_to_back(ctx, c.mw);
+        running = others[i];
+        any_call(ctx);
+        check(front_of(ctx, c.ml) == bar, "a call of another task leaves the answer");
+        window_to_back(ctx, d.mw);
+        running = &first_task;
+        any_call(ctx);
+        check(!front_of(ctx, c.ml) && front_of(ctx, d.ml) == bar, "each task ends its own answer");
+
+        /* Both ask about one window. The later answer counts. */
+        window_to_back(ctx, d.mw);
+        running = others[i];
+        any_call(ctx);
+        check(front_of(ctx, d.ml) == bar, "a task whose answer was replaced does not end the new one");
+        running = &first_task;
+        any_call(ctx);
+        check(!front_of(ctx, d.ml), "the task that asked last does");
+
+        /* The other task hides the title while the first has not gone on. */
+        window_to_back(ctx, c.mw);
+        running = others[i];
+        call_show_title(ctx, ms, FALSE);
+        check(front_of(ctx, c.ml) == bar, "ShowTitle() of another task leaves the answer");
+        window_to_front(ctx, c.mw);
+        check(!front_of(ctx, c.ml), "an answer of zero replaces that of another task");
+        call_show_title(ctx, ms, TRUE);
+        window_to_back(ctx, c.mw);
+        running = &first_task;
+        any_call(ctx);
+        check(front_of(ctx, c.ml) == bar, "and the first task has none to end");
+        running = others[i];
+        any_call(ctx);
+        running = &first_task;
+    }
+
+    /* An interrupt borrows the task before it has read the answer. */
+    window_to_back(ctx, c.mw);
+    ctx->chipset = running;
+    any_call(ctx);
+    check(front_of(ctx, c.ml) == bar, "a call from an interrupt server leaves the answer");
+    ctx->chipset = NULL;
+    m68k_ts(ctx)->cause_depth = 1;
+    any_call(ctx);
+    check(front_of(ctx, c.ml) == bar, "a call from a software interrupt leaves the answer");
+    window_to_back(ctx, d.mw);
+    check(!front_of(ctx, c.ml) && front_of(ctx, d.ml) == bar, "a depth call from an interrupt replaces the task's answer");
+    call_show_title(ctx, ms, FALSE);
+    window_to_front(ctx, c.mw);
+    check(!front_of(ctx, c.ml) && !front_of(ctx, d.ml), "also with an answer of zero");
+    show_title(ctx, ms, TRUE);
+    window_to_back(ctx, d.mw);
+    m68k_ts(ctx)->cause_depth = 0;
+    any_call(ctx);
+    check(!front_of(ctx, c.ml) && !front_of(ctx, d.ml), "the task's own call ends it");
+    drop_copy(ctx, c);
+    drop_copy(ctx, d);
+    native_close(&a);
+    native_close(&b);
+    heap_next = start;
+    m68k_write16(ctx, ms + M68K_SCR_FLAGS, flags);
+}
+
+/* A pair goes while a task remembers it, or while a front leads to it. */
+static void check_depth_released(struct M68KEmuContext *ctx, ULONG ms)
+{
+    static struct Task *const tasks[] = { &first_task, &late_task };
+    struct native a = { 0 };
+    ULONG start = heap_next;
+    UWORD flags = m68k_read16(ctx, ms + M68K_SCR_FLAGS);
+    show_title(ctx, ms, TRUE);
+    for (int i = 0; i < 2; i++)
+    {
+        struct copy c = program_opens(ctx, &a, WFLG_BACKDROP);
+        running = tasks[i];
+        window_to_back(ctx, c.mw);
+        drop_copy(ctx, c);
+        m68k_write32(ctx, c.ml, 0x12345678);    /* the block has a new use */
+        any_call(ctx);
+        check(m68k_read32(ctx, c.ml) == 0x12345678, "a call after the pair is gone writes nothing there");
+        running = &first_task;
+        native_close(&a);
+        heap_next = start;
+    }
+    for (int retired = 0; retired < 2; retired++)
+    {
+        struct copy c = program_opens(ctx, &a, WFLG_BACKDROP);
+        ULONG bar = m68k_read32(ctx, ms + M68K_SCR_BARLAYER);
+        window_to_back(ctx, c.mw);
+        check(bar && front_of(ctx, c.ml) == bar, "the answer leads to the bar");
+        ctx->shadow_map[record_of(ctx, c.ml)].saved_addr_only = retired;
+        m68k_layer_release(ctx, ms);
+        check(!shadow_lookup(ctx, bar) && !front_of(ctx, c.ml),
+              retired ? "a pair kept after its window closed does not lead to a bar that is gone"
+                      : "no front leads to a bar that is gone");
+        any_call(ctx);
+        ctx->shadow_map[record_of(ctx, c.ml)].saved_addr_only = FALSE;
+        drop_copy(ctx, c);
+        native_close(&a);
+        heap_next = start;
+        m68k_screen_bar(ctx, &screen);
+        start = heap_next;
+    }
+    m68k_write16(ctx, ms + M68K_SCR_FLAGS, flags);
+}
+
+/* What a paint program does to show and hide the title over its backdrop
+   windows A and C, with B in front of them if there is one. Each wait is a
+   loop without a call, so a wrong answer would keep it there. */
+enum title_end { RETURNS, GOES_ON, SPINS };
+enum { STEPS = 100 };
+static enum title_end title_function(struct M68KEmuContext *ctx, ULONG ms, ULONG a, ULONG b, ULONG c, BOOL show)
+{
+    ULONG al = m68k_read32(ctx, a + M68K_WIN_WLAYER), bl = b ? m68k_read32(ctx, b + M68K_WIN_WLAYER) : 0;
+    ULONG cl = m68k_read32(ctx, c + M68K_WIN_WLAYER), front = front_of(ctx, cl);
+    BOOL known = front == al || (bl && front == bl) || front == m68k_read32(ctx, ms + M68K_SCR_BARLAYER);
+    unsigned steps = 0;
+    call_show_title(ctx, ms, show);
+    if (known == show)
+        return RETURNS;
+    ULONG old = front_of(ctx, cl);
+    if (show)
+        window_to_back(ctx, c);
+    else
+        window_to_front(ctx, c);
+    while (front_of(ctx, cl) == old)
+        if (++steps == STEPS) return SPINS;
+    if (!bl || !show || !(old = front_of(ctx, bl)))
+        return GOES_ON;
+    do
+    {
+        window_to_front(ctx, b);
+        if (++steps == STEPS) return SPINS;
+    } while (front_of(ctx, bl) == old);
+    return GOES_ON;
+}
+
+static void check_depth_loops(struct M68KEmuContext *ctx, ULONG ms)
+{
+    /* call: whether another library call lies between this step and the last */
+    static const struct { BOOL restart, open_hidden, call, show; enum title_end end; const char *name; } row[] = {
+        { TRUE, FALSE, TRUE, TRUE, GOES_ON, "start with the title shown" },
+        { FALSE, FALSE, TRUE, FALSE, RETURNS, "hidden" },
+        { FALSE, FALSE, TRUE, TRUE, GOES_ON, "shown again" },
+        { FALSE, FALSE, TRUE, FALSE, RETURNS, "hidden again" },
+        { FALSE, FALSE, FALSE, FALSE, RETURNS, "hidden twice without a call between" },
+        { FALSE, FALSE, FALSE, TRUE, GOES_ON, "shown without a call after the hide" },
+        { FALSE, FALSE, FALSE, TRUE, RETURNS, "shown twice without a call between" },
+        { FALSE, FALSE, TRUE, TRUE, GOES_ON, "shown twice with a call between" },
+        { TRUE, TRUE, TRUE, FALSE, RETURNS, "opened hidden, then hidden" },
+        { TRUE, TRUE, TRUE, TRUE, GOES_ON, "opened hidden, then shown" },
+        /* Known limit: the function goes on as front names the bar, and reads
+           it again after ShowTitle(), which ended the answer: zero, then zero. */
+        { TRUE, FALSE, TRUE, TRUE, GOES_ON, "shown before the limit" },
+        { FALSE, FALSE, FALSE, FALSE, SPINS, "hidden while front still names the bar" },
+    };
+    struct native a = { 0 }, b = { 0 }, c = { 0 };
+    UWORD flags = m68k_read16(ctx, ms + M68K_SCR_FLAGS);
+    for (int with_b = 0; with_b < 2; with_b++)
+    {
+        ULONG start = heap_next;
+        struct copy cc = program_opens(ctx, &c, WFLG_BACKDROP), ca = program_opens(ctx, &a, WFLG_BACKDROP);
+        struct copy cb = with_b ? program_opens(ctx, &b, 0) : (struct copy){ 0 };
+        for (unsigned i = 0; i < sizeof(row) / sizeof(row[0]); i++)
+        {
+            if (row[i].restart)
+            {
+                any_call(ctx);
+                m68k_write16(ctx, ms + M68K_SCR_FLAGS, row[i].open_hidden ? CUSTOMSCREEN : CUSTOMSCREEN | SHOWTITLE);
+            }
+            if (row[i].call)
+                any_call(ctx);
+            enum title_end end = title_function(ctx, ms, ca.mw, cb.mw, cc.mw, row[i].show);
+            if (end != row[i].end) fprintf(stderr, "%s%s: ", row[i].name, with_b ? ", with B" : "");
+            check(end == row[i].end, "the title function ends as it should");
+        }
+
+        /* A wait for the answer to go, with the title hidden in between. */
+        unsigned steps = 0;
+        m68k_write16(ctx, ms + M68K_SCR_FLAGS, CUSTOMSCREEN | SHOWTITLE);
+        window_to_back(ctx, cc.mw);
+        call_show_title(ctx, ms, FALSE);
+        while (front_of(ctx, cc.ml) && steps < STEPS) steps++;
+        check(steps < STEPS, "a loop until front is zero ends after WindowToBack() and ShowTitle(FALSE)");
+
+        /* A wait for a change over a hide. When the old value was read
+           decides, and not whether another call came before ShowTitle(). */
+        static const struct { BOOL call, early; } wait[] = { { FALSE, TRUE }, { FALSE, FALSE }, { TRUE, FALSE } };
+        for (unsigned i = 0; i < sizeof(wait) / sizeof(wait[0]); i++)
+        {
+            call_show_title(ctx, ms, TRUE);
+            window_to_back(ctx, cc.mw);
+            ULONG old = front_of(ctx, cc.ml);
+            if (wait[i].call)
+                any_call(ctx);
+            call_show_title(ctx, ms, FALSE);
+            if (!wait[i].early)
+                old = front_of(ctx, cc.ml);
+            window_to_front(ctx, cc.mw);
+            for (steps = 0; front_of(ctx, cc.ml) == old && steps < STEPS; ) steps++;
+            check((steps < STEPS) == wait[i].early, wait[i].early
+                  ? "a wait over a hide ends if front was read before ShowTitle()"
+                  : "known limit: it does not end if front was read after ShowTitle()");
+        }
+        any_call(ctx);
+        drop_copy(ctx, cc);
+        drop_copy(ctx, ca);
+        if (with_b) drop_copy(ctx, cb);
+        native_close(&a);
+        if (with_b) native_close(&b);
+        native_close(&c);
+        heap_next = start;
+    }
+    m68k_write16(ctx, ms + M68K_SCR_FLAGS, flags);
+}
+
 static void check_bar_hit(struct M68KEmuContext *ctx, ULONG ms, ULONG expected)
 {
     struct FakeCPU cpu = { .a = { ms + M68K_SCR_LAYERINFO, expected } };
@@ -2110,8 +2513,12 @@ static void check_bar_layer(struct M68KEmuContext *ctx, ULONG ms)
 
     check(mrp && resolve_rp(ctx, mrp) == screen.BarLayer->rp &&
           m68k_read32(ctx, mrp + M68K_RP_BITMAP) == ms + M68K_SCR_BITMAP &&
-          links_zero(ctx, bar),
-          "BarLayer has a native RastPort and the screen's bitmap, and no other link");
+          m68k_read32(ctx, bar + M68K_LAYER_INFO) == ms + M68K_SCR_LAYERINFO &&
+          shadow_lookup(ctx, m68k_read32(ctx, bar + M68K_LAYER_INFO)) == &screen.LayerInfo,
+          "BarLayer has a native RastPort, the screen's bitmap and the screen's Layer_Info");
+    m68k_write32(ctx, bar + M68K_LAYER_INFO, 0);
+    check(links_zero(ctx, bar), "BarLayer has no other link");
+    m68k_write32(ctx, bar + M68K_LAYER_INFO, ms + M68K_SCR_LAYERINFO);
     check(lock_free(ctx, bar), "BarLayer has a free lock");
     if (mrp && shadow_lookup(ctx, mrp))
         thunk_gfx_SetAPen(ctx, &cpu);
@@ -2181,6 +2588,7 @@ static void check_bar_layer(struct M68KEmuContext *ctx, ULONG ms)
     mrp = m68k_read32(ctx, bar + M68K_LAYER_RP);
     check(bar && mrp && thunk_intuition_LockPubScreen_m(ctx, &cpu) == ms && visitors == 2,
           "nested visitors share the bar");
+    check(links_zero(ctx, bar), "the bar of a screen the program did not open has no link");
     check_bar_hit(ctx, ms, bar);
     cpu.a[1] = ms;
     thunk_intuition_UnlockPubScreen_m(ctx, &cpu);
@@ -2412,6 +2820,11 @@ int main(void)
             check_screen_lock(&ctx, ms);
             check_window_hits(&ctx, ms);
             check_show_title(&ctx, ms);
+            check_depth_answer(&ctx, ms);
+            check_depth_none(&ctx, ms);
+            check_depth_tasks(&ctx, ms);
+            check_depth_released(&ctx, ms);
+            check_depth_loops(&ctx, ms);
             for (int i = 0; i < 4; i++)
                 check_no_links(&ctx, i & 1, (i & 2) ? WM_ICONIFY : 0);
             check_bar_layer(&ctx, ms);

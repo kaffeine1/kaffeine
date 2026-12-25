@@ -2234,18 +2234,41 @@ out old bytes, and no change while a task holds the lock through the calls
 that touch the screen or its copies. Its address still gives the native
 Layer_Info to a library call.
 
-No pair gives a link to its window, its Layer_Info, a SuperBitMap or
-another layer. The port of a window's pair and that of a title bar still
-lead to the BitMap of the screen. The fixture reads those fields when a
-pair is made, after each call that writes one, and after the window
-closed unseen and its screen closed as well. It does so for a plain and
-for a child window.
+No pair of a window gives a link to that window, its Layer_Info, a
+SuperBitMap or, but for a depth call, another layer. The port of a
+window's pair and that of a title bar still lead to the BitMap of the
+screen. The fixture reads those fields when a pair is made, after each
+call that writes one, and after the window closed unseen and its screen
+closed as well. It does so for a plain and for a child window.
 
 `ShowTitle` changes `SHOWTITLE`, and no other flag, in the copy that
 `OpenScreen` gave the program. The native double leaves its flag as it
 is, as Intuition changes it later: an old native flag must not come back
 through the generated copy. D0 is read as a `BOOL`, and a screen without
 a title bar keeps its flag.
+
+After `WindowToBack` and `WindowToFront` on a backdrop window of the
+program, `front` is the title bar or zero, as `SHOWTITLE` says, until the
+next library call of the task. Every other window keeps zero: a plain one,
+also with `WFLG_BACKDROP` written by the program, a child, one of a class,
+one on a screen of another program. So does a screen whose bar got no
+pair. Two tasks of the program ask in turn, about two windows and about
+one, with a task state in the table and past it. A depth call from an
+interrupt that borrows a task replaces the answer of that task. A pair
+goes while a task remembers it, and its block gets other contents, which
+stay. The bar goes while a pair leads to it, also a pair kept after its
+window closed. A function that shows and hides the title, as a paint
+program has it, runs with a limit on its steps through every sequence of
+the two, with and without another call between, and with and without a
+third window. One of them is a known limit and does not end: a hide while
+`front` still names the bar, where the function reads `front` again
+between `ShowTitle` and the depth call. Three short waits over a hide
+check that this read decides, and not whether another call came before
+`ShowTitle`. The calls start through `m68k_layer_answer_call()` here.
+`test_engine.cpp` checks that the dispatcher makes that call under both
+CPU cores, and that an interrupt which borrows the task, but not one of
+another task, keeps the answer. The ThisTask fixture checks that a task
+takes its answer along when it ends.
 
 For screen bars it draws through the title port and follows the pair
 across a second Screen address, nested visitors, a named unlock and bar
