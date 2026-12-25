@@ -307,20 +307,20 @@ static IPTR thunk_exec_OldOpenLibrary(struct M68KEmuContext *ctx, void *cpu)
 /* -162: SetIntVector(D0=intNum, A1=interrupt) -> D0=previous interrupt */
 static IPTR thunk_exec_SetIntVector(struct M68KEmuContext *ctx, void *cpu)
 {
-    return m68k_chipset_set_int_vector(ctx, THUNK_D(0), THUNK_A(1));
+    return m68k_chipset_set_int_vector(ctx, (UWORD)THUNK_D(0), THUNK_A(1));
 }
 
 /* -168: AddIntServer(D0=intNum, A1=interrupt) */
 static IPTR thunk_exec_AddIntServer(struct M68KEmuContext *ctx, void *cpu)
 {
-    m68k_chipset_add_int_server(ctx, THUNK_D(0), THUNK_A(1));
+    m68k_chipset_add_int_server(ctx, (UWORD)THUNK_D(0), THUNK_A(1));
     return 0;
 }
 
 /* -174: RemIntServer(D0=intNum, A1=interrupt) */
 static IPTR thunk_exec_RemIntServer(struct M68KEmuContext *ctx, void *cpu)
 {
-    m68k_chipset_rem_int_server(ctx, THUNK_D(0), THUNK_A(1));
+    m68k_chipset_rem_int_server(ctx, (UWORD)THUNK_D(0), THUNK_A(1));
     return 0;
 }
 
