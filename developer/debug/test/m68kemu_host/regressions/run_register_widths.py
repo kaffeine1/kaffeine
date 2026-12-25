@@ -15,6 +15,7 @@ from run_bitmap_result import extract_function
 # manual table -> the vectors the fixture calls
 TABLES = {
     'intuition_manual': (426, 432, 438, 444),
+    'exec': (336,),
 }
 
 

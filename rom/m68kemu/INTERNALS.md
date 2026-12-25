@@ -1329,7 +1329,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 
 | Table | Library | Entries | File |
 |-------|---------|---------|------|
-| `m68kemu_thunks_exec` | exec.library | 98 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_exec` | exec.library | 99 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_dos` | dos.library | 83 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_intuition_manual` | intuition.library | 59 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_graphics_manual` | graphics.library | 47 | `m68kemu_thunks.c` |
@@ -1350,7 +1350,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `boopsi_tab` | "boopsi" pseudo-library | 1 | `m68kemu_boopsi.c` |
 | `clib_plain`, `clib_layout`, `clib_nodes`, `clib_listbrowser` | class libraries | 1, 3, 5, 6 | `m68kemu_boopsi.c` |
 
-The library tables together hold 507 entries.
+The library tables together hold 508 entries.
 The manual DOS entry at -204 takes precedence over the generated
 `WaitForChar()` entry.
 
@@ -1389,7 +1389,7 @@ The manual DOS entry at -204 takes precedence over the generated
   `FindSemaphore` thunk: the program's own first, then exec's, which take
   exec's locks; `IntrList`, `TaskReady` and `TaskWait` are empty lists)
 - Tasks: `FindTask`, `Forbid`/`Permit`/`Disable`/`Enable`, `Wait`, `SetSignal`,
-  `SetExcept`, `AllocSignal`, `Signal`, `SetTaskPri`, `StackSwap`, `SuperState`/`UserState`,
+  `SetExcept`, `AllocSignal`, `FreeSignal`, `Signal`, `SetTaskPri`, `StackSwap`, `SuperState`/`UserState`,
   `Supervisor`,
   `AllocTrap`/`FreeTrap` (on the task's own mask, see Missing Structs);
   `AddTask` validates the 68k `Task` and stack in program memory (defaulting a
@@ -2422,6 +2422,12 @@ Return values: the 425 names in `VOID_FUNCTIONS` return 0; the 21 functions in
 anything else is cast to IPTR and translated by the dispatcher. `SKIP_LIBRARIES`
 (78 names) and `SKIP_FUNCTIONS` (199 names, the manually implemented and the
 private ones) are left out.
+
+A generated thunk passes a scalar with all 32 bits of the register, and the
+native prototype decides how many count. AmigaOS reads some arguments as a byte
+or a word where the native prototype has a long. `AllocSignal` and
+`WriteChunkyPixels` cut the value in the native function. For others a manual
+thunk cuts the register, among them `MapRawKey`, `FreeSignal`.
 
 ## Shadow Struct Engine
 

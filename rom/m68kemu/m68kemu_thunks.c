@@ -3367,6 +3367,15 @@ static IPTR thunk_exec_AllocSignal(struct M68KEmuContext *ctx, void *cpu)
     return (IPTR)signal;
 }
 
+/* exec -336: FreeSignal(D0=signalNum): a byte, where the native prototype
+   has a long. -1 is no signal. */
+static IPTR thunk_exec_FreeSignal_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    (void)ctx;
+    FreeSignal((BYTE)THUNK_D(0));
+    return 0;
+}
+
 /* exec -324: Signal(A1=task, D0=signalSet) */
 static IPTR thunk_exec_Signal(struct M68KEmuContext *ctx, void *cpu)
 {
@@ -3777,6 +3786,7 @@ const struct M68KThunkEntry m68kemu_thunks_exec[] = {
     { 312, thunk_exec_SetExcept },
     { 324, thunk_exec_Signal },
     { 330, thunk_exec_AllocSignal },
+    { 336, thunk_exec_FreeSignal_m },
     { 276, thunk_exec_FindName },
     { 522, thunk_exec_RawDoFmt },
     { 558, thunk_exec_InitSemaphore },

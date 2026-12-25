@@ -196,6 +196,12 @@ static void RefreshGList(struct Gadget *first, struct Window *w, struct Requeste
     native_calls++;
 }
 
+static LONG freed;
+static void FreeSignal(LONG signal)
+{
+    freed = signal;
+}
+
 #include "register-widths.inc"
 
 static ULONG call(const struct M68KThunkEntry *table, ULONG lvo, struct Cpu *cpu)
@@ -257,10 +263,22 @@ static void check_gadget_lists(void)
     check(native_calls == 1, "RefreshGList finds -2 in the low word on a requester gadget");
 }
 
+static void check_signals(void)
+{
+    struct Cpu cpu = { .d = { 0x12345612 } };
+
+    call(exec, 336, &cpu);
+    check(freed == 0x12, "FreeSignal reads the signal number as a byte");
+    cpu.d[0] = 0x000000FF;
+    call(exec, 336, &cpu);
+    check(freed == -1, "FreeSignal takes $FF in the low byte as no signal");
+}
+
 int main(void)
 {
     check_screen_data();
     check_gadget_lists();
+    check_signals();
     printf("register widths: %u checks, %u failures\n", checks, failures);
     return failures != 0;
 }
