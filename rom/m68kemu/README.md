@@ -402,7 +402,9 @@ name the same RastPort. The Layer and RastPort go together when
 `CloseWindow` or `FreeSysRequest` closes the window. When window.class
 closes it, both stay until the program ends. The Window and LayerInfo
 fields of the Layer read zero. `DeleteLayer` refuses to delete a
-borrowed layer.
+borrowed layer. The Lock of the Layer starts free and works among the
+program's own tasks. It does not exclude Intuition or a task that uses
+`LockLayer`.
 
 `Screen.BarLayer` supplies the title bar's drawing port through its
 `rp` field. On another program's screen the pair lasts while the program

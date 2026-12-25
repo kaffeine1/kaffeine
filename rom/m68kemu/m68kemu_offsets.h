@@ -213,6 +213,7 @@
 #define M68K_LAYER_SCROLL_X         44
 #define M68K_LAYER_SCROLL_Y         46
 #define M68K_LAYER_INFO             68
+#define M68K_LAYER_LOCK             72
 #define M68K_SIZEOF_LAYER_SHADOW    160
 
 /* ClipRect in m68k_offsets.txt. The two longwords before bounds

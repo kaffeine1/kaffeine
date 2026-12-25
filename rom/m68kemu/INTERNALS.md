@@ -1730,15 +1730,22 @@ the pair. These two links lead out of a pair. `Layer.Window`, LayerInfo,
 SuperBitMap and the layers in front and behind read zero, as their
 copies can go while the pair stays. `Screen.BarLayer` and the clip
 rectangles of a refresh have owners of their own, below. The bridge
-leaves DamageList, ClipRegion, SuperClipRect, Lock and BackFill clear.
+leaves DamageList, ClipRegion, SuperClipRect and BackFill clear.
 Scroll offsets and the port's Layer and BitMap are one-way snapshots.
 Normal pen and text edits use the RastPort bridge. The bridge reuses
 drawing history slots from released pairs before evicting a live entry.
 A full table can still lose an edit on eviction.
 
+`Layer.Lock` in the pair starts as a free 68k semaphore.
+`m68k_layer_shadow()` sets it up once, when it makes the pair, and no
+refresh writes it, as the program may hold it then. It has no native
+semaphore behind it, so it works among the tasks of the program only. It
+goes with the pair, for a window at `CloseWindow()`. Tasks that are queued
+on it then are not woken.
+
 The layer copy of a child window, one with a parent, is left as the open
-made it: `rp`, the bounds, and zero in all other fields. The child's
-layer is placed in its parent's layer, which the child's fields do not
+made it: `rp`, the bounds, the lock, and zero in all other fields. The
+child's layer is placed in its parent's layer, which the child's fields do not
 give, so nothing could keep its bounds current without a layer call, and
 newer values in other fields would not match them. The native origin of
 a layer that was scrolled and moved is its new bounds less its new
@@ -4296,6 +4303,14 @@ Further limitations visible in the code:
   after it has exited.
 - `workbench.library` App* registrations succeed with a token, but no
   AppMessage is ever delivered.
+- `Layer.Lock` in the layer copy of a window or a title bar is private to
+  the program. A program that holds it does not exclude Intuition, nor a
+  task that locked the layer through `LockLayer()`, and they do not
+  exclude it. Intuition can move the window between two drawing calls.
+  Closing the window does not wake a task that waits for the lock. If a
+  window closes where the bridge does not see it, and a new window that the
+  bridge has not copied gets both native addresses, of the window and of its
+  layer, the old copy answers for it with the lock as the program left it.
 - `FindSemaphore` on a system semaphore returns a handle whose fields the
   program cannot read.
 - A 68k seglist that `CreateNewProc` copied for a child started with

@@ -2180,8 +2180,8 @@ plain and of a GimmeZeroZero window follow the window's box while the
 native layer is out of reach, and the links out of the pair read zero.
 The layer copy of a child window, of a plain or a GimmeZeroZero parent,
 keeps the bounds from the open when it moves and when the bridge has its
-layer in hand. All else in it but its port reads zero, and no call that
-has the layer, message or refresh writes it. A window without a parent
+layer in hand. All else in it but its port and lock reads zero, and no
+call that has the layer, message or refresh writes it. A window without a parent
 that gets the slot or the program address of a closed child follows its
 own box. Size, change and refresh messages bring the box of plain,
 GimmeZeroZero and backdrop windows, and leave that of a child alone. A
@@ -2219,6 +2219,16 @@ old copy, and an open makes a second record that a lookup by address
 does not find, which is master's defect. The old blocks stay allocated
 in every case. What `imsg_window_out()` writes for a refresh message
 before the class closes the window can still be read there afterwards.
+
+The lock in the layer copy of a window, of a child window and of a title
+bar is free when the pair is made. The fixture runs the production
+semaphore helpers of `m68kemu_tasks.c` on it for two tasks of a program:
+obtain, nested obtain, attempt, shared obtain and release, on the address
+in `WLayer` and on what `WhichLayer` returns. A held lock stays as it is
+through a move, a refresh and a layer hit. A pair made later at the same
+program address starts with a free lock. The doubles for the native
+semaphore calls stop the test, and a request that would wait is counted
+instead.
 
 No pair gives a link to its window, its Layer_Info, a SuperBitMap or
 another layer. The port of a window's pair and that of a title bar still

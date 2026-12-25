@@ -2390,8 +2390,8 @@ static ULONG window_layer_copy(struct M68KEmuContext *ctx, ULONG mw)
 
 /* A window with a parent, or a layer copy of one. Its layer is placed in its
    parent's layer, which nothing tells the bridge about later. The layer copy
-   has the bounds from the open and its port, and nothing writes it after
-   that: newer values would not match the bounds. */
+   has the bounds from the open, its port and a lock, and no refresh writes it
+   after that: newer values would not match the bounds. */
 static BOOL child_window_copy(const struct M68KEmuContext *ctx, ULONG addr)
 {
     for (UWORD i = 0; i < ctx->num_shadows; i++)
@@ -7803,6 +7803,8 @@ ULONG m68k_layer_shadow(struct M68KEmuContext *ctx, struct Layer *layer, ULONG o
         layer_supersede(ctx, layer, ml);
         rp_state_out(ctx, mrp, layer->rp, TRUE);
         layer_links_out(ctx, ml);
+        /* Private to the program. Only here: a refresh may find it held. */
+        m68k_sem_init(ctx, ml + M68K_LAYER_LOCK);
     }
     layer_fields(ctx, ml, layer);
     return ml;

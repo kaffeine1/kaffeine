@@ -204,6 +204,33 @@ static BOOL port_busy;              /* a device request still replies to the por
 struct M68KTaskState { struct WindowClose *window_dispose; };
 static struct M68KTaskState task_state;
 #define m68k_ts(ctx) ((void)(ctx), &task_state)
+/* Two tasks of the program use the lock of a layer copy. It is in the
+   program's memory, so native Exec must never get it. A request that has to
+   wait is counted and refused. */
+#define NT_SIGNALSEM 15
+struct Task { ULONG process; };
+struct SignalSemaphore;
+static struct Task first_task = { 0x1800 }, second_task = { 0x1900 }, *running = &first_task;
+#define FindTask(name) ((void)(name), running)
+#define m68k_process_of(ctx, task) ((void)(ctx), (task)->process)
+#define m68k_task_removed(ctx) ((void)(ctx), FALSE)
+#define m68k_gil_release(ctx) ((void)(ctx), abort())
+#define m68k_gil_obtain(ctx) ((void)(ctx), abort())
+static unsigned lock_waits;
+static BOOL sem_wait(const struct M68KEmuContext *ctx, ULONG ss, BOOL shared)
+{
+    (void)ctx;
+    (void)ss;
+    (void)shared;
+    lock_waits++;
+    return FALSE;
+}
+static void Signal(const struct Task *task, ULONG mask) { (void)task; (void)mask; abort(); }
+static void ObtainSemaphore(const struct SignalSemaphore *s) { (void)s; abort(); }
+static void ObtainSemaphoreShared(const struct SignalSemaphore *s) { (void)s; abort(); }
+static BOOL AttemptSemaphore(const struct SignalSemaphore *s) { (void)s; abort(); }
+static BOOL AttemptSemaphoreShared(const struct SignalSemaphore *s) { (void)s; abort(); }
+static void ReleaseSemaphore(const struct SignalSemaphore *s) { (void)s; abort(); }
 static struct Window *class_window;
 static ULONG class_id;
 static BOOL keep_window, refuse_query;
@@ -814,6 +841,17 @@ static BOOL links_zero(struct M68KEmuContext *ctx, ULONG ml)
     return ml && !m68k_read32(ctx, ml + M68K_LAYER_WINDOW) && !m68k_read32(ctx, ml + M68K_LAYER_INFO) &&
            !m68k_read32(ctx, ml + M68K_LAYER_SUPERBITMAP) && !m68k_read32(ctx, ml + LINK_FRONT) &&
            !m68k_read32(ctx, ml + LINK_BACK);
+}
+
+/* The lock in a layer copy as InitSemaphore() leaves one: free, no queue. */
+enum { LOCK_SIZE = 46 };
+static BOOL lock_free(struct M68KEmuContext *ctx, ULONG ml)
+{
+    ULONG ss = ml + M68K_LAYER_LOCK, queue = ss + SS_WAITQUEUE;
+    return ml && ctx->mem[ss + LN_TYPE] == NT_SIGNALSEM && (WORD)m68k_read16(ctx, ss + SS_QUEUECOUNT) == -1 &&
+           !m68k_read16(ctx, ss + SS_NESTCOUNT) && !m68k_read32(ctx, ss + SS_OWNER) &&
+           m68k_read32(ctx, queue) == queue + 4 && !m68k_read32(ctx, queue + 4) &&
+           m68k_read32(ctx, queue + 8) == queue;
 }
 
 static void check_window_layer(struct M68KEmuContext *ctx, ULONG ms)
@@ -1619,7 +1657,7 @@ static void layer_at(struct Layer *l, WORD x, WORD y)
 
 /* Every path that writes a layer copy, on a child whose layer has changed in
    all that they copy. The whole copy stays as it was made at the open: the
-   bounds and its port, and zero elsewhere. */
+   bounds, its port and a free lock, and zero elsewhere. */
 static void check_child_untouched(struct M68KEmuContext *ctx, ULONG ms)
 {
     struct native p = { 0 }, c = { 0 }, other = { 0 };
@@ -1634,11 +1672,13 @@ static void check_child_untouched(struct M68KEmuContext *ctx, ULONG ms)
     c.l->SuperBitMap = screen.RastPort.BitMap;
     struct copy cc = copy_of(ctx, m68k_window_shadow(ctx, c.w)), co = copy_of(ctx, m68k_window_shadow(ctx, other.w));
     ULONG want = M68KEmu_HeapAlloc(ctx, M68K_SIZEOF_LAYER_SHADOW, MEMF_CLEAR);
+    check(lock_free(ctx, cc.ml), "the layer copy of a child has a free lock");
+    memcpy(ctx->mem + want + M68K_LAYER_LOCK, ctx->mem + cc.ml + M68K_LAYER_LOCK, LOCK_SIZE);
     m68k_write32(ctx, want + M68K_LAYER_RP, cc.mrp);
     for (int i = 0; i < 4; i++)
         m68k_write16(ctx, want + M68K_LAYER_BOUNDS + 2 * i, (UWORD)(i < 2 ? 10 + i : 15 + i));
     check(!memcmp(ctx->mem + cc.ml, ctx->mem + want, M68K_SIZEOF_LAYER_SHADOW),
-          "the layer copy of a child has its bounds and port, and nothing else");
+          "the layer copy of a child has its bounds, port and lock, and nothing else");
     layer_at(c.l, 30, 31);
     c.l->Flags = 0x91;
     c.l->Scroll_X = c.l->Scroll_Y = 5;
@@ -1791,6 +1831,75 @@ static void check_no_links(struct M68KEmuContext *ctx, BOOL child, ULONG event)
     free(old);
 }
 
+/* The lock of a pair is set up once. The program's tasks exclude each other
+   with it, and nothing that refreshes the copy may let go of it. */
+static void check_layer_lock(struct M68KEmuContext *ctx, ULONG ms)
+{
+    struct native a = { 0 };
+    ULONG start = heap_next;
+    native_open(&a);
+    struct copy c = copy_of(ctx, m68k_window_shadow(ctx, a.w));
+    ULONG lock = c.ml + M68K_LAYER_LOCK;
+    struct ClipRect one = { .bounds = { 1, 2, 3, 4 } };
+    struct FakeCPU at = { .a = { ms + M68K_SCR_LAYERINFO } }, win = { .a = { c.mw }, .d = { 4, 5 } };
+    lock_waits = 0;
+    check(lock_free(ctx, c.ml), "a new layer copy has a free lock");
+    check(m68k_sem_obtain(ctx, lock, FALSE, FALSE) && !lock_waits &&
+          m68k_read32(ctx, lock + SS_OWNER) == first_task.process, "the program obtains the lock without a wait");
+    check(m68k_sem_obtain(ctx, lock, FALSE, FALSE) && m68k_read16(ctx, lock + SS_NESTCOUNT) == 2,
+          "its owner obtains it again");
+    running = &second_task;
+    check(!m68k_sem_obtain(ctx, lock, FALSE, TRUE) && !m68k_sem_obtain(ctx, lock, TRUE, TRUE),
+          "another task of the program does not get a held lock");
+
+    UBYTE held[LOCK_SIZE];
+    memcpy(held, ctx->mem + lock, sizeof(held));
+    hit = a.l;
+    a.l->ClipRect = damage = &one;
+    for (int i = 0; i < 6; i++)
+    {
+        ULONG got = c.ml;
+        switch (i)
+        {
+        case 0: m68k_layer_refresh(ctx, a.l); break;
+        case 1: got = m68k_layer_shadow(ctx, a.l, c.mw); break;
+        case 2: got = thunk_layers_WhichLayer_m(ctx, &at); break;
+        case 3: thunk_intuition_MoveWindow_w(ctx, &win); break;
+        case 4: CALL_BeginRefresh(ctx, &win); break;
+        case 5: CALL_EndRefresh(ctx, &win); break;
+        }
+        check(got == c.ml && !memcmp(held, ctx->mem + lock, sizeof(held)), "a refresh of the copy leaves a held lock alone");
+    }
+    a.l->ClipRect = damage = NULL;
+
+    running = &first_task;
+    m68k_sem_release(ctx, lock);
+    check(m68k_read32(ctx, lock + SS_OWNER) == first_task.process, "the lock stays held until its last release");
+    m68k_sem_release(ctx, lock);
+    check(lock_free(ctx, c.ml), "the last release frees the lock");
+
+    ULONG found = thunk_layers_WhichLayer_m(ctx, &at) + M68K_LAYER_LOCK;
+    check(m68k_sem_obtain(ctx, found, TRUE, FALSE) && !lock_waits, "a shared lock on what WhichLayer() returns needs no wait");
+    running = &second_task;
+    check(m68k_sem_obtain(ctx, lock, TRUE, TRUE) && !m68k_sem_obtain(ctx, lock, FALSE, TRUE),
+          "a second task shares it and cannot take it alone");
+    m68k_sem_release(ctx, lock);
+    running = &first_task;
+    m68k_sem_release(ctx, found);
+    check(lock_free(ctx, c.ml), "both shared releases free the lock");
+
+    /* A window that closes while the program holds the lock. */
+    check(m68k_sem_obtain(ctx, lock, FALSE, TRUE), "an attempt takes the free lock");
+    hit = NULL;
+    drop_copy(ctx, c);
+    heap_next = start;
+    struct copy again = copy_of(ctx, m68k_window_shadow(ctx, a.w));
+    check(again.ml == c.ml && lock_free(ctx, again.ml), "a new copy at the same address starts with a free lock");
+    drop_copy(ctx, again);
+    heap_next = start;
+    native_close(&a);
+}
+
 static void check_window_hits(struct M68KEmuContext *ctx, ULONG ms)
 {
     struct RastPort rp = { .BitMap = screen.RastPort.BitMap };
@@ -1881,6 +1990,7 @@ static void check_bar_layer(struct M68KEmuContext *ctx, ULONG ms)
           m68k_read32(ctx, mrp + M68K_RP_BITMAP) == ms + M68K_SCR_BITMAP &&
           links_zero(ctx, bar),
           "BarLayer has a native RastPort and the screen's bitmap, and no other link");
+    check(lock_free(ctx, bar), "BarLayer has a free lock");
     if (mrp && shadow_lookup(ctx, mrp))
         thunk_gfx_SetAPen(ctx, &cpu);
     check(screen.BarLayer->rp->FgPen == 6, "SetAPen reaches the title bar");
@@ -2176,6 +2286,7 @@ int main(void)
             check_child_border(&ctx, ms);
             check_child_untouched(&ctx, ms);
             check_scrolled(&ctx);
+            check_layer_lock(&ctx, ms);
             check_window_hits(&ctx, ms);
             for (int i = 0; i < 4; i++)
                 check_no_links(&ctx, i & 1, (i & 2) ? WM_ICONIFY : 0);

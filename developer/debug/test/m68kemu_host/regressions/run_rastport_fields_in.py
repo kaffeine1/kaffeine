@@ -32,7 +32,7 @@ def prepare(source, output):
             raise ValueError(f'Missing constant {name}')
         constants.append(match[0].lstrip())
     for name in ('M68KEMU_MAX_HANDLES', 'M68KEMU_FAULT_STUB', 'M68K_DEFAULT_TRAPALLOC',
-                 'M68K_TC_TRAPCODE', 'M68K_TC_TRAPALLOC'):
+                 'M68K_TC_TRAPCODE', 'M68K_TC_TRAPALLOC', 'SIGB_M68KEMU', 'SIGF_M68KEMU'):
         constants.append(re.search(r'(?m)^[ \t]*#define[ \t]+' + name + r'\b[^\n]*',
                                    defines)[0].lstrip())
     # What open_screen() needs, as backfill's fixture takes them
@@ -64,6 +64,9 @@ def prepare(source, output):
             if re.match(r'^[ \t]*#define[ \t]+(?:' + names + r')\b', line):
                 constants.append(line.split('/*', 1)[0].strip())
 
+    tasks = m68k / 'm68kemu_tasks.c'
+    constants.extend(re.findall(r'(?m)^#define (?:LN_TYPE|SS_\w+|SR_\w+|SEM_SHADOW_\w+) +\d+',
+                                tasks.read_text()))
     shadow = m68k / 'm68kemu_shadow.c'
     layouts = (m68k / 'm68kemu_shadow_layouts.h').read_text()
     types = (m68k / 'm68kemu_shadow.h').read_text()
@@ -94,7 +97,11 @@ def prepare(source, output):
     for name in ('m68k_layer_release', 'm68k_layer_disown', 'm68k_screen_bar', 'm68k_same_screen'):
         parts.append(re.search(r'(?m)^(?:void|BOOL) ' + name + r'\([^;]+;', types)[0])
     parts.extend(extract_function(thunks, name) for name in (
-        'shadow_register', 'shadow_lookup', 'shadow_remove',
+        'shadow_register', 'shadow_lookup', 'shadow_remove'))
+    parts.extend(extract_function(tasks, name) for name in (
+        'list_remhead', 'sem_count', 'sem_me', 'sem_handover', 'sem_at_boopsi', 'sem_native',
+        'm68k_sem_init', 'm68k_sem_obtain', 'm68k_sem_release'))
+    parts.extend(extract_function(thunks, name) for name in (
         'bitmap_view', 'bitmap_native', 'm68k_bitmap_in', 'own_rp_layer'))
     parts.extend(extract_function(thunks, name) for name in
                  ('rp_seen', 'rp_fields_in', 'own_rp_in', 'resolve_rp', 'rp_state_out'))
