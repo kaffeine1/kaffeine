@@ -447,6 +447,7 @@ static void imsg_window_out(struct M68KEmuContext *ctx, ULONG mw, const struct I
 
 #define IDCMP_IDCMPUPDATE (1UL << 23)
 #define update_tags_out(ctx, imsg, w) 0   /* under test in intuimessage-reply-port */
+#define window_strings_out(ctx, w) ((void)(w))   /* under test in intuimessage-reply-port */
 #define m68k_gadget_object(ctx, mg) ((struct Gadget *)NULL)   /* no object is in the lists here */
 #define message_gadget_m68k(ctx, imsg, mw) gadget_m68k(ctx, (imsg)->IAddress)   /* under test in gadget-objects */
 #include "request_classic_thunks.inc"

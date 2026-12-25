@@ -1638,6 +1638,13 @@ The manual DOS entry at -204 takes precedence over the generated
   `user_data_out()` stores a `GA_UserData` that the class took, as the program
   gave it. Nothing else writes `UserData`, because the program may.
 
+  The stand-in of a string gadget also has a copy of its `StringInfo`.
+  `sync_gadget()` brings it up to date, and so does an `OM_SET` or `OM_UPDATE`
+  that the program sends itself or that its class passes on to the superclass.
+  `m68k_string_objects_out()` does it for the string gadgets in a window's
+  list: when `WM_HANDLEINPUT` returns, with a message of that window when the
+  program takes it, and before `CloseWindow`, `WM_CLOSE` and `WM_ICONIFY`.
+
   The refresh calls, `OnGadget` and `OffGadget` act on the object if it is
   in the list of the window they name, and otherwise on the copy. The new
   `GFLG_DISABLED` goes into the stand-in. `ModifyProp` and `NewModifyProp`
@@ -1720,6 +1727,14 @@ and any other `.class/.gadget/.image`) get m68k bases whose `GetClass`,
 native ones, and a native copy of a list of them is built when it is passed to
 a gadget.
 
+The stand-in of a string gadget is longer. Behind the body, and behind the data
+of a program's class, follow a 36-byte `StringInfo` and copies of the two texts,
+all in one block. `SpecialInfo` names the `StringInfo`. It is written once, at
+creation, and the copies keep their addresses and their creation-time size.
+`Buffer` and `UndoBuffer` name the copies, or the program's own memory if the
+class uses that; then nothing is copied. If there is no memory for the longer
+block, or no free entry in `bobjs` to record it, `SpecialInfo` stays 0.
+
 For `OM_NEW`, a mapped `GA_Previous` still names the native predecessor.
 For a four-byte list head in the program, the bridge gives the class a
 temporary native predecessor whose `NextGadget` is NULL or the mapped old
@@ -1743,6 +1758,16 @@ its stand-in is left to it and is not freed later. This takes for granted
 that a native constructor never returns an object that is already in use.
 A 68k class may do so: if it answers `OM_NEW` with an object of another
 class, that object keeps its stand-in and everything recorded for it.
+
+An object that has died this way can also still be linked in a window's
+native list. `m68k_string_objects_out()` therefore looks each gadget of the
+list up in `bobjs` by its address before it reads more than its link. It then
+compares the class, `SpecialInfo` and the two buffers with those recorded at
+creation, in this order. A buffer may also be missing or be the program's own.
+Any other difference leaves the copy as it is: no buffer of such an object is
+read, and nothing but its link is used. `strinfo_top` ends the search in
+`bobjs`, and while it is 0, because no object ever had a copy, neither a list
+nor `bobjs` is read.
 
 For native calls to a program's class, `m68k_class_hook` passes the tag list
 and `GadgetInfo` for `OM_NEW`, `OM_SET`, `OM_UPDATE` and `OM_NOTIFY`, the flags
@@ -4258,6 +4283,25 @@ Further limitations visible in the code:
   program's structure until the next `IDCMP_GADGETUP`. What the program itself
   writes into the structure of an object, apart from `NextGadget`, does not
   reach the object.
+- The `StringInfo` of a string gadget object is a copy. The calls that set
+  attributes, the return of `WM_HANDLEINPUT`, a message of the object's window
+  and the closing of that window update it. Text typed just before a click on a
+  tab is not in it: the gadget has left the window by the time the message
+  arrives. The program then reads the text from before the typing, and may for
+  example save under the previous name. The same holds for text read without
+  one of these calls, for a string set by another object, and for a window
+  class of the program between the call of its superclass for `WM_HANDLEINPUT`
+  and its own return. Only the first 768 gadgets of a window are looked at. A
+  message of one window does not update a string gadget of another. A string
+  gadget object in a requester is not in the window's list, so only the calls
+  that set attributes update its copy. A copy taken while the user types can
+  mix two states of the text. The copy never grows beyond its size at creation,
+  so a longer text is cut. When all 512 object records are in use, a new string
+  gadget object has no copy and its `SpecialInfo` reads 0. After Intuition has
+  closed a child window, an AROS extension, with its parent, a message of the
+  child that is still waiting can start the search from a window that is gone.
+  `GetAttr` returns the current text. What the program writes into the copy
+  does not reach the gadget. `Extension` and `AltKeyMap` are 0.
 - Intuition sends `IDCMP_GADGETDOWN` before the class changes the flags. If
   the program takes the message before that, the structure of a toggle-select
   object shows the old `GFLG_SELECTED` until its `IDCMP_GADGETUP`, another
@@ -4280,6 +4324,13 @@ Further limitations visible in the code:
   window leaves its gadget objects in it. Those of a class of the program
   have no class behind them any more, and those of a native class still
   point to texts, buffers and targets in the program's memory.
+  If the program has a string gadget object, the bridge reads that list too,
+  at each `WM_HANDLEINPUT`, message and close of the window. It is the same
+  defect of the list, read sooner and more often. The bridge follows at most
+  768 links and writes nothing to the gadgets. `FreeGadgets` followed by
+  `CloseWindow` while the gadgets are still in the window is a case of it too.
+  `FreeMem` itself can overwrite the link of a gadget, before the memory is
+  used again.
 - `FreeGadgets` trusts the program's links. If one still names a gadget
   that is gone and that memory has been used again, gadgets behind it may
   not be freed, and a live GadTools gadget found there would be.

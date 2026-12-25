@@ -210,6 +210,7 @@ static ULONG get_attr(M68KEmuContext *, ULONG, Object *, ULONG, ULONG) { return 
 static void keep_discard(M68KEmuContext *, UWORD) {}
 static void keep_adopt(M68KEmuContext *, UWORD, ULONG) {}
 static void sync_gadget(M68KEmuContext *, ULONG, Object *) {}
+#define m68k_string_object_out(ctx, b) ((void)0)   /* under test in guest-objects */
 static void forget_object(M68KEmuContext *, ULONG mo) { remove_shadow(mo); }
 
 static unsigned block_allocs = 0, block_frees = 0, fail_next_alloc = 0;

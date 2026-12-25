@@ -67,7 +67,7 @@ def prepare(root, output):
             ('utility/tagitem.h', ('TAG_USER',)),
             ('reaction/reaction.h', ('REACTION_Dummy',)),
             ('classes/window.h', ('WINDOW_Dummy', 'WINDOW_Window', 'WM_CLOSE', 'WM_ICONIFY')),
-            ('intuition/classusr.h', ('OM_Dummy', 'OM_DISPOSE', 'OM_GET'))):
+            ('intuition/classusr.h', ('OM_Dummy', 'OM_DISPOSE', 'OM_SET', 'OM_GET', 'OM_UPDATE'))):
         constants += definitions((headers / path).read_text(encoding='latin1'), names)
     (output / 'console_method_defs.inc').write_text(constants)
     # Use both forwarding sites, omitting unrelated message conversion.

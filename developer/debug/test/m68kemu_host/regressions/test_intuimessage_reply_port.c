@@ -125,6 +125,7 @@ struct M68KEmuContext
     char program_name[16];
     struct { ULONG m68k; APTR native; struct Gadget *first; UWORD children, gt; ULONG msi; UWORD msi_maxc; } gadmap[M68KEMU_MAX_GADGETS];
     ULONG num_gadmap, num_menumap;
+    UWORD strinfo_top;
     struct { APTR nr; ULONG m68k; } notify[1];
     UWORD num_notify;
 };
@@ -264,12 +265,20 @@ static void FreeGadgets(struct Gadget *g)
 /* Only that the state is copied back, for which message, and when. */
 static struct IntuiMessage *gadget_end;
 static int gadget_ends, replies_at_end;
-static void requester_end_on_gadgetup(const struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
+static BOOL end_moves;
+void shadow_remove(struct M68KEmuContext *ctx, ULONG m68k_addr);
+static void requester_end_on_gadgetup(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
 {
     if (ctx->publishing) return;
     gadget_end = imsg;
     gadget_ends++;
     replies_at_end = num_replied;
+    if (end_moves)
+    {
+        /* Entries go, and the message's old one is used for something else. */
+        shadow_remove(ctx, ctx->shadow_map[0].m68k_addr);
+        ctx->shadow_map[ctx->num_shadows].native_ptr = NULL;
+    }
 }
 static BOOL requester_gadget_ended(struct M68KEmuContext *ctx, struct Gadget *g) { (void)ctx; (void)g; return FALSE; }
 /* Model only the table compaction when synchronized twins are released. */
@@ -281,6 +290,18 @@ static void requesters_drop_ended(struct M68KEmuContext *ctx)
 }
 static int string_syncs;
 static void gadget_strinfo_sync(struct M68KEmuContext *ctx) { (void)ctx; string_syncs++; }
+/* Only for which window the texts are copied, and when. */
+static const struct Window *strings_window;
+static int string_copies, ends_at_copy;
+static BOOL window_closing;
+static void m68k_string_objects_out(const struct M68KEmuContext *ctx, const struct Window *w)
+{
+    (void)ctx;
+    if (window_closing) return;         /* the gadgets have left it */
+    strings_window = w;
+    string_copies++;
+    ends_at_copy = gadget_ends;
+}
 static void gt_disp_drop(struct M68KEmuContext *ctx, struct Gadget *g)
 { (void)ctx; (void)g; }
 static void gt_labels_drop(struct M68KEmuContext *ctx, struct Gadget *g)
@@ -378,6 +399,7 @@ static BOOL ModifyIDCMP(struct Window *w, ULONG flags)
 static void CloseWindow(struct Window *w)
 {
     closes++;
+    window_closing = TRUE;
     if (!w->UserPort) return;
     struct IntuiMessage *im;
     while ((im = (struct IntuiMessage *)GetMsg(w->UserPort)))
@@ -1288,6 +1310,55 @@ static void check_gadget_state(void)
     CHECK(string_syncs == 1 && replies_of(&msg_a) == 1, "the reply does not copy it again");
 }
 
+/* The texts of the string gadget objects in a message's window are there
+   when the program has the message, and when the window goes. */
+static void check_string_objects(void)
+{
+    setup_port(COPIED);
+    string_copies = 0;
+    window_closing = FALSE;
+    ULONG mi = imsg_to_m68k(&ctx, &msg_a);
+    CHECK(!string_copies, "a message costs nothing until a string gadget object has a copy");
+    reply_msg(mi);
+    ctx.strinfo_top = 1;
+    mi = imsg_to_m68k(&ctx, &msg_a);
+    CHECK(string_copies == 1 && strings_window == &win[0], "a message brings the texts of its window");
+    reply_msg(mi);
+    CHECK(string_copies == 1, "its reply does not");
+
+    /* The first entry of the table is not the window's. */
+    ULONG other = M68KEmu_HeapAlloc(&ctx, 32, 0);
+    shadow_register(&ctx, other, &other, SHADOW_CLASSIC_REQUESTER);
+    ctx.shadow_map[ctx.num_shadows] = ctx.shadow_map[0];
+    ctx.shadow_map[0] = ctx.shadow_map[ctx.num_shadows - 1];
+    ctx.shadow_map[ctx.num_shadows - 1] = ctx.shadow_map[ctx.num_shadows];
+    string_copies = gadget_ends = 0;
+    enqueue(&msg_b);
+    thunk_gfx_WaitTOF_m(&ctx, NULL);
+    mi = head();
+    CHECK(shadow_lookup(&ctx, mi) == &msg_b && !string_copies, "a published message leaves the texts alone");
+    end_moves = TRUE;
+    CHECK(get() == mi && string_copies == 1 && strings_window == &win[0] && ends_at_copy == 1,
+          "GetMsg brings those of its window, after the end of a requester has moved its entry");
+    end_moves = FALSE;
+    CHECK(!shadow_lookup(&ctx, other), "the entry of the requester has gone");
+    reply_msg(mi);
+
+    struct Window unknown = { 0 };
+    string_copies = 0;
+    msg_a.IDCMPWindow = &unknown;
+    reply_msg(imsg_to_m68k(&ctx, &msg_a));
+    CHECK(!string_copies, "a window the program does not know is not looked at");
+    shadow_register(&ctx, 0x400, &unknown, M68K_SHADOW_WINDOW);
+    ctx.shadow_map[ctx.num_shadows - 1].saved_addr_only = TRUE;
+    reply_msg(imsg_to_m68k(&ctx, &msg_a));
+    CHECK(!string_copies, "nor one of which only the address is kept");
+    shadow_remove(&ctx, 0x400);
+
+    close_window(0);
+    CHECK(closes == 1 && string_copies == 1 && strings_window == &win[0], "CloseWindow brings them before the window goes");
+}
+
 /* A program can wait for the state of a gadget object with Delay() or
    WaitTOF() and leave the messages in its port. */
 static void check_object_state(void)
@@ -1860,6 +1931,7 @@ int main(void)
     check_class_detach();
     check_guards();
     check_gadget_state();
+    check_string_objects();
     check_object_state();
     check_retry();
     check_notify();

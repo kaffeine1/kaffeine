@@ -785,6 +785,17 @@ test-gadget-objects-sanitize:
 
 .PHONY: test-gadget-objects test-gadget-objects-sanitize
 
+# The StringInfo copy of a string gadget object, at creation and when input is handled.
+test: test-string-objects test-string-objects-sanitize
+
+test-string-objects:
+	CC="$(CC)" $(PYTHON) -B "$(TEST_DIR)/regressions/run_string_objects.py"
+
+test-string-objects-sanitize:
+	CC="$(CC)" $(PYTHON) -B "$(TEST_DIR)/regressions/run_string_objects.py" --sanitize
+
+.PHONY: test-string-objects test-string-objects-sanitize
+
 # GadTools INTEGER_KIND and STRING_KIND StringInfo mirroring.
 GADTOOLS_STRINGINFO_ARGS ?=
 test: test-gadtools-stringinfo test-gadtools-stringinfo-sanitize

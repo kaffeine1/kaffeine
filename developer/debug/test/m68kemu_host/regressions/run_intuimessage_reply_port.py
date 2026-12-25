@@ -16,7 +16,7 @@ TABLE = ('shadow_register', 'shadow_lookup', 'shadow_remove')
 REQUIRED = ('window_layer_copy', 'child_window_copy', 'layer_bounds_out', 'window_refresh_flags', 'm68k_window_flags_in',
             'grow_of', 'window_box_out', 'window_layer_box_out', 'imsg_window_out',
             'update_number_tag', 'update_pointer_tag', 'update_value_out', 'update_text', 'update_tags_out', 'gadget_object_m68k',
-            'window_names_gadget', 'gadget_state_out', 'message_gadget_m68k', 'imsg_to_m68k',
+            'window_names_gadget', 'gadget_state_out', 'message_gadget_m68k', 'window_strings_out', 'imsg_to_m68k',
             'thunk_exec_ReplyMsg', 'thunk_exec_PutMsg_m', 'thunk_exec_FreeVec', 'thunk_exec_FreeMem')
 GADGETS = ('gt_gadget_native', 'gadget_m68k', 'gadget_index', 'gadget_first', 'gadgets_sync_back',
            'gt_generic_free', 'thunk_gadtools_FreeGadgets_g')

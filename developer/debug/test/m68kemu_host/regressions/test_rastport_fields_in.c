@@ -211,6 +211,7 @@ static Class window_class = { "window.class", NULL };
 /* the consoles and the window's port are under test in io-copied-requests and intuimessage-reply-port */
 #define M68KEMU_MAX_IOREQS 8
 #define m68k_console_close_window(ctx, w) ((void)(ctx), (void)(w), TRUE)
+#define m68k_string_objects_out(ctx, w) ((void)(w))   /* under test in string-objects */
 #define m68k_window_detach(ctx, w, closing, port, kept) ((void)(w), (void)(closing), TRUE)
 static BOOL port_busy;              /* a device request still replies to the port */
 #define idcmp_release_window(ctx, mw, w, port, closing) ((void)(port), !port_busy)

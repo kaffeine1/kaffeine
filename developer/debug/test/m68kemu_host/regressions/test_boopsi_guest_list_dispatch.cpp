@@ -204,6 +204,7 @@ static void DisposeObject(Object *) {}
 static void keep_discard(M68KEmuContext *, UWORD) {}
 static void keep_adopt(M68KEmuContext *, UWORD, ULONG) {}
 static void sync_gadget(M68KEmuContext *, ULONG, Object *) {}
+#define m68k_string_object_out(ctx, b) ((void)0)   /* under test in guest-objects */
 static Gadget *m68k_gadget_object(M68KEmuContext *, ULONG) { return nullptr; }   /* no gadgets here */
 static void forget_object(M68KEmuContext *, ULONG mo) { remove_shadow(mo); }
 /* This fixture supplies no projected bitmaps. */

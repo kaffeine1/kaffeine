@@ -18,7 +18,7 @@ from run_guest_objects import write_previous
 ACCESSORS = ('m68k_in_mem', 'm68k_read16', 'm68k_read32', 'm68k_write_allowed', 'm68k_write16',
              'm68k_write32', 'm68k_to_host', 'm68k_to_host_or_shadow')
 DEFINES = ('O_HEADER', 'O_BODY', 'CL_SIZE', 'CL_ENTRY', 'CL_ID', 'SHADOW_BOBJ',
-          'SHADOW_BCLASS', 'G_GADGETID')
+          'SHADOW_BCLASS', 'G_GADGETID', 'G_SPECIALINFO')
 BOOPSI = ('native_to_m68k', 'bobj_of', 'class_slot', 'class_rec', 'mirror_free', 'native_base',
          'class_body', 'm68k_class_of', 'm68k_object_of', 'sync_gadget', 'dt_slot_release',
          'dt_forget', 'forget_object', 'boopsi_init', 'value_to_m68k', 'dt_palette_out',

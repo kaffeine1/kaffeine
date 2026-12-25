@@ -390,7 +390,11 @@ struct M68KEmuContext
     struct M68KBoopsiObj { ULONG m68k; APTR native; ULONG strbuf, strsize, boxbuf, boxsize; APTR owned[8];
                            ULONG dt_bmh, dt_colors, dt_colorsize, dt_bm[2];
                            ULONG dt_palette[2], dt_palettesize[2]; BOOL dt_object;
-                           ULONG dt_planes[2], dt_planesize[2]; UBYTE dt_own[2]; } bobjs[M68KEMU_MAX_BOBJS];   /* dt_*: RDT1/RDT2, a datatype object's 68k copies, BitMaps and plane snapshots */
+                           ULONG dt_planes[2], dt_planesize[2]; UBYTE dt_own[2];
+                           ULONG strinfo; UWORD strinfo_chars;
+                           APTR str_class, str_info; STRPTR str_buffer, str_undo; } bobjs[M68KEMU_MAX_BOBJS];   /* dt_*: RDT1/RDT2, a datatype object's 68k copies, BitMaps and plane snapshots;
+                                              str*: a string gadget's StringInfo copy (0 = none), the size of each text, and the native state seen at creation */
+    UWORD   strinfo_top;           /* the highest entry of bobjs that ever had such a copy, plus 1; 0 = none yet */
     struct { ULONG m68k; struct List *native; } blists[M68KEMU_MAX_BLISTS];
     struct M68KClassLib { ULONG m68k; struct Library *native; UBYTE kind; char name[32]; } clibs[M68KEMU_MAX_CLIBS];
     BOOL    trace_after_msg;
@@ -668,6 +672,10 @@ struct Gadget *m68k_gadget_object(struct M68KEmuContext *ctx, ULONG mo);   /* th
 BOOL  m68k_object_of_program(struct M68KEmuContext *ctx, const void *o);   /* whether an object's class is one the program made */
 /* m68kemu_thunks.c: take an object that is about to be disposed out of the program's window */
 void  m68k_gadget_detach(struct M68KEmuContext *ctx, ULONG mo, APTR object);
+/* m68kemu_thunks.c: the StringInfo copies of string gadget objects, of one object or of those in a window's list */
+ULONG gt_strinfo_stride(ULONG maxc);
+void  m68k_string_object_out(struct M68KEmuContext *ctx, const struct M68KBoopsiObj *b);
+void  m68k_string_objects_out(struct M68KEmuContext *ctx, const struct Window *w);
 /* m68kemu_thunks.c: a native copy of a plain m68k struct Image (chain), kept for the run */
 APTR  m68k_image_cached(struct M68KEmuContext *ctx, ULONG mi);
 void  m68k_image_cache_free(struct M68KEmuContext *ctx);

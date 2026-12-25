@@ -624,6 +624,8 @@ static ULONG gadget_m68k(struct M68KEmuContext *ctx, APTR gadget)
 }
 
 static void gadget_strinfo_sync(struct M68KEmuContext *ctx) { (void)ctx; }
+#define window_strings_out(ctx, w) ((void)(w))   /* under test in intuimessage-reply-port */
+#define m68k_string_objects_out(ctx, w) ((void)(w))   /* under test in string-objects */
 static void gadgets_sync_back(struct M68KEmuContext *ctx) { (void)ctx; }
 static void bug(const char *format, ...) { (void)format; }
 

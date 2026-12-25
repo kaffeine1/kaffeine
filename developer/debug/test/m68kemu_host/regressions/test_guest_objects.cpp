@@ -376,6 +376,16 @@ static IPTR do_method(M68KEmuContext *, ULONG, Object *, ULONG, Window *, Reques
 static void keep_discard(M68KEmuContext *, UWORD) { keep_discards++; }
 static void keep_adopt(M68KEmuContext *, UWORD, ULONG) { keep_adopts++; }
 static void sync_gadget(M68KEmuContext *, ULONG, Object *) {}
+/* The copy itself is under test in class-layout. Here: for which object it is
+   made, and that the class has taken the attributes by then. */
+static ULONG string_shown;
+static APTR string_state;
+static ULONG bobj_of(M68KEmuContext *, ULONG mo) { return mo; }
+static void m68k_string_object_out(M68KEmuContext *, ULONG mo)
+{
+    string_shown = mo;
+    string_state = link_result ? reinterpret_cast<Gadget *>(link_result)->UserData : nullptr;
+}
 static void forget_object(M68KEmuContext *, ULONG mo) { forgets++; remove_shadow(mo); }
 static AnyPtr AllocVec(size_t n, ULONG) { return AnyPtr(std::calloc(1, n)); }
 static void FreeVec(void *p) { std::free(p); }
@@ -702,6 +712,31 @@ static void test_previous()
     test_invalid_previous(tags, head);
 }
 
+/* A 68k class passes the message it was given on to its superclass. When that
+   returns, the class can read the new text of a string gadget. */
+static void test_forwarded_string(Class *subclass, ULONG mo, Object *o)
+{
+    static int data;
+    const ULONG entry = m68k_read32(&ctx, subclass->m68k + CL_ENTRY);
+
+    for (ULONG method : { OM_SET, OM_UPDATE })
+    {
+        TagItem tags[] = { { GA_UserData, reinterpret_cast<IPTR>(&data) }, { TAG_DONE, 0 } };
+        opUpdate update = { method, tags, nullptr, 0 };
+        bool current = false;
+        dispatchers[entry] = [&](const ULONG *regs) -> ULONG {
+            FakeCpu cpu = {{}, {link_class.m68k, regs[9], regs[10]}};
+            thunk_boopsi_dispatch(&ctx, &cpu);
+            current = string_shown == mo && string_state == &data;
+            return 1;
+        };
+        string_shown = 0;
+        m68k_class_hook(&subclass->cl_Dispatcher, o, reinterpret_cast<Msg>(&update));
+        CHECK(current);
+    }
+    dispatchers.erase(entry);
+}
+
 /* A 68k class gives GA_UserData to its superclass in a message of its own. */
 static void test_user_data(Class *subclass)
 {
@@ -728,10 +763,15 @@ static void test_user_data(Class *subclass)
     cpu.a[2] = mo;
     w32(message, OM_SET);
     w32(tags + 4, 0xc0de0001);
+    string_shown = 0;
     CHECK(thunk_boopsi_dispatch(&ctx, &cpu) && m68k_read32(&ctx, mo + G_USERDATA) == 0xc0de0001);
+    CHECK(string_shown == mo && string_state == reinterpret_cast<Gadget *>(&o.g)->UserData);
     w32(message, OM_UPDATE);
     w32(tags + 4, address + 8);
+    string_shown = 0;
     CHECK(thunk_boopsi_dispatch(&ctx, &cpu) && m68k_read32(&ctx, mo + G_USERDATA) == address + 8);
+    CHECK(string_shown == mo && string_state == arena + address + 8);
+    test_forwarded_string(subclass, mo, reinterpret_cast<Object *>(&o.g));
 
     remove_shadow(mo);
     remove_shadow(link_class.m68k);

@@ -2566,6 +2566,16 @@ static void idcmp_strip(struct MsgPort *port, const struct Window *w)
     CHECK(!w->UserPort, "no new input reaches a port that is being stripped");
     stripped_port = port;
 }
+/* For which window the texts of its string gadgets are copied. The class
+   takes the gadgets out when it closes the window. */
+static const struct Window *strings_window;
+static unsigned string_copies;
+static void m68k_string_objects_out(const struct M68KEmuContext *ctx, const struct Window *w)
+{
+    if (windows_closed) return;
+    strings_window = w;
+    string_copies++;
+}
 static void CloseWindow(const struct Window *w)
 {
     windows_closed++;
@@ -2693,6 +2703,7 @@ static void DisposeObject(Object *o)
 static void shadow_remove(struct M68KEmuContext *ctx, ULONG addr) { shadow_destroy(ctx, NULL, addr); }
 static void finish_object_dispose(struct M68KEmuContext *ctx, ULONG mo, const void *o) { shadow_remove(ctx, mo); }
 static void sync_gadget(const struct M68KEmuContext *ctx, ULONG mo, const Object *o) { abort(); }
+#define m68k_string_object_out(ctx, b) ((void)0)   /* under test in guest-objects */
 static ULONG value_to_m68k(const struct M68KEmuContext *ctx, IPTR v) { return (ULONG)v; }
 static BOOL guest_owned(const struct M68KEmuContext *ctx, ULONG mo) { abort(); }
 static BOOL guest_in_new(const struct M68KEmuContext *ctx, ULONG mo) { abort(); }
@@ -3133,7 +3144,7 @@ static void test_console_super(ULONG id, BOOL own, BOOL stall, BOOL reuse)
     reuse_window = reuse;
     ignore_abort = stall;
     dispatcher = reopen_in_dispatch;
-    detached = 0;
+    detached = string_copies = 0;
     const IPTR result = do_method(&ctx, mo, &o, msg, NULL, NULL, FALSE);
     CHECK(!dispatcher && !method_task.window_dispose, "dispatcher and disposal scope returned");
     if (stall)
@@ -3156,6 +3167,9 @@ static void test_console_super(ULONG id, BOOL own, BOOL stall, BOOL reuse)
           !io_find(&ctx, REQ2) && !shadow_lookup(&ctx, WIN) && !shadow_lookup(&ctx, WIN + 768) &&
           shadow_lookup(&ctx, mo) == (id == OM_DISPOSE ? NULL : &o),
           "superclass closes only after the dispatcher's unit");
+    /* once before the dispatcher runs, once before the class closes */
+    CHECK(string_copies == (id == OM_DISPOSE ? 0 : 2),
+          "string gadgets show what was typed until the superclass closes the window");
     finish(&ctx, "superclass close releases the new unit");
 }
 
@@ -3171,7 +3185,8 @@ static void test_console_method(ULONG id, BOOL direct, Class *cl)
     pending_read(&ctx, &cpu, REQ);
     m68k_write32(&ctx, msg, id);
     cpu.a[0] = mo;
-    window_copies_freed = 0;
+    window_copies_freed = string_copies = 0;
+    strings_window = NULL;
     for (int attempt = 0; attempt < 2; attempt++)
     {
         ignore_abort = !attempt;
@@ -3191,6 +3206,8 @@ static void test_console_method(ULONG id, BOOL direct, Class *cl)
                   "native method closes after the unit and only disposal retires the object");
     }
     CHECK(o.queries >= 2 && !o.hooks, "only window.class sees the Window queries");
+    CHECK(string_copies == (id != OM_DISPOSE) && strings_window == (id == OM_DISPOSE ? NULL : &native_window),
+          "string gadgets show what was typed before the class closes the window, not before a disposal");
     close_device(&ctx, &cpu, REQ);
     CHECK(closes[CONSOLE] == 1, "late CloseDevice after a window method does nothing");
     if (id == WM_ICONIFY)

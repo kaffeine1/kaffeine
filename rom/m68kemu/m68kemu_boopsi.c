@@ -75,6 +75,7 @@ ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w);
 #define CL_ENTRY      8         /* cl_Dispatcher.h_Entry */
 #define CL_ID         28
 #define NODE_SIZE     16        /* struct Node, padded */
+#define G_SPECIALINFO 34
 #define G_GADGETID    38
 #define G_USERDATA    40
 
@@ -224,10 +225,23 @@ static ULONG m68k_class_of(struct M68KEmuContext *ctx, Class *cl)
     return mc;
 }
 
-/* the m68k stand-in for a native object, made on first sight */
+/* The native StringInfo of a string gadget object, or NULL */
+static const struct StringInfo *string_info(Object *o)
+{
+    for (const Class *cl = OCLASS(o); cl; cl = cl->cl_Super)
+        if (cl->cl_ID && !strcmp((const char *)cl->cl_ID, "strgclass"))
+            return (const struct StringInfo *)((const struct Gadget *)o)->SpecialInfo;
+    return NULL;
+}
+
+/* The m68k stand-in for a native object, made on first sight. That of a
+   string gadget has a copy of the StringInfo and its two texts behind the
+   body. Without a record for the object, or memory for it, there is none. */
 static ULONG m68k_object_of(struct M68KEmuContext *ctx, Object *o)
 {
-    ULONG stub, mo, mc, body;
+    const struct StringInfo *si;
+    struct M68KBoopsiObj *b = NULL;
+    ULONG stub = 0, mo, mc, body, size, chars = 0;
     int i;
 
     if (!o)
@@ -236,9 +250,22 @@ static ULONG m68k_object_of(struct M68KEmuContext *ctx, Object *o)
         return mo;
     mc = m68k_class_of(ctx, OCLASS(o));
     body = class_body(ctx, OCLASS(o));
-    if (!(stub = M68KEmu_HeapAlloc(ctx, O_HEADER + body, MEMF_CLEAR)))
+    for (i = 0; i < M68KEMU_MAX_BOBJS && !b; i++)
+        if (!ctx->bobjs[i].m68k)
+            b = &ctx->bobjs[i];
+    size = O_HEADER + body;
+    if ((si = b ? string_info(o) : NULL))
+    {
+        chars = si->MaxChars > 0 ? si->MaxChars : 1;
+        const ULONG more = M68K_SIZEOF_STRINGINFO + 2 * gt_strinfo_stride(chars);
+        if ((stub = M68KEmu_HeapAlloc(ctx, size + more, MEMF_CLEAR)))
+            size += more;
+        else
+            si = NULL;
+    }
+    if (!stub && !(stub = M68KEmu_HeapAlloc(ctx, size, MEMF_CLEAR)))
         return 0;
-    memset(ctx->mem + stub, 0, O_HEADER + body);
+    memset(ctx->mem + stub, 0, size);
     mo = stub + O_HEADER;
     m68k_write32(ctx, mo - 4, mc);
     if (!shadow_register(ctx, mo, o, SHADOW_BOBJ))
@@ -246,14 +273,25 @@ static ULONG m68k_object_of(struct M68KEmuContext *ctx, Object *o)
         M68KEmu_HeapFree(ctx, stub, 0);
         return 0;
     }
-    for (i = 0; i < M68KEMU_MAX_BOBJS; i++)
-        if (!ctx->bobjs[i].m68k)
+    if (b)
+    {
+        memset(b, 0, sizeof(*b));
+        b->m68k = mo;
+        b->native = o;
+        if (si)
         {
-            memset(&ctx->bobjs[i], 0, sizeof(ctx->bobjs[i]));
-            ctx->bobjs[i].m68k = mo;
-            ctx->bobjs[i].native = o;
-            break;
+            b->strinfo = mo + body;
+            b->strinfo_chars = (UWORD)chars;
+            if (ctx->strinfo_top <= b - ctx->bobjs) ctx->strinfo_top = (UWORD)(b - ctx->bobjs + 1);
+            b->str_class = OCLASS(o);
+            b->str_info = (APTR)si;
+            b->str_buffer = si->Buffer;
+            b->str_undo = si->UndoBuffer;
+            /* Only here: the program can store there itself later. */
+            m68k_write32(ctx, mo + G_SPECIALINFO, b->strinfo);
+            m68k_string_object_out(ctx, b);
         }
+    }
     return mo;
 }
 
@@ -269,6 +307,7 @@ static void sync_gadget(struct M68KEmuContext *ctx, ULONG mo, Object *o)
     m68k_write16(ctx, mo + 10, (UWORD)g->Height);
     m68k_write16(ctx, mo + 12, g->Flags);
     m68k_write16(ctx, mo + G_GADGETID, g->GadgetID);
+    m68k_string_object_out(ctx, bobj_of(ctx, mo));
 }
 
 /* RDT1: what a datatype object's attributes were shown as goes with it:
@@ -1389,6 +1428,9 @@ static BOOL window_close_prepare(struct M68KEmuContext *ctx, ULONG mo, Object *o
             return FALSE;
         }
 
+        /* The class takes its gadgets out of the window before it closes it. */
+        if (method != OM_DISPOSE)
+            m68k_string_objects_out(ctx, w);
         if (!m68k_window_detach(ctx, w, window_closes_next(ctx, next, o, method),
                                 &closed->port, &closed->kept))
             return FALSE;
@@ -1546,6 +1588,7 @@ static IPTR do_method(struct M68KEmuContext *ctx, ULONG mo, Object *o, ULONG mms
         r = win ? SetGadgetAttrsA((struct Gadget *)o, win, req, t) : SetAttrsA(o, t);
         FreeVec(t);
         user_data_out(ctx, &user, mo);
+        m68k_string_object_out(ctx, bobj_of(ctx, mo));
         break;
     }
     case OM_GET:
@@ -1611,6 +1654,20 @@ static IPTR do_method(struct M68KEmuContext *ctx, ULONG mo, Object *o, ULONG mms
         r = DoMethod(o, WM_HANDLEINPUT, &code);
         if (mcode)
             m68k_write16(ctx, mcode, (UWORD)code);
+        /* The user may have typed in a string gadget of the window. A hook
+           of the program can have disposed the object meanwhile. The class
+           knows the window, also if the program never asked for it. */
+        if (shadow_lookup(ctx, mo) == o)
+        {
+            Class *cl = OCLASS(o);
+            IPTR value = 0;
+            struct opGet get = { OM_GET, WINDOW_Window, &value };
+
+            while (cl && (!cl->cl_ID || strcmp((const char *)cl->cl_ID, "window.class")))
+                cl = cl->cl_Super;
+            if (cl && CoerceMethodA(cl, o, (Msg)&get))
+                m68k_string_objects_out(ctx, (const struct Window *)value);
+        }
         return (ULONG)r;
     }
     case WM_NEWPREFS:
@@ -1730,6 +1787,8 @@ static IPTR thunk_boopsi_dispatch(struct M68KEmuContext *ctx, void *cpu)
         native_super_list(ctx, super, nmsg);
         r = CoerceMethodA(super, no, nmsg);
         window_super_finish(ctx, mo, no, method, &closed);
+        if (method == OM_SET || method == OM_UPDATE)
+            m68k_string_object_out(ctx, bobj_of(ctx, mo));
         if (method == OM_NEW)
             return m68k_object_new(ctx, (Object *)r, class_rec(ctx, super) ? (Class *)no : NULL);
         return (ULONG)r;
@@ -1783,7 +1842,10 @@ static IPTR thunk_boopsi_dispatch(struct M68KEmuContext *ctx, void *cpu)
                     return mo;
                 }
                 if (id != OM_NEW && id != OM_NOTIFY)
+                {
                     user_data_out(ctx, &user, mo);
+                    m68k_string_object_out(ctx, bobj_of(ctx, mo));
+                }
                 return (ULONG)r;
             }
             case OM_GET:

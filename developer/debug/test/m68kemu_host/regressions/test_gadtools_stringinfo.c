@@ -92,6 +92,7 @@ struct NewGadget {
 
 #define IDCMP_IDCMPUPDATE (1UL << 23)
 #define update_tags_out(ctx, imsg, w) 0   /* under test in intuimessage-reply-port */
+#define window_strings_out(ctx, w) ((void)(w))   /* under test in intuimessage-reply-port */
 #define M68K_GADGET_WALK 256
 static struct Gadget button_object;   /* a gadget object of the program, and its stand-in */
 static ULONG button_addr;

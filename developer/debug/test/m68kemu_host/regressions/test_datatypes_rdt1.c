@@ -33,6 +33,7 @@
 
 typedef uint8_t UBYTE; typedef uint16_t UWORD; typedef int16_t WORD; typedef uint32_t ULONG; typedef int32_t LONG;
 typedef const char *CONST_STRPTR;
+typedef uint8_t *STRPTR;
 typedef uintptr_t IPTR; typedef int BOOL; typedef void *APTR; typedef intptr_t BPTR;
 #define TRUE 1
 #define FALSE 0
@@ -110,7 +111,10 @@ struct M68KEmuContext {
     struct M68KBoopsiObj { ULONG m68k; APTR native; ULONG strbuf, strsize, boxbuf, boxsize; APTR owned[8];
                            ULONG dt_bmh, dt_colors, dt_colorsize, dt_bm[2];
                            ULONG dt_palette[2], dt_palettesize[2]; BOOL dt_object;
-                           ULONG dt_planes[2], dt_planesize[2]; UBYTE dt_own[2]; } bobjs[M68KEMU_MAX_BOBJS];
+                           ULONG dt_planes[2], dt_planesize[2]; UBYTE dt_own[2];
+                           ULONG strinfo; UWORD strinfo_chars;
+                           APTR str_class, str_info; STRPTR str_buffer, str_undo; } bobjs[M68KEMU_MAX_BOBJS];
+    UWORD strinfo_top;
     struct M68KClassRec { struct M68KEmuContext *ctx; ULONG m68k; struct IClass *native; ULONG body; char *id; } m68kclasses[M68KEMU_CLASS_BLOCK];
     struct M68KClassRec *m68kclass_more[M68KEMU_CLASS_BLOCKS - 1];
     UWORD num_m68kclasses;
@@ -205,6 +209,13 @@ static ULONG shadow_create_by_name(struct M68KEmuContext *c, const char *name, v
 }
 static int syncs;
 static void shadow_sync(struct M68KEmuContext *c, const struct M68KStructLayout *l, ULONG a, void *n) { (void)c; (void)l; (void)a; (void)n; syncs++; }
+
+/* A datatype object is no string gadget: those are under test in string-objects. */
+struct StringInfo { STRPTR Buffer, UndoBuffer; WORD MaxChars; };
+static const struct StringInfo *string_info(const Object *o) { (void)o; return NULL; }
+#define M68K_SIZEOF_STRINGINFO 0
+#define gt_strinfo_stride(chars) (chars)
+#define m68k_string_object_out(ctx, b) ((void)(b))
 
 static APTR native_handles[1];
 

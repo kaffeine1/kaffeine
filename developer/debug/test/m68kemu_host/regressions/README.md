@@ -1492,6 +1492,32 @@ memory. The doubles draw nothing and no input handler runs. The class, method
 and datatype fixtures check that an object leaves its window before its
 class sees `OM_DISPOSE`.
 
+## StringInfo of string gadget objects
+
+```sh
+make -C developer/debug/test/m68kemu_host test-string-objects
+make -C developer/debug/test/m68kemu_host test-string-objects-sanitize
+```
+
+The C fixture runs `m68k_object_of()`, the functions that copy a `StringInfo`
+and the `WM_HANDLEINPUT` arm of `do_method()` on models of the classes, the
+objects and a window's list. It checks the layout behind the stand-in, the
+addresses a program may keep, a button, a class of the program with data of
+its own, and creation with short memory or a full object table. No list is
+read before an object has had a copy, and the search in the object table goes
+as far as the last one that did. Buffers are
+the class's, the program's or none, with a `MaxChars` of 0 or below, and one
+raised or lowered later. Text typed during `WM_HANDLEINPUT` must be in
+`Buffer` when it returns, also when the program never asked for the window.
+The window can close and its object can go meanwhile.
+
+A freed object still in the list has its class, its `SpecialInfo` or a buffer
+changed. Its copy must stay, none of its buffers may be read, and a string
+behind it is still copied. The memory of the object itself stays readable in
+the model. A freed object in no list must not be read. A list that is a ring
+and one longer than the bound must both end. The runner has a time limit.
+The sanitizer target reports the reads. No native class and no 68k code runs.
+
 ## GadTools menu strips
 
 ```sh
@@ -1646,7 +1672,12 @@ destructor still runs is not freed. An object of another class that a 68k class
 answers with, new or shared, keeps its stand-in and its tag data.
 `GA_UserData` given to `NewObjectA`, `SetAttrsA`, `SetGadgetAttrsA` or an
 `OM_SET` method must be in the stand-in as the program gave it, and a value
-stored there by the program or its class must stay. Sanitized runs disable leak
+stored there by the program or its class must stay. A string gadget must show
+a text set by each of these calls in its `StringInfo` at the same address,
+also when the object handed to the bridge is of a 68k class with data of its
+own. What such a class does in its dispatcher is under test in
+`test-guest-objects`. A `STRINGA_Buffer` of the
+program is named there and not copied. Sanitized runs disable leak
 detection by default; `ASAN_OPTIONS` can override it. These focused checks do
 not run native `intuition.library` or any 68k code.
 
@@ -1699,6 +1730,10 @@ For `GA_Previous`, the native class double reads and writes a native pointer.
 The fixture checks the big-endian list head and adjacent canary on success
 and failure, the old successor in both layouts, a mapped predecessor, invalid
 heads and a fresh `OM_NEW` message sent to a superclass.
+A 68k class sends `OM_SET` and `OM_UPDATE` to its superclass, in a message of
+its own and as the one it was given. When that call returns, the `StringInfo`
+copy of the object must have been brought up to date, after the native class
+took the attributes. The copy is a recorder here; `test-class-layout` runs it.
 Use `--prepare-only` to extract the source without running the compiler.
 
 The class hook fixture also passes native image and gadget methods to a
@@ -1966,6 +2001,10 @@ also for an address below 4 GB. Message, tags and text are one block that the
 reply frees.
 The filter double reads the gadget of an `IDCMP_GADGETDOWN` message as
 GadTools does; one that is neither in the window nor mapped must not reach it.
+A message brings the texts of the string gadget objects in its window when the
+program takes it, not when it is published. The window is read before a
+requester ends, which can move or reuse the entry of the message. `CloseWindow`
+brings the texts before the native window goes.
 The program clears the second window's `UserPort` while its input is
 still on the native queue, then closes it with or without first calling
 `ModifyIDCMP(window, 0)`. Only the first window's input remains on the
@@ -2577,6 +2616,9 @@ and one opened at the same address keeps its own. A keyboard read on the
 class window's own `UserPort` refuses the close; one on a port the
 program made or another window uses does not, and native close must not
 find that port on the Window. The fixture does not run 68k code.
+The texts of string gadget objects are copied before `WM_CLOSE` and
+`WM_ICONIFY` close the window, also through a class of the program, and not
+for `OM_DISPOSE`.
 
 The `Wait`, `WaitPort` and `GetMsg` thunks show how the closing task
 can consume the read reply. `RawKeyConvert` runs with and without a

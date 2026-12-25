@@ -2695,6 +2695,7 @@ static IPTR thunk_intuition_CloseWindow(struct M68KEmuContext *ctx, void *cpu)
         }
         strip_detach_window(ctx, w);
         m68k_write32(ctx, mw + M68K_WIN_MENUSTRIP, 0);
+        m68k_string_objects_out(ctx, w);
         window_close_native(ctx, w);
         requesters_close_window(ctx, mw);
         m68k_layer_release(ctx, mw);
@@ -3013,6 +3014,20 @@ static ULONG message_gadget_m68k(struct M68KEmuContext *ctx, const struct IntuiM
     return mg;
 }
 
+/* The string gadget objects in the window of a message, if the program
+   knows the window. */
+static void window_strings_out(struct M68KEmuContext *ctx, const struct Window *w)
+{
+    if (!ctx->strinfo_top) return;
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (!ctx->shadow_map[i].saved_addr_only && ctx->shadow_map[i].type == M68K_SHADOW_WINDOW &&
+            ctx->shadow_map[i].native_ptr == w)
+        {
+            m68k_string_objects_out(ctx, w);
+            return;
+        }
+}
+
 /* the program's view of a message: IntuiMessage layout, window and gadget
    named by their m68k addresses; ReplyMsg/GT_ReplyIMsg drop it again */
 static ULONG imsg_to_m68k(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
@@ -3027,6 +3042,7 @@ static ULONG imsg_to_m68k(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
     for (UWORD s = 0; s < ctx->num_shadows; s++)
         if (ctx->shadow_map[s].native_ptr == (void *)imsg->IDCMPWindow && ctx->shadow_map[s].type == 1)
             { m68k_win = ctx->shadow_map[s].m68k_addr; break; }
+    if (!ctx->publishing) window_strings_out(ctx, imsg->IDCMPWindow);
     const BOOL update = imsg->Class == IDCMP_IDCMPUPDATE;
     const ULONG mtags = update ? update_tags_out(ctx, imsg, m68k_win ? imsg->IDCMPWindow : NULL) : 0;
     ULONG mi = shadow_create(ctx, shadow_find_layout("IntuiMessage"), imsg);
@@ -3841,9 +3857,13 @@ static void idcmp_collected(struct M68KEmuContext *ctx, ULONG mi)
     for (UWORD i = 0; i < ctx->num_shadows; i++)
         if (ctx->shadow_map[i].m68k_addr == mi && ctx->shadow_map[i].idcmp_owed)
         {
+            struct IntuiMessage *imsg = ctx->shadow_map[i].native_ptr;
+            const struct Window *w = imsg->IDCMPWindow;
+
             ctx->shadow_map[i].idcmp_owed = FALSE;
-            requester_end_on_gadgetup(ctx, ctx->shadow_map[i].native_ptr);
+            requester_end_on_gadgetup(ctx, imsg);
             gadget_strinfo_sync(ctx);
+            window_strings_out(ctx, w);
             if (ctx->num_gadmap) gadgets_sync_back(ctx);
             return;
         }
@@ -8831,7 +8851,8 @@ static BOOL gadget_attached(const struct M68KEmuContext *ctx, const struct Gadge
     return FALSE;
 }
 
-/* Bound for a walk over the links in the program's memory */
+/* Bound for a walk over the links in the program's memory, or over those of
+   a window's native list that can hold a gadget that is gone */
 #define M68K_GADGET_WALK (M68KEMU_MAX_GADGETS + M68KEMU_MAX_BOBJS)
 
 static BOOL window_names_gadget(struct M68KEmuContext *ctx, ULONG mw, ULONG mg)
@@ -10924,7 +10945,7 @@ static IPTR thunk_gadtools_GT_ReplyIMsg_t(struct M68KEmuContext *ctx, void *cpu)
    TABCYCLE as "free GadgetRender/SelectRender" and loses its stack on NULL. */
 #define GT_MIRROR_FLAGS(f) ((UWORD)((f) & ~(GFLG_EXTENDED | GFLG_STRINGEXTEND | GFLG_TABCYCLE)))
 
-static ULONG gt_strinfo_stride(ULONG maxc)
+ULONG gt_strinfo_stride(ULONG maxc)
 {
     return (maxc + 1) & ~1UL;
 }
@@ -10982,6 +11003,63 @@ static void gt_strinfo_sync_one(struct M68KEmuContext *ctx, ULONG i)
     strinfo_numbers_out(ctx, msi, si);
     strinfo_text_out(ctx, mbuf, buffer, maxc);
     strinfo_text_out(ctx, mundo, undo, maxc);
+}
+
+/* Bring the StringInfo behind a string gadget object's stand-in up to date.
+   The object can be freed already if it was found in a window's list. So
+   compare what was recorded at creation in this order, and take no pointer
+   from an object that differs. A buffer of the program is named, not copied. */
+void m68k_string_object_out(struct M68KEmuContext *ctx, const struct M68KBoopsiObj *b)
+{
+    const struct StringInfo *si;
+    ULONG own[2], chars;
+
+    if (!b || !b->strinfo || (APTR)OCLASS(b->native) != b->str_class ||
+        ((const struct Gadget *)b->native)->SpecialInfo != b->str_info)
+        return;
+    si = (const struct StringInfo *)b->str_info;
+    const STRPTR text[2] = { si->Buffer, si->UndoBuffer }, known[2] = { b->str_buffer, b->str_undo };
+    for (int i = 0; i < 2; i++)
+    {
+        const IPTR offset = (IPTR)text[i] - (IPTR)ctx->mem;
+
+        own[i] = text[i] && offset < ctx->mem_size ? (ULONG)offset : 0;
+        if (text[i] && !own[i] && text[i] != known[i])
+            return;
+    }
+    const WORD maxc = si->MaxChars;
+    strinfo_numbers_out(ctx, b->strinfo, si);
+    chars = maxc > 0 ? maxc : 1;
+    if (chars > b->strinfo_chars) chars = b->strinfo_chars;
+    for (int i = 0; i < 2; i++)
+    {
+        const ULONG copy = b->strinfo + M68K_SIZEOF_STRINGINFO + i * gt_strinfo_stride(b->strinfo_chars);
+
+        m68k_write32(ctx, b->strinfo + (i ? M68K_SI_UNDOBUFFER : M68K_SI_BUFFER), own[i] ? own[i] : copy);
+        if (!own[i]) strinfo_text_out(ctx, copy, text[i], chars);
+    }
+    m68k_write16(ctx, b->strinfo + M68K_SI_MAXCHARS, own[0] ? (UWORD)maxc : b->strinfo_chars);
+}
+
+/* The same for the objects in a window's native list. A freed gadget can
+   still be linked there, and the list can be a ring. So walk it once, with a
+   bound, and look each address up among the recorded ones before reading
+   more than its link. An entry that is not what was recorded says nothing
+   about those behind it. */
+void m68k_string_objects_out(struct M68KEmuContext *ctx, const struct Window *w)
+{
+    const struct Gadget *g;
+
+    if (!w || !ctx->strinfo_top)
+        return;
+    g = w->FirstGadget;
+    for (ULONG guard = 0; g && guard < M68K_GADGET_WALK; guard++, g = g->NextGadget)
+        for (UWORD i = 0; i < ctx->strinfo_top; i++)
+            if (ctx->bobjs[i].strinfo && ctx->bobjs[i].native == g)
+            {
+                m68k_string_object_out(ctx, &ctx->bobjs[i]);
+                break;
+            }
 }
 
 static void gt_strinfo_sync_gadget(struct M68KEmuContext *ctx, ULONG mg)

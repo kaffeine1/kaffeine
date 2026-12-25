@@ -17,7 +17,8 @@
     its own 68k class made that stand-in during the construction. A button
     that a 68k class answers with keeps its stand-in and tag data. The
     GA_UserData a program gives is in the gadget's stand-in as it was given,
-    and what the program stores there itself stays.
+    and what the program stores there itself stays. The StringInfo of a string
+    gadget follows each call that sets attributes, at the same address.
 */
 #include <cstdarg>
 #include <cstddef>
@@ -36,8 +37,10 @@ using UBYTE = uint8_t;
 using IPTR = uintptr_t;
 using BOOL = int;
 using APTR = void *;
+using STRPTR = UBYTE *;
 using CONST_STRPTR = const char *;
 #include "previous.inc"
+#include "string_tags.inc"
 
 #define TRUE 1
 #define FALSE 0
@@ -62,12 +65,21 @@ typedef struct IClass Class;
 struct _Object { void *o_Node[2]; Class *o_Class; };
 typedef struct _Object Object;
 #define OCLASS(o) ((reinterpret_cast<_Object *>(o) - 1)->o_Class)   /* as AROS: the header is before the object */
-struct Gadget { WORD LeftEdge, TopEdge, Width, Height; UWORD Flags; UWORD GadgetID; APTR UserData; };
+struct Gadget { WORD LeftEdge, TopEdge, Width, Height; UWORD Flags; UWORD GadgetID; APTR UserData; APTR SpecialInfo; };
+struct StringInfo
+{
+    STRPTR Buffer, UndoBuffer;
+    WORD BufferPos, MaxChars, DispPos, UndoPos, NumChars, DispCount, CLeft, CTop;
+    int32_t LongInt;
+};
+struct StringObject { Gadget g; StringInfo si; UBYTE text[16], undo[16]; };
 
 struct M68KBoopsiObj { ULONG m68k; APTR native; ULONG strbuf, strsize, boxbuf, boxsize; APTR owned[8];
                        ULONG dt_bmh, dt_colors, dt_colorsize, dt_bm[2];
                        ULONG dt_palette[2], dt_palettesize[2]; BOOL dt_object;
-                       ULONG dt_planes[2], dt_planesize[2]; UBYTE dt_own[2]; };   /* dt_*: RDT1/RDT2, unused by these classes */
+                       ULONG dt_planes[2], dt_planesize[2]; UBYTE dt_own[2];
+                       ULONG strinfo; UWORD strinfo_chars;
+                       APTR str_class, str_info; STRPTR str_buffer, str_undo; };   /* dt_*: RDT1/RDT2, unused by these classes */
 struct M68KEmuContext
 {
     UBYTE *mem;
@@ -81,6 +93,7 @@ struct M68KEmuContext
     } shadow_map[64];
     UWORD num_shadows;
     M68KBoopsiObj bobjs[M68KEMU_MAX_BOBJS];
+    UWORD strinfo_top;
     ULONG m68k_sysbase;
     ULONG gobjs[M68KEMU_GOBJ_BLOCK];   /* used when guest-owned BOOPSI helpers are also present */
     ULONG *gobj_more[M68KEMU_GOBJ_BLOCKS - 1];
@@ -109,7 +122,7 @@ static M68KClassRec *class_rec(M68KEmuContext *, Class *cl)
 }
 
 static UBYTE arena[0x10000];
-static M68KEmuContext ctx = { arena, sizeof(arena), 0, 0, "test", {}, 0, {}, 0, {}, {}, 0, 0, 0, 0, 0 };
+static M68KEmuContext ctx = { arena, sizeof(arena), 0, 0, "test", {}, 0, {}, 0, 0, {}, {}, 0, 0, 0, 0, 0 };
 static M68KTaskState ts;
 static M68KTaskState *m68k_ts(M68KEmuContext *) { return &ts; }
 struct Task;
@@ -183,14 +196,27 @@ static Object *(*answer)();
    object's gadget structure in the same call. */
 static bool ignored;
 static ULONG class_stores;
+/* strgclass copies a text into its buffer, which the program can replace. */
+static void string_set(StringObject *s, const TagItem *t)
+{
+    for (; t && t->ti_Tag != TAG_DONE; t++)
+        if (t->ti_Tag == STRINGA_Buffer)
+            s->si.Buffer = reinterpret_cast<STRPTR>(t->ti_Data);
+        else if (t->ti_Tag == STRINGA_TextVal)
+            std::snprintf(reinterpret_cast<char *>(s->si.Buffer), s->si.MaxChars, "%s",
+                          reinterpret_cast<const char *>(t->ti_Data));
+}
 static void gadget_set(Object *o, const TagItem *t)
 {
+    const TagItem *tags = t;
     Class *cl = o ? OCLASS(o) : nullptr;
     while (cl && !(cl->cl_ID && !std::strcmp(cl->cl_ID, "gadgetclass")))
         cl = cl->cl_Super;
     for (; cl && !ignored && t && t->ti_Tag != TAG_DONE; t++)
         if (t->ti_Tag == GA_UserData)
             reinterpret_cast<Gadget *>(o)->UserData = reinterpret_cast<APTR>(t->ti_Data);
+    if (cl && reinterpret_cast<Gadget *>(o)->SpecialInfo)
+        string_set(reinterpret_cast<StringObject *>(o), tags);
     if (class_stores)
         m68k_write32(&ctx, m68k_object_of(&ctx, o) + G_USERDATA, class_stores);
 }
@@ -366,6 +392,50 @@ static void check_user_data(const Class *cl)
     thunk(m68k_DisposeObject, mo);
 }
 
+/* The program keeps the addresses it read once. The class of the program has
+   8 bytes of data behind the body. */
+static void check_string(const Class *cl, ULONG data)
+{
+    constexpr ULONG text = 0x2600, own = 0x2680, message = 0x2500, list = 0x2480;
+    auto set = [&](const char *s) {
+        std::snprintf(reinterpret_cast<char *>(arena + text), 32, "%s", s);
+        m68k_write32(&ctx, list, STRINGA_TextVal);
+        m68k_write32(&ctx, list + 4, text);
+        m68k_write32(&ctx, list + 8, TAG_DONE);
+        return list;
+    };
+    const ULONG mo = (ULONG)thunk(m68k_NewObjectA, cl->m68k, 0, set("new"));
+    const ULONG info = m68k_read32(&ctx, mo + G_SPECIALINFO), buffer = m68k_read32(&ctx, info);
+    auto shows = [&](const char *s) {
+        return m68k_read32(&ctx, mo + G_SPECIALINFO) == info && m68k_read32(&ctx, info) == buffer &&
+               !std::strcmp(reinterpret_cast<char *>(arena + buffer), s);
+    };
+
+    CHECK(mo && info == mo + O_BODY + data && shows("new"));
+    std::memset(arena + mo + O_BODY, 0xc3, data);
+    thunk(m68k_SetAttrsA, mo, set("attrs"));
+    CHECK(shows("attrs"));
+    thunk(m68k_SetGadgetAttrsA, mo, 0, 0, set("gadget"));
+    CHECK(shows("gadget"));
+    for (ULONG method : { OM_SET, OM_UPDATE })
+    {
+        const char *value = method == OM_SET ? "method" : "update";
+
+        m68k_write32(&ctx, message, method);
+        m68k_write32(&ctx, message + 4, set(value));
+        set_method(&ctx, mo, next_native, message, nullptr, nullptr);
+        CHECK(shows(value));
+    }
+
+    std::memset(arena + own, 'x', 4);
+    m68k_write32(&ctx, list, STRINGA_Buffer);
+    m68k_write32(&ctx, list + 4, own);
+    thunk(m68k_SetAttrsA, mo, list);
+    CHECK(m68k_read32(&ctx, mo + G_SPECIALINFO) == info && m68k_read32(&ctx, info) == own);
+    CHECK(!std::strcmp(reinterpret_cast<char *>(arena + buffer), "update") && all(mo + O_BODY, data, 0xc3));
+    thunk(m68k_DisposeObject, mo);
+}
+
 static Object *same_button() { return static_cast<Object *>(shadow_lookup(&ctx, inner).p); }
 
 int main()
@@ -416,7 +486,7 @@ int main()
     std::free(reinterpret_cast<_Object *>(next_native) - 1);
 
     /* the same for a native gadget of a 68k gadget class: the mirror is written, the 68k data behind it kept */
-    Gadget gd = { 10, 20, 100, 30, 0x0004, 42, nullptr };
+    Gadget gd = { 10, 20, 100, 30, 0x0004, 42, nullptr, nullptr };
     next_native = native_object(&mygad, sizeof(Gadget), &gd);
     mo = thunk(m68k_NewObjectA, 0x0f00, 0, 0x2000);
     CHECK(mo && last_alloc == O_HEADER + 72);
@@ -520,6 +590,22 @@ int main()
         check_user_data(cl);
     }
     std::free(reinterpret_cast<_Object *>(next_native) - 1);
+
+    static Class strg = { &gadgetclass, "strgclass", 0x0fc0 }, mystring = { nullptr, nullptr, 0x0ec0 };
+    CHECK(make_class(&mystring, &strg, 8, &off_g) == O_BODY + 8 && off_g == O_BODY);
+    shadow_register(&ctx, 0x0fc0, &strg, 32);
+    shadow_register(&ctx, 0x0ec0, &mystring, 32);
+    for (Class *cl : { &strg, &mystring })
+    {
+        next_native = native_object(cl, sizeof(StringObject));
+        auto *s = reinterpret_cast<StringObject *>(next_native);
+        s->g.SpecialInfo = &s->si;
+        s->si.Buffer = s->text;
+        s->si.UndoBuffer = s->undo;
+        s->si.MaxChars = sizeof(s->text);
+        check_string(cl, cl == &mystring ? 8 : 0);
+        std::free(reinterpret_cast<_Object *>(next_native) - 1);
+    }
     for (int i = 0; i < M68KEMU_GOBJ_BLOCKS - 1; i++) { FreeVec(ctx.gobj_more[i]); ctx.gobj_more[i] = nullptr; }
     std::printf("m68kemu class layout: %u checks, 0 failed\n", checks);
 }
