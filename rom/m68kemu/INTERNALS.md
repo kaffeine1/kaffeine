@@ -2085,7 +2085,13 @@ layer returns the copy its creator made.
   `InitRastPort`, `GetBitMapAttr`, `UpdateBitMap`, `ChangeVPBitMap`.
   `FreeBitMap` frees only the guest BitMap that `AllocBitMap` returned, with
   its registry entry and its guest structure; any other argument is not passed
-  to the native call. `UpdateBitMap` forwards only HIDD BitMaps
+  to the native call. `AllocRaster` reads the width and the height as words.
+  This is a choice: the SFD file of the NDK has words, and so has the GCC
+  inline header, and a program compiled with that one may leave the upper half
+  of each register dirty, while the autodoc and the headers of the NDK have
+  longs. Limit: a width or height that does not fit in 16 bits is cut, and the
+  plane is smaller than the program asked for. `FreeRaster` takes 16 bits for
+  both in the autodoc as well. `UpdateBitMap` forwards only HIDD BitMaps
   (`HIDD_BM_PAD_MAGIC`), refreshes mirrored screen planes via
   `planar_refresh()`, and ignores non-HIDD planar BitMaps and NULL.
   `ChangeVPBitMap` forwards only a native ViewPort (handle or type-6 ViewPort

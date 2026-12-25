@@ -63,6 +63,7 @@ def prepare(source, output):
                    *rows, '    { 0, NULL }', '};']
 
     output.mkdir(parents=True)
+    raster.append(extract_function(thunks, 'thunk_gfx_InitBitMap_m'))
     parts = {
         'constants.inc': macros + [region],
         'chip-init.inc': [initializer],

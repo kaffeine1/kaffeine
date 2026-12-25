@@ -12766,13 +12766,15 @@ static IPTR thunk_gfx_InitRastPort_m(struct M68KEmuContext *ctx, void *cpu)
     return 0;
 }
 
+/* -390: InitBitMap(A0=bm, D0=depth, D1=width, D2=height): a byte and two
+   words. The rest of each register is whatever the program left there. */
 static IPTR thunk_gfx_InitBitMap_m(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG mb = THUNK_A(0);
 
     if (!m68k_in_mem(ctx, mb, 40) || shadow_lookup(ctx, mb))
         return 0;
-    m68k_write16(ctx, mb, (UWORD)(((THUNK_D(1) + 15) >> 4) << 1));   /* BytesPerRow */
+    m68k_write16(ctx, mb, (UWORD)((((UWORD)THUNK_D(1) + 15) >> 4) << 1)); /* BytesPerRow */
     m68k_write16(ctx, mb + 2, (UWORD)THUNK_D(2));                     /* Rows */
     ctx->mem[mb + 4] = 0;                                             /* Flags */
     ctx->mem[mb + 5] = (UBYTE)THUNK_D(0);                             /* Depth */
@@ -13091,10 +13093,14 @@ static IPTR thunk_gfx_AllocSpriteDataA_m(struct M68KEmuContext *ctx, void *cpu)
 /* -492: AllocRaster(D0=width, D1=height) -> D0=plane. The program writes
    the plane itself and names it in a BitMap, so it is chip memory of its
    own, of the size native AllocRaster() asks AllocMem() for. Like there,
-   the plane is not cleared. */
+   the plane is not cleared. Both sizes are read as words. The SFD file of
+   the NDK has words, and so has the GCC inline header: a program compiled
+   with that one may leave the upper half of each register as it was. The
+   autodoc and the headers of the NDK have longs. A size above 65535 is cut.
+   FreeRaster() takes words in the SFD file and in the autodoc. */
 static IPTR thunk_gfx_AllocRaster_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    ULONG size = RASSIZE(THUNK_D(0), THUNK_D(1));
+    ULONG size = RASSIZE((UWORD)THUNK_D(0), (UWORD)THUNK_D(1));
 
     return size ? M68KEmu_HeapAlloc(ctx, size, MEMF_CHIP) : 0;
 }
@@ -13106,7 +13112,7 @@ static IPTR thunk_gfx_FreeRaster_m(struct M68KEmuContext *ctx, void *cpu)
     ULONG plane = THUNK_A(0);
 
     if (plane)
-        M68KEmu_HeapFree(ctx, plane, RASSIZE(THUNK_D(0), THUNK_D(1)));
+        M68KEmu_HeapFree(ctx, plane, RASSIZE((UWORD)THUNK_D(0), (UWORD)THUNK_D(1)));
     return 0;
 }
 
