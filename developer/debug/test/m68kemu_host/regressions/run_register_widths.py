@@ -17,6 +17,7 @@ TABLES = {
     'intuition_manual': (426, 432, 438, 444),
     'exec': (336,),
     'utility_manual': (174, 180),
+    'dos': (414,),
 }
 
 
@@ -39,7 +40,7 @@ def prepare(source, output):
              for name in ('THUNK_A', 'THUNK_D', 'M68K_SIZEOF_SCREEN', 'M68K_GAD_TYPE',
                           'WBENCHSCREEN', 'GTYP_REQGADGET')]
     parts += [extract_function(intern, name) for name in (
-        'm68k_in_mem', 'm68k_read16')]
+        'm68k_to_host', 'm68k_in_mem', 'm68k_read16')]
     for table, vectors in TABLES.items():
         entries = table_entries(text, table)
         parts += [extract_function(thunks, entries[lvo]) for lvo in vectors]

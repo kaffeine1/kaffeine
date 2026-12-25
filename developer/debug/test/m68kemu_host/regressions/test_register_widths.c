@@ -215,6 +215,17 @@ static UBYTE ToLower(ULONG c)
     return c == 'A' ? 'a' : c == 0xC4 ? 0xE4 : 0;
 }
 
+static struct { CONST_STRPTR name; STRPTR buf; ULONG separator; LONG position, size; } split;
+static LONG SplitName(CONST_STRPTR name, ULONG separator, STRPTR buf, LONG position, LONG size)
+{
+    split.name = name;
+    split.separator = separator;
+    split.buf = buf;
+    split.position = position;
+    split.size = size;
+    return 5;
+}
+
 #include "register-widths.inc"
 
 static ULONG call(const struct M68KThunkEntry *table, ULONG lvo, struct Cpu *cpu)
@@ -300,12 +311,30 @@ static void check_characters(void)
     check(call(utility_manual, 180, &cpu) == 0xE4 && character == 0xC4, "ToLower reads the byte without a sign");
 }
 
+static void check_split_name(void)
+{
+    struct Cpu cpu = { .d = { 0, 0x200, 0x12345600 | '/', 0x300, 0x00070004, 0x00010020 } };
+
+    check(call(dos, 414, &cpu) == 5 && split.name == (CONST_STRPTR)memory + 0x200 &&
+          split.buf == (STRPTR)memory + 0x300, "SplitName passes the name and the buffer");
+    check(split.separator == '/', "SplitName reads the separator as a byte");
+    check(split.position == 4, "SplitName reads the position as a word");
+    check(split.size == 0x10020, "SplitName reads the size as a long");
+    cpu.d[4] = 0x1234FFFF;
+    call(dos, 414, &cpu);
+    check(split.position == -1, "SplitName takes -1 in the low word as the end");
+    cpu.d[2] = 0x123456A7;
+    call(dos, 414, &cpu);
+    check(split.separator == 0xA7, "SplitName reads the separator without a sign");
+}
+
 int main(void)
 {
     check_screen_data();
     check_gadget_lists();
     check_signals();
     check_characters();
+    check_split_name();
     printf("register widths: %u checks, %u failures\n", checks, failures);
     return failures != 0;
 }

@@ -6418,6 +6418,17 @@ static IPTR thunk_dos_ScanVars_m(struct M68KEmuContext *ctx, void *cpu)
     return 0;
 }
 
+/* -414: SplitName(D1=name, D2=separator, D3=buf, D4=oldpos, D5=size): the
+   separator is a byte and the position a word, where the native prototype
+   has longs. A position of -1 says there is nothing left. */
+static IPTR thunk_dos_SplitName_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    CONST_STRPTR name = (CONST_STRPTR)m68k_to_host(ctx, THUNK_D(1));
+    STRPTR buf = (STRPTR)m68k_to_host(ctx, THUNK_D(3));
+
+    return (IPTR)SplitName(name, (UBYTE)THUNK_D(2), buf, (WORD)THUNK_D(4), THUNK_D(5));
+}
+
 const struct M68KThunkEntry m68kemu_thunks_dos[] = {
     { 1014, thunk_dos_ScanVars_m },
     { 534, thunk_dos_GetArgStr_m },
@@ -6502,6 +6513,7 @@ const struct M68KThunkEntry m68kemu_thunks_dos[] = {
     { 600, thunk_dos_GetProgramDir },
     { 798, thunk_dos_ReadArgs },
     { 858, thunk_dos_FreeArgs },
+    { 414, thunk_dos_SplitName_m },
     { 0, NULL }
 };
 const ULONG m68kemu_thunks_dos_count = sizeof(m68kemu_thunks_dos) / sizeof(m68kemu_thunks_dos[0]);
