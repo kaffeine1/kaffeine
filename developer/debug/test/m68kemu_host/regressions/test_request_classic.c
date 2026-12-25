@@ -443,6 +443,8 @@ static void imsg_window_out(struct M68KEmuContext *ctx, ULONG mw, const struct I
     (void)imsg;
 }
 
+#define IDCMP_IDCMPUPDATE (1UL << 23)
+#define update_tags_out(ctx, imsg, w) 0   /* under test in intuimessage-reply-port */
 #include "request_classic_thunks.inc"
 
 static IPTR fx_call_regs(ULONG lvo, ULONG *regs)

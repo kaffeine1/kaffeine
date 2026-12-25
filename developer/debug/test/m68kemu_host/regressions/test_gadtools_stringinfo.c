@@ -90,6 +90,8 @@ struct NewGadget {
     APTR  ng_UserData;
 };
 
+#define IDCMP_IDCMPUPDATE (1UL << 23)
+#define update_tags_out(ctx, imsg, w) 0   /* under test in intuimessage-reply-port */
 #include "declarations.inc"
 
 struct M68KEmuContext {

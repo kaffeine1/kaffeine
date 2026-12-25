@@ -53,6 +53,9 @@
 #include <intuition/gadgetclass.h>
 #include <intuition/screens.h>
 #include <intuition/imageclass.h>
+#include <datatypes/datatypesclass.h>
+#include <gadgets/clicktab.h>
+#include <gadgets/colorwheel.h>
 #include <intuition/intuitionbase.h>
 #include <libraries/asl.h>
 #include <graphics/displayinfo.h>
@@ -2842,6 +2845,132 @@ static void imsg_window_out(struct M68KEmuContext *ctx, ULONG mw, const struct I
     }
 }
 
+/* Attributes that are numbers, whatever their value looks like. */
+static BOOL update_number_tag(ULONG tag)
+{
+    switch (tag)
+    {
+        case GA_Left: case GA_RelRight: case GA_Top: case GA_RelBottom:
+        case GA_Width: case GA_RelWidth: case GA_Height: case GA_RelHeight:
+        case GA_ID: case GA_SysGType:
+        case PGA_HorizPot: case PGA_HorizBody: case PGA_VertPot: case PGA_VertBody:
+        case PGA_Total: case PGA_Visible: case PGA_Top:
+        case STRINGA_MaxChars: case STRINGA_BufferPos: case STRINGA_DispPos:
+        case STRINGA_Pens: case STRINGA_ActivePens: case STRINGA_EditModes:
+        case STRINGA_LongVal:
+        case WHEEL_Hue: case WHEEL_Saturation: case WHEEL_Brightness:
+        case WHEEL_Red: case WHEEL_Green: case WHEEL_Blue:
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
+/* The other attributes that native classes report with a pointer in them.
+   One that the program has no address for is left out of the message. */
+static BOOL update_pointer_tag(ULONG tag)
+{
+    return tag == DTA_Title || tag == DTA_ErrorString || tag == DTA_Data || tag == CLICKTAB_NodeClosed;
+}
+
+/* A tag value of an update message. Numbers keep their low 32 bits. A
+   pointer into the program's memory or to something the program has an
+   address for becomes that address, and any other pointer 0. A text has
+   none: what the program knew at its address is gone. Under a tag that is
+   not known, a value that fits in 32 bits passes as a number. */
+static ULONG update_value_out(struct M68KEmuContext *ctx, ULONG tag, IPTR v)
+{
+    ULONG mg;
+
+    if (update_number_tag(tag))
+        return (ULONG)v;
+    if (v >= (IPTR)ctx->mem && v < (IPTR)ctx->mem + ctx->mem_size)
+        return (ULONG)(v - (IPTR)ctx->mem);
+    if (tag == STRINGA_TextVal || tag == DTA_Title || tag == DTA_ErrorString)
+        return 0;
+    if (v && (mg = gadget_m68k(ctx, (APTR)v)))
+        return mg;
+    for (UWORD i = 0; v && i < ctx->num_shadows; i++)
+        if (!ctx->shadow_map[i].saved_addr_only && ctx->shadow_map[i].native_ptr == (APTR)v)
+            return ctx->shadow_map[i].m68k_addr;
+    if (update_pointer_tag(tag))
+        return 0;
+    return v == (IPTR)(ULONG)v || v == (IPTR)(LONG)v ? (ULONG)v : 0;
+}
+
+/* STRINGA_TextVal names the string gadget's own buffer, and the message
+   does not say which gadget that was. The buffer is there as long as its
+   gadget is: look for that one in the window. A buffer in the program's
+   memory needs no copy. */
+static const struct StringInfo *update_text(const struct M68KEmuContext *ctx, const struct Window *w, IPTR text)
+{
+    if (!w || !text || (text >= (IPTR)ctx->mem && text < (IPTR)ctx->mem + ctx->mem_size))
+        return NULL;
+    for (struct Gadget *g = w->FirstGadget; g; g = g->NextGadget)
+        if ((g->GadgetType & GTYP_GTYPEMASK) == GTYP_CUSTOMGADGET)
+            for (Class *cl = OCLASS(g); cl; cl = cl->cl_Super)
+                if (cl->cl_ID && !strcmp((const char *)cl->cl_ID, "strgclass"))
+                {
+                    const struct StringInfo *si = (const struct StringInfo *)g->SpecialInfo;
+
+                    if (si && (IPTR)si->Buffer == text)
+                        return si;
+                    break;
+                }
+    return NULL;
+}
+
+/* IDCMP_IDCMPUPDATE carries the attributes of an ICTARGET_IDCMP object in
+   IAddress, as tags that Intuition frees after the reply. The first time
+   the message is met, make its copy with room for them behind it, and for
+   the text of a string gadget, so that they end with the copy. w is the
+   message's window if the program knows it. Returns the tags' address, or
+   0. */
+static ULONG update_tags_out(struct M68KEmuContext *ctx, struct IntuiMessage *imsg, const struct Window *w)
+{
+    const struct M68KStructLayout *layout = shadow_find_layout("IntuiMessage");
+    struct TagItem *ti, *state = (struct TagItem *)imsg->IAddress;
+    const struct StringInfo *si = NULL;
+    ULONG n = 0, len = 0, size, mi, mt, mtext = 0;
+
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (!ctx->shadow_map[i].saved_addr_only && ctx->shadow_map[i].native_ptr == imsg &&
+            ctx->shadow_map[i].type == layout->shadow_type)
+            return m68k_read32(ctx, ctx->shadow_map[i].m68k_addr + 28);
+    for (; (ti = NextTagItem(&state)); n++)
+        if (ti->ti_Tag == STRINGA_TextVal && !si)
+            si = update_text(ctx, w, ti->ti_Data);
+    while (si && (LONG)len < si->MaxChars && si->Buffer[len]) len++;
+    size = layout->m68k_size + (n + 1) * 8 + (si ? len + 1 : 0);
+    if (!n || !(mi = M68KEmu_HeapAlloc(ctx, size, MEMF_CLEAR)))
+        return 0;
+    if (!shadow_register(ctx, mi, imsg, layout->shadow_type))
+    {
+        M68KEmu_HeapFree(ctx, mi, size);
+        return 0;
+    }
+    mt = mi + layout->m68k_size;
+    if (si)
+    {
+        mtext = mt + (n + 1) * 8;
+        memcpy(ctx->mem + mtext, si->Buffer, len);
+        ctx->mem[mtext + len] = 0;
+    }
+    state = (struct TagItem *)imsg->IAddress;
+    while ((ti = NextTagItem(&state)))
+    {
+        const ULONG value = si && ti->ti_Tag == STRINGA_TextVal && (APTR)ti->ti_Data == si->Buffer
+                            ? mtext : update_value_out(ctx, ti->ti_Tag, ti->ti_Data);
+
+        m68k_write32(ctx, mt, ti->ti_Data && !value && update_pointer_tag(ti->ti_Tag) ? TAG_IGNORE : ti->ti_Tag);
+        m68k_write32(ctx, mt + 4, value);
+        mt += 8;
+    }
+    m68k_write32(ctx, mt, TAG_DONE);
+    m68k_write32(ctx, mt + 4, 0);
+    return mi + layout->m68k_size;
+}
+
 /* the program's view of a message: IntuiMessage layout, window and gadget
    named by their m68k addresses; ReplyMsg/GT_ReplyIMsg drop it again */
 static ULONG imsg_to_m68k(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
@@ -2851,16 +2980,18 @@ static ULONG imsg_to_m68k(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
     /* Publication leaves the program's gadgets to idcmp_collected(). */
     if (!ctx->publishing) gadget_strinfo_sync(ctx);
 
-    ULONG mi = shadow_create(ctx, shadow_find_layout("IntuiMessage"), imsg);
-    if (!mi) return 0;
-    m68k_write16(ctx, mi + 18, 52);     /* mn_Length: the size of this copy, not the native one */
-    m68k_write32(ctx, mi + 14, imsg_reply_port(ctx, imsg->ExecMessage.mn_ReplyPort));
-
     /* IDCMPWindow — reverse lookup for the window shadow */
     ULONG m68k_win = 0;
     for (UWORD s = 0; s < ctx->num_shadows; s++)
         if (ctx->shadow_map[s].native_ptr == (void *)imsg->IDCMPWindow && ctx->shadow_map[s].type == 1)
             { m68k_win = ctx->shadow_map[s].m68k_addr; break; }
+    const BOOL update = imsg->Class == IDCMP_IDCMPUPDATE;
+    const ULONG mtags = update ? update_tags_out(ctx, imsg, m68k_win ? imsg->IDCMPWindow : NULL) : 0;
+    ULONG mi = shadow_create(ctx, shadow_find_layout("IntuiMessage"), imsg);
+    if (!mi) return 0;
+    m68k_write16(ctx, mi + 18, 52);     /* mn_Length: the size of this copy, not the native one */
+    m68k_write32(ctx, mi + 14, imsg_reply_port(ctx, imsg->ExecMessage.mn_ReplyPort));
+
     m68k_write32(ctx, mi + M68K_IMSG_IDCMPWINDOW, m68k_win);
     /* the generated layout leaves out the fields between IAddress and
        IDCMPWindow: programs hit-test with MouseX/MouseY and tell double
@@ -2876,10 +3007,11 @@ static ULONG imsg_to_m68k(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
         m68k_write16(ctx, m68k_win + M68K_WIN_MOUSEY, (UWORD)imsg->IDCMPWindow->MouseY);
         m68k_write16(ctx, m68k_win + M68K_WIN_MOUSEX, (UWORD)imsg->IDCMPWindow->MouseX);
     }
-    /* IAddress (offset 28): a gadget message names the program's own gadget */
+    /* IAddress (offset 28): a gadget message names the program's own
+       gadget, an update message its tags */
     {
-        ULONG mg = gadget_m68k(ctx, imsg->IAddress);
-        if (mg) m68k_write32(ctx, mi + 28, mg);
+        ULONG mg = update ? mtags : gadget_m68k(ctx, imsg->IAddress);
+        if (mg || update) m68k_write32(ctx, mi + 28, mg);
         if (ctx->num_gadmap && !ctx->publishing) gadgets_sync_back(ctx);
         if ((imsg->Class == IDCMP_MENUPICK || imsg->Class == IDCMP_MENUVERIFY) && ctx->num_menumap)
             menus_sync_back(ctx);

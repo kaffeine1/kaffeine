@@ -1925,6 +1925,14 @@ its requester ends. A nearly full table publishes nothing and leaves
 `GetMsg` the last entry. A program port survives a window whose
 `UserPort` was overwritten.
 Input and notification copies give their own length.
+An `IDCMP_IDCMPUPDATE` message shows its tags in the program's format,
+with numbers, known and unknown pointers, whether it is published, taken or
+read through GadTools. Tags known to be numbers keep values that look like
+addresses. Tags known to be pointers never pass a native address on: without
+one of the program's the item is `TAG_IGNORE`. The text of a string gadget
+follows the tags while the gadget is in the window; otherwise its tag is 0,
+also for an address below 4 GB. Message, tags and text are one block that the
+reply frees.
 The program clears the second window's `UserPort` while its input is
 still on the native queue, then closes it with or without first calling
 `ModifyIDCMP(window, 0)`. Only the first window's input remains on the

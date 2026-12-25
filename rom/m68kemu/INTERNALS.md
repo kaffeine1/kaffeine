@@ -3439,6 +3439,22 @@ this mechanism.
    reuse. Discarding a queued verify request clears its window, code
    and qualifier as in Intuition's close drain.
 
+An `IDCMP_IDCMPUPDATE` message carries the attributes of an object with
+`ICTARGET_IDCMP` as a tag list in `IAddress`, which Intuition frees after
+the reply. `update_tags_out()` makes the copy of such a message with room
+for the tags behind it, in one block, and `imsg_to_m68k()` puts their
+address in `IAddress`, never the address of a gadget. A message that is
+met again keeps the tags it has. The attributes in `update_number_tag()`
+keep their low 32 bits, whatever the value. Under any other tag, a pointer
+into the program's memory, to a mapped gadget or to anything else with a
+copy becomes the program's address of it. `DTA_Title`, `DTA_ErrorString`,
+`DTA_Data` and `CLICKTAB_NodeClosed`, the tags in `update_pointer_tag()`,
+never pass a native pointer on. If the program has no address for theirs, the
+item becomes `TAG_IGNORE`. `STRINGA_TextVal` names the string
+gadget's buffer. If the class allocated that, `update_text()` looks for the
+gadget in the message's window, and the text goes behind the tags as it is
+when the message is converted.
+
 `OpenWindow`, `OpenWindowTagList` and system requester windows copy the native
 `IDCMPFlags` to offset 82, including zero. The `ModifyIDCMP` thunk writes back
 the resulting mask. A program can save the opening mask and restore it after
@@ -4136,6 +4152,20 @@ Further limitations visible in the code:
 - On SMP a sender on another CPU may already hold a port pointer when
   the bridge clears `UserPort`. The queue lock protects list operations
   and cannot keep that pointer alive across deletion.
+- In an `IDCMP_IDCMPUPDATE` message `STRINGA_TextVal` is 0 unless the
+  string gadget itself is in the message's window or the buffer is the
+  program's own. The title and the error text of a datatype object are left
+  out unless they lie in the program's memory, because nothing tells how
+  long the class keeps them. If the program frees the object that `DTA_Data`
+  names or the node of `CLICKTAB_NodeClosed` while the message is queued, the
+  item can name whatever has taken that address since.
+- An update message can carry a tag that neither `update_number_tag()` nor
+  `update_pointer_tag()` knows, also one renamed with `ICA_MAP`. Under such a
+  tag a native pointer the program has no address for arrives as 0, but one
+  that fits in 32 bits cannot be told from a number and is passed on as one.
+  A number that falls in the native range of the program's memory, or equals
+  the native address of anything that has a copy, is changed into the
+  program's address.
 - The Window copy leaves `NextWindow`, `FirstRequest`, `DMRequest`,
   `BorderRPort`, `Parent`, `Descendant`, `Pointer`, `WindowPort`, `MessageKey`,
   `CheckMark`, `ScreenTitle`, `ExtData` and `IFont` untranslated and initially
