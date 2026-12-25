@@ -8611,6 +8611,32 @@ static LONG gadget_units(const struct M68KEmuContext *ctx, const struct Gadget *
     return to_native && result > 0x7fff ? 0x7fff : result;
 }
 
+/* The native window of a call that adds gadgets, or NULL when the address
+   is no window's. */
+static struct Window *gadget_window(struct M68KEmuContext *ctx, ULONG mw)
+{
+    return mw == 0xffffffff ? NULL : m68k_windowptr_in(ctx, mw);
+}
+
+/* Link the mapped gadgets, in native order, from the program's
+   Window.FirstGadget or Requester.ReqGadget field. */
+static void gadget_links_sync(struct M68KEmuContext *ctx, ULONG link, const struct Gadget *g)
+{
+    /* A window's list, with its system gadgets, has no fixed length. */
+    for (; g; g = g->NextGadget)
+    {
+        ULONG i = gadget_index(ctx, g);
+        if (i < ctx->num_gadmap)
+        {
+            ULONG mg = ctx->gadmap[i].m68k;
+            m68k_write32(ctx, link, mg);
+            link = mg + M68K_GAD_NEXT;
+            g = (const struct Gadget *)ctx->gadmap[i].native;
+        }
+    }
+    m68k_write32(ctx, link, 0);
+}
+
 /* Translate up to n gadgets of an m68k list (n < 0: all), linked natively */
 static struct Gadget *gadgets_from_m68k(struct M68KEmuContext *ctx, ULONG mg, LONG n)
 {
@@ -9085,6 +9111,20 @@ static void requester_end_on_gadgetup(struct M68KEmuContext *ctx, struct IntuiMe
     }
 }
 
+/* Whether the program's gadget list is still the twin's one, built from
+   the same sources. */
+static BOOL requester_list_matches(struct M68KEmuContext *ctx, ULONG m,
+                                   const struct M68KClassicRequester *twin)
+{
+    const struct Gadget *g = twin->native.ReqGadget;
+    ULONG mg = m68k_read32(ctx, m + M68K_REQ_GADGET);
+
+    for (; g && mg; g = g->NextGadget, mg = m68k_read32(ctx, mg + M68K_GAD_NEXT))
+        if (gadget_native(ctx, mg) != g)
+            return FALSE;
+    return !g && !mg && requester_sources(ctx, m, twin->sources, twin->num_gadgets, FALSE);
+}
+
 /* Request() or SetDMRequest() of a requester whose ended twin is kept for
    queued messages shows that twin again: its gadgets stay mapped, so the
    queued messages still name them. What a program changes between two
@@ -9099,16 +9139,13 @@ static struct Requester *requester_show_again(struct M68KEmuContext *ctx, ULONG 
                                               struct Window *w, struct M68KClassicRequester *twin)
 {
     struct Requester *r = &twin->native;
-    struct Gadget *g = r->ReqGadget;
-    ULONG mg = m68k_read32(ctx, m + M68K_REQ_GADGET);
+    struct Gadget *g;
+    ULONG mg;
     UWORD flags = m68k_read16(ctx, m + M68K_REQ_FLAGS);
 
     if (twin->owner != w || twin->guest_window != mw || (flags & (PREDRAWN | USEREQIMAGE)))
         return NULL;
-    for (; g && mg; g = g->NextGadget, mg = m68k_read32(ctx, mg + M68K_GAD_NEXT))
-        if (gadget_native(ctx, mg) != g)
-            return NULL;
-    if (g || mg || !requester_sources(ctx, m, twin->sources, twin->num_gadgets, FALSE))
+    if (!requester_list_matches(ctx, m, twin))
         return NULL;
     r->LeftEdge = (WORD)m68k_read16(ctx, m + M68K_REQ_LEFT);
     r->TopEdge  = (WORD)m68k_read16(ctx, m + M68K_REQ_TOP);
@@ -9165,12 +9202,31 @@ static void requesters_close_window(struct M68KEmuContext *ctx, ULONG mw)
     }
 }
 
+/* The length of up to n gadgets of a list (n < 0: all) a requester can
+   take, or -1. The window converter relinks existing gadgets. A requester
+   must own its copies, and Intuition must link them to the requester. */
+static LONG requester_gadget_count(struct M68KEmuContext *ctx, ULONG mg, LONG n)
+{
+    ULONG count = 0;
+
+    for (; mg && n; mg = m68k_read32(ctx, mg + M68K_GAD_NEXT))
+    {
+        if (++count > M68KEMU_MAX_GADGETS - ctx->num_gadmap ||
+            !m68k_in_mem(ctx, mg, M68K_GAD_USERDATA + 4) || gadget_native(ctx, mg) ||
+            (m68k_read16(ctx, mg + M68K_GAD_TYPE) & GTYP_GTYPEMASK) == GTYP_CUSTOMGADGET)
+            return -1;
+        if (n > 0) n--;
+    }
+    return (LONG)count;
+}
+
 static struct Requester *requester_create(struct M68KEmuContext *ctx, ULONG m, ULONG mw,
                                           struct Window *w)
 {
     struct M68KClassicRequester *twin;
     struct Requester *r;
-    ULONG mg, mb, mt, count = 0, mapped = ctx->num_gadmap;
+    ULONG mg, mb, mt, mapped = ctx->num_gadmap;
+    LONG count;
     UWORD flags;
 
     if (!requester_in_mem(ctx, m) || shadow_lookup(ctx, m))
@@ -9185,15 +9241,8 @@ static struct Requester *requester_create(struct M68KEmuContext *ctx, ULONG m, U
     if ((mb && !m68k_in_mem(ctx, mb, 16)) ||
         (mt && !m68k_in_mem(ctx, mt, M68K_SIZEOF_INTUITEXT)))
         return NULL;
-    /* The window converter relinks existing gadgets. A requester must own
-       its copies, and Intuition must link them to the requester. */
-    for (ULONG a = mg; a; a = m68k_read32(ctx, a + M68K_GAD_NEXT))
-    {
-        if (++count > M68KEMU_MAX_GADGETS - mapped ||
-            !m68k_in_mem(ctx, a, M68K_GAD_USERDATA + 4) || gadget_native(ctx, a) ||
-            (m68k_read16(ctx, a + M68K_GAD_TYPE) & GTYP_GTYPEMASK) == GTYP_CUSTOMGADGET)
-            return NULL;
-    }
+    count = requester_gadget_count(ctx, mg, -1);
+    if (count < 0) return NULL;
 
     twin = AllocMem(sizeof(*twin), MEMF_CLEAR);
     if (!twin) return NULL;
@@ -9215,8 +9264,8 @@ static struct Requester *requester_create(struct M68KEmuContext *ctx, ULONG m, U
     r->RelTop   = (WORD)m68k_read16(ctx, m + M68K_REQ_RELTOP);
     r->Flags    = flags & ~REQACTIVE;
     r->BackFill = ctx->mem[m + M68K_REQ_BACKFILL];
-    r->ReqGadget = gadgets_from_m68k(ctx, mg, (LONG)count);
-    if (ctx->num_gadmap - mapped != count)
+    r->ReqGadget = gadgets_from_m68k(ctx, mg, count);
+    if (ctx->num_gadmap - mapped != (ULONG)count)
         goto failed;
     for (struct Gadget *g = r->ReqGadget; g; g = g->NextGadget)
         g->GadgetType |= GTYP_REQGADGET;
@@ -9397,33 +9446,61 @@ static void gadget_strinfo_sync(struct M68KEmuContext *ctx)
     }
 }
 
+/* AddGList() on a requester with a twin: the new copies belong to the twin
+   like those it was made with, and its sources grow by theirs. An ended
+   twin is only kept for queued messages, and the program may have freed
+   its gadgets. */
+static IPTR requester_add_glist(struct M68KEmuContext *ctx, struct Window *w,
+                                struct Requester *r, ULONG m, ULONG mg, LONG pos, LONG n)
+{
+    struct M68KClassicRequester *twin = (struct M68KClassicRequester *)r;
+    ULONG mapped = ctx->num_gadmap, total, *sources;
+    struct Gadget *g;
+    LONG count, result;
+
+    if (twin->ended || twin->owner != w || !requester_list_matches(ctx, m, twin))
+        return (IPTR)-1;
+    count = requester_gadget_count(ctx, mg, n);
+    if (count <= 0) return (IPTR)-1;
+    total = twin->num_gadgets + (ULONG)count;
+    if (!(sources = AllocMem(REQ_SOURCES(total) * sizeof(ULONG), MEMF_ANY)))
+        return (IPTR)-1;
+
+    g = gadgets_from_m68k(ctx, mg, count);
+    if (ctx->num_gadmap - mapped != (ULONG)count ||
+        (result = AddGList(w, g, pos, count, r)) == (UWORD)-1)
+    {
+        while (ctx->num_gadmap > mapped)
+            gadget_unmap(ctx, ctx->gadmap[ctx->num_gadmap - 1].native);
+        FreeMem(sources, REQ_SOURCES(total) * sizeof(ULONG));
+        return (IPTR)-1;
+    }
+
+    gadget_links_sync(ctx, m + M68K_REQ_GADGET, r->ReqGadget);
+    requester_sources(ctx, m, sources, total, TRUE);
+    FreeMem(twin->sources, REQ_SOURCES(twin->num_gadgets) * sizeof(ULONG));
+    twin->sources = sources;
+    twin->num_gadgets = total;
+    return (IPTR)result;
+}
+
 static void window_gadgets_sync(struct M68KEmuContext *ctx, ULONG mw, const struct Window *w)
 {
-    ULONG link = mw + M68K_WIN_FIRSTGADGET;
-    const struct Gadget *g;
-
-    /* The window's own list, with its system gadgets, has no fixed length. */
-    for (g = w->FirstGadget; g; g = g->NextGadget)
-    {
-        ULONG i = gadget_index(ctx, g);
-        if (i < ctx->num_gadmap)
-        {
-            ULONG mg = ctx->gadmap[i].m68k;
-            m68k_write32(ctx, link, mg);
-            link = mg + M68K_GAD_NEXT;
-            g = (const struct Gadget *)ctx->gadmap[i].native;
-        }
-    }
-    m68k_write32(ctx, link, 0);
+    gadget_links_sync(ctx, mw + M68K_WIN_FIRSTGADGET, w->FirstGadget);
 }
 
 /* -438: AddGList(A0=window, A1=gadget, D0=position, D1=numGad, A2=requester) */
 static IPTR thunk_intuition_AddGList_t(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct Window *w = (struct Window *)shadow_lookup(ctx, THUNK_A(0));
+    struct Window *w = gadget_window(ctx, THUNK_A(0));
+    struct Requester *req = requester_of_call(ctx, THUNK_A(2));
     LONG n = (WORD)THUNK_D(1), pos = (WORD)THUNK_D(0), r;
     struct Gadget *g;
     if (!w) return (IPTR)-1;
+    /* As native AddGList(), which takes the requester only for a first
+       gadget marked as a requester's. */
+    if (req && THUNK_A(1) && (m68k_read16(ctx, THUNK_A(1) + M68K_GAD_TYPE) & GTYP_REQGADGET))
+        return requester_add_glist(ctx, w, req, THUNK_A(2), THUNK_A(1), pos, n);
     if (gt_gadget_native(ctx, THUNK_A(1)))
         gt_generic_in(ctx, THUNK_A(1));
     g = gadgets_from_m68k(ctx, THUNK_A(1), n);
@@ -9440,7 +9517,7 @@ static IPTR thunk_intuition_AddGList_t(struct M68KEmuContext *ctx, void *cpu)
 /* -42: AddGadget(A0=window, A1=gadget, D0=position) */
 static IPTR thunk_intuition_AddGadget_t(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct Window *w = (struct Window *)shadow_lookup(ctx, THUNK_A(0));
+    struct Window *w = gadget_window(ctx, THUNK_A(0));
     struct Gadget *g = w ? gadgets_from_m68k(ctx, THUNK_A(1), 1) : NULL;
     LONG n, pos, r;
     if (!g) return (IPTR)-1;

@@ -91,6 +91,8 @@ static void free_mem(APTR p, size_t size)
 #define gt_labels_drop(...) ((void)0)
 #define gt_disp_drop(...) ((void)0)
 #define gadgets_sync_back(...) ((void)0)
+#define m68k_windowptr_in shadow_lookup
+#define requester_add_glist(...) (abort(), (IPTR)-1)
 
 static unsigned mirrors_freed, nodes_freed;
 static const struct Gadget *released[8];

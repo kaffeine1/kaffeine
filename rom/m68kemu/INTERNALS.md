@@ -1611,6 +1611,14 @@ The manual DOS entry at -204 takes precedence over the generated
   Add positions expand on entry and add and remove positions contract on
   return. System gadgets keep their native positions in the count.
   `window_gadgets_sync()` writes only mapped addresses into the program's list.
+
+  With a requester of the window in A2, shown or installed by
+  `SetDMRequest`, and `GTYP_REQGADGET` on the first gadget, `AddGList` adds
+  to the requester. It counts positions from `Requester.ReqGadget`, updates
+  the program's `ReqGadget` and `NextGadget` links, and extends the sources
+  the requester's twin checks when it is shown again. A null or unknown A2,
+  or a first gadget without the mark, selects the window list. Both add
+  calls return -1 for an A0 that is no window.
 - Menus: `SetMenuStrip`, `ResetMenuStrip`, `ClearMenuStrip`, `ItemAddress`,
   `OnMenu`, `OffMenu`. The m68k Menu/MenuItem strip is copied into native
   structures (`ctx->menumap`); `MENUPICK` syncs `Flags` and `NextSelect` back
@@ -4133,7 +4141,11 @@ Further limitations visible in the code:
   creation move with a mirror. Adding a list that is still attached to a
   window relinks it, as on a classic system. Classic `Requester.ReqGadget`
   lists require fresh, unmapped gadgets and cannot include GadTools
-  mirrors. `AddGList` still addresses the window only.
+  mirrors, also when `AddGList` adds to a requester. It returns -1 for them,
+  for a requester of another window, for an ended requester that is kept for
+  queued messages, and for one whose gadget list, texts, images or
+  `StringInfo` the program has replaced since it was shown.
+  `RemoveGList` searches the window's list only.
 - `WaitPort` returns the address of the port, not of the message, when
   the first message is a native one that has no copy yet and is no
   device reply. Take the message with `GetMsg`.

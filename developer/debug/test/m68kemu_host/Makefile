@@ -763,6 +763,17 @@ test-gadtools-children-sanitize:
 
 .PHONY: test-gadtools-children test-gadtools-children-sanitize
 
+# Classic requester and window gadget lists.
+test: test-gadget-lists test-gadget-lists-sanitize
+
+test-gadget-lists:
+	CC="$(CC)" $(PYTHON) -B "$(TEST_DIR)/regressions/run_gadget_lists.py"
+
+test-gadget-lists-sanitize:
+	CC="$(CC)" $(PYTHON) -B "$(TEST_DIR)/regressions/run_gadget_lists.py" --sanitize
+
+.PHONY: test-gadget-lists test-gadget-lists-sanitize
+
 # GadTools INTEGER_KIND and STRING_KIND StringInfo mirroring.
 GADTOOLS_STRINGINFO_ARGS ?=
 test: test-gadtools-stringinfo test-gadtools-stringinfo-sanitize

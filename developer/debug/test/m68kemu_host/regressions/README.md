@@ -1443,6 +1443,28 @@ On a tree without the recorded children the converter links the context
 directly to the slider. The first handover check reports the missing level
 text and exits with failure.
 
+## Classic requester and window gadget lists
+
+```sh
+make -C developer/debug/test/m68kemu_host test-gadget-lists
+make -C developer/debug/test/m68kemu_host test-gadget-lists-sanitize
+```
+
+The C fixture creates a requester through the bridge and records the
+arguments passed to Intuition. A slider child on the window tells the
+positions of the two lists apart. The fixture checks insertion after the
+first gadget and at the head, the program's links, a failed insertion, a
+requester whose gadgets changed or that has ended, and showing the
+requester again. A requester that is not active still takes gadgets, one of
+another window does not. It also passes a window argument that is no window.
+The doubles choose the insertion slot and the return value themselves, so
+the fixture does not show how Intuition links a gadget. The input handler
+does not run.
+
+On a tree without requester insertion the native call receives a null
+requester and the program's window links change. The fixture reports each
+failure and exits with failure status.
+
 ## GadTools menu strips
 
 ```sh
