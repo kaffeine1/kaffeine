@@ -8637,6 +8637,107 @@ static void gadget_links_sync(struct M68KEmuContext *ctx, ULONG link, const stru
     m68k_write32(ctx, link, 0);
 }
 
+/* The native copy of a program's gadget, not linked, with its map entry */
+static struct Gadget *gadget_copy(struct M68KEmuContext *ctx, ULONG mg)
+{
+    struct Gadget *g;
+    UWORD type;
+
+    if (ctx->num_gadmap >= M68KEMU_MAX_GADGETS) return NULL;
+    g = AllocMem(sizeof(struct Gadget), MEMF_CLEAR);
+    if (!g) return NULL;
+    g->LeftEdge   = (WORD)m68k_read16(ctx, mg + M68K_GAD_LEFT);
+    g->TopEdge    = (WORD)m68k_read16(ctx, mg + M68K_GAD_TOP);
+    g->Width      = (WORD)m68k_read16(ctx, mg + M68K_GAD_WIDTH);
+    g->Height     = (WORD)m68k_read16(ctx, mg + M68K_GAD_HEIGHT);
+    g->Flags      = m68k_read16(ctx, mg + M68K_GAD_FLAGS);
+    g->Activation = m68k_read16(ctx, mg + M68K_GAD_ACTIV);
+    g->GadgetType = type = m68k_read16(ctx, mg + M68K_GAD_TYPE);
+    g->GadgetID   = m68k_read16(ctx, mg + M68K_GAD_ID);
+    g->UserData   = (APTR)(IPTR)m68k_read32(ctx, mg + M68K_GAD_USERDATA);
+    if ((type & GTYP_GTYPEMASK) == GTYP_PROPGADGET)
+    {
+        ULONG mp = m68k_read32(ctx, mg + M68K_GAD_SPECIAL);
+        struct PropInfo *pi = AllocMem(sizeof(struct PropInfo), MEMF_CLEAR);
+        struct Image *knob = AllocMem(sizeof(struct Image), MEMF_CLEAR);
+        if (pi && mp)
+        {
+            pi->Flags = m68k_read16(ctx, mp + 0);
+            pi->HorizPot = m68k_read16(ctx, mp + 2);  pi->VertPot = m68k_read16(ctx, mp + 4);
+            pi->HorizBody = m68k_read16(ctx, mp + 6); pi->VertBody = m68k_read16(ctx, mp + 8);
+        }
+        if (pi) pi->Flags |= AUTOKNOB;               /* the program's knob image is m68k data */
+        g->SpecialInfo = pi;
+        g->GadgetRender = knob;
+        g->Flags &= ~GFLG_GADGIMAGE;
+        g->Flags |= GFLG_GADGIMAGE;                  /* AUTOKNOB wants an Image buffer */
+    }
+    else
+    {
+        g->GadgetRender = gadget_render_from_m68k(ctx, m68k_read32(ctx, mg + M68K_GAD_RENDER), (g->Flags & GFLG_GADGIMAGE) != 0);
+        if ((g->Flags & GFLG_GADGHIGHBITS) == GFLG_GADGHIMAGE)
+            g->SelectRender = gadget_render_from_m68k(ctx, m68k_read32(ctx, mg + M68K_GAD_SELRENDER), (g->Flags & GFLG_GADGIMAGE) != 0);
+        if ((type & GTYP_GTYPEMASK) == GTYP_STRGADGET)
+        {
+            ULONG msi = m68k_read32(ctx, mg + M68K_GAD_SPECIAL);
+            struct StringInfo *si = AllocMem(sizeof(struct StringInfo), MEMF_CLEAR);
+            if (si && msi)
+            {
+                ULONG mbuf = m68k_read32(ctx, msi + M68K_SI_BUFFER);
+                ULONG mundo = m68k_read32(ctx, msi + M68K_SI_UNDOBUFFER);
+                si->MaxChars   = (WORD)m68k_read16(ctx, msi + M68K_SI_MAXCHARS);
+                if (si->MaxChars > 0 && m68k_in_mem(ctx, mbuf, si->MaxChars))
+                    si->Buffer = ctx->mem + mbuf;
+                if (si->Buffer && m68k_in_mem(ctx, mundo, si->MaxChars))
+                    si->UndoBuffer = ctx->mem + mundo;
+                si->BufferPos  = (WORD)m68k_read16(ctx, msi + M68K_SI_BUFFERPOS);
+                si->DispPos    = (WORD)m68k_read16(ctx, msi + M68K_SI_DISPPOS);
+                si->UndoPos    = (WORD)m68k_read16(ctx, msi + M68K_SI_UNDOPOS);
+                si->NumChars   = (WORD)m68k_read16(ctx, msi + M68K_SI_NUMCHARS);
+                si->DispCount  = (WORD)m68k_read16(ctx, msi + M68K_SI_DISPCOUNT);
+                si->CLeft      = (WORD)m68k_read16(ctx, msi + M68K_SI_CLEFT);
+                si->CTop       = (WORD)m68k_read16(ctx, msi + M68K_SI_CTOP);
+                si->LongInt    = (LONG)m68k_read32(ctx, msi + M68K_SI_LONGINT);
+            }
+            if (si && !si->Buffer)
+            {
+                FreeMem(si, sizeof(struct StringInfo));
+                si = NULL;
+            }
+            g->SpecialInfo = si;
+            /* a 68k StringExtend is not translated: clear both bits that announce one */
+            g->Flags &= ~GFLG_STRINGEXTEND;
+            g->Activation &= ~GACT_STRINGEXTEND;
+            if (!si)
+                g->GadgetType = (g->GadgetType & ~GTYP_GTYPEMASK) | GTYP_BOOLGADGET;
+        }
+    }
+    {
+        ULONG mt = m68k_read32(ctx, mg + M68K_GAD_TEXT);
+        if (mt)
+        {
+            struct IntuiText *it = AllocMem(sizeof(struct IntuiText), MEMF_CLEAR);
+            if (it) translate_intuitext(ctx, mt, it, 16);
+            g->GadgetText = it;
+        }
+    }
+    ctx->gadmap[ctx->num_gadmap].m68k = mg;
+    ctx->gadmap[ctx->num_gadmap].native = g;
+    ctx->gadmap[ctx->num_gadmap].first = NULL;
+    ctx->gadmap[ctx->num_gadmap].children = 0;
+    ctx->gadmap[ctx->num_gadmap].gt = 0;
+    ctx->gadmap[ctx->num_gadmap].msi = 0;
+    ctx->gadmap[ctx->num_gadmap].msi_maxc = 0;
+    ctx->gadmap[ctx->num_gadmap].msi_buffer = NULL;
+    ctx->gadmap[ctx->num_gadmap].msi_undo = NULL;
+    ctx->num_gadmap++;
+    if (ctx->trace_calls)
+        bug("[m68kemu] Gadget %08lx id %u type %04x act %04x flags %04x at %d,%d %dx%d render %p text %p\n",
+            (unsigned long)mg, g->GadgetID, g->GadgetType, g->Activation, g->Flags,
+            g->LeftEdge, g->TopEdge, g->Width, g->Height, g->GadgetRender, g->GadgetText);
+    return g;
+}
+
 /* Translate up to n gadgets of an m68k list (n < 0: all), linked natively */
 static struct Gadget *gadgets_from_m68k(struct M68KEmuContext *ctx, ULONG mg, LONG n)
 {
@@ -8647,102 +8748,7 @@ static struct Gadget *gadgets_from_m68k(struct M68KEmuContext *ctx, ULONG mg, LO
     {
         struct Gadget *g = gadget_native(ctx, mg), *head;
         ULONG i;
-        if (!g)
-        {
-            UWORD type;
-            if (ctx->num_gadmap >= M68KEMU_MAX_GADGETS) break;
-            g = AllocMem(sizeof(struct Gadget), MEMF_CLEAR);
-            if (!g) break;
-            g->LeftEdge   = (WORD)m68k_read16(ctx, mg + M68K_GAD_LEFT);
-            g->TopEdge    = (WORD)m68k_read16(ctx, mg + M68K_GAD_TOP);
-            g->Width      = (WORD)m68k_read16(ctx, mg + M68K_GAD_WIDTH);
-            g->Height     = (WORD)m68k_read16(ctx, mg + M68K_GAD_HEIGHT);
-            g->Flags      = m68k_read16(ctx, mg + M68K_GAD_FLAGS);
-            g->Activation = m68k_read16(ctx, mg + M68K_GAD_ACTIV);
-            g->GadgetType = type = m68k_read16(ctx, mg + M68K_GAD_TYPE);
-            g->GadgetID   = m68k_read16(ctx, mg + M68K_GAD_ID);
-            g->UserData   = (APTR)(IPTR)m68k_read32(ctx, mg + M68K_GAD_USERDATA);
-            if ((type & GTYP_GTYPEMASK) == GTYP_PROPGADGET)
-            {
-                ULONG mp = m68k_read32(ctx, mg + M68K_GAD_SPECIAL);
-                struct PropInfo *pi = AllocMem(sizeof(struct PropInfo), MEMF_CLEAR);
-                struct Image *knob = AllocMem(sizeof(struct Image), MEMF_CLEAR);
-                if (pi && mp)
-                {
-                    pi->Flags = m68k_read16(ctx, mp + 0);
-                    pi->HorizPot = m68k_read16(ctx, mp + 2);  pi->VertPot = m68k_read16(ctx, mp + 4);
-                    pi->HorizBody = m68k_read16(ctx, mp + 6); pi->VertBody = m68k_read16(ctx, mp + 8);
-                }
-                if (pi) pi->Flags |= AUTOKNOB;               /* the program's knob image is m68k data */
-                g->SpecialInfo = pi;
-                g->GadgetRender = knob;
-                g->Flags &= ~GFLG_GADGIMAGE;
-                g->Flags |= GFLG_GADGIMAGE;                  /* AUTOKNOB wants an Image buffer */
-            }
-            else
-            {
-                g->GadgetRender = gadget_render_from_m68k(ctx, m68k_read32(ctx, mg + M68K_GAD_RENDER), (g->Flags & GFLG_GADGIMAGE) != 0);
-                if ((g->Flags & GFLG_GADGHIGHBITS) == GFLG_GADGHIMAGE)
-                    g->SelectRender = gadget_render_from_m68k(ctx, m68k_read32(ctx, mg + M68K_GAD_SELRENDER), (g->Flags & GFLG_GADGIMAGE) != 0);
-                if ((type & GTYP_GTYPEMASK) == GTYP_STRGADGET)
-                {
-                    ULONG msi = m68k_read32(ctx, mg + M68K_GAD_SPECIAL);
-                    struct StringInfo *si = AllocMem(sizeof(struct StringInfo), MEMF_CLEAR);
-                    if (si && msi)
-                    {
-                        ULONG mbuf = m68k_read32(ctx, msi + M68K_SI_BUFFER);
-                        ULONG mundo = m68k_read32(ctx, msi + M68K_SI_UNDOBUFFER);
-                        si->MaxChars   = (WORD)m68k_read16(ctx, msi + M68K_SI_MAXCHARS);
-                        if (si->MaxChars > 0 && m68k_in_mem(ctx, mbuf, si->MaxChars))
-                            si->Buffer = ctx->mem + mbuf;
-                        if (si->Buffer && m68k_in_mem(ctx, mundo, si->MaxChars))
-                            si->UndoBuffer = ctx->mem + mundo;
-                        si->BufferPos  = (WORD)m68k_read16(ctx, msi + M68K_SI_BUFFERPOS);
-                        si->DispPos    = (WORD)m68k_read16(ctx, msi + M68K_SI_DISPPOS);
-                        si->UndoPos    = (WORD)m68k_read16(ctx, msi + M68K_SI_UNDOPOS);
-                        si->NumChars   = (WORD)m68k_read16(ctx, msi + M68K_SI_NUMCHARS);
-                        si->DispCount  = (WORD)m68k_read16(ctx, msi + M68K_SI_DISPCOUNT);
-                        si->CLeft      = (WORD)m68k_read16(ctx, msi + M68K_SI_CLEFT);
-                        si->CTop       = (WORD)m68k_read16(ctx, msi + M68K_SI_CTOP);
-                        si->LongInt    = (LONG)m68k_read32(ctx, msi + M68K_SI_LONGINT);
-                    }
-                    if (si && !si->Buffer)
-                    {
-                        FreeMem(si, sizeof(struct StringInfo));
-                        si = NULL;
-                    }
-                    g->SpecialInfo = si;
-                    /* a 68k StringExtend is not translated: clear both bits that announce one */
-                    g->Flags &= ~GFLG_STRINGEXTEND;
-                    g->Activation &= ~GACT_STRINGEXTEND;
-                    if (!si)
-                        g->GadgetType = (g->GadgetType & ~GTYP_GTYPEMASK) | GTYP_BOOLGADGET;
-                }
-            }
-            {
-                ULONG mt = m68k_read32(ctx, mg + M68K_GAD_TEXT);
-                if (mt)
-                {
-                    struct IntuiText *it = AllocMem(sizeof(struct IntuiText), MEMF_CLEAR);
-                    if (it) translate_intuitext(ctx, mt, it, 16);
-                    g->GadgetText = it;
-                }
-            }
-            ctx->gadmap[ctx->num_gadmap].m68k = mg;
-            ctx->gadmap[ctx->num_gadmap].native = g;
-            ctx->gadmap[ctx->num_gadmap].first = NULL;
-            ctx->gadmap[ctx->num_gadmap].children = 0;
-            ctx->gadmap[ctx->num_gadmap].gt = 0;
-            ctx->gadmap[ctx->num_gadmap].msi = 0;
-            ctx->gadmap[ctx->num_gadmap].msi_maxc = 0;
-            ctx->gadmap[ctx->num_gadmap].msi_buffer = NULL;
-            ctx->gadmap[ctx->num_gadmap].msi_undo = NULL;
-            ctx->num_gadmap++;
-            if (ctx->trace_calls)
-                bug("[m68kemu] Gadget %08lx id %u type %04x act %04x flags %04x at %d,%d %dx%d render %p text %p\n",
-                    (unsigned long)mg, g->GadgetID, g->GadgetType, g->Activation, g->Flags,
-                    g->LeftEdge, g->TopEdge, g->Width, g->Height, g->GadgetRender, g->GadgetText);
-        }
+        if (!g && !(g = gadget_copy(ctx, mg))) break;
         i = gadget_index(ctx, g);
         if (i == ctx->num_gadmap || seen[i]) break;
         seen[i] = 1;
