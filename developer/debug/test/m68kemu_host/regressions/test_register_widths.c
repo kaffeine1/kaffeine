@@ -30,6 +30,8 @@ struct M68KEmuContext
     UBYTE *mem;
     ULONG mem_size;
     BOOL trace_calls;
+    ULONG num_shadows;
+    struct { UWORD type; BOOL saved_addr_only; const void *native_ptr; } shadow_map[1];
 };
 struct M68KThunkEntry
 {
@@ -40,7 +42,7 @@ struct Cpu { ULONG d[8], a[8]; };
 static ULONG M68KEmu_GetD(void *cpu, int n) { return ((struct Cpu *)cpu)->d[n]; }
 static ULONG M68KEmu_GetA(void *cpu, int n) { return ((struct Cpu *)cpu)->a[n]; }
 
-enum { MEM_SIZE = 0x1000, SCREEN = 0x100, BUFFER = 0x400, WINDOW = 0x800, GADGETS = 0x900, REQUESTER = 0x980 };
+enum { MEM_SIZE = 0x1000, SCREEN = 0x100, BUFFER = 0x400, WINDOW = 0x800, GADGETS = 0x900, REQUESTER = 0x980, LAYER = 0xA00 };
 static UBYTE memory[MEM_SIZE];
 static unsigned checks, failures;
 
@@ -63,6 +65,8 @@ struct Requester { int unused; };
 struct Gadget { UWORD GadgetType; };
 static struct Window window;
 static struct Requester requester;
+struct Layer { struct Window *Window; };
+static struct Layer layer;
 static struct Gadget gadget;
 static LONG converted, listed, placed;
 static unsigned native_calls;
@@ -226,11 +230,54 @@ static LONG SplitName(CONST_STRPTR name, ULONG separator, STRPTR buf, LONG posit
     return 5;
 }
 
+static void *m68k_to_host_or_shadow(struct M68KEmuContext *ctx, ULONG addr)
+{
+    (void)ctx;
+    return addr == LAYER ? &layer : NULL;
+}
+
+/* the layer is one of the program's, so its pair is found at once */
+static ULONG m68k_layer_pair(struct M68KEmuContext *ctx, const struct Layer *l)
+{
+    (void)ctx;
+    return l == &layer ? LAYER : 0;
+}
+
+enum { M68K_SHADOW_WINDOW = 1 };
+static const struct ShadowLayout { UWORD shadow_type; } layer_layout = { 2 };
+static const struct ShadowLayout *shadow_find_layout(const char *name)
+{
+    check(!strcmp(name, "Layer"), "only the Layer layout is looked up");
+    return &layer_layout;
+}
+
+static void layer_fields(struct M68KEmuContext *ctx, ULONG addr, const struct Layer *l)
+{
+    (void)ctx;
+    check(addr == LAYER && l == &layer, "WhichLayer refreshes the layer it returns");
+}
+
+static LONG across, down;
+static struct Layer *WhichLayer(void *info, LONG x, LONG y)
+{
+    (void)info;
+    across = x;
+    down = y;
+    return x >= 0 ? &layer : NULL;
+}
+
+static void SortLayerCR(const struct Layer *sorted, LONG dx, LONG dy)
+{
+    check(sorted == &layer, "SortLayerCR passes the layer");
+    across = dx;
+    down = dy;
+}
+
 #include "register-widths.inc"
 
 static ULONG call(const struct M68KThunkEntry *table, ULONG lvo, struct Cpu *cpu)
 {
-    struct M68KEmuContext ctx = { memory, MEM_SIZE, FALSE };
+    struct M68KEmuContext ctx = { .mem = memory, .mem_size = MEM_SIZE };
 
     for (; table->lvo != lvo; table++)
         ;
@@ -328,6 +375,19 @@ static void check_split_name(void)
     check(split.separator == 0xA7, "SplitName reads the separator without a sign");
 }
 
+static void check_layers(void)
+{
+    struct Cpu cpu = { .a = { LAYER }, .d = { 0x12340010, 0x00070020 } };
+
+    check(call(layers_manual, 132, &cpu) == LAYER && across == 0x10 && down == 0x20,
+          "WhichLayer reads the point as two words");
+    cpu.d[0] = 0x1234FFF0;
+    check(call(layers_manual, 132, &cpu) == 0 && across == -0x10, "WhichLayer keeps the sign of the words");
+    cpu.d[1] = 0x0007FFFF;
+    call(layers_manual, 210, &cpu);
+    check(across == -0x10 && down == -1, "SortLayerCR keeps the sign of the words");
+}
+
 int main(void)
 {
     check_screen_data();
@@ -335,6 +395,7 @@ int main(void)
     check_signals();
     check_characters();
     check_split_name();
+    check_layers();
     printf("register widths: %u checks, %u failures\n", checks, failures);
     return failures != 0;
 }

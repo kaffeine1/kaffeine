@@ -18,6 +18,7 @@ TABLES = {
     'exec': (336,),
     'utility_manual': (174, 180),
     'dos': (414,),
+    'layers_manual': (132, 210),
 }
 
 
@@ -37,8 +38,8 @@ def prepare(source, output):
         source / 'compiler/include/intuition/screens.h',
         source / 'compiler/include/intuition/intuition.h'))
     parts = [re.search(r'(?m)^[ \t]*(#define[ \t]+' + name + r'\b[^\n]*)', definitions)[1]
-             for name in ('THUNK_A', 'THUNK_D', 'M68K_SIZEOF_SCREEN', 'M68K_GAD_TYPE',
-                          'WBENCHSCREEN', 'GTYP_REQGADGET')]
+             for name in ('THUNK_A', 'THUNK_D', 'THUNK_PTR', 'M68K_SIZEOF_SCREEN',
+                          'M68K_GAD_TYPE', 'WBENCHSCREEN', 'GTYP_REQGADGET')]
     parts += [extract_function(intern, name) for name in (
         'm68k_to_host', 'm68k_in_mem', 'm68k_read16')]
     for table, vectors in TABLES.items():

@@ -14843,10 +14843,12 @@ static IPTR thunk_layers_DeleteLayer_m(struct M68KEmuContext *ctx, void *cpu)
     return (IPTR)DeleteLayer(THUNK_A(0), THUNK_PTR(1));
 }
 
+/* layers -132: WhichLayer(A0=li, D0=x, D1=y): words, where the native
+   prototype has longs */
 static IPTR thunk_layers_WhichLayer_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct Layer_Info *li = THUNK_PTR(0);
-    struct Layer *l = WhichLayer(li, THUNK_D(0), THUNK_D(1));
+    struct Layer *l = WhichLayer(li, (WORD)THUNK_D(0), (WORD)THUNK_D(1));
     ULONG ml = m68k_layer_pair(ctx, l);
     /* A GimmeZeroZero border or a requester names its window. That one can
        have closed unseen, so its address is only compared. They get the plain
@@ -14868,6 +14870,14 @@ static IPTR thunk_layers_WhichLayer_m(struct M68KEmuContext *ctx, void *cpu)
         return 0;
     layer_fields(ctx, ml, l);
     return ml;
+}
+
+/* layers -210: SortLayerCR(A0=layer, D0=dx, D1=dy): words, as above. Only
+   their signs matter. */
+static IPTR thunk_layers_SortLayerCR_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    SortLayerCR(THUNK_PTR(0), (WORD)THUNK_D(0), (WORD)THUNK_D(1));
+    return 0;
 }
 
 static IPTR thunk_layers_MoveLayerInFrontOf_m(struct M68KEmuContext *ctx, void *cpu)
@@ -14948,6 +14958,7 @@ const struct M68KThunkEntry m68kemu_thunks_layers_manual[] = {
     { 192, thunk_layers_CreateBehindHookLayer_m },
     { 198, thunk_layers_InstallLayerHook_m },
     { 204, thunk_layers_InstallLayerInfoHook_m },
+    { 210, thunk_layers_SortLayerCR_m },
     { 216, thunk_layers_DoHookClipRects_m },
     { 222, thunk_layers_ChangeLayerShape_m },
     { 228, thunk_layers_ScaleLayer_m },

@@ -255,7 +255,7 @@ and native AROS C functions. There are two kinds:
   RastPort resolution (61 uses), and `shadow_create_by_name` for return values
   that need shadow wrapping (28 uses).
 
-- **Manual thunks** (~158) for functions needing special handling:
+- **Manual thunks** (~159) for functions needing special handling:
   - **exec**: `OpenLibrary` (fake base creation + m68k library fallback),
     `AllocMem`/`FreeMem`/`AllocVec`/`FreeVec` (containment heap),
     `CreatePool`/`AllocPooled`/`FreePooled` (fake pool handle),
@@ -502,7 +502,7 @@ The following 17 libraries are natively thunked (m68k calls → native AROS):
 | dos.library | 110 | 52 | 159 | File I/O, locks, CLI, pattern matching, ReadArgs, packets |
 | intuition.library | 125 | 18 | 138 | Windows, screens, gadgets, menus, IDCMP, requesters |
 | graphics.library | 169 | 15 | 184 | Rendering, text, blitting, layers, fonts, colors |
-| layers.library | 15 | 26 | 40 | Layer management |
+| layers.library | 15 | 27 | 40 | Layer management |
 | utility.library | 42 | — | 42 | TagItem processing, hooks, date functions |
 | gadtools.library | 16 | 2 | 18 | GadTools gadget toolkit |
 | asl.library | 8 | 8 | 8 | File/font/screenmode requesters (the manual thunks take over all eight calls) |
@@ -515,7 +515,7 @@ The following 17 libraries are natively thunked (m68k calls → native AROS):
 | iffparse.library | 40 | — | 40 | IFF file parsing |
 | keymap.library | 4 | — | 4 | Keyboard mapping |
 | locale.library | 33 | 1 | 34 | Localization |
-| **Total** | **765** | **~158** | **~911** | |
+| **Total** | **765** | **~159** | **~911** | |
 
 Libraries not in this list are loaded as m68k code and executed
 within the emulator.
@@ -685,7 +685,7 @@ within the emulator.
 | File | Description |
 |------|-------------|
 | `m68kemu_thunks.h` | THUNK_D/A/PTR/DPTR/SET_D/SET_A macros, thunk entry/table structs |
-| `m68kemu_thunks.c` | ~158 manual thunks, shadow registration, OpenLibrary with auto-registration |
+| `m68kemu_thunks.c` | ~159 manual thunks, shadow registration, OpenLibrary with auto-registration |
 | `m68kemu_thunks_gen.c` | 765 auto-generated type-aware thunks across 17 libraries |
 | `m68kemu_thunkgen.py` | Generator: reads FD files + NDK clib protos → emits C thunks with correct pointer translation |
 
