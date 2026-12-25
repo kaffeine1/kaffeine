@@ -521,6 +521,38 @@ static void check_replaced_buffers(struct M68KEmuContext *ctx, struct NativeGTGa
           "message sync resumes when both native buffers are restored");
 }
 
+/* A gadget that never had one of its buffers: the copy keeps the numbers
+   and the other text, and shows an empty text in place of the missing one. */
+static void check_missing_buffer(struct M68KEmuContext *ctx, BOOL undo)
+{
+    struct NativeGTGadget *ng = calloc(1, sizeof(*ng));
+    char *kept = calloc(1, 8);
+    ULONG mg, msi, text;
+
+    if (!ng || !kept) abort();
+    memcpy(kept, "kept", sizeof("kept"));
+    *(undo ? &ng->buf : &ng->undo) = kept;
+    ng->si.MaxChars = 8;
+    ng->si.Buffer = (STRPTR)ng->buf;
+    ng->si.UndoBuffer = (STRPTR)ng->undo;
+    ng->g.SpecialInfo = &ng->si;
+    mg = gt_mirror(ctx, &ng->g, 0, STRING_KIND, 0);
+    msi = m68k_read32(ctx, mg + M68K_GAD_SPECIAL);
+    text = msi + M68K_SIZEOF_STRINGINFO;
+    memset(ctx->mem + text, 'x', 16);
+    ng->si.BufferPos = 3;
+    deliver_gadget_message(ctx, &ng->g);
+    CHECK(msi && !(undo ? ng->si.UndoBuffer : ng->si.Buffer) &&
+          m68k_read16(ctx, msi + M68K_SI_BUFFERPOS) == 3 &&
+          m68k_read32(ctx, msi + M68K_SI_BUFFER) == text &&
+          m68k_read32(ctx, msi + M68K_SI_UNDOBUFFER) == text + 8 &&
+          guest_string_is(ctx, text, 8, undo ? "kept" : "") &&
+          guest_string_is(ctx, text + 8, 8, undo ? "" : "kept"),
+          undo ? "a gadget without UndoBuffer shows an empty one" : "a gadget without Buffer shows an empty one");
+    struct FakeCpu cpu = { .a = {mg} };
+    thunk_gadtools_FreeGadgets_g(ctx, &cpu);
+}
+
 int main(void)
 {
     struct M68KEmuContext ctx;
@@ -677,6 +709,8 @@ int main(void)
           "GT_GetGadgetAttrsA(GTST_String) returns 68k StringInfo Buffer address");
     if (msi_str)
         check_replaced_buffers(&ctx, nstr, mstr, msi_str, 0x1600);
+    check_missing_buffer(&ctx, FALSE);
+    check_missing_buffer(&ctx, TRUE);
 
     m68k_write32(&ctx, out_num, 0);
     m68k_write32(&ctx, out_ptr, 0xDEADBEEFu);

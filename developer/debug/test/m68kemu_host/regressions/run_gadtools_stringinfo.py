@@ -73,6 +73,8 @@ def prepare(root, output):
         'gadget_index',
         'gadget_first',
         'gt_strinfo_stride',
+        'strinfo_numbers_out',
+        'strinfo_text_out',
         'gt_strinfo_sync_one',
         'gt_strinfo_sync_gadget',
         'gt_strinfo_buf',

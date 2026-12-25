@@ -10929,6 +10929,28 @@ static ULONG gt_strinfo_stride(ULONG maxc)
     return (maxc + 1) & ~1UL;
 }
 
+/* The numbers of a native StringInfo. The caller writes MaxChars. */
+static void strinfo_numbers_out(struct M68KEmuContext *ctx, ULONG msi, const struct StringInfo *si)
+{
+    m68k_write16(ctx, msi + M68K_SI_BUFFERPOS,  (UWORD)si->BufferPos);
+    m68k_write16(ctx, msi + M68K_SI_DISPPOS,    (UWORD)si->DispPos);
+    m68k_write16(ctx, msi + M68K_SI_UNDOPOS,    (UWORD)si->UndoPos);
+    m68k_write16(ctx, msi + M68K_SI_NUMCHARS,   (UWORD)si->NumChars);
+    m68k_write16(ctx, msi + M68K_SI_DISPCOUNT,  (UWORD)si->DispCount);
+    m68k_write16(ctx, msi + M68K_SI_CLEFT,      (UWORD)si->CLeft);
+    m68k_write16(ctx, msi + M68K_SI_CTOP,       (UWORD)si->CTop);
+    m68k_write32(ctx, msi + M68K_SI_LONGINT,    (ULONG)si->LongInt);
+}
+
+/* Copy at most size - 1 characters and end them. No text is an empty one. */
+static void strinfo_text_out(struct M68KEmuContext *ctx, ULONG mtext, const UBYTE *text, ULONG size)
+{
+    size_t len = text ? strnlen((const char *)text, size - 1) : 0;
+
+    if (len) memcpy(ctx->mem + mtext, text, len);
+    ctx->mem[mtext + len] = '\0';
+}
+
 /* Copy a GadTools STRING_KIND or INTEGER_KIND gadget's native StringInfo
    into its 68k mirror block (36-byte StringInfo + Buffer + UndoBuffer). */
 static void gt_strinfo_sync_one(struct M68KEmuContext *ctx, ULONG i)
@@ -10955,34 +10977,11 @@ static void gt_strinfo_sync_one(struct M68KEmuContext *ctx, ULONG i)
 
     m68k_write32(ctx, msi + M68K_SI_BUFFER,     mbuf);
     m68k_write32(ctx, msi + M68K_SI_UNDOBUFFER, mundo);
-    m68k_write16(ctx, msi + M68K_SI_BUFFERPOS,  (UWORD)si->BufferPos);
     /* Report MaxChars as it was at creation. */
     m68k_write16(ctx, msi + M68K_SI_MAXCHARS,   (UWORD)maxc);
-    m68k_write16(ctx, msi + M68K_SI_DISPPOS,    (UWORD)si->DispPos);
-    m68k_write16(ctx, msi + M68K_SI_UNDOPOS,    (UWORD)si->UndoPos);
-    m68k_write16(ctx, msi + M68K_SI_NUMCHARS,   (UWORD)si->NumChars);
-    m68k_write16(ctx, msi + M68K_SI_DISPCOUNT,  (UWORD)si->DispCount);
-    m68k_write16(ctx, msi + M68K_SI_CLEFT,      (UWORD)si->CLeft);
-    m68k_write16(ctx, msi + M68K_SI_CTOP,       (UWORD)si->CTop);
-    m68k_write32(ctx, msi + M68K_SI_LONGINT,    (ULONG)si->LongInt);
-
-    if (buffer)
-    {
-        size_t len = strnlen((const char *)buffer, maxc - 1);
-        memcpy(ctx->mem + mbuf, buffer, len);
-        ctx->mem[mbuf + len] = '\0';
-    }
-    else
-        ctx->mem[mbuf] = '\0';
-
-    if (undo)
-    {
-        size_t len = strnlen((const char *)undo, maxc - 1);
-        memcpy(ctx->mem + mundo, undo, len);
-        ctx->mem[mundo + len] = '\0';
-    }
-    else
-        ctx->mem[mundo] = '\0';
+    strinfo_numbers_out(ctx, msi, si);
+    strinfo_text_out(ctx, mbuf, buffer, maxc);
+    strinfo_text_out(ctx, mundo, undo, maxc);
 }
 
 static void gt_strinfo_sync_gadget(struct M68KEmuContext *ctx, ULONG mg)
