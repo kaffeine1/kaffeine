@@ -13878,6 +13878,63 @@ static struct Layer_Info *layer_info(struct M68KEmuContext *ctx, ULONG addr)
     return li;
 }
 
+/* A BitMap for a new layer: a record or a handle gives the native one.
+   Any other address is the program's memory, whose fields and planes
+   native code cannot read. */
+static struct BitMap *layer_native_bitmap(struct M68KEmuContext *ctx, ULONG addr)
+{
+    const UBYTE *p = (const UBYTE *)m68k_to_host_or_shadow(ctx, addr);
+
+    return (p >= ctx->mem && p < ctx->mem + ctx->mem_size) ? NULL : (struct BitMap *)p;
+}
+
+/* The sc_BitMap of a Screen copy gives the native one to a layer on the
+   Layer_Info of that same screen, as in a native program. Only records
+   say which screen it is. On another Layer_Info nothing would end the
+   layer when the screen frees its BitMap. */
+static struct BitMap *layer_screen_bitmap(struct M68KEmuContext *ctx, ULONG info, ULONG bm)
+{
+    const struct M68KStructLayout *layout = shadow_find_layout("Screen");
+    const void *li = shadow_lookup(ctx, info);
+
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+    {
+        UWORD type = ctx->shadow_map[i].type;
+
+        if (ctx->shadow_map[i].m68k_addr + M68K_SCR_BITMAP == bm &&
+            !ctx->shadow_map[i].saved_addr_only &&
+            (type == M68K_SHADOW_SCREEN || (layout && type == layout->shadow_type)))
+        {
+            struct Screen *scr = (struct Screen *)ctx->shadow_map[i].native_ptr;
+            return li == &scr->LayerInfo ? scr->RastPort.BitMap : NULL;
+        }
+    }
+    return NULL;
+}
+
+struct M68KLayerBitMaps { struct BitMap *bm, *super; };
+
+/* A0 = Layer_Info, A1 = BitMap, D4 = flags in all six calls. Runs before
+   anything native, also before layer_info(). FALSE: the call returns zero,
+   as when layers cannot make the layer. A layer with LAYERSUPER is filled
+   from its second BitMap whatever its hook, and ScrollLayer() goes on
+   using both without a look at the Layer_Info, so it needs two native
+   ones. For any other layer, no backfill means that making it draws
+   nothing, and the program's own BitMap passes on. */
+static BOOL layer_bitmaps(struct M68KEmuContext *ctx, void *cpu,
+    struct M68KLayerBitMaps *maps, ULONG super, ULONG hook)
+{
+    maps->bm = layer_native_bitmap(ctx, THUNK_A(1));
+    maps->super = layer_native_bitmap(ctx, super);
+    if (THUNK_D(4) & LAYERSUPER)
+        return maps->bm && maps->super;
+    if (!maps->bm)
+        maps->bm = layer_screen_bitmap(ctx, THUNK_A(0), THUNK_A(1));
+    if (!maps->bm && hook == 1)
+        maps->bm = (struct BitMap *)m68k_to_host_or_shadow(ctx, THUNK_A(1));
+    return maps->bm != NULL;
+}
+
 static IPTR layer_previous(struct M68KEmuContext *ctx, const struct Hook *hook)
 {
     if (hook == LAYERS_NOBACKFILL)
@@ -13909,53 +13966,80 @@ static IPTR thunk_layers_DoHookClipRects_m(struct M68KEmuContext *ctx, void *cpu
 
 static IPTR thunk_layers_CreateUpfrontLayer_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct BitMap *bm = (struct BitMap *)m68k_to_host_or_shadow(ctx, THUNK_A(1));
-    struct BitMap *bm2 = (struct BitMap *)m68k_to_host_or_shadow(ctx, THUNK_A(2));
-    struct Layer *l = CreateUpfrontLayer(layer_info(ctx, THUNK_A(0)), bm,
-        THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), bm2);
+    struct M68KLayerBitMaps maps;
+    struct Layer *l;
 
+    if (!layer_bitmaps(ctx, cpu, &maps, THUNK_A(2), 0))
+        return 0;
+    l = CreateUpfrontLayer(layer_info(ctx, THUNK_A(0)), maps.bm,
+        THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), maps.super);
     return l ? shadow_create_by_name(ctx, "Layer", l) : 0;
 }
 
 static IPTR thunk_layers_CreateBehindLayer_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct BitMap *bm = (struct BitMap *)m68k_to_host_or_shadow(ctx, THUNK_A(1));
-    struct BitMap *bm2 = (struct BitMap *)m68k_to_host_or_shadow(ctx, THUNK_A(2));
-    struct Layer *l = CreateBehindLayer(layer_info(ctx, THUNK_A(0)), bm,
-        THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), bm2);
+    struct M68KLayerBitMaps maps;
+    struct Layer *l;
 
+    if (!layer_bitmaps(ctx, cpu, &maps, THUNK_A(2), 0))
+        return 0;
+    l = CreateBehindLayer(layer_info(ctx, THUNK_A(0)), maps.bm,
+        THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), maps.super);
     return l ? shadow_create_by_name(ctx, "Layer", l) : 0;
 }
 
 static IPTR thunk_layers_CreateUpfrontHookLayer_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct BitMap *bm = (struct BitMap *)m68k_to_host_or_shadow(ctx, THUNK_A(1));
-    struct BitMap *bm2 = (struct BitMap *)m68k_to_host_or_shadow(ctx, THUNK_A(2));
-    struct Layer *l = CreateUpfrontHookLayer(layer_info(ctx, THUNK_A(0)), bm,
-        THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4),
-        layer_backfill(ctx, THUNK_A(3)), bm2);
+    struct M68KLayerBitMaps maps;
+    struct Layer *l;
 
+    if (!layer_bitmaps(ctx, cpu, &maps, THUNK_A(2), THUNK_A(3)))
+        return 0;
+    l = CreateUpfrontHookLayer(layer_info(ctx, THUNK_A(0)), maps.bm,
+        THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4),
+        layer_backfill(ctx, THUNK_A(3)), maps.super);
     return l ? shadow_create_by_name(ctx, "Layer", l) : 0;
 }
 
 static IPTR thunk_layers_CreateBehindHookLayer_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct BitMap *bm = (struct BitMap *)m68k_to_host_or_shadow(ctx, THUNK_A(1));
-    struct BitMap *bm2 = (struct BitMap *)m68k_to_host_or_shadow(ctx, THUNK_A(2));
-    struct Layer *l = CreateBehindHookLayer(layer_info(ctx, THUNK_A(0)), bm,
-        THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4),
-        layer_backfill(ctx, THUNK_A(3)), bm2);
+    struct M68KLayerBitMaps maps;
+    struct Layer *l;
 
+    if (!layer_bitmaps(ctx, cpu, &maps, THUNK_A(2), THUNK_A(3)))
+        return 0;
+    l = CreateBehindHookLayer(layer_info(ctx, THUNK_A(0)), maps.bm,
+        THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4),
+        layer_backfill(ctx, THUNK_A(3)), maps.super);
     return l ? shadow_create_by_name(ctx, "Layer", l) : 0;
 }
 
-/* The list conversion leaves this value as the program gave it. */
+/* The list conversion leaves these values as the program gave them. */
 static BOOL layer_hook_tag(ULONG tag)
 {
-    return tag == LA_BackfillHook;
+    return tag == LA_BackfillHook || tag == LA_SuperBitMap;
 }
 
-static struct TagItem *layer_tags(struct M68KEmuContext *ctx, ULONG addr)
+/* The same decision for a tag call. As in layers the last item of a kind
+   counts, among the 256 that the list conversion takes. */
+static BOOL layer_tag_bitmaps(struct M68KEmuContext *ctx, void *cpu,
+    struct M68KLayerBitMaps *maps)
+{
+    ULONG list = THUNK_A(2), super = 0, hook = 0, ti;
+
+    for (int n = 0; n < 256 && (ti = m68k_next_tag(ctx, &list)); n++)
+    {
+        ULONG tag = m68k_read32(ctx, ti);
+
+        if (tag == LA_BackfillHook)
+            hook = m68k_read32(ctx, ti + 4);
+        else if (tag == LA_SuperBitMap)
+            super = m68k_read32(ctx, ti + 4);
+    }
+    return layer_bitmaps(ctx, cpu, maps, super, hook);
+}
+
+static struct TagItem *layer_tags(struct M68KEmuContext *ctx, ULONG addr, struct BitMap *super)
 {
     struct TagItem *tags = m68k_to_native_taglist_typed(ctx, addr, layer_hook_tag);
 
@@ -13968,14 +14052,25 @@ static struct TagItem *layer_tags(struct M68KEmuContext *ctx, ULONG addr)
         }
         if (t->ti_Tag == LA_BackfillHook)
             t->ti_Data = (IPTR)layer_backfill(ctx, t->ti_Data);
+        if (t->ti_Tag == LA_SuperBitMap)
+            t->ti_Data = (IPTR)super;
     }
     return tags;
 }
 
 static IPTR thunk_layers_CreateUpfrontLayerTagList_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct TagItem *tags = layer_tags(ctx, THUNK_A(2));
-    struct Layer *l = CreateUpfrontLayerTagList(layer_info(ctx, THUNK_A(0)), THUNK_PTR(1),
+    struct M68KLayerBitMaps maps;
+    struct TagItem *tags;
+    struct Layer *l;
+
+    if (!layer_tag_bitmaps(ctx, cpu, &maps))
+        return 0;
+    /* without its list the call would lose the hook that was checked */
+    tags = layer_tags(ctx, THUNK_A(2), maps.super);
+    if (THUNK_A(2) && !tags)
+        return 0;
+    l = CreateUpfrontLayerTagList(layer_info(ctx, THUNK_A(0)), maps.bm,
         THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), tags);
 
     if (tags) FreeVec(tags);
@@ -13984,8 +14079,17 @@ static IPTR thunk_layers_CreateUpfrontLayerTagList_m(struct M68KEmuContext *ctx,
 
 static IPTR thunk_layers_CreateBehindLayerTagList_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct TagItem *tags = layer_tags(ctx, THUNK_A(2));
-    struct Layer *l = CreateBehindLayerTagList(layer_info(ctx, THUNK_A(0)), THUNK_PTR(1),
+    struct M68KLayerBitMaps maps;
+    struct TagItem *tags;
+    struct Layer *l;
+
+    if (!layer_tag_bitmaps(ctx, cpu, &maps))
+        return 0;
+    /* without its list the call would lose the hook that was checked */
+    tags = layer_tags(ctx, THUNK_A(2), maps.super);
+    if (THUNK_A(2) && !tags)
+        return 0;
+    l = CreateBehindLayerTagList(layer_info(ctx, THUNK_A(0)), maps.bm,
         THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), tags);
 
     if (tags) FreeVec(tags);

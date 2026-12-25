@@ -724,9 +724,49 @@ static void check_fields(const char *kind)
 #undef CHECK
 }
 
+/* Nothing may be left of a refused call. */
+static ULONG try_layer(struct M68KEmuContext *ctx, ULONG info, ULONG bm, ULONG super, ULONG flags)
+{
+    struct FakeCPU cpu = { .a = { info, bm, super }, .d = { 2, 5, 23, 39, flags } };
+    const ULONG records = ctx->num_shadows, heap = heap_next;
+
+    created = (struct Layer){ .Flags = 0 };
+    ULONG ml = thunk_layers_CreateUpfrontLayer_m(ctx, &cpu);
+    if (!ml)
+        check(!created.LayerInfo && ctx->num_shadows == records && heap_next == heap,
+              "a refused layer reaches no native call and leaves nothing");
+    return ml;
+}
+
+/* Layers over the sc_BitMap of a real Screen copy. */
+static void check_screen_layer(struct M68KEmuContext *ctx, ULONG ms, const char *what)
+{
+    static struct Layer_Info own_info;
+    const ULONG heap = heap_next;
+    ULONG mli = M68KEmu_HeapAlloc(ctx, 256, 0);
+    ULONG mbm = shadow_create_by_name(ctx, "BitMap", screen.RastPort.BitMap);
+    ULONG ml = try_layer(ctx, ms + M68K_SCR_LAYERINFO, ms + M68K_SCR_BITMAP, 0, 0);
+
+    check(ml && created.LayerInfo == &screen.LayerInfo && paint.BitMap == screen.RastPort.BitMap, what);
+    if (ml)
+        shadow_remove(ctx, ml);
+    check(mli && mbm && !try_layer(ctx, mli, ms + M68K_SCR_BITMAP, 0, 0),
+          "sc_BitMap with a Layer_Info in the program's memory is refused");
+    shadow_register(ctx, mli, &own_info, shadow_find_layout("Layer_Info")->shadow_type);
+    check(!try_layer(ctx, mli, ms + M68K_SCR_BITMAP, 0, 0),
+          "sc_BitMap with a Layer_Info from NewLayerInfo() is refused");
+    shadow_remove(ctx, mli);
+    check(!try_layer(ctx, ms + M68K_SCR_LAYERINFO, ms + M68K_SCR_BITMAP, mbm, LAYERSUPER) &&
+          !try_layer(ctx, ms + M68K_SCR_LAYERINFO, mbm, ms + M68K_SCR_BITMAP, LAYERSUPER),
+          "sc_BitMap is refused as either BitMap of a super BitMap layer");
+    shadow_destroy(ctx, shadow_find_layout("BitMap"), mbm);
+    heap_next = heap;           /* no record is left there, and the heap is small */
+}
+
 static void check_layer_reuse(struct M68KEmuContext *ctx, ULONG ms)
 {
-    struct FakeCPU cpu = { .a = { ms + M68K_SCR_LAYERINFO }, .d = { 2, 5, 23, 39 } };
+    ULONG mbm = shadow_create_by_name(ctx, "BitMap", screen.RastPort.BitMap);
+    struct FakeCPU cpu = { .a = { ms + M68K_SCR_LAYERINFO, mbm }, .d = { 2, 5, 23, 39 } };
     ULONG small = thunk_layers_CreateUpfrontLayer_m(ctx, &cpu);
     ULONG guard = M68KEmu_HeapAlloc(ctx, 8, 0);
     UBYTE saved[M68K_SIZEOF_LAYER_SHADOW + 8];
@@ -764,6 +804,7 @@ static void check_layer_reuse(struct M68KEmuContext *ctx, ULONG ms)
           shadow_lookup(ctx, small) == &created && !memcmp(saved, ctx->mem + small, sizeof(saved)),
           "closing releases only the borrowed pair");
     shadow_remove(ctx, small);
+    shadow_destroy(ctx, shadow_find_layout("BitMap"), mbm);
 }
 
 static void check_clip(struct M68KEmuContext *ctx, ULONG mc, const struct ClipRect *cr, ULONG lobs)
@@ -2589,6 +2630,7 @@ static void check_bar_layer(struct M68KEmuContext *ctx, ULONG ms)
     check(bar && mrp && thunk_intuition_LockPubScreen_m(ctx, &cpu) == ms && visitors == 2,
           "nested visitors share the bar");
     check(links_zero(ctx, bar), "the bar of a screen the program did not open has no link");
+    check_screen_layer(ctx, ms, "a layer on a locked public screen gets its native BitMap");
     check_bar_hit(ctx, ms, bar);
     cpu.a[1] = ms;
     thunk_intuition_UnlockPubScreen_m(ctx, &cpu);
@@ -2812,6 +2854,7 @@ int main(void)
                 check_address_reused(&ctx, i & 1, i & 2);
             check_message_taken(&ctx);
             check_layer_reuse(&ctx, ms);
+            check_screen_layer(&ctx, ms, "a layer on a screen the program opened gets its native BitMap");
             check_box_round_trip(&ctx, ms);
             check_child_border(&ctx, ms);
             check_child_untouched(&ctx, ms);

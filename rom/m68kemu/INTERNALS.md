@@ -4014,6 +4014,33 @@ Messages the code prints mark the first group.
   the program's address. A new layer whose hook is the program's own is
   cleared, so a picture that was already in the bitmap at that place is
   lost. With `LAYERS_NOBACKFILL` it stays.
+- A program cannot yet create a layer over a BitMap that it built itself.
+  The six layer constructors return zero and call nothing native, because
+  native code would take the byte-swapped fields and the 68k plane
+  addresses for its own. That includes a BitMap without planes that serves
+  only to clip. It could work before, depending on what its size was with
+  the bytes swapped. Where that gave an empty area, the layer drew nothing.
+  A BitMap from `AllocBitMap` is native and works. A handle or a record is
+  not checked for its type, as before.
+- The `sc_BitMap` of a Screen copy is accepted only for a layer on the
+  `Layer_Info` of that same screen. On another `Layer_Info` the layer could
+  outlive the screen and its native BitMap, so the call returns zero. A
+  layer on a screen's own `Layer_Info` must be deleted before the screen
+  closes, as on AmigaOS. The bridge does not track it.
+- `LAYERSUPER` needs two native BitMaps, and `sc_BitMap` is refused as
+  either of them. On a screen that the program did not open, the call used
+  to return a layer whose super BitMap never showed. It returns zero now.
+  Without the flag a second BitMap that is not native becomes NULL.
+- With `LAYERS_NOBACKFILL` as the hook of the new layer and without
+  `LAYERSUPER`, the four constructors that take a hook still pass on a
+  BitMap that is refused otherwise, as the address of the program's bytes.
+  Native code reads a wrong size from it and must not draw through the
+  layer. At most the layer clips what the program draws through a RastPort
+  of its own.
+  Native code can fault when a later layer comes in front of a smart
+  refresh layer over that BitMap, because it saves the covered pixels, and
+  in `DeleteLayer`, which clears with the hook of the `Layer_Info`, unless
+  the program has set that to `LAYERS_NOBACKFILL` too (`m68kemu_thunks.c`).
 - A `Layer_Info` that the program allocated is used by native layers in
   place, with the native layout, which is longer than the program's
   structure. The layer constructors and `InstallLayerInfoHook` keep only

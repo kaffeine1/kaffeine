@@ -49,7 +49,7 @@ def prepare(source, output):
         (native / 'intuition/classusr.h', r'OM_(Dummy|DISPOSE|GET)'),
         (native / 'graphics/gfx.h', r'BMA_DEPTH'),
         (native / 'graphics/clip.h', r'LAYERCOMPOSITED'),
-        (native / 'graphics/layers.h', r'LAYER(REFRESH|UPDATING)'),
+        (native / 'graphics/layers.h', r'LAYER(REFRESH|UPDATING|SUPER)'),
         (native / 'intuition/intuition.h', r'IDCMP_(NEWSIZE|CHANGEWINDOW|REFRESHWINDOW)|WFLG_(BACKDROP|GIMMEZEROZERO|WINDOWREFRESH|RMBTRAP|REPORTMOUSE)'),
         (m68k / 'm68kemu_offsets.h', r'M68K_CR_\w+|M68K_SIZEOF_CLIPRECT'),
         (native / 'graphics/modeid.h', r'INVALID_ID'),
@@ -155,7 +155,9 @@ def prepare(source, output):
         'thunk_intuition_CloseWorkBench_m', 'thunk_intuition_GetScreenData_m'))
     layers = thunk_text.split('m68kemu_thunks_layers_manual[] = {', 1)[1].split('};', 1)[0]
     vectors = dict(re.findall(r'\{\s*(\d+),\s*(\w+)\s*\}', layers))
-    parts.append(extract_function(thunks, 'layer_info'))
+    parts.append(re.search(r'(?m)^struct M68KLayerBitMaps\b[^\n]*', thunk_text)[0])
+    parts.extend(extract_function(thunks, name) for name in (
+        'layer_info', 'layer_native_bitmap', 'layer_screen_bitmap', 'layer_bitmaps'))
     for slot in ('36', '60', '90', '132', '168'):
         parts.append(extract_function(thunks, vectors[slot]))
     parts.append(re.search(r'(?m)^struct screen_req\b[^}]*\};', thunk_text)[0])

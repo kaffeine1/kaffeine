@@ -34,8 +34,8 @@ def constants(root, emu):
         (inc / 'intuition/gadgetclass.h', r'(GA|PGA|STRINGA)_(Dummy|BackFill|DisplayHook|EditHook)'),
         (inc / 'reaction/reaction.h', r'REACTION_Dummy'),
         (inc / 'classes/window.h', r'WINDOW_(Dummy|IDCMPHook)'),
-        (inc / 'graphics/layers.h', r'LAYERS_(NO)?BACKFILL|LAYERUPDATING'),
-        (inc / 'graphics/layersext.h', r'LA_(Dummy|ShapeHook|BackfillHook|Hidden)'),
+        (inc / 'graphics/layers.h', r'LAYERS_(NO)?BACKFILL|LAYERUPDATING|LAYERSUPER'),
+        (inc / 'graphics/layersext.h', r'LA_(Dummy|ShapeHook|BackfillHook|SuperBitMap|Hidden)'),
         (inc / 'graphics/modeid.h', r'BIDTAG_(SourceID|MonitorID|DIPFMustHave|DIPFMustNotHave)'),
         (inc / 'libraries/asl.h', r'ASL_TB|ASLSM_(InitialDisplayID|PropertyFlags|PropertyMask)'),
         (inc / 'dos/dostags.h', r'NP_(Dummy|CurrentDir|ConsoleTask|ExitCode|ExitData)|SYS_\w+'),
@@ -97,9 +97,17 @@ def prepare(root, group, out):
         parts.append(extract_function(manual, 'video_data'))
 
     if group == 'layers':
+        parts += [extract_function(emu / 'm68kemu_tags.c', name)
+                  for name in ('item_ok', 'next_item', 'm68k_next_tag')]
+        parts += [re.search(r'(?m)^#define ' + name + r'\b[^\n]*\n', (emu / header).read_text())[0]
+                  for header, name in (('m68kemu_shadow.h', 'M68K_SHADOW_SCREEN'),
+                                       ('m68kemu_offsets.h', 'M68K_SCR_BITMAP'),
+                                       ('m68kemu_offsets.h', 'M68K_SCR_LAYERINFO'))]
+        parts.append(re.search(r'(?m)^struct M68KLayerBitMaps\b[^\n]*\n', manual.read_text())[0])
         parts += [extract_function(manual, name) for name in (
             'layer_program_hook', 'layer_backfill', 'layer_info',
-            'layer_previous', 'layer_hook_tag', 'layer_tags')]
+            'layer_native_bitmap', 'layer_screen_bitmap', 'layer_bitmaps', 'layer_previous',
+            'layer_hook_tag', 'layer_tag_bitmaps', 'layer_tags')]
 
     for library, offsets in VECTORS[group].items():
         table = installed(emu, library)

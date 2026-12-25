@@ -3979,6 +3979,19 @@ a hook address in its `BlankHook`. The constructors must find one of the
 two literal values there, and that of a native screen must stay as it is.
 The refresh double checks the layer passed after a successful shape
 change.
+
+Each constructor gets a BitMap from a record, from a handle and from the
+program's own memory, as the first and as the second BitMap. A refused call
+returns zero, allocates and records nothing, reaches no native double and
+leaves every byte of the program as it was, its `Layer_Info` included. With
+`LAYERS_NOBACKFILL` as the layer's hook the program's address passes on,
+but not with `LAYERSUPER`. The `sc_BitMap` of a Screen copy gives the native
+BitMap with that screen's own `Layer_Info`, for a screen that the program
+opened and for a locked public one, and is refused with another
+`Layer_Info`, with `LAYERSUPER` and without a live Screen record.
+The tag calls also get a hook behind the 256 items that the list conversion
+takes, and a conversion without memory. `test-rastport-fields-in` checks the
+`sc_BitMap` with the real records of a Screen copy.
 Without the layers overrides the doubles receive program hooks
 and the generated pointer conversion also changes the value one.
 
