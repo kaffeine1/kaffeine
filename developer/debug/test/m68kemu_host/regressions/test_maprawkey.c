@@ -164,6 +164,16 @@ int main(void)
     call_maprawkey(&ctx, &cpu);
     CHECK(calls == 1 && cpu.d[0] == 0xffffffffU, "a native WORD -1 is sign-extended in D0");
 
+    /* the length is a word: the rest of D1 is an old value */
+    cpu.d[1] = 0x12340008;
+    calls = 0;
+    call_maprawkey(&ctx, &cpu);
+    CHECK(calls == 1 && cpu.d[0] == 2 && seen_length == 8, "the length is the low word of D1");
+    cpu.d[1] = 0x1234ffff;
+    calls = 0;
+    call_maprawkey(&ctx, &cpu);
+    CHECK(calls == 0 && cpu.d[0] == 0xffffffffU, "a negative length word is refused as overflow");
+
     cpu.d[1] = 8;
     cpu.a[2] = GUEST_MAP;
     calls = 0;

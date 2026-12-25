@@ -14431,7 +14431,7 @@ const ULONG m68kemu_thunks_diskfont_manual_count = 4;
 static IPTR thunk_keymap_MapRawKey_m(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG mevent = THUNK_A(0), mbuffer = THUNK_A(1), mkeymap = THUNK_A(2);
-    LONG length = (LONG)THUNK_D(1);
+    WORD length = (WORD)THUNK_D(1);
     struct InputEvent event = { 0 };
     struct KeyMap *keymap;
     UWORD classes;
