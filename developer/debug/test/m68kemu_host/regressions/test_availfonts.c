@@ -42,7 +42,7 @@ struct AvailFontsHeader { UWORD afh_NumEntries; };
 struct AvailFonts { UWORD af_Type; struct TextAttr af_Attr; };
 struct TAvailFonts { UWORD taf_Type; struct TTextAttr taf_Attr; };
 
-struct M68KEmuContext { UBYTE *mem; ULONG mem_size; BOOL low_guard; };
+struct M68KEmuContext { UBYTE *mem; ULONG mem_size; BOOL low_guard, stubs_in_rom; };
 struct M68KThunkEntry {
     ULONG lvo;
     IPTR (*thunk)(struct M68KEmuContext *, void *);
@@ -72,7 +72,7 @@ static const UBYTE styles[FONT_COUNT] = { 1, 0x82, 4 }, font_flags[FONT_COUNT] =
 static const ULONG dpi = 0x12340056;
 
 static UBYTE memory[0x1800];
-static struct M68KEmuContext context = { memory, sizeof(memory), 1 };
+static struct M68KEmuContext context = { memory, sizeof(memory), 1, 0 };
 static APTR native_buffer;
 static size_t native_capacity;
 static unsigned attempts, allocations, frees, native_calls, direct_calls, fail_attempt;

@@ -68,7 +68,7 @@ struct M68KEmuContext
 {
     UBYTE *mem;
     ULONG mem_size;
-    BOOL low_guard;
+    BOOL low_guard, stubs_in_rom;
     ULONG boopsi_base;
     ULONG bclasses[M68KEMU_MAX_BCLASSES];
     BOOL shadow_full_logged;

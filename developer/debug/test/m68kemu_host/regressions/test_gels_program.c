@@ -22,6 +22,7 @@ struct M68KEmuContext
     UBYTE *mem;
     ULONG mem_size;
     BOOL low_guard;
+    BOOL stubs_in_rom;
 };
 
 struct fx_cpu { ULONG a[8], d[8]; };
@@ -50,7 +51,7 @@ static UBYTE fx_memory[fx_memory_size + fx_guard_size];
 static UBYTE fx_expected[sizeof(fx_memory)];
 static unsigned fx_native_calls[fx_last_vector + 1];
 static unsigned fx_failures;
-static struct M68KEmuContext fx_context = { fx_memory, fx_memory_size, TRUE };
+static struct M68KEmuContext fx_context = { fx_memory, fx_memory_size, TRUE, FALSE };
 static const unsigned fx_vectors[] = {
     96, 102, 108, 114, fx_init_gels, 126, 132, 138, 144, 150,
     156, 162, fx_get_gbuffers, 174, fx_last_vector,

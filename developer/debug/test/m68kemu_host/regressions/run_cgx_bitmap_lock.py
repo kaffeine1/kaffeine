@@ -11,6 +11,7 @@ import subprocess  # nosec B404 - this developer test runs a selected compiler
 import tempfile
 
 from run_bitmap_result import extract_function
+from stub_addresses import stub_addresses
 
 
 def entries(path, kind):
@@ -45,6 +46,7 @@ def constants(root, rom):
              'LBMI_BYTESPERROW', 'LBMI_BASEADDRESS', 'PIXFMT_RGB24', 'UBMI_REALLYUNLOCK')
     definitions = [re.search(r'^[ \t]*#define[ \t]+' + name + r'\b[^\n]*', source, re.M)[0]
                    for name in names]
+    definitions += stub_addresses((rom / 'm68kemu_chipset.h').read_text())
     bptr = (include / 'dos/bptr.h').read_text(encoding='latin1')
     bptr = bptr.split('#ifdef AROS_FAST_BPTR\n', 1)[1].split('#else\n', 1)[1]
     definitions.append(bptr.split('#endif', 1)[0].rstrip())

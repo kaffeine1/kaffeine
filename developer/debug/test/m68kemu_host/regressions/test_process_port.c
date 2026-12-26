@@ -56,6 +56,7 @@ struct M68KTaskState {
 };
 struct M68KEmuContext {
     UBYTE mem[16384]; ULONG mem_size, bump, m68k_proc, seg_start, m68k_argptr;
+    BOOL stubs_in_rom;
     struct Task *emu_task, *this_task;
     BOOL main_task_reused;
     struct M68KTaskState tasks[M68KEMU_MAX_TASKS];

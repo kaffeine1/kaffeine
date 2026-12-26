@@ -155,6 +155,7 @@ struct M68KEmuContext
     UWORD num_own_rps;
     struct { ULONG mrp; APTR rp; UBYTE seen[M68KEMU_RP_SEEN_SIZE]; } rp_seen[M68KEMU_RP_SEEN_MAX];
     UBYTE rp_seen_next;
+    BOOL stubs_in_rom;
 };
 struct Task;
 struct M68KTaskState

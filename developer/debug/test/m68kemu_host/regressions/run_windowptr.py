@@ -13,6 +13,7 @@ import subprocess  # nosec B404 - the developer selects the compiler
 import tempfile
 
 from run_child_projection import extract_function
+from stub_addresses import stub_addresses
 
 
 def prepare(source, output):
@@ -43,6 +44,7 @@ def prepare(source, output):
     fault_stub = re.search(r'(?m)^[ \t]*#define[ \t]+M68KEMU_FAULT_STUB[ \t]+[^\n]+',
                            header.read_text(encoding='latin1'))[0]
     constants.append(fault_stub.split('/*', 1)[0].strip())
+    constants += stub_addresses((emu / 'm68kemu_chipset.h').read_text())
 
     layouts = (emu / 'm68kemu_shadow_layouts.h').read_text()
     for name in ('Task', 'MsgPort', 'Window'):

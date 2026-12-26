@@ -108,7 +108,7 @@ struct M68KEmuContext
     struct { struct Task *owner; } gil;
     struct M68KChipset chipset;
     struct M68KTaskState state;
-    BOOL low_guard, faulted, forbid, disable, removed;
+    BOOL low_guard, stubs_in_rom, faulted, forbid, disable, removed;
     struct MsgPort *retired_twins, *owned_ports[M68KEMU_MAX_OWNED_PORTS];
     struct IntuiMessage *publishing;
     struct Message *wb_startup;

@@ -54,7 +54,7 @@ struct M68KEmuContext {
  BPTR *handles;ULONG num_handles;UWORD num_libs;struct {ULONG m68k_addr;} libs[4];char program_name[32];
  UBYTE handle_lock[M68KEMU_MAX_HANDLES];
  struct {void *font;} fontnames[16];
- BOOL low_guard,trace_calls;struct M68KBitmapPlanes *bitmap_planes;
+ BOOL low_guard,stubs_in_rom,trace_calls;struct M68KBitmapPlanes *bitmap_planes;
 };
 static unsigned checks,failures,alloc_calls,native_frees,bad_frees,live_native,guest_alloc_calls,guest_frees,syncs,logs;
 static BOOL alloc_fail,heap_fail,missing_layout,record_vectors,vector_fail;

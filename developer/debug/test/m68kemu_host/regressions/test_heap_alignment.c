@@ -25,7 +25,7 @@ struct M68KEmuContext
     UBYTE *mem;
     ULONG mem_size, heap_start, heap_end;
     struct M68KHeapRegion rgn[2];
-    BOOL low_guard, trace_calls;
+    BOOL low_guard, stubs_in_rom, trace_calls;
     unsigned num_gobjs;
     unsigned num_own_rps;
     unsigned num_port_twins;

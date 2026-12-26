@@ -18,6 +18,8 @@ import subprocess  # nosec B404 - developer host test invokes selected compiler
 import sys
 import tempfile
 
+from stub_addresses import stub_addresses
+
 
 def extract_function(source, name, filename):
     """Return the top-level definition of a function (column 0, brace depth 0) with #line."""
@@ -93,7 +95,7 @@ def shadow_trap_definitions(intern, offsets):
     names = ('M68KEMU_FAULT_STUB', 'M68K_TC_TRAPCODE',
              'M68K_TC_TRAPALLOC', 'M68K_DEFAULT_TRAPALLOC')
     sources = intern + '\n' + offsets
-    return [re.search(rf'(?m)^[ \t]*(#define[ \t]+{name}[ \t]+\S+)', sources)[1] + '\n'
+    return [re.search(rf'(?m)^[ \t]*(#define[ \t]+{name}[ \t]+(?:\([^\n)]*\)|\S+))', sources)[1] + '\n'
             for name in names]
 
 
@@ -160,6 +162,8 @@ def run(args, output):
     ]
 
     consts.extend(shadow_trap_definitions(intern_src, offsets_src))
+    consts.extend(line + '\n' for line in stub_addresses(
+        (root / 'rom/m68kemu/m68kemu_chipset.h').read_text()))
 
     extracted = [
         shadow_field_macros,

@@ -524,8 +524,13 @@ inside the program's memory, overlapping spans as `memmove`, and refuses a
 span that would run past the end. Under `low_guard` the destination follows
 the rule of the program's own writes: a span that touches the reset vectors
 (0-7) or the emulator's stubs and cells (0x100-0x1BF), also one that starts
-inside them or runs across their end, is refused whole and nothing is written;
+inside them or runs across their end, is refused whole and nothing is written,
+and the report names the first byte refused;
 copies to the rest of the area below 0x400 are made and write no byte more.
+With the stubs in the ROM area (`ctx->stubs_in_rom`) the same spans over
+0x100-0x1BF are copied and the two over the reset vectors are refused; the
+fixture's memory ends below the ROM area, so a copy into the stubs there is
+not run here.
 The runner stops when the CPU's `write8`/`write16` no longer drop those two
 ranges, since `m68k_guest_write_guarded()` repeats them.
 `NewMinList` writes an empty list of 12
@@ -3446,7 +3451,10 @@ Moira checkout.
 The checks cover every refusal of `CHIPSET.md` section 2 with its line, the
 library and the chips closed again and the program's memory left whole; what
 an accepted library is lent, where Chip RAM then ends for three sizes, and
-the first `INTENA` and `INTREQ` reaching the dispatcher; `MaxLocMem` and
+the first `INTENA` and `INTREQ` reaching the dispatcher; m68kemu's own 68k
+code placed in the ROM area for an accepted library only, with the default
+trap code of the program's ExecBase and Process following it and nothing
+else rewritten; `MaxLocMem` and
 the registers written at the start; CPU cycles becoming the chips' time two for one, with
 the odd cycle kept, the chips left behind until their deadline and advanced
 after every instruction when they say `follow`; register accesses in the
@@ -3464,6 +3472,10 @@ engine's library opened only for m68kemu's own chips.
 
 Not covered here: the catch-up before an exception or a library call
 (`prepareException()`).
+
+What a program can then do with 0x100-0x1BF, and that every path through
+m68kemu's code still works from the ROM area, is `t_stubs_in_rom` in
+`test_moira_exec.cpp`, which runs the real core.
 
 ## Chipset blitter
 

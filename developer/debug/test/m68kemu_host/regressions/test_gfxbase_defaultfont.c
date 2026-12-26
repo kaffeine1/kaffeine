@@ -117,6 +117,7 @@ struct M68KShadowEntry {
 
 struct M68KEmuContext {
     UBYTE *mem;
+    BOOL stubs_in_rom;
     ULONG  mem_size;
     ULONG  heap_next;
     UWORD  num_libs;

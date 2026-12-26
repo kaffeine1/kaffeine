@@ -27,7 +27,7 @@ struct M68KEmuContext
 {
     UBYTE *mem = nullptr;
     ULONG mem_size = 0;
-    bool running = true, low_guard = false, trace_calls = false;
+    bool running = true, low_guard = false, stubs_in_rom = false, trace_calls = false;
     ULONG low_trap_count = 0, guard_calls = 0;
     ULONG plane_base = 0, plane_size = 0, plane_depth = 0;
 };

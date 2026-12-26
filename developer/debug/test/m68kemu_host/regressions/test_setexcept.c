@@ -17,7 +17,7 @@ struct M68KEmuContext
 {
     UBYTE mem[4096];
     ULONG mem_size, m68k_proc;
-    BOOL low_guard, main_task_reused;
+    BOOL low_guard, stubs_in_rom, main_task_reused;
     struct Task *emu_task;
     struct M68KTaskState tasks[2], orphan;
     struct MsgPort *owned_ports[M68KEMU_MAX_OWNED_PORTS];

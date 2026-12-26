@@ -12,6 +12,7 @@ import subprocess  # nosec B404 - the developer selects the compiler
 import tempfile
 
 from run_child_projection import extract_function, extract_struct
+from stub_addresses import stub_addresses
 
 
 def constants_source(header, rom, native, moira):
@@ -34,6 +35,7 @@ def constants_source(header, rom, native, moira):
         if len(found) != 1:
             raise ValueError(f'Expected one definition of {name}')
         macros.append(f'#define {name} ' + found[0].split('/*')[0].rstrip())
+    macros += stub_addresses((rom / 'm68kemu_chipset.h').read_text())
     return '\n'.join(macros) + '\n'
 
 

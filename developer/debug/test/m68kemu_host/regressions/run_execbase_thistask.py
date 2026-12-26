@@ -13,6 +13,7 @@ import subprocess  # nosec B404 - this developer test runs a selected compiler
 import tempfile
 
 from run_execbase_private import extract_function, extract_gil_queue
+from stub_addresses import stub_addresses
 
 
 def prepare(source, output):
@@ -29,12 +30,13 @@ def prepare(source, output):
     nodes = (source / 'compiler/include/exec/nodes.h').read_text(encoding='latin1')
     intern = header.read_text()
     constants = []
-    for name, code in (('NT_PROCESS', nodes), ('M68KEMU_MAX_TASKS', intern), ('M68KEMU_MAX_SHADOWS', intern),
-                       ('M68KEMU_FAULT_STUB', intern)):
+    for name, code in (('NT_PROCESS', nodes), ('M68KEMU_MAX_TASKS', intern), ('M68KEMU_MAX_SHADOWS', intern)):
         match = re.search(rf'^[ \t]*#define[ \t]+{name}[ \t]+(?:0x[0-9a-fA-F]+|\d+)\b', code, re.M)
         if not match:
             raise ValueError(f'No numeric definition found for {name}')
         constants.append(match[0].lstrip())
+    constants.append(re.search(r'(?m)^[ \t]*(#define[ \t]+M68KEMU_FAULT_STUB[ \t]+[^\n]+)', intern)[1])
+    constants += stub_addresses((emu / 'm68kemu_chipset.h').read_text())
     constants.extend(re.findall(r'^#define SIG[BF]_M68KEMU [^\n]+', intern, re.M))
     gil_type = re.search(r'^struct M68KGil\n\{[^}]+\};', intern, re.M)[0]
     (output / 'gil_type.inc').write_text(gil_type + '\n')

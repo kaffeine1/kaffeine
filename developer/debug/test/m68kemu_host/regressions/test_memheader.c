@@ -13,7 +13,7 @@ typedef uintptr_t IPTR;
 typedef int BOOL;
 #define TRUE 1
 #define FALSE 0
-struct M68KEmuContext { UBYTE *mem; ULONG mem_size; BOOL low_guard; };
+struct M68KEmuContext { UBYTE *mem; ULONG mem_size; BOOL low_guard, stubs_in_rom; };
 struct TestCPU { ULONG d[8], a[8]; };
 #define THUNK_D(n) (((struct TestCPU *)cpu)->d[n])
 #define THUNK_A(n) (((struct TestCPU *)cpu)->a[n])

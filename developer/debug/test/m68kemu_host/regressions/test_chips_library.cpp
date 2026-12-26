@@ -463,6 +463,88 @@ static void test_start()
     m68k_chipset_close(program.get());
 }
 
+/* A program with a library's chips owns all of low memory: m68kemu's own 68k
+   code is in the ROM area for it, chosen before any of it is written. The
+   creation of the context has left the address of the fault stub in the
+   program's ExecBase and Process, and those two follow. */
+static void test_stubs()
+{
+    const ULONG exec_trap = 0x20000 + M68K_EXECBASE_TASKTRAPCODE, task_trap = 0x21000 + M68K_TC_TRAPCODE;
+    const ULONG low_stub = M68KEMU_LOW_STUBS + 0x88, rom_stub = M68KEMU_ROM_STUBS + 0x88;
+    auto arrange = [&](Program &program, ULONG proc, ULONG exec_value) {
+        fixture_reset();
+        program->m68k_sysbase = 0x20000;
+        program->m68k_proc = proc;
+        m68k_write32(program.get(), exec_trap, exec_value);
+        m68k_write32(program.get(), task_trap, low_stub);
+        m68k_write32(program.get(), M68K_TC_TRAPCODE, low_stub);
+        m68k_write32(program.get(), exec_trap + 4, low_stub);
+        m68k_write32(program.get(), task_trap + 4, low_stub);
+    };
+    {
+        Program program;
+        struct M68KEmuContext *ctx = program.get();
+
+        arrange(program, 0x21000, low_stub);
+        check("a new program has m68kemu's code in low memory",
+              !program->stubs_in_rom && M68KEMU_STUBS == 0x100 && M68KEMU_FAULT_STUB == low_stub);
+        check("a library's chips are accepted", m68k_chipset_select(ctx) == 0);
+        check("and m68kemu's code is in the ROM area from then on",
+              program->stubs_in_rom == TRUE && M68KEMU_STUBS == 0xF81000 && M68KEMU_FAULT_STUB == rom_stub);
+        check("the default trap code of the program's ExecBase and Process follows it",
+              m68k_read32(ctx, exec_trap) == rom_stub && m68k_read32(ctx, task_trap) == rom_stub);
+        check("and nothing beside those two",
+              m68k_read32(ctx, exec_trap + 4) == low_stub && m68k_read32(ctx, task_trap + 4) == low_stub &&
+              m68k_read32(ctx, M68K_TC_TRAPCODE) == low_stub);
+        m68k_chipset_close(ctx);
+    }
+    {
+        Program program;
+        struct M68KEmuContext *ctx = program.get();
+
+        arrange(program, 0, 0x30000);
+        m68k_chipset_select(ctx);
+        check("a trap code that is not the stub stays, and so does memory when there is no Process",
+              program->stubs_in_rom == TRUE && m68k_read32(ctx, exec_trap) == 0x30000 &&
+              m68k_read32(ctx, task_trap) == low_stub && m68k_read32(ctx, M68K_TC_TRAPCODE) == low_stub);
+        m68k_chipset_close(ctx);
+    }
+    {
+        Program program;
+        struct M68KEmuContext *ctx = program.get();
+
+        arrange(program, 0x21000, low_stub);
+        library_present = false;
+        check("a library that is not there is refused", m68k_chipset_select(ctx) == -1);
+        check("and the code of a refused program stays in low memory",
+              !program->stubs_in_rom && m68k_read32(ctx, exec_trap) == low_stub &&
+              m68k_read32(ctx, task_trap) == low_stub);
+    }
+    {
+        Program program;
+        struct M68KEmuContext *ctx = program.get();
+
+        arrange(program, 0x21000, low_stub);
+        fake.answer.ram_size = 0x1000;
+        check("chips that take too little Chip RAM are refused", m68k_chipset_select(ctx) == -1);
+        check("and the code stays in low memory then too",
+              !program->stubs_in_rom && m68k_read32(ctx, exec_trap) == low_stub &&
+              m68k_read32(ctx, task_trap) == low_stub);
+    }
+    {
+        Program program;
+        struct M68KEmuContext *ctx = program.get();
+
+        arrange(program, 0x21000, low_stub);
+        chipset_setting = "internal";
+        check("m68kemu's own chips are accepted", m68k_chipset_select(ctx) == 0);
+        check("and leave the code in low memory",
+              !program->stubs_in_rom && m68k_read32(ctx, exec_trap) == low_stub &&
+              m68k_read32(ctx, task_trap) == low_stub);
+        m68k_chipset_close(ctx);
+    }
+}
+
 static void test_time()
 {
     Program program;
@@ -572,6 +654,7 @@ static void test_registers()
 static void test_exec_side()
 {
     Program program;
+    struct M68KEmuContext *ctx = program.get();
     const ULONG server = 0x20000;
 
     fixture_reset();
@@ -603,6 +686,7 @@ static void test_exec_side()
 static void test_waits(bool library)
 {
     Program program;
+    struct M68KEmuContext *ctx = program.get();
     const ULONG server = 0x20000;
 
     fixture_reset();
@@ -614,7 +698,8 @@ static void test_waits(bool library)
     m68k_write32(program.get(), server + IRQ_IS_CODE, 0x30000);
     m68k_chipset_add_int_server(program.get(), INTB_VERTB, server);
     /* Exec's own level 3 vector, which a parked CPU may serve */
-    program.ram[(24 + 3) * 4 + 2] = M68KEMU_IRQ_STUB >> 8;
+    program.ram[(24 + 3) * 4 + 1] = M68KEMU_IRQ_STUB >> 16;
+    program.ram[(24 + 3) * 4 + 2] = (M68KEMU_IRQ_STUB >> 8) & 0xFF;
     program.ram[(24 + 3) * 4 + 3] = M68KEMU_IRQ_STUB & 0xFF;
     program->chipset.intena = INTF_INTEN | INTF_VERTB;
     program->chipset.intreq = INTF_VERTB;
@@ -792,6 +877,7 @@ int main()
     test_opened(0x080000);
     test_opened(CHIP_END);
     test_start();
+    test_stubs();
     test_time();
     test_registers();
     test_exec_side();

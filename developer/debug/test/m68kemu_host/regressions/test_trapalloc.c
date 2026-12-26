@@ -71,7 +71,7 @@ struct M68KLibStub {
 struct M68KEmuContext {
     UBYTE *mem;
     ULONG mem_size;
-    BOOL low_guard;
+    BOOL low_guard, stubs_in_rom;
     ULONG seg_start;
     char program_name[32];
     ULONG m68k_proc;
@@ -132,6 +132,9 @@ static void fixture_bug(const char *fmt, ...)
 #define bug(...) fixture_bug(__VA_ARGS__)
 
 #include "accessors.inc"
+
+/* The macro takes a context pointer named ctx; the fixture's ctx is the object. */
+static ULONG fault_stub(struct M68KEmuContext *ctx) { return M68KEMU_FAULT_STUB; }
 
 static struct Task *FindTask(const char *name)
 {
@@ -488,7 +491,7 @@ static void test_layout_and_defaults(void)
         const ULONG pid_m = shadow_create(&ctx, &task_layout, &pid_task);
         check(pid_m && m68k_read16(&ctx, pid_m + M68K_TC_TRAPALLOC) == 0x8000u &&
               m68k_read16(&ctx, pid_m + M68K_TC_TRAPABLE) == 0x0000u &&
-              m68k_read32(&ctx, pid_m + M68K_TC_TRAPCODE) == M68KEMU_FAULT_STUB,
+              m68k_read32(&ctx, pid_m + M68K_TC_TRAPCODE) == fault_stub(&ctx),
               "shadow_create(Task) initializes tc_TrapAlloc=0x8000, tc_TrapAble=0, tc_TrapCode=fault stub");
         m68k_write16(&ctx, pid_m + M68K_TC_TRAPALLOC, 0x8010u);
         m68k_write32(&ctx, pid_m + M68K_TC_TRAPCODE, 0x00023456u);
@@ -507,7 +510,7 @@ static void test_layout_and_defaults(void)
         const ULONG cli_m = shadow_create(&ctx, &process_layout, &cli_proc);
         check(cli_m && m68k_read16(&ctx, cli_m + M68K_TC_TRAPALLOC) == 0x8000u &&
               m68k_read16(&ctx, cli_m + M68K_TC_TRAPABLE) == 0x0000u &&
-              m68k_read32(&ctx, cli_m + M68K_TC_TRAPCODE) == M68KEMU_FAULT_STUB,
+              m68k_read32(&ctx, cli_m + M68K_TC_TRAPCODE) == fault_stub(&ctx),
               "shadow_create(Process) initializes tc_TrapAlloc=0x8000, tc_TrapAble=0, tc_TrapCode=fault stub");
         m68k_write16(&ctx, cli_m + M68K_TC_TRAPALLOC, 0x8040u);
         m68k_write32(&ctx, cli_m + M68K_TC_TRAPCODE, 0x00034568u);

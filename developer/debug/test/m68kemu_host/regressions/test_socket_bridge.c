@@ -71,7 +71,7 @@ struct Library { UWORD lib_Version; };
 struct M68KEmuContext {
     UBYTE *mem;
     ULONG mem_size;
-    BOOL low_guard, trace_calls, faulted;
+    BOOL low_guard, stubs_in_rom, trace_calls, faulted;
     UWORD num_libs, num_m68klibs;
     ULONG socket_base;
     struct { char name[64]; ULONG base, reopen; } m68klibs[1];

@@ -28,7 +28,7 @@ struct M68KEmuContext
     ULONG mem_size, num_handles, num_shadows;
     IPTR *handles;
     struct { ULONG m68k_addr; APTR native_ptr; UWORD type; BOOL saved_addr_only; } shadow_map[8];
-    BOOL low_guard, trace_calls;
+    BOOL low_guard, stubs_in_rom, trace_calls;
     struct M68KProgramLayer *program_layers;
     struct M68KProgramList *program_lists;
 };

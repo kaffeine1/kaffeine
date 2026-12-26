@@ -24,6 +24,8 @@ import shlex
 import subprocess  # nosec B404 - this developer test must run a compiler
 import tempfile
 
+from stub_addresses import stub_addresses
+
 ACCESSORS = ('m68k_to_host', 'm68k_to_host_or_shadow', 'm68k_in_mem', 'm68k_read32',
              'm68k_write_allowed', 'm68k_guest_write_guarded', 'm68k_write32')
 RUNTIME = ('m68k_bptr_out', 'm68k_bptr_in', 'm68k_native_out', 'handle_slot_release', 'm68k_bptr_drop')
@@ -91,7 +93,8 @@ def prepare(args, output):
     output.mkdir(parents=True, exist_ok=True)
     (output / 'defines.inc').write_text(''.join(
         extract_define(intern, name, 'm68kemu_intern.h')
-        for name in ('M68KEMU_MAX_HANDLES', 'M68KEMU_HANDLE_BASE', 'M68KEMU_MAX_SHADOWS')))
+        for name in ('M68KEMU_MAX_HANDLES', 'M68KEMU_HANDLE_BASE', 'M68KEMU_MAX_SHADOWS')) +
+        '\n'.join(stub_addresses(read('m68kemu_chipset.h'))) + '\n')
     (output / 'access.inc').write_text(''.join(
         extract_function(intern, name, 'm68kemu_intern.h') for name in ACCESSORS))
     (output / 'runtime.inc').write_text(''.join(

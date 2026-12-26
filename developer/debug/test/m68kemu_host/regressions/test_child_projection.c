@@ -79,7 +79,7 @@ struct M68KEmuContext {
     struct M68KFileHandle *files;
     ULONG mem_size, m68k_sysbase, m68k_argptr, m68k_proc, seg_start, entry_point;
     ULONG stack_bottom, stack_top;
-    BOOL low_guard, shadow_full_logged, trace_calls, trace_end, faulted, eng_active;
+    BOOL low_guard, stubs_in_rom, shadow_full_logged, trace_calls, trace_end, faulted, eng_active;
     APTR emu_task;
     BOOL main_task_reused;
     struct { struct Task *task; } tasks[1];

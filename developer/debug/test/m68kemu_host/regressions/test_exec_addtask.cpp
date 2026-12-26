@@ -64,7 +64,7 @@ struct M68KEmuContext
     M68KTaskState tasks[M68KEMU_MAX_TASKS], orphan;
     M68KEmuLibBase *emuBase;
     unsigned alive, num_children;
-    BOOL low_guard, shadow_full_logged, faulted, running, eng_run, eng_active;
+    BOOL low_guard, stubs_in_rom, shadow_full_logged, faulted, running, eng_run, eng_active;
     char program_name[32];
 };
 
@@ -118,6 +118,10 @@ static void m68k_log(M68KEmuContext *, const char *fmt, ...)
     va_end(ap);
 }
 #include "accessors.inc"
+
+/* The macro takes a context pointer named ctx; the fixture's ctx is the object. */
+static ULONG fault_stub(M68KEmuContext *ctx) { return M68KEMU_FAULT_STUB; }
+
 #include "registry.inc"
 
 static void *AllocVec(size_t size, ULONG)
@@ -521,7 +525,7 @@ static void reset()
     ctx.mem = arena;
     ctx.mem_size = sizeof(arena);
     ctx.m68k_sysbase = 0x500;
-    m68k_write32(&ctx, ctx.m68k_sysbase + M68K_EXECBASE_TASKTRAPCODE, M68KEMU_FAULT_STUB);
+    m68k_write32(&ctx, ctx.m68k_sysbase + M68K_EXECBASE_TASKTRAPCODE, fault_stub(&ctx));
     m68k_write16(&ctx, ctx.m68k_sysbase + M68K_EXECBASE_TASKTRAPALLOC, M68K_DEFAULT_TRAPALLOC);
     ctx.emuBase = &base;
     ctx.low_guard = TRUE;
@@ -598,7 +602,7 @@ static void check_trap_defaults(ULONG trap_code)
               m68k_read16(&ctx, TASK + M68K_TC_TRAPABLE) == 0,
               "AddTask preserves the supplied handler and data and resets stale trap masks");
     else
-        check(m68k_read32(&ctx, TASK + M68K_TC_TRAPCODE) == M68KEMU_FAULT_STUB &&
+        check(m68k_read32(&ctx, TASK + M68K_TC_TRAPCODE) == fault_stub(&ctx) &&
               m68k_read16(&ctx, TASK + M68K_TC_TRAPALLOC) == M68K_DEFAULT_TRAPALLOC,
               "AddTask installs the fault stub and default allocation mask in a cleared Task");
 }

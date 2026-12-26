@@ -622,6 +622,7 @@ static bool start_irq(AROSMoira &cpu, unsigned level)
    moveq leaves Z set exactly when D0 is zero, unless zero says otherwise. */
 static bool return_irq(AROSMoira &cpu, unsigned level, ULONG result, int zero = -1)
 {
+    auto *ctx = cpu.ctx;
     constexpr UWORD zero_flag = 1U << 2;
     cpu.sr = 0x2000 | (level << 8) | ((zero < 0 ? result == 0 : zero != 0) ? zero_flag : 0);
     cpu.d0 = result;
@@ -656,6 +657,7 @@ static void test_beam(AROSMoira &cpu, const AROSMoira &other)
 
 static void test_startup_softint(AROSMoira &cpu, ULONG node)
 {
+    auto *ctx = cpu.ctx;
     constexpr ULONG intena = 0xDFF09A, intreq = 0xDFF09C, intreqr = 0xDFF01E;
     if ((cpu.read16(0xDFF01C) & INTF_SOFTINT) && !(cpu.read16(intreqr) & INTF_SOFTINT))
     {
@@ -997,6 +999,7 @@ static void test_cia_icr()
 
 static void test_custom_irq(AROSMoira &cpu, const AROSMoira &other)
 {
+    auto *ctx = cpu.ctx;
     constexpr ULONG intena = 0xDFF09A, intreq = 0xDFF09C;
     constexpr ULONG intenar = 0xDFF01C, intreqr = 0xDFF01E;
     constexpr UWORD sources = INTF_SOFTINT | INTF_PORTS | INTF_COPER | INTF_AUD0 | INTF_DSKSYNC | INTF_EXTER;

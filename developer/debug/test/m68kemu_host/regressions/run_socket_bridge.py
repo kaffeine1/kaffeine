@@ -11,6 +11,7 @@ import subprocess  # nosec B404 - developer selects the compiler
 import tempfile
 
 from run_exec_ports import function
+from stub_addresses import stub_addresses
 
 
 ACCESSORS = ('m68k_in_mem', 'm68k_read16', 'm68k_read32', 'm68k_write_allowed', 'm68k_guest_write_guarded',
@@ -57,6 +58,7 @@ def prepare(root, out):
                           r'(?:\n[ \t]+\(TAG_USER[^\n]*)?', text, re.M)
         assert match, name
         macros.append(match[0].split('/*')[0].rstrip())
+    macros += stub_addresses((root / 'rom/m68kemu/m68kemu_chipset.h').read_text())
     (out / 'constants.inc').write_text('\n'.join(macros) + '\n')
 
     thunks = root / 'rom/m68kemu/m68kemu_thunks.c'

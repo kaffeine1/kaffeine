@@ -35,7 +35,7 @@ struct M68KEngWaiter;
 struct M68KStructLayout { UWORD shadow_type; };
 struct M68KEmuContext
 {
-    UBYTE *mem; ULONG mem_size; BOOL low_guard;
+    UBYTE *mem; ULONG mem_size; BOOL low_guard, stubs_in_rom;
     LONG forbid, disable;
     ULONG m68k_sysbase;
     BOOL eng_active, eng_yield_needed, faulted;

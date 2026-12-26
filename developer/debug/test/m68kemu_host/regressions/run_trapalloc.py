@@ -13,6 +13,7 @@ import subprocess  # nosec B404 - this developer test runs a selected compiler
 import tempfile
 
 from run_process_streams import task_trap_constants
+from stub_addresses import stub_addresses
 
 
 def extract_function(path, name):
@@ -119,6 +120,7 @@ def prepare(source, output):
         return source / 'rom/m68kemu' / name
     header = path('m68kemu_intern.h')
     offsets = path('m68kemu_offsets.h')
+    chipset = path('m68kemu_chipset.h')
     shadow = path('m68kemu_shadow.c')
     thunks = path('m68kemu_thunks.c')
     generated = path('m68kemu_thunks_gen.c')
@@ -149,6 +151,7 @@ def prepare(source, output):
         '#define API_ALLOC_TRAP ' + api_names[0],
         '#define API_FREE_TRAP ' + api_names[1],
     ]
+    constants += stub_addresses(chipset.read_text())
     (output / 'constants.inc').write_text('\n'.join(constants) + '\n')
     (output / 'api.inc').write_text(api_body)
     (output / 'accessors.inc').write_text('\n'.join(
@@ -172,7 +175,7 @@ def prepare(source, output):
         return hashlib.sha256(p.read_bytes()).hexdigest()
     record = dict(
         source_inputs={str(p): sha(p) for p in (
-            header, offsets, shadow, thunks, generated, tasks, layouts, bridge, nodes)},
+            header, offsets, chipset, shadow, thunks, generated, tasks, layouts, bridge, nodes)},
         selected_functions=api_names,
         execbase_layout_rows=len(exec_rows),
         task_layout_rows=len(task_rows),

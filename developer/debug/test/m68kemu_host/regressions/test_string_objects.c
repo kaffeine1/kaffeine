@@ -33,7 +33,7 @@ struct M68KEmuContext
 {
     UBYTE *mem;
     ULONG mem_size;
-    BOOL low_guard, trace_calls, shadow_full_logged;
+    BOOL low_guard, stubs_in_rom, trace_calls, shadow_full_logged;
     char program_name[16];
     UWORD num_shadows;
     struct { ULONG m68k_addr; void *native_ptr; UWORD type; BOOL saved_addr_only; } shadow_map[M68KEMU_MAX_SHADOWS];

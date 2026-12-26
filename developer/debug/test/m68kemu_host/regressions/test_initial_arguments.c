@@ -44,6 +44,7 @@ struct M68KStructLayout { UWORD shadow_type; };
 struct M68KEmuContext {
     struct M68KFileHandle *files;
     UBYTE mem[16384]; ULONG bump,m68k_proc,seg_start,m68k_argptr;
+    BOOL stubs_in_rom;
     struct Task *emu_task;
     BOOL main_task_reused;
     unsigned num_shadows;

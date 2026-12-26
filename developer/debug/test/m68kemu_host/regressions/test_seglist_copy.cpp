@@ -75,7 +75,7 @@ struct M68KEmuContext
     UBYTE *mem = buffer.data();
     ULONG mem_size = ARENA;
     ULONG entry_point = 0x00011110, seg_start = 0x00022220;
-    bool low_guard = false;
+    bool low_guard = false, stubs_in_rom = false;
 
     /* the fixture's own state */
     ULONG heap = HEAP_BASE;

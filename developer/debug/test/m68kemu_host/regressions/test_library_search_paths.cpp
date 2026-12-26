@@ -85,7 +85,7 @@ struct M68KEmuContext : LibraryRecordFixture
     ULONG mem_size = ARENA;
     ULONG entry_point = 0x11110, seg_start = 0x22220, load_lo = 0x33330, load_hi = 0x44440;
     ULONG m68k_sysbase = 0xF000;
-    bool trace_calls = false, low_guard = false;
+    bool trace_calls = false, low_guard = false, stubs_in_rom = false;
     M68KTaskState task;
     struct { char name[64]; ULONG m68k_addr; } libs[4] = {};
     UWORD num_libs = 0;

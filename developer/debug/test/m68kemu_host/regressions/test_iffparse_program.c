@@ -89,7 +89,7 @@ struct M68KStructLayout { const char *name; UWORD m68k_size; UWORD shadow_type; 
 #include "file-record.inc"
 
 struct M68KEmuContext {
-    UBYTE *mem; ULONG mem_size; BOOL low_guard;
+    UBYTE *mem; ULONG mem_size; BOOL low_guard, stubs_in_rom;
     ULONG pc_ring[512]; ULONG pc_ring_pos;
     struct M68KFileHandle *files, *files_closed; ULONG file_token; BOOL fh_refused_said;
     BPTR *handles; ULONG num_handles; UBYTE handle_lock[M68KEMU_MAX_HANDLES];

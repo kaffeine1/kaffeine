@@ -193,7 +193,7 @@ struct M68KTaskState {
 struct M68KEmuContext {
     UBYTE *mem;
     ULONG mem_size;
-    BOOL low_guard;
+    BOOL low_guard, stubs_in_rom;
     BOOL running, faulted, eng_active, trace_calls;
     LONG disable;
     ULONG m68k_sysbase;

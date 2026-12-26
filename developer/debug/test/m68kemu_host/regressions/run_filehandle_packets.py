@@ -13,6 +13,7 @@ import tempfile
 
 from run_exec_ports import function
 from run_lock_boundary import extract_define, extract_struct
+from stub_addresses import stub_addresses
 
 
 def sendpkt_ports(shadow):
@@ -149,7 +150,8 @@ def run(args, output):
     (output / 'constants.inc').write_text(
         ''.join(extract_define(path.read_text(encoding='latin1'), name, path.name)
                 .split('/*', 1)[0].rstrip() + '\n'
-                for path, names in constants for name in names))
+                for path, names in constants for name in names) +
+        '\n'.join(stub_addresses((bridge / 'm68kemu_chipset.h').read_text())) + '\n')
     accessors = ('m68k_to_host', 'm68k_to_host_or_shadow', 'm68k_in_mem', 'm68k_read32', 'm68k_write_allowed',
                  'm68k_guest_write_guarded', 'm68k_write32')
     (output / 'accessors.inc').write_text(''.join(function(header, n) for n in accessors))

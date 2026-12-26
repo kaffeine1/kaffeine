@@ -197,6 +197,7 @@ struct M68KHoldWaiter {
 
 struct M68KEmuContext {
     UBYTE *mem;
+    BOOL stubs_in_rom;
     ULONG mem_size;
     ULONG heap_next;
     ULONG m68k_proc;

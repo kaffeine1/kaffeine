@@ -15,6 +15,8 @@ import subprocess  # nosec B404 - the developer selects a compiler
 import sys
 import tempfile
 
+from stub_addresses import stub_addresses
+
 THUNKS = ('thunk_exec_CopyMem', 'thunk_exec_AddPort', 'thunk_exec_RemPort',
           'thunk_exec_FindPort', 'thunk_exec_CreateIORequest_m', 'thunk_exec_DeleteIORequest_m',
           'thunk_exec_AddTask_m', 'thunk_exec_RemTask_m', 'thunk_exec_NewMinList_m')
@@ -54,9 +56,9 @@ def function(path, name):
 def check_dispatch(bridge):
     # CopyMem's low-memory rule repeats the two ranges that the CPU's write8 and
     # write16 drop. When those change, m68k_guest_write_guarded() has to follow.
-    cpu_rule = 'ctx->low_guard && (addr < 8 || (addr >= 0x100 && addr < 0x1C0))'
+    cpu_rule = 'ctx->low_guard && (addr < 8 || addr - M68KEMU_STUBS < M68KEMU_STUBS_SIZE)'
     if (bridge / 'm68kemu_moira.cpp').read_text(encoding='latin1').count(cpu_rule) != 2:
-        raise ValueError('write8/write16 no longer drop 0-7 and 0x100-0x1BF: review m68k_guest_write_guarded()')
+        raise ValueError('write8/write16 no longer drop 0-7 and the stubs: review m68k_guest_write_guarded()')
     # -654 exists in both tables. Protect the entry installed for exec and
     # the dispatch order that lets it win over the generated CreateIORequest.
     startup = function(bridge / 'm68kemu_run.c', 'setup_and_execute')
@@ -84,6 +86,7 @@ def write_constants(bridge, header, output, text):
         if not m:
             raise ValueError('shadow layout type for %s not found' % struct_name)
         constants.append('#define %s %s' % (macro, m[1]))
+    constants += stub_addresses((bridge / 'm68kemu_chipset.h').read_text())
     (output / 'constants.inc').write_text('\n'.join(constants) + '\n')
 
 

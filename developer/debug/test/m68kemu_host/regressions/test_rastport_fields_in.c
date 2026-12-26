@@ -133,7 +133,7 @@ struct M68KEmuContext
     const struct Task *chipset;     /* the task an interrupt of the program borrows */
     UBYTE *mem;
     ULONG mem_size;
-    BOOL low_guard;
+    BOOL low_guard, stubs_in_rom;
     UWORD num_shadows;
     UWORD num_libs;
     struct { ULONG m68k_addr; } libs[1];

@@ -10,6 +10,8 @@ import shlex
 import subprocess  # nosec B404 - developer host test must invoke compiler
 import tempfile
 
+from stub_addresses import stub_addresses
+
 
 def extract_function(source, name, filename):
     masked = re.sub(
@@ -86,6 +88,7 @@ def run(args, output):
     for macro in ('M68K_TC_TRAPCODE', 'M68K_TC_TRAPALLOC', 'M68K_DEFAULT_TRAPALLOC'):
         consts.append(need_define(offsets_src, macro))
     consts.append(need_define(intern_src, 'M68KEMU_FAULT_STUB'))
+    consts.extend(line + '\n' for line in stub_addresses((root / 'rom/m68kemu/m68kemu_chipset.h').read_text()))
 
     shadow_field_macros = extract_regex(
         layouts_src,

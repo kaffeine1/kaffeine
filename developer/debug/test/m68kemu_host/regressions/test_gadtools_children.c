@@ -25,7 +25,7 @@ struct M68KEmuContext
 {
     UBYTE *mem;
     ULONG mem_size, num_gadmap;
-    BOOL low_guard, trace_calls;
+    BOOL low_guard, stubs_in_rom, trace_calls;
     struct { ULONG cia_trace; } chipset;
     UWORD num_shadows;
     struct { ULONG m68k_addr; void *native_ptr; UWORD type; BOOL program_window, saved_addr_only; } shadow_map[1];

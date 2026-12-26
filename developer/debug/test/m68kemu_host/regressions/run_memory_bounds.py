@@ -12,6 +12,8 @@ import shlex
 import subprocess  # nosec B404 - this developer test must run a compiler
 import tempfile
 
+from stub_addresses import stub_addresses
+
 
 def extract_function(path, name):
     source = path.read_text()
@@ -63,6 +65,7 @@ def run(args, output):
             constants.append(f'#define {name} {match[1]}')
             if name == 'NEST_SENTINEL':
                 constants.append('#define HAVE_NEST_SENTINEL 1')
+    constants += stub_addresses((bridge / 'm68kemu_chipset.h').read_text())
     if 'low_guard' in accessors + callbacks:
         constants.append('#define HAVE_LOW_GUARD 1')
     (output / 'constants.inc').write_text('\n'.join(constants) + '\n')

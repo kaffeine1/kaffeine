@@ -60,7 +60,7 @@ struct M68KEmuContext : LibraryRecordFixture
     ULONG native_seglist_handle = 0;
     ULONG opens = 0, heap_calls = 0, heap_frees = 0, file_pos = 0, calls68k = 0;
     ULONG m68k_sysbase = 0xA400;
-    bool trace_calls = false, low_guard = false;
+    bool trace_calls = false, low_guard = false, stubs_in_rom = false;
     bool add_in_init = false;   /* the init calls AddLibrary() for the base it returns */
     M68KTaskState task;
     char program_name[32] = "loader-fixture";

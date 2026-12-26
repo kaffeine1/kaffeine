@@ -61,7 +61,7 @@ struct M68KEmuContext
     UBYTE *mem = buffer.data();
     ULONG mem_size = ARENA;
     ULONG entry_point = 0x00011110, seg_start = 0x00022220;
-    bool low_guard = false, seglist_said = false;
+    bool low_guard = false, stubs_in_rom = false, seglist_said = false;
     M68KGuestSeg guest_segs[M68KEMU_MAX_GUEST_SEGS] = {};
     UWORD num_guest_segs = 0;
 

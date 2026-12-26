@@ -54,7 +54,7 @@ struct M68KEmuContext
 {
     UBYTE *mem;
     ULONG mem_size;
-    BOOL low_guard, trace_calls, trace_after_msg;
+    BOOL low_guard, stubs_in_rom, trace_calls, trace_after_msg;
     ULONG num_handles;
     struct { ULONG cia_trace; } chipset;
     IPTR *handles;

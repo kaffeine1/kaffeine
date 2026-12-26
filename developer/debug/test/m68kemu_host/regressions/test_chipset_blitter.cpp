@@ -69,6 +69,7 @@ static UWORD truth(UBYTE table, UWORD a, UWORD b, UWORD c)
 static void copy_and_irq()
 {
     Fixture f;
+    struct M68KEmuContext *ctx = f.ctx.get();
     constexpr ULONG interrupt = 0x26000, handler = 0x27000, data = 0x28000;
     m68k_write32(f.ctx.get(), interrupt + 14, data);
     m68k_write32(f.ctx.get(), interrupt + 18, handler);
@@ -508,6 +509,7 @@ static void queues()
 static void odd_vbr_wait_dispatch()
 {
     Fixture f;
+    struct M68KEmuContext *ctx = f.ctx.get();
     constexpr ULONG interrupt = 0x26000, handler = 0x27000, data = 0x28000;
     constexpr ULONG vbr = 0x10000;
     constexpr ULONG slot3 = (24 + 3) * 4;
