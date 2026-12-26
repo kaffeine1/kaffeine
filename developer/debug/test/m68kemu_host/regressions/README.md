@@ -286,8 +286,9 @@ the DOS argument and object thunks, shadow and handle operations, and
 memory accessors. A recording native parser checks the supplied source,
 help and work buffer. The fixture checks result copies, cursor and flag
 updates, error cleanup, both release orders for a `DOS_RDARGS` shadow,
-and a program-built structure alongside the D3-zero handle. It does
-not run the native parser or a 68k program.
+a program-built structure alongside the D3-zero handle, and a template
+of 130 entries, each copied by its own kind. It does not run the native
+parser or a 68k program.
 
 ## Process streams
 

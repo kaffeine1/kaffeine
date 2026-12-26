@@ -1521,8 +1521,9 @@ The manual DOS entry at -204 takes precedence over the generated
 - Dates: `DateStamp`, `CompareDates`, `DateToStr`, `StrToDate`, `SetFileDate`
 - `ReadArgs`/`FreeArgs`: the result array is built natively and copied into a
   containment block (`rdargs_blocks[M68KEMU_MAX_RDARGS]`); strings and arrays are
-  copied by template kind. Each live result is keyed by the handle returned
-  when D3 is zero or by the address of the `RDArgs` the program supplied.
+  copied by template kind, for as many entries as the template has. Each
+  live result is keyed by the handle returned when D3 is zero or by the
+  address of the `RDArgs` the program supplied.
   `AllocDosObject(DOS_RDARGS)` returns a writable 32-byte shadow. A program
   can also supply its own structure. Both forms return the same address
   on success. Native DOS reads the supplied `CSource` or the command line
