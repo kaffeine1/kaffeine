@@ -847,6 +847,16 @@ public:
         }
         if (cpuModel == Model::M68LC040 && ((op & 0xFFE0) == 0xF500 || (op & 0xFFD8) == 0xF548))
             setIRD((getSR() & 0x2000) ? 0x4E71 : 0x4E70);
+        /* CINV and CPUSH of a line, a page or all: a 68040 in supervisor
+           mode carries them out and takes no exception, whatever the
+           program has in its Line-F vector. The only cache here is an
+           engine's translations. In user mode they stay with the core's
+           Line-F entry (prepareException()). */
+        if (cpuModel == Model::M68LC040 && (op & 0xFF00) == 0xF400 && (op & 0x0018) && (getSR() & 0x2000))
+        {
+            m68k_engine_invalidate(ctx);
+            setIRD(0x4E71);
+        }
         execute();
     }
 
