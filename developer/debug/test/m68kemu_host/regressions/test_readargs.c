@@ -52,6 +52,9 @@ struct Cpu { ULONG d[4]; };
 #define m68k_log(...) abort()
 #define m68k_low_write_trap(...) abort()
 #define m68k_screen_extras(...) abort()
+#define m68k_rp_remove(...) abort()
+#define m68k_layer_release(...) abort()
+#define m68k_layer_disown(...) abort()
 #define m68k_drawinfo_extras(...) abort()
 #define m68k_textfont_extras(...) abort()
 

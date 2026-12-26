@@ -13,31 +13,41 @@ import subprocess  # nosec B404 - the developer explicitly selects a compiler
 import tempfile
 
 TABLE = ('shadow_register', 'shadow_lookup', 'shadow_remove')
-REQUIRED = ('imsg_to_m68k',
+REQUIRED = ('window_layer_copy', 'child_window_copy', 'layer_bounds_out', 'window_refresh_flags', 'm68k_window_flags_in',
+            'grow_of', 'window_box_out', 'window_layer_box_out', 'imsg_window_out',
+            'update_number_tag', 'update_pointer_tag', 'update_value_out', 'update_text', 'update_tags_out', 'gadget_object_m68k',
+            'window_names_gadget', 'gadget_state_out', 'message_gadget_m68k', 'window_strings_out', 'imsg_to_m68k',
             'thunk_exec_ReplyMsg', 'thunk_exec_PutMsg_m', 'thunk_exec_FreeVec', 'thunk_exec_FreeMem')
-GADGETS = ('gt_gadget_native', 'gadget_m68k', 'gadgets_sync_back',
+GADGETS = ('gt_gadget_native', 'gadget_m68k', 'gadget_index', 'gadget_first', 'gadgets_sync_back',
            'gt_generic_free', 'thunk_gadtools_FreeGadgets_g')
-OPTIONAL = ('imsg_copy_freed', 'gt_strinfo_stride')
+HELPERS = ('imsg_copy_freed', 'gt_strinfo_stride')
 OFFSETS = ('M68K_IMSG_IDCMPWINDOW', 'M68K_WIN_MOUSEY', 'M68K_WIN_MOUSEX', 'M68K_WIN_USERPORT',
-           'M68K_WIN_MENUSTRIP', 'M68K_WIN_IDCMPFLAGS', 'M68K_SIZEOF_MSGPORT', 'M68K_SIZEOF_WINDOW_SHADOW')
+           'M68K_WIN_MENUSTRIP', 'M68K_WIN_IDCMPFLAGS', 'M68K_SIZEOF_MSGPORT',
+           'M68K_WIN_FLAGS', 'M68K_WIN_FLAGS_SYNC', 'M68K_WIN_WLAYER',
+           'M68K_SIZEOF_WINDOW_SHADOW', 'M68K_SIZEOF_LAYER_SHADOW', 'M68K_LAYER_FLAGS',
+           'M68K_LAYER_BOUNDS', 'M68K_WIN_LEFTEDGE', 'M68K_WIN_TOPEDGE', 'M68K_WIN_WIDTH',
+           'M68K_WIN_HEIGHT', 'M68K_WIN_GZZWIDTH', 'M68K_WIN_GZZHEIGHT', 'M68K_WIN_GZZMOUSEX',
+           'M68K_WIN_GZZMOUSEY', 'M68K_WIN_BORDERLEFT', 'M68K_WIN_BORDERTOP',
+           'M68K_WIN_BORDERRIGHT', 'M68K_WIN_BORDERBOTTOM', 'M68K_WIN_FIRSTGADGET')
 CONSTANTS = (('m68kemu_shadow.h', ('M68K_SHADOW_WINDOW',)),
              ('m68kemu_intern.h', ('SIGB_M68KEMU', 'SIGF_M68KEMU')),
              ('m68kemu_devices.c', ('SHADOW_PORT_TWIN',)),
-             ('m68kemu_thunks.c', ('ML_NATIVE', 'SHADOW_CLASSIC_REQUESTER')))
-BRIDGE = (('m68kemu_intern.h', ('m68k_write_allowed',)),
-          ('../intuition/sysrequest_intern.c', ('sysreqhandler_getmsg',)),
+             ('m68kemu_thunks.c', ('ML_NATIVE', 'SHADOW_CLASSIC_REQUESTER', 'GAD_SHADOW_BOBJ', 'M68K_GADGET_WALK')))
+BRIDGE = (('../intuition/sysrequest_intern.c', ('sysreqhandler_getmsg',)),
           ('m68kemu_devices.c', ('port_shadow_type', 'm68k_port_twin', 'm68k_port_has_twin', 'm68k_port_is_twin', 'm68k_port_twin_pin',
                                  'io_port_signal', 'io_port_task', 'm68k_port_twins_freed')),
           ('m68kemu_thunks.c', (
               'ml_addhead', 'ml_addtail', 'ml_remove', 'ml_slot_ok', 'ml_guest_linked', 'thunk_exec_Remove_m',
-              'window_userport_in', 'window_userport_sync', 'm68k_window_shadow', 'program_window_shadow',
+              'window_userport_in', 'window_userport_sync', 'window_close_native', 'm68k_window_shadow',
+              'program_window_shadow',
               'notifymsg_to_m68k', 'idcmp_verify', 'idcmp_take', 'idcmp_program_port', 'idcmp_strip',
               'idcmp_restore', 'idcmp_linked', 'idcmp_collected', 'idcmp_head', 'idcmp_retire',
               'idcmp_retire_window', 'idcmp_release_window', 'm68k_window_detach', 'm68k_idcmp_delete', 'idcmp_publish',
               'thunk_exec_GetMsg', 'thunk_exec_WaitPort', 'thunk_exec_Wait_m', 'thunk_exec_SetSignal',
               'thunk_gfx_WaitTOF_m', 'thunk_dos_Delay', 'thunk_dos_Delay_m',
               'thunk_intuition_ModifyIDCMP_p', 'thunk_intuition_CloseWindow',
-              'thunk_gadtools_GT_GetIMsg_t', 'thunk_gadtools_GT_ReplyIMsg_t')),
+              'window_has_gadget', 'gadget_mapped', 'gt_filter',
+              'thunk_gadtools_GT_GetIMsg_t', 'thunk_gadtools_GT_ReplyIMsg_t', 'thunk_gadtools_GT_FilterIMsg_m')),
           ('m68kemu_shadow.c', ('msgport_invalidate_aliases', 'm68k_msgport_own', 'm68k_msgport_destroy')))
 
 
@@ -60,7 +70,23 @@ def run(args, output):
     source = (bridge / 'm68kemu_thunks.c').read_text()
     offsets = (bridge / 'm68kemu_offsets.h').read_text()
     output.mkdir(parents=True, exist_ok=True)
+    native = args.source_root / 'compiler/include'
     text = ''
+    for path, names in (
+        (bridge / 'm68kemu_shadow.h', r'M68K_SHADOW_(WINDOW|LAYER)'),
+        (native / 'intuition/intuition.h', r'IDCMP_(NEWSIZE|CHANGEWINDOW|REFRESHWINDOW)|WFLG_(GIMMEZEROZERO|WINDOWREFRESH|REPORTMOUSE|RMBTRAP)'),
+        (native / 'graphics/layers.h', r'LAYER(REFRESH|SIMPLE)'),
+        (native / 'utility/tagitem.h', r'TAG_USER'),
+        (native / 'intuition/gadgetclass.h', r'(GA|PGA|STRINGA)_\w+'),
+        (native / 'gadgets/colorwheel.h', r'WHEEL_\w+'),
+        (native / 'datatypes/datatypesclass.h', r'DTA_(Dummy|Title|Data|ErrorString)'),
+        (native / 'reaction/reaction.h', r'REACTION_Dummy'),
+        (native / 'gadgets/clicktab.h', r'CLICKTAB_(Dummy|NodeClosed)'),
+        (bridge / 'm68kemu_thunks.c', r'M68K_WIN_PROGRAM_FLAGS'),
+    ):
+        for line in path.read_text(encoding='latin-1').splitlines():
+            if re.match(r'^#define\s+(?:' + names + r')\b', line):
+                text += line.split('/*', 1)[0].strip() + '\n'
     for name in OFFSETS:
         match = re.search(r'^#define[ \t]+' + name + r'[ \t]+([^\n]+)', offsets, re.M)
         if not match:
@@ -72,14 +98,14 @@ def run(args, output):
         for name in names:
             constants += re.search(r'^#define[ \t]+' + name + r'\b[^\n]*', header, re.M)[0] + '\n'
     (output / 'imsg_constants.inc').write_text(constants)
+    intern = (bridge / 'm68kemu_intern.h').read_text()
+    text += ''.join(helper.extract_function(intern, name, 'm68kemu_intern.h')
+                    for name in ('m68k_in_mem', 'm68k_write_allowed'))
     text += definition(helper, source, 'imsg_reply_port')
-    # a helper the tree under test may not have yet is left out, not stubbed
-    for name in OPTIONAL:
-        if re.search(r'^static [A-Za-z ]+\*?\s*' + name + r'\s*\(', source, re.M):
-            text += helper.extract_function(source, name)
+    text += ''.join(definition(helper, source, name) for name in HELPERS)
     text += ''.join(definition(helper, source, name) for name in TABLE)
     text += ''.join(definition(helper, source, name) for name in GADGETS)
-    text += ''.join(helper.extract_function(source, name) for name in REQUIRED)
+    text += ''.join(definition(helper, source, name) for name in REQUIRED)
     for filename, names in BRIDGE:
         extra = (bridge / filename).read_text()
         text += ''.join(definition(helper, extra, name, filename) for name in names)

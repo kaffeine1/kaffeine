@@ -102,7 +102,7 @@ def prepare(root, output):
     macros = constants_source(header, rom, native, moira)
     access = ['m68k_to_host_or_shadow', 'm68k_in_mem', 'm68k_read16', 'm68k_read32',
               'm68k_write_allowed', 'm68k_write16', 'm68k_write32', 'm68k_exec_task_at',
-              'm68k_is_exec_task']
+              'm68k_is_exec_task', 'm68k_layer_answer_end']
     (output / 'constants.inc').write_text(macros)
     shutil.copyfile(offsets, output / offsets.name)
     functions('accessors.inc', (header, access))

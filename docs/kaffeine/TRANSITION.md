@@ -67,11 +67,19 @@ dates and environments, and none of them was repeated on this baseline.
 
 ### Ahead of AROS master
 
-Seven areas of work prepared for AROS, and not yet submitted there, are
-merged into this tree with their commits unchanged. Each is to go to AROS
-as its own pull request, and may change in review. When AROS merges one,
-the next synchronization takes the AROS form of those files.
+The areas of work below, prepared for AROS, are merged into this tree with
+their commits unchanged. One of them is open in AROS as a pull request
+(#2882); the others are not yet submitted there. Each is to go to AROS as
+its own pull request, and may change in review. When AROS merges one, the
+next synchronization takes the AROS form of those files.
 
+- **GadTools sliders and child gadgets (#2882).** The display function of
+  a slider written in 68k code, and the gadgets GadTools creates inside
+  another gadget, as a program reads them.
+- **Native call-backs.** Hooks and call-back functions of a program are no
+  longer handed to native graphics, layers, Intuition, DOS, locale and
+  Exec code as if they were native functions: each is run as 68k code, or
+  the call is refused.
 - **Devices.** Device commands and requests of a 68k program checked and
   completed at the boundary: replies and reused requests, clipboard and
   console commands, key repeat intervals, window input that arrives
@@ -82,10 +90,19 @@ the next synchronization takes the AROS form of those files.
 - **Audio and interrupts.** Paula's sample loop, audio interrupts and
   their timing while the program waits in DOS, and requests replied
   through the program's own ports.
+- **Layers of windows and screens.** The layers and drawing ports a
+  program reads from its copy of a window or a screen, their locks, the
+  order of windows, and refresh.
+- **Object gadgets and requesters.** BOOPSI gadgets in the gadget list of
+  a window, gadgets added to a requester, and the text of string gadget
+  objects.
 - **Small fixes.** Registers kept across semaphore and locale hook calls,
   exit data of a child process, the exception mask inside the bridge, and
   PAL timing: the E clock a program reads, audio periods and the PAL flag
-  in the graphics base.
+  in the graphics base. Arguments that AmigaOS takes as words or bytes are
+  read at that size, and a RastPort without a BitMap gets an empty one.
+- **Layers made by a program.** Layers a program creates itself, also over
+  a planar BitMap it built, with the picture kept under its backfill hook.
 - **JIT dispatch.** Execution continues at once after a whole block, a
   block is compared with its saved bytes cheaply, and the engine keeps
   whole pages of its own for code.
@@ -94,14 +111,21 @@ the next synchronization takes the AROS form of those files.
 - **`gadtools.library`.** The formatted number text of slider and number
   gadgets: its arguments, its buffer and the slider position.
 
-These areas pass the `m68kemu_host` and `m68kjit_host` suites in this
-tree. Their runs on AROS targets were made on the branches they come
-from, before this merge, and were not repeated on this tree.
+The call-backs, the two layer areas, the gadgets and the later small fixes
+came in on 26 December 2026 as one line of commits. That line holds the
+devices, DOS, audio, ClipBlit and earlier small fixes commits again, in
+the form moved over the call-backs, so those appear twice in the history.
+After the merge the code of `rom/m68kemu` and of its host tests is the
+same, file for file, as the commit of that line that was run on AROS
+targets.
 
-Not in this tree: the pull request open in AROS for GadTools sliders
-(#2882), and the queued work on native call-backs, layers and window
-refresh, and gadget lists, which does not yet merge cleanly with the
-areas above.
+These areas pass the `m68kemu_host` and `m68kjit_host` suites in this
+tree. Their runs on AROS targets (pc-x86_64 and raspi-aarch64 under QEMU)
+were made on the branches they come from, before this merge, and were not
+repeated on this tree.
+
+Not in this tree: the update of the Moira CPU core that is queued for
+AROS, and the queued work on classic requesters.
 
 ## Earlier baseline, 29 November 2026
 

@@ -23,6 +23,7 @@ typedef int BOOL;
 #define MEMF_ANY 0
 #define MEMF_CLEAR 1
 #define M68KEMU_MAX_SHADOWS 8
+#define M68KEMU_MAX_BOBJS 512
 
 struct __attribute__((__may_alias__)) Node { struct Node *ln_Succ, *ln_Pred; };
 struct __attribute__((__may_alias__)) List { struct Node *lh_Head, *lh_Tail, *lh_TailPred; };
@@ -42,6 +43,7 @@ struct Window
 {
     struct Requester *FirstRequest;
     struct Requester *DMRequest;
+    struct Gadget *FirstGadget;
     struct MsgPort *UserPort, *WindowPort;
     WORD MouseX, MouseY;
 };
@@ -57,9 +59,9 @@ struct M68KEmuContext
     struct { ULONG cia_trace; } chipset;
     IPTR *handles;
     UWORD num_shadows;
-    struct { ULONG m68k_addr; void *native_ptr; UWORD type; UBYTE idcmp_owed; ULONG idcmp_port; } shadow_map[M68KEMU_MAX_SHADOWS];
+    struct { ULONG m68k_addr; void *native_ptr; UWORD type; UBYTE idcmp_owed; ULONG idcmp_port; BOOL program_window, saved_addr_only; } shadow_map[M68KEMU_MAX_SHADOWS];
     ULONG num_gadmap;
-    struct { ULONG m68k; APTR native; UWORD gt; ULONG msi; UWORD msi_maxc; void *msi_buffer, *msi_undo; } gadmap[M68KEMU_MAX_GADGETS];
+    struct { ULONG m68k; APTR native; struct Gadget *first; UWORD children, gt; ULONG msi; UWORD msi_maxc; void *msi_buffer, *msi_undo; } gadmap[M68KEMU_MAX_GADGETS];
     ULONG num_menumap;
     struct IntuiMessage *publishing;
     UWORD num_requesters, num_ended_requesters;
@@ -94,6 +96,7 @@ static struct StringInfo *fx_rest_si;
 static WORD fx_rest_disppos;
 static struct Requester *fx_rest_end;
 static void *fx_allocations[32];
+static size_t fx_sizes[32];
 static unsigned fx_live_count, fx_failed;
 static unsigned fx_request_calls, fx_end_calls, fx_set_calls, fx_clear_calls;
 static uintptr_t fx_ended;
@@ -116,17 +119,19 @@ static APTR fx_alloc(size_t bytes, ULONG flags)
 {
     void *p = flags & MEMF_CLEAR ? calloc(1, bytes) : malloc(bytes);
     assert(p && fx_live_count < sizeof(fx_allocations) / sizeof(fx_allocations[0]));
+    fx_sizes[fx_live_count] = bytes;
     fx_allocations[fx_live_count++] = p;
     return p;
 }
 
 static void fx_free(APTR p, size_t bytes)
 {
-    (void)bytes;
     assert(fx_is_live(p));
     for (unsigned i = 0; i < fx_live_count; i++)
         if (fx_allocations[i] == p)
         {
+            FX_CHECK(fx_sizes[i] == bytes);
+            fx_sizes[i] = fx_sizes[fx_live_count - 1];
             fx_allocations[i] = fx_allocations[--fx_live_count];
             free(p);
             return;
@@ -433,6 +438,18 @@ static BOOL fx_activate_gadget(struct Gadget *g, struct Window *w, struct Reques
 #define ClearDMRequest fx_clear
 /* no GadTools gadgets here: their StringInfo copy is not under test */
 static void gt_strinfo_sync_one(struct M68KEmuContext *ctx, ULONG i) { (void)ctx; (void)i; }
+static void imsg_window_out(struct M68KEmuContext *ctx, ULONG mw, const struct IntuiMessage *imsg)
+{
+    (void)ctx;
+    (void)mw;
+    (void)imsg;
+}
+
+#define IDCMP_IDCMPUPDATE (1UL << 23)
+#define update_tags_out(ctx, imsg, w) 0   /* under test in intuimessage-reply-port */
+#define window_strings_out(ctx, w) ((void)(w))   /* under test in intuimessage-reply-port */
+#define m68k_gadget_object(ctx, mg) ((struct Gadget *)NULL)   /* no object is in the lists here */
+#define message_gadget_m68k(ctx, imsg, mw) gadget_m68k(ctx, (imsg)->IAddress)   /* under test in gadget-objects */
 #include "request_classic_thunks.inc"
 
 static IPTR fx_call_regs(ULONG lvo, ULONG *regs)
@@ -1016,6 +1033,23 @@ int main(void)
     }
     fx_call(120, FX_REQUESTER, FX_WINDOW);
     FX_CHECK(fx_live_count == 0 && fx_context.num_gadmap == 0 && fx_context.num_shadows == 2);
+
+    /* A select picture is freed as what it was made as: two borders, then
+       two images. fx_free() compares the sizes. */
+    for (unsigned image = 0; image < 2; image++)
+    {
+        fx_seed(FX_REQUESTER, TRUE);
+        m68k_write16(&fx_context, FX_GADGET + 12, GFLG_GADGHIMAGE | (image ? GFLG_GADGIMAGE : 0));
+        m68k_write32(&fx_context, FX_GADGET + 18, image ? FX_SECOND_TEXT + 64 : FX_BORDER);
+        m68k_write32(&fx_context, FX_GADGET + 22, image ? FX_SECOND_TEXT + 64 : FX_BORDER);
+        FX_CHECK(fx_call(240, FX_REQUESTER, FX_WINDOW) == TRUE);
+        FX_CHECK(fx_window.FirstRequest && fx_window.FirstRequest->ReqGadget->SelectRender);
+        fx_call(120, FX_REQUESTER, FX_WINDOW);
+        FX_CHECK(fx_live_count == 0 && fx_context.num_gadmap == 0);
+    }
+    m68k_write16(&fx_context, FX_GADGET + 12, 0);
+    m68k_write32(&fx_context, FX_GADGET + 18, 0);
+    m68k_write32(&fx_context, FX_GADGET + 22, 0);
 
     printf("Classic requester fixture: %u failures\n", fx_failed);
     return fx_failed ? EXIT_FAILURE : EXIT_SUCCESS;

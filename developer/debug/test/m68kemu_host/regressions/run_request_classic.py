@@ -91,7 +91,12 @@ def prepare(root, output):
         functions.extend(static_function(source, name) for name in (
             'translate_intuitext', 'free_intuitext_chain', 'image_from_m68k', 'image_free',
             'border_from_m68k', 'border_free', 'gadget_native', 'gadget_m68k', 'gadget_render_from_m68k',
-            'gadget_free_one', 'gadget_unmap', 'gadgets_from_m68k'))
+            'gadget_free_one', 'gadget_unmap', 'gadget_index', 'gadget_first',
+            'gadget_units', 'gadget_copy'))
+        functions.append(definitions(source, r'^#define (?:GAD_SHADOW_BOBJ|M68K_GADGET_WALK)\b[^\n]*'))
+        functions.extend(static_function(source, name) for name in (
+            'gadget_boopsi_native', 'gadget_object_m68k', 'window_has_gadget', 'gadget_attached',
+            'gadget_list_in', 'gadgets_from_m68k', 'window_object', 'called_gadget'))
         start = source.index('/* Classic m68k Requester:')
         end = source.index('/* Copy the state intuition changes', start)
         functions.append(source[start:end])
@@ -99,8 +104,7 @@ def prepare(root, output):
         # the message copy, for the order of ending and copying back
         functions.extend(static_function(source, name) for name in (
             'gadget_strinfo_sync', 'imsg_to_m68k', 'idcmp_collected'))
-        functions.append(definitions(source, r'^#define GAD_SHADOW_BOBJ\b[^\n]*'))
-        functions.append(static_function(source, 'gadget_boopsi_native'))
+        functions.append(static_function(source, 'gadget_disabled_out'))
         functions.extend(static_function(source, name) for _, name in gadget_calls)
         manual += gadget_calls
     functions.extend(static_function(generated, name, 'm68kemu_thunks_gen.c')

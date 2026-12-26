@@ -1172,7 +1172,8 @@ The runner accepts `--source-root`, `--build-dir` and `--prepare-only`.
 `NewDTObjectA()`, including first-use initialization of its dispatcher
 and synchronization of the Gadget fields. It also checks filename
 validation, clipboard units, sources with no filename, and disposal.
-It checks that a truncated `GA_Previous` head is refused before native construction.
+It checks that a truncated `GA_Previous` head is refused before native construction,
+and that an object made at the address of one disposed unseen gets its own stand-in.
 The optional sanitizer
 target runs the same fixture with ASan and UBSan.
 
@@ -1440,6 +1441,113 @@ production includes without compiling or executing a test. These focused
 checks do not create a native process, take a real lock, execute the CPU or
 any guest code, or qualify a complete library or application.
 
+## GadTools slider display functions
+
+```sh
+make -C developer/debug/test/m68kemu_host test-gtsl-dispfunc
+make -C developer/debug/test/m68kemu_host test-gtsl-dispfunc-sanitize
+```
+
+The fixture runs a 68k function on the input callback CPU. Native GadTools
+and task scheduling are simulated. It checks the address passed to GadTools,
+the stack arguments and D0 during creation, a level update and a drag, the
+busy lock fallback, failed creation, list removal and context teardown.
+The runner builds the CPU core from `rom/m68kemu/Moira`.
+
+## GadTools native child gadgets
+
+```sh
+make -C developer/debug/test/m68kemu_host test-gadtools-children
+make -C developer/debug/test/m68kemu_host test-gadtools-children-sanitize
+```
+
+The C fixture supplies the native chains built for a slider and a listview.
+It runs the bridge's mirror and list conversion code and records the arguments
+passed to Intuition. It checks a window handover, single and counted calls,
+positions in both directions, a prop refresh, plain and mixed lists, reordering,
+shortening and the native chain passed to `FreeGadgets`. A classic gadget with a
+select picture, made of borders or of images, is added and removed, and each
+block must be freed with the size it was allocated with. The doubles do not
+draw gadgets or run the input handler.
+
+On a tree without the recorded children the converter links the context
+directly to the slider. The first handover check reports the missing level
+text and exits with failure.
+
+## Classic requester and window gadget lists
+
+```sh
+make -C developer/debug/test/m68kemu_host test-gadget-lists
+make -C developer/debug/test/m68kemu_host test-gadget-lists-sanitize
+```
+
+The C fixture creates a requester through the bridge and records the
+arguments passed to Intuition. A slider child on the window tells the
+positions of the two lists apart. The fixture checks insertion after the
+first gadget and at the head, the program's links, a failed insertion, a
+requester whose gadgets changed or that has ended, and showing the
+requester again. A requester that is not active still takes gadgets, one of
+another window does not. It also passes a window argument that is no window.
+The doubles choose the insertion slot and the return value themselves, so
+the fixture does not show how Intuition links a gadget. The input handler
+does not run.
+
+On a tree without requester insertion the native call receives a null
+requester and the program's window links change. The fixture reports each
+failure and exits with failure status.
+
+## Gadget objects in window lists
+
+```sh
+make -C developer/debug/test/m68kemu_host test-gadget-objects
+make -C developer/debug/test/m68kemu_host test-gadget-objects-sanitize
+```
+
+The C fixture models Intuition's lists with heap blocks and runs the
+bridge's list, message, `FreeGadgets`, `GA_Previous` and disposal code on
+objects, classic copies and GadTools gadgets together. It checks the
+native order and the program's links after an open with either or both
+lists, after each add and removal, and after a disposal in an open window.
+Refresh, `OnGadget` and `OffGadget` must reach an object through the window
+it is in and through no other.
+A message must name an object that is or was in the window and nothing of
+the system's at the address of a dead object. The program's gadget must show
+the new state of a toggle-select object with the press and the release, no
+other object as selected while it is held or after its release, and no other
+flag. What a class of the program wrote there stays, except the selected flag
+of a toggle-select object. `FreeGadgets` runs with a
+disposed object in the native list, after a refused close, after a removal
+and on a ring. The sanitizer target reports a link followed into freed
+memory. The doubles draw nothing and no input handler runs. The class, method
+and datatype fixtures check that an object leaves its window before its
+class sees `OM_DISPOSE`.
+
+## StringInfo of string gadget objects
+
+```sh
+make -C developer/debug/test/m68kemu_host test-string-objects
+make -C developer/debug/test/m68kemu_host test-string-objects-sanitize
+```
+
+The C fixture runs `m68k_object_of()`, the functions that copy a `StringInfo`
+and the `WM_HANDLEINPUT` arm of `do_method()` on models of the classes, the
+objects and a window's list. It checks the layout behind the stand-in, the
+addresses a program may keep, a button, a class of the program with data of
+its own, and creation with short memory or a full object table. No list is
+read before an object has had a copy, and the search in the object table goes
+as far as the last one that did. Buffers are
+the class's, the program's or none, with a `MaxChars` of 0 or below, and one
+raised or lowered later. Text typed during `WM_HANDLEINPUT` must be in
+`Buffer` when it returns, also when the program never asked for the window.
+The window can close and its object can go meanwhile.
+
+A freed object still in the list has its class, its `SpecialInfo` or a buffer
+changed. Its copy must stay, none of its buffers may be read, and a string
+behind it is still copied. The memory of the object itself stays readable in
+the model. A freed object in no list must not be read. A list that is a ring
+and one longer than the bound must both end. The runner has a time limit.
+The sanitizer target reports the reads. No native class and no 68k code runs.
+
 ## GadTools menu strips
 
 ```sh
@@ -1575,17 +1683,31 @@ target; the sanitizer target adds ASan and UBSan without recovery.
 
 The runner extracts `mirror_free`, `native_base`, `class_body`,
 `m68k_object_of`, `sync_gadget`, `forget_object`, `m68k_NewObjectA`,
-`m68k_DisposeObject` and `m68k_SetAttrsA` (plus `native_to_m68k`, `bobj_of`
+`m68k_DisposeObject`, `m68k_SetAttrsA`, `m68k_SetGadgetAttrsA` and the
+`OM_SET` part of `do_method` (plus `native_to_m68k`, `bobj_of`
 and the memory accessors from `m68kemu_intern.h`) verbatim from
 `rom/m68kemu/m68kemu_boopsi.c`, and checks that `m68k_MakeClass` derives each
 class's instance offset and body size from `class_body`.
 
-The 25 checks cover native base body sizes (`rootclass` at offset 0;
+The checks cover native base body sizes (`rootclass` at offset 0;
 `gadgetclass`, `icclass`, `imageclass`, non-`rootclass` roots and `NULL` at
 `O_BODY`), a three-level 68k class chain directly on `rootclass`, a 68k
 gadget subclass keeping its mirror body, compact stand-in allocation without
 `Gadget` mirror reads or writes through `NewObjectA`/`SetAttrsA`/`DisposeObject`,
-and bare `rootclass` vs `icclass` native objects. Sanitized runs disable leak
+and bare `rootclass` vs `icclass` native objects. They also make objects at
+the address of one that died unseen, of the same class, another class and a
+68k class, with `m68k_object_new`: each gets a new stand-in, one made by the
+object's own class during construction stays, and the memory of one whose 68k
+destructor still runs is not freed. An object of another class that a 68k class
+answers with, new or shared, keeps its stand-in and its tag data.
+`GA_UserData` given to `NewObjectA`, `SetAttrsA`, `SetGadgetAttrsA` or an
+`OM_SET` method must be in the stand-in as the program gave it, and a value
+stored there by the program or its class must stay. A string gadget must show
+a text set by each of these calls in its `StringInfo` at the same address,
+also when the object handed to the bridge is of a 68k class with data of its
+own. What such a class does in its dispatcher is under test in
+`test-guest-objects`. A `STRINGA_Buffer` of the
+program is named there and not copied. Sanitized runs disable leak
 detection by default; `ASAN_OPTIONS` can override it. These focused checks do
 not run native `intuition.library` or any 68k code.
 
@@ -1626,7 +1748,8 @@ checks do not run native `intuition.library` or any 68k code.
 The fake native string gadget receives the tags around `STRINGA_EditHook`
 without the hook on `NewObjectA`, `SetAttrsA`, `SetGadgetAttrsA`, `OM_SET`
 and `OM_UPDATE`. A 68k class sees the original list before forwarding
-`OM_NEW` to that gadget. The fixture also checks the IDCMP and backfill
+`OM_NEW` to that gadget, also when an old shadow entry names the hook's
+address. The fixture also checks the IDCMP and backfill
 hooks in `tags_in`.
 
 The constructor case calls `SetAttrsA()`, `GetAttr()` and `DisposeObject()`
@@ -1637,6 +1760,10 @@ For `GA_Previous`, the native class double reads and writes a native pointer.
 The fixture checks the big-endian list head and adjacent canary on success
 and failure, the old successor in both layouts, a mapped predecessor, invalid
 heads and a fresh `OM_NEW` message sent to a superclass.
+A 68k class sends `OM_SET` and `OM_UPDATE` to its superclass, in a message of
+its own and as the one it was given. When that call returns, the `StringInfo`
+copy of the object must have been brought up to date, after the native class
+took the attributes. The copy is a recorder here; `test-class-layout` runs it.
 Use `--prepare-only` to extract the source without running the compiler.
 
 The class hook fixture also passes native image and gadget methods to a
@@ -1888,11 +2015,26 @@ a shared twin and an owned port. The requester case uses Intuition's
 `WM_HANDLEINPUT`. The fixture covers verify requests, signal and task
 guards, message order, program removal, device refusal and teardown.
 A published gadget message must have its state copied back once, when
-the program takes or replies it, and `GT_GetIMsg` must filter it before
+the program takes or replies it, while the state of a gadget object is
+there with the publication, and `GT_GetIMsg` must filter it before
 its requester ends. A nearly full table publishes nothing and leaves
 `GetMsg` the last entry. A program port survives a window whose
 `UserPort` was overwritten.
 Input and notification copies give their own length.
+An `IDCMP_IDCMPUPDATE` message shows its tags in the program's format,
+with numbers, known and unknown pointers, whether it is published, taken or
+read through GadTools. Tags known to be numbers keep values that look like
+addresses. Tags known to be pointers never pass a native address on: without
+one of the program's the item is `TAG_IGNORE`. The text of a string gadget
+follows the tags while the gadget is in the window; otherwise its tag is 0,
+also for an address below 4 GB. Message, tags and text are one block that the
+reply frees.
+The filter double reads the gadget of an `IDCMP_GADGETDOWN` message as
+GadTools does; one that is neither in the window nor mapped must not reach it.
+A message brings the texts of the string gadget objects in its window when the
+program takes it, not when it is published. The window is read before a
+requester ends, which can move or reuse the entry of the message. `CloseWindow`
+brings the texts before the native window goes.
 The program clears the second window's `UserPort` while its input is
 still on the native queue, then closes it with or without first calling
 `ModifyIDCMP(window, 0)`. Only the first window's input remains on the
@@ -2173,6 +2315,166 @@ pattern counter and FRST_DOT of Draw, AROS's private Flags bits). It also
 compiles the production `open_screen()` with a heap that hands out stale
 bytes, and checks that the 68k RastPort of the new screen holds the native
 fields and that a copy of it, drawn into, gets a twin with those fields.
+A port of the program whose BitMap field is 0 or holds an address the bridge
+does not resolve gets an empty BitMap, with and without a Layer. The
+Layer stays, the BitMap of the Layer's own port is not used, and nothing is
+left of a planar or a native BitMap the port had before.
+
+The same fixture opens a window copy, follows both WLayer and RPort, and
+checks the port's BitMap, move and size refresh and a direct pen edit.
+It compares ordinary and class open failures and the records they leave,
+and checks that `DeleteLayer` refuses a borrowed layer. The bounds of a
+plain and of a GimmeZeroZero window follow the window's box while the
+native layer is out of reach, and the links out of the pair read zero.
+The layer copy of a child window, of a plain or a GimmeZeroZero parent,
+keeps the bounds from the open when it moves and when the bridge has its
+layer in hand. All else in it but its port and lock reads zero, and no
+call that has the layer, message or refresh writes it. A window without a parent
+that gets the slot or the program address of a closed child follows its
+own box. Size, change and refresh messages bring the box of plain,
+GimmeZeroZero and backdrop windows, and leave that of a child alone. A
+window that moves away, is hit by `WhichLayer` or moved by `MoveLayer`
+there and comes back shows its box again, a child the one from the open
+throughout. A live Layer_Info at the address of a closed screen's does
+not lead the bridge to that screen. `CloseWindow` and `FreeSysRequest`
+release the pair. A `CloseWindow` refused because a device request still
+names the port keeps it for the next call. A draw after close creates a
+twin before the fixture reissues the same addresses. A copied port
+accepts both Layer tags and rejects an address reused for a BitMap.
+
+The class cases have native windows in memory of their own, for the
+sanitizer. A window that window.class closes in `WM_CLOSE`, `WM_ICONIFY`
+or disposal loses its copy. Its layer and port keep their block, their
+bytes and what they resolve to, also when a program dispatcher made the
+call and goes on. While the class still names the window, or refuses to,
+every mapping stays. A window named by two objects, or an unknown one in
+the answer, changes nothing for the first. When a closed window's
+address comes back, with a new layer or with the same one, the new
+window gets copies of its own, also when its copy gets the program
+address of the old one. Closing it, or the release for a screen whose
+record has that address, leaves the older layer and port alone. A new
+window at the native address of the old layer, the old port or both does
+not get them either from `WhichLayer`, a refresh or a method's RastPort,
+also before it has a copy, and their bytes stay. Two known limits are
+pinned there. After a close the bridge did not see, a lookup without a
+type (`native_to_m68k()` with type 0) still gives the old layer or port
+copy for an address that is used again, until a call that has the new
+layer in hand retires the pair. If only the port's address is used again
+nothing retires it: a method gets a port of its own, but the lookup
+without a type goes on giving the old port, also after the new window
+has its copy. After a close the bridge did not see, an answer gives the
+old copy, and an open makes a second record that a lookup by address
+does not find, which is master's defect. The old blocks stay allocated
+in every case. What `imsg_window_out()` writes for a refresh message
+before the class closes the window can still be read there afterwards.
+
+The lock in the layer copy of a window, of a child window and of a title
+bar is free when the pair is made. The fixture runs the production
+semaphore helpers of `m68kemu_tasks.c` on it for two tasks of a program:
+obtain, nested obtain, attempt, shared obtain and release, on the address
+in `WLayer` and on what `WhichLayer` returns. A held lock stays as it is
+through a move, a refresh and a layer hit. A pair made later at the same
+program address starts with a free lock. The doubles for the native
+semaphore calls stop the test, and a request that would wait is counted
+instead. The Layer_Info in the Screen that `open_screen()` made gets the
+same check: a free lock, zero in all other fields although the heap hands
+out old bytes, and no change while a task holds the lock through the calls
+that touch the screen or its copies. Its address still gives the native
+Layer_Info to a library call.
+
+No pair of a window gives a link to that window, its Layer_Info, a
+SuperBitMap or, but for a depth call, another layer. The port of a
+window's pair and that of a title bar still lead to the BitMap of the
+screen. The fixture reads those fields when a pair is made, after each
+call that writes one, and after the window closed unseen and its screen
+closed as well. It does so for a plain and for a child window.
+
+`ShowTitle` changes `SHOWTITLE`, and no other flag, in the copy that
+`OpenScreen` gave the program. The native double leaves its flag as it
+is, as Intuition changes it later: an old native flag must not come back
+through the generated copy. D0 is read as a `BOOL`, and a screen without
+a title bar keeps its flag.
+
+After `WindowToBack` and `WindowToFront` on a backdrop window of the
+program, `front` is the title bar or zero, as `SHOWTITLE` says, until the
+next library call of the task. Every other window keeps zero: a plain one,
+also with `WFLG_BACKDROP` written by the program, a child, one of a class,
+one on a screen of another program. So does a screen whose bar got no
+pair. Two tasks of the program ask in turn, about two windows and about
+one, with a task state in the table and past it. A depth call from an
+interrupt that borrows a task replaces the answer of that task. A pair
+goes while a task remembers it, and its block gets other contents, which
+stay. The bar goes while a pair leads to it, also a pair kept after its
+window closed. A function that shows and hides the title, as a paint
+program has it, runs with a limit on its steps through every sequence of
+the two, with and without another call between, and with and without a
+third window. One of them is a known limit and does not end: a hide while
+`front` still names the bar, where the function reads `front` again
+between `ShowTitle` and the depth call. Three short waits over a hide
+check that this read decides, and not whether another call came before
+`ShowTitle`. The calls start through `m68k_layer_answer_call()` here.
+`test_engine.cpp` checks that the dispatcher makes that call under both
+CPU cores, and that an interrupt which borrows the task, but not one of
+another task, keeps the answer. The ThisTask fixture checks that a task
+takes its answer along when it ends.
+
+For screen bars it draws through the title port and follows the pair
+across a second Screen address, nested visitors, a named unlock and bar
+replacement. A window alone holds no bar. It checks refusal and successful
+cleanup for `CloseScreen` and `CloseWorkBench`, NextScreen repair,
+allocation failure and a pending pen edit across short locks. The public
+list fixture also checks the bar holds released at list teardown.
+
+The layer hit cases distinguish the plain copy of a layer on a
+`Layer_Info` in program memory from a window pair at a reused native
+address. They guard the bytes after the short
+copy. A hit on a window gives the address in `Window.WLayer`. A hit on a
+GimmeZeroZero border or on a requester gives another one, whose `rp` is
+zero, and does not read the window, which can be closed. A relative move
+updates both pairs. A hit on a layer without a known owner creates no
+copy, nor does a bar hit before a visitor arrives or after the last
+unlock.
+
+A context of its own holds layers that the program makes. All six
+constructors run on a `Layer_Info` handle and on that of a Screen copy.
+Each layer has a port that leads to the native one, the addresses that the
+program gave, zero in `front` and `back` and a free lock, and `WhichLayer`
+gives the same address. `DeleteLayer` leaves no entry, block or record.
+The native double refuses to delete a layer that has a child: that layer
+works on and goes after the child. With no memory for the record, no space
+for the pair or no free entry for one of its halves, the call returns zero
+and the layer is deleted with no backfill on it or on the list, whose own
+hook comes back.
+A layer over the program's own bytes gets no port, and a list in program
+memory gives the plain copy or a handle as before. A
+refused BitMap is described in the log if the list is a handle, and not on
+the other lists.
+A layer that went away unseen loses its pair to a new one at the same
+native address. `DeleteLayer` on the old address reaches no double, and the
+new layer works on.
+
+After `DisposeLayerInfo`, and after `CloseScreen` and `CloseWorkBench` with
+a layer left, no layer is deleted. Every vector that takes a layer or a
+list is called on the live one first and must reach a double, and on the
+old address must reach none and return zero. The `rp` of the old copy
+still leads to the old port, which draws into an empty BitMap. A held
+lock with a waiting task goes on to that task and can be taken again. A
+new list and a new screen at the same native address do not find the old
+layer. A refused close changes nothing.
+
+On a `Layer_Info` handle a BitMap of the program's own gives a port that
+leads to its planes. A layer left behind keeps the header of that BitMap,
+and a new list at the same native address takes a smaller BitMap.
+
+## Layer updates
+
+`make -C developer/debug/test/m68kemu_host test-layer-updates` exercises
+the installed manual update vectors. The native doubles change a
+revision that the refresh double must observe, including both layers in
+a relative move. The fixture checks the return values, the refused shape
+callback, an `EndUpdate` without an update under way and a `ClipRect`
+from program memory. Use `test-layer-updates-sanitize` for ASan and
+UBSan. The ordinary target also runs under `make test`.
 
 ## LoadSeg() and NewLoadSeg() for 68k programs
 
@@ -2400,6 +2702,9 @@ and one opened at the same address keeps its own. A keyboard read on the
 class window's own `UserPort` refuses the close; one on a port the
 program made or another window uses does not, and native close must not
 find that port on the Window. The fixture does not run 68k code.
+The texts of string gadget objects are copied before `WM_CLOSE` and
+`WM_ICONIFY` close the window, also through a class of the program, and not
+for `OM_DISPOSE`.
 
 The `Wait`, `WaitPort` and `GetMsg` thunks show how the closing task
 can consume the read reply. `RawKeyConvert` runs with and without a
@@ -3434,7 +3739,7 @@ make -C developer/debug/test/m68kemu_host test-screen-custom-bitmap-sanitize
 Both targets are part of `test`; `SCREEN_CUSTOM_BITMAP_ARGS` passes runner
 options such as `--source-root PATH`. The runner extracts `m68k_window_flags_in`,
 `newscreen_in`, `thunk_intuition_OpenScreen`, `thunk_intuition_OpenScreenTagList`,
-`open_screen`, `thunk_intuition_CloseScreen`, `m68k_bitmap_in`,
+`open_screen`, `screen_forget`, `thunk_intuition_CloseScreen`, `m68k_bitmap_in`,
 `thunk_gfx_GetBitMapAttr_m`, `m68k_planar_touch`, and (when present)
 `screen_bitmap_drop`, `screen_bitmap_in`, and `m68k_screen_bitmap_flush` from
 `rom/m68kemu/m68kemu_thunks.c` over a recording chunky native screen and
@@ -3830,3 +4135,156 @@ null `TD_REMOVE` and ordinary commands through the same entry points.
 It reuses the trackdisk request for removal and ordinary I/O without
 collecting the add reply, with both a program port and a null reply port.
 `TD_MOTOR` shares its number with `CBD_POST` and must still reach trackdisk.
+
+## Intuition window, screen and prop hooks
+
+Run from the repository root
+
+```sh
+make -C developer/debug/test/m68kemu_host test-intuition-callbacks
+make -C developer/debug/test/m68kemu_host test-intuition-callbacks-sanitize
+```
+
+`run_callbacks.py intuition` extracts the installed vectors in manual
+then generated order. The ordinary target is part of `test`. The
+sanitized target adds ASan and UBSan.
+
+The runner extracts the window open path, native BOOPSI hook filter,
+shape, decorator and screen notification vectors. The fixture checks
+NULL shape and compositor controls, native superclass hooks and both
+alternatives to hook-only notification.
+Without the Intuition filters the window, class, shape,
+notification and decorator doubles receive the program's pointers.
+
+## Layer backfill and shape hooks
+
+Run from the repository root
+
+```sh
+make -C developer/debug/test/m68kemu_host test-layers-callbacks
+make -C developer/debug/test/m68kemu_host test-layers-callbacks-sanitize
+```
+
+`run_callbacks.py layers` extracts the installed vectors in manual
+then generated order. The ordinary target is part of `test`. The
+sanitized target adds ASan and UBSan.
+
+The fixture checks the six constructors, both hook installers, clip
+rectangles, shape changes and pixel collection. It checks both literal
+backfill values on input and return, a native hook given back through its
+handle, a released handle, default drawing for program hooks, one of them
+at the address of an old shadow entry, and a shape
+change without a callback. A `Layer_Info` in program memory starts with
+a hook address in its `BlankHook`. The constructors must find one of the
+two literal values there, and that of a native screen must stay as it is.
+The refresh double checks the layer passed after a successful shape
+change.
+
+Each constructor gets a BitMap from a record, from a handle and from the
+program's own memory, as the first and as the second BitMap. A refused call
+returns zero, allocates and records nothing, reaches no native double and
+leaves every byte of the program as it was, its `Layer_Info` included. With
+`LAYERS_NOBACKFILL` as the layer's hook the program's address passes on,
+but not with `LAYERSUPER`. The `sc_BitMap` of a Screen copy gives the native
+BitMap with that screen's own `Layer_Info`, for a screen that the program
+opened and for a locked public one, and is refused with another
+`Layer_Info`, with `LAYERSUPER` and without a live Screen record.
+The tag calls also get a hook behind the 256 items that the list conversion
+takes, and a conversion without memory. `test-rastport-fields-in` checks the
+`sc_BitMap` with the real records of a Screen copy, and the port and the
+end of a layer that the program made. Here a double stands for the pair,
+and the fixture checks which layers get one with a record.
+
+On a `Layer_Info` from `NewLayerInfo` the six constructors also take BitMaps
+that the program built. The fixture checks the fields and planes that native
+code gets, a plane that ends with the program's memory and planes that
+become NULL, and refuses a wrong size, depth, flag or address, the
+`sc_BitMap` of a screen and every use with `LAYERSUPER`. While a layer
+lives only an equal BitMap passes. The native double keeps the BitMap and
+the size of the first creation, also of one that fails, and stops the test
+if a later layer with planes is smaller. Native BitMaps and the program's
+own are refused in turn. The header goes with the list after the native
+call, and stays for a layer left behind. Each allocation fails once.
+
+A program hook on such a `Layer_Info` reaches native code as no backfill,
+and the byte under a new layer stays. Both installers give the program's
+address back, before the first layer, between native hooks and after a
+creation that failed. On a screen's `Layer_Info` it is the default as
+before, and a new list has no hook from the last one.
+Without the layers overrides the doubles receive program hooks
+and the generated pointer conversion also changes the value one.
+
+## DOS shell exit and scan hooks and locale date input
+
+Run from the repository root
+
+```sh
+make -C developer/debug/test/m68kemu_host test-dos-callbacks
+make -C developer/debug/test/m68kemu_host test-dos-callbacks-sanitize
+```
+
+`run_callbacks.py dos` extracts the installed vectors in manual
+then generated order. The ordinary target is part of `test`. The
+sanitized target adds ASan and UBSan.
+
+The shell double records an asynchronous command, a duplicate stream
+and the task number reply across skipped and chained items. Scan and
+date input must return zero without calling the native functions.
+Without these filters the shell receives both exit tags and
+the scan and parser doubles receive the program's hooks.
+
+## Exec task entry points and AVL comparisons
+
+Run from the repository root
+
+```sh
+make -C developer/debug/test/m68kemu_host test-exec-callbacks
+make -C developer/debug/test/m68kemu_host test-exec-callbacks-sanitize
+```
+
+`run_callbacks.py exec` extracts the installed vectors in manual
+then generated order. The ordinary target is part of `test`. The
+sanitized target adds ASan and UBSan.
+
+The fixture passes entry, final and prelaunch addresses through both
+task creation calls. It checks the stack function, both neighbouring
+key searches and the names at all ten AVL vectors.
+Without the Exec overrides the task, stack and comparison
+doubles receive program addresses. The lookup stub also occupies the
+removal slot and its own slot is empty.
+
+## Graphics and cybergraphics callbacks
+
+Run from the repository root
+
+```sh
+make -C developer/debug/test/m68kemu_host test-graphics-callbacks
+make -C developer/debug/test/m68kemu_host test-graphics-callbacks-sanitize
+```
+
+`run_callbacks.py graphics` extracts the installed vectors in manual
+then generated order. The ordinary target is part of `test`. The
+sanitized target adds ASan and UBSan.
+
+The fixture checks the compositor hook, a following reply, the next
+buffer boundary, NULL clears, both private rendering results and the
+cybergraphics drawing hook.
+Without these filters the video, driver, rendering, pixel and
+drawing doubles receive program addresses.
+
+## Byte and word arguments
+
+Run from the repository root.
+
+```sh
+make -C developer/debug/test/m68kemu_host test-register-widths
+make -C developer/debug/test/m68kemu_host test-register-widths-sanitize
+```
+
+A 68k program loads a byte or word argument with `MOVE.B` or `MOVE.W`, and
+the rest of the register keeps an old value. The runner takes each thunk
+that the library's manual table names for a vector, and the fixture calls it
+with such registers. The native calls are doubles with the argument types of
+the AROS prototypes, which are often wider than what AmigaOS reads. They
+record what they get. `REGISTER_WIDTHS_ARGS` passes runner options such as
+`--source-root PATH`.

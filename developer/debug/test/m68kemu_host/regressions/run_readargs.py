@@ -43,7 +43,8 @@ def prepare(output):
         (header, 'M68KEMU_MAX_HANDLES M68KEMU_HANDLE_BASE M68KEMU_MAX_SHADOWS '
                  'M68KEMU_MAX_RDARGS M68KEMU_FAULT_STUB'),
         (bridge / 'm68kemu_offsets.h', 'M68K_TC_TRAPALLOC M68K_TC_TRAPCODE '
-                                        'M68K_DEFAULT_TRAPALLOC M68K_SCR_LAYERINFO'),
+                                        'M68K_DEFAULT_TRAPALLOC M68K_SCR_LAYERINFO '
+                                        'M68K_SCR_RASTPORT M68K_SCR_VIEWPORT'),
         (thunks, 'RDA_KIND_STRING RDA_KIND_NUMBER RDA_KIND_SWITCH RDA_KIND_MULTI SHADOW_EXALL'),
         (public / 'exec/memory.h', 'MEMF_ANY MEMB_CLEAR MEMF_CLEAR'),
         (public / 'dos/dos.h', 'DOS_RDARGS DOS_EXALLCONTROL DOS_FIB ERROR_BAD_TEMPLATE '

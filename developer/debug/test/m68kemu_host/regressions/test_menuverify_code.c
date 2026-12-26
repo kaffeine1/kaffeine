@@ -15,6 +15,9 @@ typedef int BOOL;
 #define TRUE 1
 #define IDCMP_MENUPICK (1UL << 8)
 #define IDCMP_MENUVERIFY (1UL << 13)
+#define IDCMP_IDCMPUPDATE (1UL << 23)
+#define update_tags_out(ctx, imsg, w) 0   /* under test in intuimessage-reply-port */
+#define message_gadget_m68k(ctx, imsg, mw) gadget_m68k(ctx, (imsg)->IAddress)   /* under test in gadget-objects */
 #define MENUHOT 1
 #define MENUCANCEL 2
 #define M68K_IMSG_IDCMPWINDOW 44
@@ -114,6 +117,7 @@ static void GT_ReplyIMsg(struct IntuiMessage *filtered)
 static void menus_sync_back(struct M68KEmuContext *ctx) { syncs++; }
 static void requester_end_on_gadgetup(struct M68KEmuContext *ctx, struct IntuiMessage *imsg) {}
 static void gadget_strinfo_sync(struct M68KEmuContext *ctx) {}
+#define window_strings_out(ctx, w) ((void)(w))   /* under test in intuimessage-reply-port */
 static ULONG gadget_m68k(struct M68KEmuContext *ctx, void *gadget) { return 0; }
 static void gadgets_sync_back(struct M68KEmuContext *ctx) {}
 static BOOL m68k_wbstartup_reply(struct M68KEmuContext *ctx, ULONG addr) { return FALSE; }
@@ -123,6 +127,12 @@ static void bug(const char *format, ...) {}
 static BOOL idcmp_linked(struct M68KEmuContext *ctx, UWORD slot, BOOL take)
 { (void)ctx; (void)slot; (void)take; return FALSE; }
 static void idcmp_collected(struct M68KEmuContext *ctx, ULONG mi) { (void)ctx; (void)mi; }
+static void imsg_window_out(struct M68KEmuContext *ctx, ULONG mw, const struct IntuiMessage *imsg)
+{
+    (void)ctx;
+    (void)mw;
+    (void)imsg;
+}
 
 #include "menuverify_code.inc"
 

@@ -11,7 +11,7 @@ import subprocess  # nosec B404 - developer selects compiler
 import tempfile
 
 from run_guest_objects import extract_struct
-from run_guest_objects import extract_optional_function, write_guest_new_fields, write_previous
+from run_guest_objects import write_guest_new_fields, write_previous
 
 
 def _mask_c(source):
@@ -71,7 +71,7 @@ def extract_hook(source, name, filename):
 
 KINDS = {'struct': extract_struct,
          'define': extract_define, 'function': extract_function,
-         'optional': extract_optional_function, 'hook': extract_hook}
+         'hook': extract_hook}
 
 PARTS = {
     'intern.inc': ('m68kemu_intern.h', [
@@ -101,7 +101,7 @@ PARTS = {
         ('function', 'shadow_typed'),
         ('function', 'guest_class'),
         ('function', 'guest_method'),
-        ('optional', 'object_tags_in'),
+        ('function', 'object_tags_in'),
         ('function', 'native_to_m68k'),
         ('function', 'finish_object_dispose'),
         ('function', 'object_dispose_active'),
@@ -109,6 +109,9 @@ PARTS = {
         ('function', 'head_in_ram'),
         ('function', 'previous_in'),
         ('function', 'previous_out'),
+        ('function', 'user_data_in'),
+        ('function', 'user_data_out'),
+        ('function', 'guest_in_new'),
         ('function', 'thunk_boopsi_dispatch'),
         ('function', 'm68k_NewObjectA'),
         ('function', 'tags_out'),
@@ -125,9 +128,6 @@ def prepare(args, output):
     write_guest_new_fields((args.source_root / 'rom/m68kemu/m68kemu_intern.h').read_text(encoding='latin-1'), output)
     for inc, (filename, parts) in PARTS.items():
         source = (args.source_root / 'rom/m68kemu' / filename).read_text(encoding='latin-1')
-        if inc == 'boopsi.inc' and re.search(r'^static BOOL guest_in_new\s*\(', source, re.M):
-            dispatch = parts.index(('function', 'thunk_boopsi_dispatch'))
-            parts = parts[:dispatch] + [('function', 'guest_in_new')] + parts[dispatch:]
         text = [KINDS[kind](source, name, filename) for kind, name in parts]
         (output / inc).write_text('\n'.join(text), encoding='latin-1')
 

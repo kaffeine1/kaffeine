@@ -752,6 +752,61 @@ test-gtlv-labels-sanitize:
 
 .PHONY: test-gtlv-labels test-gtlv-labels-sanitize
 
+# GadTools slider display functions on the input callback CPU.
+test: test-gtsl-dispfunc test-gtsl-dispfunc-sanitize
+
+test-gtsl-dispfunc:
+	CXX="$(CXX)" $(PYTHON) -B "$(TEST_DIR)/regressions/run_gtsl_dispfunc.py"
+
+test-gtsl-dispfunc-sanitize:
+	CXX="$(CXX)" $(PYTHON) -B "$(TEST_DIR)/regressions/run_gtsl_dispfunc.py" --sanitize
+
+.PHONY: test-gtsl-dispfunc test-gtsl-dispfunc-sanitize
+
+# GadTools native children and Intuition list counts and positions.
+test: test-gadtools-children test-gadtools-children-sanitize
+
+test-gadtools-children:
+	CC="$(CC)" $(PYTHON) -B "$(TEST_DIR)/regressions/run_gadtools_children.py"
+
+test-gadtools-children-sanitize:
+	CC="$(CC)" $(PYTHON) -B "$(TEST_DIR)/regressions/run_gadtools_children.py" --sanitize
+
+.PHONY: test-gadtools-children test-gadtools-children-sanitize
+
+# Classic requester and window gadget lists.
+test: test-gadget-lists test-gadget-lists-sanitize
+
+test-gadget-lists:
+	CC="$(CC)" $(PYTHON) -B "$(TEST_DIR)/regressions/run_gadget_lists.py"
+
+test-gadget-lists-sanitize:
+	CC="$(CC)" $(PYTHON) -B "$(TEST_DIR)/regressions/run_gadget_lists.py" --sanitize
+
+.PHONY: test-gadget-lists test-gadget-lists-sanitize
+
+# Gadget objects in the lists of a program's windows.
+test: test-gadget-objects test-gadget-objects-sanitize
+
+test-gadget-objects:
+	CC="$(CC)" $(PYTHON) -B "$(TEST_DIR)/regressions/run_gadget_objects.py"
+
+test-gadget-objects-sanitize:
+	CC="$(CC)" $(PYTHON) -B "$(TEST_DIR)/regressions/run_gadget_objects.py" --sanitize
+
+.PHONY: test-gadget-objects test-gadget-objects-sanitize
+
+# The StringInfo copy of a string gadget object, at creation and when input is handled.
+test: test-string-objects test-string-objects-sanitize
+
+test-string-objects:
+	CC="$(CC)" $(PYTHON) -B "$(TEST_DIR)/regressions/run_string_objects.py"
+
+test-string-objects-sanitize:
+	CC="$(CC)" $(PYTHON) -B "$(TEST_DIR)/regressions/run_string_objects.py" --sanitize
+
+.PHONY: test-string-objects test-string-objects-sanitize
+
 # GadTools INTEGER_KIND and STRING_KIND StringInfo mirroring.
 GADTOOLS_STRINGINFO_ARGS ?=
 test: test-gadtools-stringinfo test-gadtools-stringinfo-sanitize
@@ -1212,6 +1267,18 @@ test-maprawkey-sanitize:
 
 .PHONY: test-maprawkey test-maprawkey-sanitize
 
+# Byte and word arguments with old values in the rest of the register.
+REGISTER_WIDTHS_ARGS ?=
+test: test-register-widths test-register-widths-sanitize
+
+test-register-widths:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_register_widths.py" --cc "$(CC)" $(REGISTER_WIDTHS_ARGS)
+
+test-register-widths-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_register_widths.py" --cc "$(CC)" --sanitize $(REGISTER_WIDTHS_ARGS)
+
+.PHONY: test-register-widths test-register-widths-sanitize
+
 # bsdsocket.library for 68k programs, TCP subset: ordinary fixture in test, sanitizer optional.
 
 # IPv4 bsdsocket.library for 68k programs: ordinary fixtures in test, sanitizers optional.
@@ -1658,3 +1725,69 @@ test-input-close-drain-race-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_input_close_drain_race.py" --cc "$(CC)" --sanitize $(INPUT_CLOSE_DRAIN_RACE_ARGS)
 
 .PHONY: test-input-close-drain-race test-input-close-drain-race-sanitize
+
+# Intuition window, screen and prop hooks.
+test: test-intuition-callbacks
+
+test-intuition-callbacks:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_callbacks.py" intuition --cc "$(CC)"
+
+test-intuition-callbacks-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_callbacks.py" intuition --cc "$(CC)" --sanitize
+
+.PHONY: test-intuition-callbacks test-intuition-callbacks-sanitize
+
+# Layer backfill and shape hooks.
+test: test-layers-callbacks
+
+test-layers-callbacks:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_callbacks.py" layers --cc "$(CC)"
+
+test-layers-callbacks-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_callbacks.py" layers --cc "$(CC)" --sanitize
+
+.PHONY: test-layers-callbacks test-layers-callbacks-sanitize
+
+# Layer updates at the installed vectors.
+test: test-layer-updates
+
+test-layer-updates:
+	CC="$(CC)" $(PYTHON) "$(TEST_DIR)/regressions/run_layer_updates.py"
+
+test-layer-updates-sanitize:
+	CC="$(CC)" $(PYTHON) "$(TEST_DIR)/regressions/run_layer_updates.py" --sanitize
+
+.PHONY: test-layer-updates test-layer-updates-sanitize
+
+# DOS shell exit and scan hooks and locale date input.
+test: test-dos-callbacks
+
+test-dos-callbacks:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_callbacks.py" dos --cc "$(CC)"
+
+test-dos-callbacks-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_callbacks.py" dos --cc "$(CC)" --sanitize
+
+.PHONY: test-dos-callbacks test-dos-callbacks-sanitize
+
+# Exec task entry points and AVL comparisons.
+test: test-exec-callbacks
+
+test-exec-callbacks:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_callbacks.py" exec --cc "$(CC)"
+
+test-exec-callbacks-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_callbacks.py" exec --cc "$(CC)" --sanitize
+
+.PHONY: test-exec-callbacks test-exec-callbacks-sanitize
+
+# Graphics and cybergraphics callbacks.
+test: test-graphics-callbacks
+
+test-graphics-callbacks:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_callbacks.py" graphics --cc "$(CC)"
+
+test-graphics-callbacks-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_callbacks.py" graphics --cc "$(CC)" --sanitize
+
+.PHONY: test-graphics-callbacks test-graphics-callbacks-sanitize

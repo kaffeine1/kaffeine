@@ -454,6 +454,68 @@ void m68k_input_refresh_mouse(struct M68KEmuContext *ctx)
     m68k_write32(ctx, ib + M68K_IB_ACTIVEWINDOW, active);
 }
 
+/* Two copies of one screen: OpenScreen and the layout factory each make
+   their own. */
+BOOL m68k_same_screen(const struct M68KEmuContext *ctx, ULONG a, ULONG b)
+{
+    UWORD type = shadow_find_layout("Screen")->shadow_type;
+    const void *first = NULL, *second = NULL;
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+    {
+        if (ctx->shadow_map[i].saved_addr_only ||
+            (ctx->shadow_map[i].type != M68K_SHADOW_SCREEN && ctx->shadow_map[i].type != type))
+            continue;
+        if (ctx->shadow_map[i].m68k_addr == a) first = ctx->shadow_map[i].native_ptr;
+        if (ctx->shadow_map[i].m68k_addr == b) second = ctx->shadow_map[i].native_ptr;
+    }
+    return first && first == second;
+}
+
+/* A snapshot alone cannot keep another task's screen alive, and neither can
+   the copy of a window on it, whose close the bridge may not see. Publish a
+   borrowed bar only for a screen the program opened or visits.
+   Never use the program's writable BarLayer as the ownership record. */
+void m68k_screen_bar(struct M68KEmuContext *ctx, struct Screen *scr)
+{
+    UWORD screen = shadow_find_layout("Screen")->shadow_type;
+    UWORD layer = M68K_SHADOW_LAYER;
+    ULONG owner = 0, bar = 0, opened = 0;
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+    {
+        UWORD type = ctx->shadow_map[i].type;
+        if (ctx->shadow_map[i].saved_addr_only || ctx->shadow_map[i].native_ptr != scr)
+            continue;
+        if (type == M68K_SHADOW_SCREEN)
+            opened = ctx->shadow_map[i].m68k_addr;
+        if (type == M68K_SHADOW_SCREEN || (type == screen && ctx->shadow_map[i].bar_refs))
+            owner = ctx->shadow_map[i].m68k_addr;
+    }
+    if (owner)
+    {
+        for (UWORD i = 0; i < ctx->num_shadows; i++)
+        {
+            if (ctx->shadow_map[i].type == layer && ctx->shadow_map[i].native_ptr != scr->BarLayer &&
+                m68k_same_screen(ctx, ctx->shadow_map[i].layer_owner, owner))
+            {
+                m68k_layer_release(ctx, owner);
+                break;
+            }
+        }
+        bar = m68k_layer_shadow(ctx, scr->BarLayer, owner);
+        if (bar)                    /* the bar's rp_BitMap = the screen's */
+            m68k_write32(ctx, bar + M68K_SIZEOF_LAYER_SHADOW + M68K_RP_BITMAP, owner + M68K_SCR_BITMAP);
+        /* A program that finds the bar through a window's front can use this
+           address for library calls: they reach the native Layer_Info. The
+           fields there are zero. The screen's close releases both. */
+        if (bar && opened && shadow_lookup(ctx, opened + M68K_SCR_LAYERINFO))
+            m68k_write32(ctx, bar + M68K_LAYER_INFO, opened + M68K_SCR_LAYERINFO);
+    }
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (!ctx->shadow_map[i].saved_addr_only && ctx->shadow_map[i].native_ptr == scr &&
+            (ctx->shadow_map[i].type == M68K_SHADOW_SCREEN || ctx->shadow_map[i].type == screen))
+            m68k_write32(ctx, ctx->shadow_map[i].m68k_addr + M68K_SCR_BARLAYER, bar);
+}
+
 void m68k_screen_extras(struct M68KEmuContext *ctx, ULONG ms, struct Screen *scr)
 {
     const struct M68KStructLayout *cml = shadow_find_layout("ColorMap");
@@ -509,6 +571,7 @@ void m68k_screen_extras(struct M68KEmuContext *ctx, ULONG ms, struct Screen *scr
     if (!shadow_lookup(ctx, ms + M68K_SCR_RASTPORT))
         shadow_register(ctx, ms + M68K_SCR_RASTPORT, &scr->RastPort, 3);
     screen_layerinfo_register(ctx, ms, scr);
+    m68k_screen_bar(ctx, scr);
 
     /* sc_BitMap of a screen the program did not open: an AGA-like 8 plane
        description (no planes), so 1 << Depth names the 256 pens of the
@@ -758,7 +821,14 @@ void shadow_destroy(struct M68KEmuContext *ctx,
                     ULONG m68k_addr)
 {
     if (layout && !strcmp(layout->name, "Screen"))
-        shadow_remove(ctx, m68k_addr + M68K_SCR_LAYERINFO);   /* its embedded Layer_Info entry */
+    {
+        shadow_remove(ctx, m68k_addr + M68K_SCR_LAYERINFO);
+        m68k_rp_remove(ctx, m68k_addr + M68K_SCR_RASTPORT);
+        shadow_remove(ctx, m68k_addr + M68K_SCR_VIEWPORT);
+        m68k_layer_release(ctx, m68k_addr);
+    }
+    if (layout && !strcmp(layout->name, "Window"))
+        m68k_layer_disown(ctx, m68k_addr);
     shadow_remove(ctx, m68k_addr);
     M68KEmu_HeapFree(ctx, m68k_addr, layout->m68k_size);
 }

@@ -376,6 +376,18 @@ int main()
         CHECK(call_freeclass(ok_mc) == TRUE && ctx.num_m68kclasses == 0 && live_native_classes.empty());
     }
 
+    /* 5: the instance size is a word: the rest of D0 is an old value */
+    {
+        reset_state();
+        write_strings();
+        ULONG clean = call_makeclass(str_id1, str_root, 0, 24);
+        ULONG dirty = call_makeclass(str_id2, str_root, 0, 0x12340000 | 24);
+        CHECK(clean != 0 && dirty != 0);
+        CHECK(class_rec(&ctx, static_cast<Class *>(shadow_lookup(&ctx, dirty)))->body ==
+              class_rec(&ctx, static_cast<Class *>(shadow_lookup(&ctx, clean)))->body);
+        CHECK(call_freeclass(dirty) == TRUE && call_freeclass(clean) == TRUE);
+    }
+
     reset_state();
     std::printf("m68kemu makeclass shadow cap: %u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;

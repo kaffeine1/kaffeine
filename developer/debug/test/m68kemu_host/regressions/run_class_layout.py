@@ -2,7 +2,8 @@
 """Compile the 68k class layout of m68kemu_boopsi.c, wired through NewObjectA, SetAttrsA and DisposeObject."""
 # Copyright (C) 2026, The AROS Development Team. All rights reserved.
 # class_body, mirror_free, native_base, sync_gadget, m68k_object_of,
-# forget_object, NewObjectA, SetAttrsA and DisposeObject come verbatim from
+# forget_object, NewObjectA, SetAttrsA, SetGadgetAttrsA, DisposeObject and
+# the OM_SET part of do_method come verbatim from
 # m68kemu_boopsi.c (the readers from m68kemu_intern.h); the test checks that m68k_MakeClass still derives a
 # class's instance offset and body from class_body as the fixture does.
 # No AROS SDK, Moira checkout or emulated machine is needed.
@@ -56,7 +57,12 @@ def run(args, output):
     tags = (args.source_root / 'compiler/include/utility/tagitem.h').read_text(encoding='latin-1')
     tags = re.sub(r'/\*.*?\*/', '', tags, flags=re.S)
     text += [extract_define(tags, name) for name in ('TAG_MORE', 'TAG_SKIP', 'TAG_IGNORE')]
-    text += [extract_define(source, name) for name in ('SHADOW_BOBJ', 'O_HEADER', 'O_BODY', 'G_GADGETID')]
+    text += [extract_define(source, name) for name in ('SHADOW_BOBJ', 'O_HEADER', 'O_BODY', 'G_GADGETID', 'G_SPECIALINFO')]
+    offsets = (args.source_root / 'rom/m68kemu/m68kemu_offsets.h').read_text(encoding='latin-1')
+    text += re.findall(r'(?m)^#define (?:M68K_SI_\w+|M68K_SIZEOF_STRINGINFO)\b.*$', offsets)
+    thunks = (args.source_root / 'rom/m68kemu/m68kemu_thunks.c').read_text(encoding='latin-1')
+    text += [extract_function(thunks, name, 'm68kemu_thunks.c') for name in ('gt_strinfo_stride', 'strinfo_numbers_out',
+                                                                             'strinfo_text_out', 'm68k_string_object_out')]
     if re.search(r'^static BOOL guest_owned\s*\(', source, re.M):   # when guest-owned BOOPSI helpers are also present
         text += [extract_define(source, name) for name in ('SHADOW_BCLASS', 'CL_ENTRY', 'CL_SIZE')]
         text += [extract_function(source, name) for name in ('gobj_block', 'gobj_slot', 'gobj_room', 'gobj_drop_at', 'guest_owned', 'guest_own', 'guest_disown', 'shadow_typed',
@@ -71,14 +77,23 @@ def run(args, output):
     if re.search(r'^static struct TagItem \*object_tags_in\s*\(', source, re.M):
         text += [extract_function(source, name) for name in ('reads_attrs', 'object_tags_in')]
     text += [extract_function(source, name) for name in ('native_to_m68k', 'bobj_of', 'mirror_free', 'native_base', 'class_body',
-                                                         'm68k_object_of', 'sync_gadget', 'forget_object', 'finish_object_dispose',
+                                                         'string_info', 'm68k_object_of', 'sync_gadget', 'forget_object', 'finish_object_dispose',
+                                                         'object_dispose_active', 'm68k_object_new',
                                                          'm68k_tag_item', 'head_in_ram',
                                                          'previous_in', 'previous_out',
+                                                         'm68k_gadget_object', 'user_data_in', 'user_data_out',
                                                          'm68k_NewObjectA',
-                                                         'm68k_DisposeObject', 'm68k_SetAttrsA')]
+                                                         'm68k_DisposeObject', 'm68k_SetAttrsA', 'm68k_SetGadgetAttrsA')]
+    method = extract_function(source, 'do_method')
+    text += ['static IPTR set_method(M68KEmuContext *ctx, ULONG mo, Object *o, ULONG mmsg,',
+             '                       Window *win, Requester *req)', '{', '    IPTR r = 0;', '    switch (m68k_read32(ctx, mmsg))', '    {',
+             method[method.index('    case OM_SET:'):method.index('    case OM_GET:')], '    }', '    return r;', '}']
     output.mkdir(parents=True, exist_ok=True)
     write_previous(args.source_root, output)
     write_guest_new_fields(intern, output)
+    gadgetclass = (args.source_root / 'compiler/include/intuition/gadgetclass.h').read_text(encoding='latin-1')
+    (output / 'string_tags.inc').write_text(''.join(extract_define(gadgetclass, name) for name in (
+        'STRINGA_Dummy', 'STRINGA_Buffer', 'STRINGA_TextVal')), encoding='latin-1')
     (output / 'functions.inc').write_text('\n'.join(text), encoding='latin-1')
     if args.prepare_only:
         return

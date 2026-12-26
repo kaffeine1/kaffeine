@@ -90,6 +90,15 @@ struct NewGadget {
     APTR  ng_UserData;
 };
 
+#define IDCMP_IDCMPUPDATE (1UL << 23)
+#define update_tags_out(ctx, imsg, w) 0   /* under test in intuimessage-reply-port */
+#define window_strings_out(ctx, w) ((void)(w))   /* under test in intuimessage-reply-port */
+#define M68K_GADGET_WALK 256
+static struct Gadget button_object;   /* a gadget object of the program, and its stand-in */
+static ULONG button_addr;
+#define gadget_boopsi_native(ctx, mg) ((mg) && (mg) == button_addr ? &button_object : NULL)
+#define m68k_gadget_object gadget_boopsi_native
+#define message_gadget_m68k(ctx, imsg, mw) gadget_m68k(ctx, (imsg)->IAddress)   /* under test in gadget-objects */
 #include "declarations.inc"
 
 struct M68KEmuContext {
@@ -361,6 +370,36 @@ static void FreeGadgets(struct Gadget *g)
     }
 }
 
+/* No slider display function in this fixture. */
+struct GTDisplay { ULONG mirror; };
+static struct GTDisplay *gt_disp_begin(struct M68KEmuContext *ctx, const struct NewGadget *ng,
+                                      ULONG entry, struct TagItem *ti)
+{
+    (void)ctx;
+    (void)ng;
+    (void)entry;
+    (void)ti;
+    abort();
+}
+static void gt_disp_finish(struct GTDisplay *d, const struct Gadget *g)
+{
+    (void)d;
+    (void)g;
+    abort();
+}
+static void gt_disp_drop(struct M68KEmuContext *ctx, const struct Gadget *g)
+{
+    (void)ctx;
+    (void)g;
+}
+
+static void imsg_window_out(struct M68KEmuContext *ctx, ULONG mw, const struct IntuiMessage *imsg)
+{
+    (void)ctx;
+    (void)mw;
+    (void)imsg;
+}
+
 #include "definitions.inc"
 
 static int g_checks = 0;
@@ -483,6 +522,38 @@ static void check_replaced_buffers(struct M68KEmuContext *ctx, struct NativeGTGa
           "message sync resumes when both native buffers are restored");
 }
 
+/* A gadget that never had one of its buffers: the copy keeps the numbers
+   and the other text, and shows an empty text in place of the missing one. */
+static void check_missing_buffer(struct M68KEmuContext *ctx, BOOL undo)
+{
+    struct NativeGTGadget *ng = calloc(1, sizeof(*ng));
+    char *kept = calloc(1, 8);
+    ULONG mg, msi, text;
+
+    if (!ng || !kept) abort();
+    memcpy(kept, "kept", sizeof("kept"));
+    *(undo ? &ng->buf : &ng->undo) = kept;
+    ng->si.MaxChars = 8;
+    ng->si.Buffer = (STRPTR)ng->buf;
+    ng->si.UndoBuffer = (STRPTR)ng->undo;
+    ng->g.SpecialInfo = &ng->si;
+    mg = gt_mirror(ctx, &ng->g, 0, STRING_KIND, 0);
+    msi = m68k_read32(ctx, mg + M68K_GAD_SPECIAL);
+    text = msi + M68K_SIZEOF_STRINGINFO;
+    memset(ctx->mem + text, 'x', 16);
+    ng->si.BufferPos = 3;
+    deliver_gadget_message(ctx, &ng->g);
+    CHECK(msi && !(undo ? ng->si.UndoBuffer : ng->si.Buffer) &&
+          m68k_read16(ctx, msi + M68K_SI_BUFFERPOS) == 3 &&
+          m68k_read32(ctx, msi + M68K_SI_BUFFER) == text &&
+          m68k_read32(ctx, msi + M68K_SI_UNDOBUFFER) == text + 8 &&
+          guest_string_is(ctx, text, 8, undo ? "kept" : "") &&
+          guest_string_is(ctx, text + 8, 8, undo ? "" : "kept"),
+          undo ? "a gadget without UndoBuffer shows an empty one" : "a gadget without Buffer shows an empty one");
+    struct FakeCpu cpu = { .a = {mg} };
+    thunk_gadtools_FreeGadgets_g(ctx, &cpu);
+}
+
 int main(void)
 {
     struct M68KEmuContext ctx;
@@ -492,7 +563,7 @@ int main(void)
 
     /* Root context gadget (as CreateContext() makes) */
     struct NativeGTGadget *root = calloc(1, sizeof(*root));
-    ULONG mroot = gt_mirror(&ctx, &root->g, 0, GENERIC_KIND);
+    ULONG mroot = gt_mirror(&ctx, &root->g, 0, GENERIC_KIND, 0);
     CHECK(mroot != 0, "CreateContext root mirror created");
 
     /* INTEGER_KIND with a number in the guest address range. */
@@ -554,6 +625,20 @@ int main(void)
     ULONG mbtn = (ULONG)thunk_gadtools_CreateGadgetA_g(&ctx, &cpu);
     CHECK(mbtn != 0 && m68k_read32(&ctx, mbtn + M68K_GAD_SPECIAL) == 0,
           "BUTTON_KIND keeps SpecialInfo == 0");
+
+    /* A gadget can follow an object of the program. */
+    button_addr = M68KEmu_HeapAlloc(&ctx, M68K_SIZEOF_GADGET, MEMF_CLEAR);
+    cpu.a[0] = button_addr;
+    ULONG mnext = (ULONG)thunk_gadtools_CreateGadgetA_g(&ctx, &cpu);
+    CHECK(mnext && button_object.NextGadget == gadget_native(&ctx, mnext) &&
+          m68k_read32(&ctx, button_addr) == mnext,
+          "CreateGadgetA links a gadget behind an object, native and in the program");
+    cpu.a[0] = mnext;
+    thunk_gadtools_FreeGadgets_g(&ctx, &cpu);
+    M68KEmu_HeapFree(&ctx, button_addr, M68K_SIZEOF_GADGET);
+    button_addr = 0;
+    cpu.a[0] = 0x20;
+    CHECK(!thunk_gadtools_CreateGadgetA_g(&ctx, &cpu), "and refuses a predecessor it does not know");
 
     /* GT_SetGadgetAttrsA updates mirrored StringInfo immediately. */
     m68k_write32(&ctx, mtags + 0, GTIN_Number); m68k_write32(&ctx, mtags + 4, (ULONG)(LONG)-42);
@@ -625,6 +710,8 @@ int main(void)
           "GT_GetGadgetAttrsA(GTST_String) returns 68k StringInfo Buffer address");
     if (msi_str)
         check_replaced_buffers(&ctx, nstr, mstr, msi_str, 0x1600);
+    check_missing_buffer(&ctx, FALSE);
+    check_missing_buffer(&ctx, TRUE);
 
     m68k_write32(&ctx, out_num, 0);
     m68k_write32(&ctx, out_ptr, 0xDEADBEEFu);
@@ -670,7 +757,7 @@ int main(void)
     /* A custom integer capacity includes space for the terminator. */
     init_ctx(&ctx);
     struct NativeGTGadget *root2 = calloc(1, sizeof(*root2));
-    ULONG mroot2 = gt_mirror(&ctx, &root2->g, 0, GENERIC_KIND);
+    ULONG mroot2 = gt_mirror(&ctx, &root2->g, 0, GENERIC_KIND, 0);
     m68k_write32(&ctx, mtags + 0, GTIN_MaxChars); m68k_write32(&ctx, mtags + 4, 4);
     m68k_write32(&ctx, mtags + 8, TAG_DONE);      m68k_write32(&ctx, mtags + 12, 0);
     cpu.d[0] = INTEGER_KIND; cpu.a[0] = mroot2; cpu.a[1] = mng; cpu.a[2] = mtags;

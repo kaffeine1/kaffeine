@@ -164,6 +164,14 @@ static ULONG record_lut(void *rp, void *src, void *palette)
 #define ProcessPixelArray(rp,x,y,w,h,op,v,t) \
     (SCALARS(x,y,w,h,op,v), (void)record_call(228,rp,t))
 
+/* This fixture registers no layers. */
+static struct Layer *own_rp_layer(const struct M68KEmuContext *ctx, ULONG ml)
+{
+    (void)ctx;
+    (void)ml;
+    return NULL;
+}
+
 #include "thunks.inc"
 
 static void check(int condition, ULONG lvo, const char *description)

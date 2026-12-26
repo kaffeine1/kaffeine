@@ -34,7 +34,7 @@ struct M68KThunkEntry
     IPTR (*thunk)(struct M68KEmuContext *, void *);
 };
 
-struct Cpu { ULONG a0, d[2]; };
+struct Cpu { ULONG a0, d[3]; };
 static ULONG M68KEmu_GetA(void *cpu, int n)
 {
     if (n != 0)
@@ -162,11 +162,18 @@ static APTR m68k_to_host_or_shadow(struct M68KEmuContext *ctx, ULONG addr)
     return m68k_in_mem(ctx, addr, 1) ? ctx->mem + addr : NULL;
 }
 
+static void *shadow_lookup(struct M68KEmuContext *ctx, ULONG addr)
+{
+    (void)ctx;
+    (void)addr;
+    return NULL;
+}
+
 #include "raster.inc"
 
 static IPTR call_raster(struct M68KEmuContext *ctx, ULONG lvo, ULONG plane, ULONG width, ULONG height)
 {
-    struct Cpu cpu = { plane, { width, height } };
+    struct Cpu cpu = { plane, { width, height, 0 } };
     for (const struct M68KThunkEntry *entry = raster_manual; entry->lvo; ++entry)
         if (entry->lvo == lvo)
             return entry->thunk(ctx, &cpu);
@@ -243,6 +250,40 @@ static void check_ignored(struct M68KEmuContext *ctx, ULONG plane, const char *w
     check(native_frees == 0 && M68KEmu_HeapAvail(ctx, MEMF_CHIP) == available, what);
 }
 
+/* 68k compilers load a word with MOVE.W: the upper half of the register
+   keeps what the program had there */
+static void check_dirty_registers(struct M68KEmuContext *ctx, ULONG size)
+{
+    const ULONG dirty_width = 0x00070000 | 320, dirty_height = 0x12340000 | 200;
+    ULONG available = M68KEmu_HeapAvail(ctx, MEMF_CHIP);
+    ULONG plane = (ULONG)call_raster(ctx, 492, 0, dirty_width, dirty_height);
+    ULONG bitmap = (ULONG)heap_alloc(ctx, 40, MEMF_CHIP);
+    struct Cpu cpu = { bitmap, { 0xABCDEF05, 0x00070000 | 321, 0xFFFF0000 | 200 } };
+
+    check(plane != 0 && alloc_size == size, "AllocRaster reads the low word of both registers");
+    call_raster(ctx, 498, plane, dirty_width, dirty_height);
+    check(free_plane == plane && free_size == size, "FreeRaster reads the low word of both registers");
+
+    plane = (ULONG)call_raster(ctx, 492, 0, 0xABCD0010, 0xABCD9C40);
+    check(plane != 0 && alloc_size == 80000, "AllocRaster reads a height above 32767 without a sign");
+    call_raster(ctx, 498, plane, 0xABCD0010, 0xABCD9C40);
+    check(free_plane == plane && free_size == 80000, "FreeRaster reads a height above 32767 without a sign");
+    plane = (ULONG)call_raster(ctx, 492, 0, 0xABCD9C40, 0xABCD0002);
+    check(plane != 0 && alloc_size == 10000, "AllocRaster reads a width above 32767 without a sign");
+    call_raster(ctx, 498, plane, 0xABCD9C40, 0xABCD0002);
+    check(free_plane == plane && free_size == 10000, "FreeRaster reads a width above 32767 without a sign");
+
+    thunk_gfx_InitBitMap_m(ctx, &cpu);
+    check(m68k_read16(ctx, bitmap) == 42, "InitBitMap takes BytesPerRow from the low word of the width");
+    check(m68k_read16(ctx, bitmap + 2) == 200, "InitBitMap takes Rows from the low word of the height");
+    check(m68k_read16(ctx, bitmap + 4) == 5, "InitBitMap takes the depth from the low byte");
+    cpu.d[1] = 0xFFFF;
+    thunk_gfx_InitBitMap_m(ctx, &cpu);
+    check(m68k_read16(ctx, bitmap) == 8192, "the widest bitmap has 8192 bytes per row");
+    heap_free(ctx, bitmap, 40);
+    check(M68KEmu_HeapAvail(ctx, MEMF_CHIP) == available, "the chip heap has its memory back");
+}
+
 int main(void)
 {
     static UBYTE memory[M68KEMU_CHIP_END];
@@ -298,6 +339,7 @@ int main(void)
 
     check_release(ctx, first, 320, 200, size1);
     check_release(ctx, second, 321, 3, size2);
+    check_dirty_registers(ctx, size1);
     check_ignored(ctx, first, "a second release of the same plane leaves the heap alone");
     check(M68KEmu_HeapAvail(ctx, MEMF_CHIP) == original, "chip heap recovers its original capacity");
     check(native_allocs == 0, "native AllocRaster is never called");

@@ -250,6 +250,9 @@ static void m68k_heap_track_add(struct M68KEmuContext *, ULONG, ULONG, ULONG) {}
 static void m68k_heap_track_del(struct M68KEmuContext *, ULONG) {}
 /* Nothing pins a block here */
 static BOOL heap_free_pinned(struct M68KEmuContext *, ULONG, ULONG) { return FALSE; }
+static void m68k_rp_remove(const struct M68KEmuContext *, ULONG) { std::abort(); }
+static void m68k_layer_release(const struct M68KEmuContext *, ULONG) { std::abort(); }
+static void m68k_layer_disown(const struct M68KEmuContext *, ULONG) { std::abort(); }
 static void m68k_screen_extras(struct M68KEmuContext *, ULONG, struct Screen *) {}
 static void m68k_drawinfo_extras(struct M68KEmuContext *, ULONG, struct DrawInfo *) {}
 static void m68k_own_rps_freed(struct M68KEmuContext *, ULONG, ULONG) {}
@@ -828,12 +831,8 @@ int main()
           "fontnames: new >16 font name when shadow_map full rolls back 68k heap cleanly (zero leak)");
 
     /* ── Group 6: SHADOW_FONTNAME coexistence with SHADOW_OWNRP and non-dangling shadow native_ptr ── */
-#ifdef SHADOW_FONTNAME
     check(SHADOW_FONTNAME != SHADOW_OWNRP && SHADOW_FONTNAME != SHADOW_GLYPHS,
           "coexistence: SHADOW_FONTNAME does not collide with SHADOW_OWNRP or SHADOW_GLYPHS");
-#else
-    check(false, "coexistence: SHADOW_FONTNAME is defined and distinct from SHADOW_OWNRP");
-#endif
 
     reset_env(ctx, mem);
     static int g_fake_own_rp = 0;

@@ -11,7 +11,8 @@
 /* Manual shadow types used by the Intuition open thunks. */
 #define M68K_SHADOW_WINDOW 1
 #define M68K_SHADOW_SCREEN 5
-#define M68K_SHADOW_LAYER 30
+/* A Layer of a pair, followed by its RastPort. The generated Layer stands alone. */
+#define M68K_SHADOW_LAYER 401
 
 /* Field types */
 enum {
@@ -41,6 +42,9 @@ struct M68KStructLayout {
 };
 
 struct M68KEmuContext;
+struct Layer;
+struct Layer_Info;
+struct Screen;
 struct MsgPort;
 struct Process;
 
@@ -62,6 +66,15 @@ void shadow_sync(struct M68KEmuContext *ctx,
 void shadow_destroy(struct M68KEmuContext *ctx,
                     const struct M68KStructLayout *layout,
                     ULONG m68k_addr);
+
+ULONG m68k_layer_shadow(struct M68KEmuContext *ctx, struct Layer *layer, ULONG owner);
+ULONG m68k_program_layer_shadow(struct M68KEmuContext *ctx, struct Layer *layer);
+void m68k_program_layers_dead(struct M68KEmuContext *ctx, const struct Layer_Info *li);
+void m68k_layer_release(struct M68KEmuContext *ctx, ULONG addr);
+void m68k_layer_disown(struct M68KEmuContext *ctx, ULONG addr);
+ULONG m68k_layer_pair(struct M68KEmuContext *ctx, const struct Layer *l);
+void m68k_rp_remove(struct M68KEmuContext *ctx, ULONG mrp);
+BOOL m68k_same_screen(const struct M68KEmuContext *ctx, ULONG a, ULONG b);
 
 /* Track a CreateMsgPort() native port as owned and return its guest shadow */
 ULONG m68k_msgport_own(struct M68KEmuContext *ctx, struct MsgPort *native);
@@ -113,6 +126,7 @@ void m68k_process_stream_selected(struct M68KEmuContext *ctx, ULONG mproc, struc
 void m68k_process_curdir(struct M68KEmuContext *ctx, ULONG mproc, struct Task *task);
 void m68k_process_curdir_selected(struct M68KEmuContext *ctx, struct Task *task, BPTR lock);
 void m68k_screen_extras(struct M68KEmuContext *ctx, ULONG ms, struct Screen *scr);
+void m68k_screen_bar(struct M68KEmuContext *ctx, struct Screen *scr);
 /* Repack a m68k RawDoFmt datastream into a native one - FreeMem() the result */
 APTR m68k_to_native_fmt_stream(struct M68KEmuContext *ctx, const char *fmt,
                                ULONG m68k_args, ULONG *out_size);

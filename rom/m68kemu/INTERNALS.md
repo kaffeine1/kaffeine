@@ -470,7 +470,9 @@ containing `auto` alongside `m68kjit.library`. Setting `M68KEMU_CPU` to
 2. If PC0 is `M68KEMU_FAULT_STUB`: log "unhandled exception N at PC", dump
    registers and the last instructions when tracing, stop the program
 3. Scan `ctx->libs[]` for the jump table containing PC; LVO = `lib->m68k_addr - pc`
-4. `m68k_sync_windowptr()` copies the program's `pr_WindowPtr` to the native process
+4. `m68k_layer_answer_call()` ends this task's answer to a depth call, unless an
+   interrupt of the program makes the call (see Depth calls).
+   `m68k_sync_windowptr()` copies the program's `pr_WindowPtr` to the native process
    unless this task has a file packet out. In that case `packetWaitAllows()`
    checks the call before either table, including calls to saved original entries.
 5. Search the manual table (`lib->thunks[]`), then the generated one
@@ -1265,7 +1267,7 @@ the program's first `OpenLibrary()` by `M68KEmu_OpenLibrary()`
    tables only
 3. one of the 17 generated libraries (`m68kemu_all_gen_libs[]`), paired with its
    manual table where one exists (intuition, graphics, gadtools, diskfont,
-   utility, icon, locale, commodities, iffparse, asl)
+   utility, icon, locale, layers, commodities, iffparse, asl)
 4. a native BOOPSI class library (`.class`, `.gadget`, `.image`;
    `m68k_open_class_library`)
 5. a 68k library already loaded from disk (re-opened through its own Open vector)
@@ -1327,13 +1329,14 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 
 | Table | Library | Entries | File |
 |-------|---------|---------|------|
-| `m68kemu_thunks_exec` | exec.library | 92 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_dos` | dos.library | 82 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_intuition_manual` | intuition.library | 49 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_graphics_manual` | graphics.library | 44 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_gadtools_manual` | gadtools.library | 15 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_utility_manual` | utility.library | 20 | `m68kemu_thunks.c`, `m68kemu_tags.c` |
-| `m68kemu_thunks_locale_manual` | locale.library | 4 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_exec` | exec.library | 99 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_dos` | dos.library | 84 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_intuition_manual` | intuition.library | 59 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_graphics_manual` | graphics.library | 47 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_gadtools_manual` | gadtools.library | 17 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_utility_manual` | utility.library | 22 | `m68kemu_thunks.c`, `m68kemu_tags.c` |
+| `m68kemu_thunks_locale_manual` | locale.library | 5 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_layers_manual` | layers.library | 28 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_diskfont_manual` | diskfont.library | 4 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_iffparse_manual` | iffparse.library | 38 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_asl_manual` | asl.library | 8 | `m68kemu_thunks.c` |
@@ -1347,7 +1350,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `boopsi_tab` | "boopsi" pseudo-library | 1 | `m68kemu_boopsi.c` |
 | `clib_plain`, `clib_layout`, `clib_nodes`, `clib_listbrowser` | class libraries | 1, 3, 5, 6 | `m68kemu_boopsi.c` |
 
-The library tables together hold 458 entries.
+The library tables together hold 513 entries.
 The manual DOS entry at -204 takes precedence over the generated
 `WaitForChar()` entry.
 
@@ -1386,7 +1389,7 @@ The manual DOS entry at -204 takes precedence over the generated
   `FindSemaphore` thunk: the program's own first, then exec's, which take
   exec's locks; `IntrList`, `TaskReady` and `TaskWait` are empty lists)
 - Tasks: `FindTask`, `Forbid`/`Permit`/`Disable`/`Enable`, `Wait`, `SetSignal`,
-  `SetExcept`, `AllocSignal`, `Signal`, `SetTaskPri`, `StackSwap`, `SuperState`/`UserState`,
+  `SetExcept`, `AllocSignal`, `FreeSignal`, `Signal`, `SetTaskPri`, `StackSwap`, `SuperState`/`UserState`,
   `Supervisor`,
   `AllocTrap`/`FreeTrap` (on the task's own mask, see Missing Structs);
   `AddTask` validates the 68k `Task` and stack in program memory (defaulting a
@@ -1422,7 +1425,8 @@ The manual DOS entry at -204 takes precedence over the generated
   (`translate_fmt_args`); flags, width, precision and `l` are accepted; the result
   is formatted into a 1024-byte buffer and copied to the `PutChData` buffer (A3).
   The `PutChProc` (A2) is not called.
-- `AVL_AddNode`, `AVL_RemNodeByAddress`, `AVL_FindNode`: stubs returning 0
+- `AVL_AddNode`, `AVL_RemNodeByAddress`, `AVL_RemNodeByKey`, `AVL_FindNode`,
+  `AVL_FindPrevNodeByKey`, `AVL_FindNextNodeByKey`: stubs returning 0
 
 **dos.library** (`m68kemu_thunks.c`, `m68kemu_tasks.c`)
 
@@ -1615,6 +1619,67 @@ The manual DOS entry at -204 takes precedence over the generated
   copies kept in `ctx->gadmap`, so `IntuiMessage.IAddress` names the program's own
   gadget; `GFLG_SELECTED`/`GFLG_DISABLED` and prop pots are copied back when a
   message arrives
+
+  `NewWindow.FirstGadget`, `WA_Gadgets` and both add calls follow the
+  program's `NextGadget` links. Each mapped gadget contributes one position
+  plus any native children recorded by GadTools. List calls start at the
+  first child, even when the program starts at the owner. Positive counts
+  include the children of every requested gadget, also for the trailing
+  refresh in `NewModifyProp`. Negative counts retain their Intuition meaning.
+  Add positions expand on entry and add and remove positions contract on
+  return. System gadgets keep their native positions in the count.
+  `window_gadgets_sync()` writes only the program's addresses into its list.
+
+  A gadget object has no copy. In a window's list it stands for itself, and
+  its stand-in carries the program's `NextGadget` link. An open writes only
+  `Window.FirstGadget`; the links are the program's own. After an add or a
+  removal `window_gadgets_sync()` writes the links in native order. It links
+  an object only if the program's old list or the added gadgets name it,
+  because the address of an object that died without the bridge can belong
+  to a gadget of the system's now. `message_gadget_m68k()` asks the same of
+  a gadget that is in the window. One that has left it since the message was
+  sent keeps its address until it is disposed; after that `IAddress` is 0.
+  A list ends at an object that is there already or still in a window of the
+  program. Requesters still take copies.
+
+  `sync_gadget()` copies box, flags and ID of an object into its stand-in at
+  creation and after `SetAttrs`, `SetGadgetAttrs` and `DoGadgetMethod`. It
+  does not run for `SetDTAttrs`, nor for an `OM_SET` that the program sends
+  with its own `DoMethod()` or to a superclass. For an object in the window,
+  `gadget_state_out()` also writes two flags with a message that names it.
+  `GFLG_DISABLED` is copied for an object of a native class. `GFLG_SELECTED`
+  is copied with `IDCMP_GADGETDOWN` and `IDCMP_GADGETUP` of a toggle-select
+  gadget, and cleared with `IDCMP_GADGETUP` of any other. An object of a
+  program's class gets only the toggle: that class may have written the flags
+  itself, but it does not run on the input task, where its native superclass
+  takes the click.
+  `user_data_out()` stores a `GA_UserData` that the class took, as the program
+  gave it. Nothing else writes `UserData`, because the program may.
+
+  The stand-in of a string gadget also has a copy of its `StringInfo`.
+  `sync_gadget()` brings it up to date, and so does an `OM_SET` or `OM_UPDATE`
+  that the program sends itself or that its class passes on to the superclass.
+  `m68k_string_objects_out()` does it for the string gadgets in a window's
+  list: when `WM_HANDLEINPUT` returns, with a message of that window when the
+  program takes it, and before `CloseWindow`, `WM_CLOSE` and `WM_ICONIFY`.
+
+  The refresh calls, `OnGadget` and `OffGadget` act on the object if it is
+  in the list of the window they name, and otherwise on the copy. The new
+  `GFLG_DISABLED` goes into the stand-in. `ModifyProp` and `NewModifyProp`
+  work on copies and GadTools gadgets only.
+
+  An object that the program disposes while it is in a window it has opened
+  is taken out first by `m68k_gadget_detach()`, before any class sees
+  `OM_DISPOSE`. If the object is active, this waits for the mouse button
+  like any `RemoveGadget`.
+
+  With a requester of the window in A2, shown or installed by
+  `SetDMRequest`, and `GTYP_REQGADGET` on the first gadget, `AddGList` adds
+  to the requester. It counts positions from `Requester.ReqGadget`, updates
+  the program's `ReqGadget` and `NextGadget` links, and extends the sources
+  the requester's twin checks when it is shown again. A null or unknown A2,
+  or a first gadget without the mark, selects the window list. Both add
+  calls return -1 for an A0 that is no window.
 - Menus: `SetMenuStrip`, `ResetMenuStrip`, `ClearMenuStrip`, `ItemAddress`,
   `OnMenu`, `OffMenu`. The m68k Menu/MenuItem strip is copied into native
   structures (`ctx->menumap`); `MENUPICK` syncs `Flags` and `NextSelect` back
@@ -1653,7 +1718,8 @@ becomes the default backfill. `gt_tags_in()` does the same for
 `GTST_EditHook` (also `GTIN_EditHook`) and `STRINGA_EditHook` in
 `CreateGadgetA` and `GT_SetGadgetAttrsA`. The gadget then edits with the
 native default and the program's edit hook never runs. A 68k dispatcher still
-receives the program's own tag list.
+receives the program's own tag list. The GadTools slider display function
+is a stack call with a separate bridge, described below.
 
 A native object is handed to the program as an m68k stand-in: a 12-byte
 `_Object` header whose class is an m68k `IClass` (52 bytes + the class ID), and a
@@ -1679,15 +1745,47 @@ and any other `.class/.gadget/.image`) get m68k bases whose `GetClass`,
 native ones, and a native copy of a list of them is built when it is passed to
 a gadget.
 
+The stand-in of a string gadget is longer. Behind the body, and behind the data
+of a program's class, follow a 36-byte `StringInfo` and copies of the two texts,
+all in one block. `SpecialInfo` names the `StringInfo`. It is written once, at
+creation, and the copies keep their addresses and their creation-time size.
+`Buffer` and `UndoBuffer` name the copies, or the program's own memory if the
+class uses that; then nothing is copied. If there is no memory for the longer
+block, or no free entry in `bobjs` to record it, `SpecialInfo` stays 0.
+
 For `OM_NEW`, a mapped `GA_Previous` still names the native predecessor.
 For a four-byte list head in the program, the bridge gives the class a
 temporary native predecessor whose `NextGadget` is NULL or the mapped old
 head. If the class links the new gadget and mapping succeeds, the bridge
 mirrors its successor at offset zero and writes the new 68k address to the
-head as one big-endian long. Failure leaves the head alone. This applies to
+head as one big-endian long. Failure leaves the head alone. If the
+predecessor is an object, the program's links of both are spliced in the
+same way. This applies to
 `NewObjectA`, including superclass dispatch, and to `NewDTObjectA`, which
 forwards its tags to `NewObjectA`. Gadgetclass ignores `GA_Previous` on
 `OM_SET` from `SetAttrsA` and `SetGadgetAttrsA`.
+
+Native code can dispose an object of the program without the bridge
+seeing it, as a group does with its members. The stand-in then outlives
+the object. When a constructor returns, `m68k_object_new()` drops the
+stand-in that still names the address and makes a new one, with the new
+object's class and a zeroed gadget copy. A stand-in that the object's own
+68k class received during the construction names that class, and stays.
+If the 68k destructor of the old object is still running, the memory of
+its stand-in is left to it and is not freed later. This takes for granted
+that a native constructor never returns an object that is already in use.
+A 68k class may do so: if it answers `OM_NEW` with an object of another
+class, that object keeps its stand-in and everything recorded for it.
+
+An object that has died this way can also still be linked in a window's
+native list. `m68k_string_objects_out()` therefore looks each gadget of the
+list up in `bobjs` by its address before it reads more than its link. It then
+compares the class, `SpecialInfo` and the two buffers with those recorded at
+creation, in this order. A buffer may also be missing or be the program's own.
+Any other difference leaves the copy as it is: no buffer of such an object is
+read, and nothing but its link is used. `strinfo_top` ends the search in
+`bobjs`, and while it is 0, because no object ever had a copy, neither a list
+nor `bobjs` is read.
 
 For native calls to a program's class, `m68k_class_hook` passes the tag list
 and `GadgetInfo` for `OM_NEW`, `OM_SET`, `OM_UPDATE` and `OM_NOTIFY`, the flags
@@ -1712,6 +1810,319 @@ created a temporary port or `GadgetInfo` shadow removes it on return.
 If a required shadow cannot be made, the native superclass handles the
 original message, as it does for calls outside the program's tasks.
 
+**Window layers** (`m68kemu_thunks.c`, `m68kemu_shadow.c`, `m68kemu_boopsi.c`)
+
+`setup_window_shadow()` gives `Window.WLayer` a 160-byte Layer followed
+by a 100-byte RastPort. `WLayer->rp` and `Window.RPort` name the same
+port, whose `Layer` points back. Each address resolves independently.
+Failure to register either half unwinds the block. The ordinary open
+path closes the native window on failure and drops its growth record and
+copied check image. A class still owns its window and can retry through
+`WINDOW_Window`.
+
+Before registering either address, `m68k_layer_shadow()` evicts twins
+created by late draws in the recycled block. A copied port resolves its
+Layer only through a paired or generated Layer entry. `DeleteLayer`
+refuses the address of a borrowed layer.
+
+A layer that the program makes on a `Layer_Info` from `NewLayerInfo()`,
+or on the one in a Screen copy, gets such a pair as well. It owns itself:
+`m68k_program_layer_shadow()` records the pair's own address as its
+owner, so no window or screen finds or releases it. `layer_finish()`
+writes the addresses that the program gave into `LayerInfo`,
+`SuperBitMap` and the port's `BitMap`, once. A second BitMap that native
+code did not get reads zero, and so do `front` and `back`. All six
+constructors return the address of the pair. A record in
+`ctx->program_layers` holds the native layer and its native `Layer_Info`,
+which is only compared. `DeleteLayer` makes the native call for such a
+layer and ends the pair and the record only if layers deleted it: a layer
+with children is refused and works on. If there is no space for the pair,
+the constructor deletes the new layer again, without a backfill on the
+layer or on a `Layer_Info` from `NewLayerInfo()`, and returns zero.
+
+On a `Layer_Info` from `NewLayerInfo()` the program can use a planar BitMap
+that it built itself. `layer_header()` reads it when the layer is created
+and makes a native header over the same planes. A plane that is zero, or
+not wholly in program memory, becomes NULL there, and native code skips it.
+A plane of `ffffffff` stays as it is: native code takes it as all ones.
+Native layers keep a hidden layer behind the others, with the BitMap and
+the size of the first creation, until the `Layer_Info` goes, and cut later
+layers to that size. A record in `ctx->program_lists` therefore holds one
+header for all layers of the list and the largest BytesPerRow and Rows that
+it had. `layer_own_bitmaps()` accepts another BitMap only when no layer is
+left, and one with planes only if neither value is below the largest.
+`DisposeLayerInfo` frees the header after the native call, unless a layer
+is left: that one still names it.
+
+A program's own backfill hook on such a list becomes `LAYERS_NOBACKFILL`,
+for the layer and for the list, so the picture under a new layer stays. The
+records keep the program's address, and `InstallLayerHook` and
+`InstallLayerInfoHook` return it as the previous hook.
+
+Two kinds of layers have no pair and no record, and keep the plain copy or
+the handle that they had before: every layer on a `Layer_Info` that the
+program set up with `InitLayers()`, and a layer over the program's own
+bytes on a screen's `Layer_Info`, for which see the exception for
+`LAYERS_NOBACKFILL` under [Known Limitations](#known-limitations).
+
+`m68k_layer_shadow()` seeds the drawing state once. `layer_fields()`
+refreshes the bounds, flags and scroll offsets, for a layer that the
+caller has from the same call. The port's BitMap is the one in the copy
+of the window's screen, or of the screen whose title bar it is, set with
+the pair. These two links lead out of a pair. `Layer.Window`, LayerInfo,
+SuperBitMap and the layers in front and behind read zero, as their
+copies can go while the pair stays. There are two exceptions in a
+borrowed pair. `front`
+answers a depth call until the next library call, below. The title bar of
+a screen that the program opened names the Layer_Info in the program's
+Screen copy, which goes at the same time. Library calls on that address
+reach the native Layer_Info. Its fields are zero and its lock is private
+to the program, as said below. `Screen.BarLayer` and the clip
+rectangles of a refresh have owners of their own, below. The bridge
+leaves DamageList, ClipRegion, SuperClipRect and BackFill clear.
+Scroll offsets and the port's Layer and BitMap are one-way snapshots.
+Normal pen and text edits use the RastPort bridge. The bridge reuses
+drawing history slots from released pairs before evicting a live entry.
+A full table can still lose an edit on eviction.
+
+`Layer.Lock` in the pair starts as a free 68k semaphore.
+`m68k_layer_shadow()` sets it up once, when it makes the pair, and no
+refresh writes it, as the program may hold it then. It has no native
+semaphore behind it, so it works among the tasks of the program only. It
+goes with the pair, for a window at `CloseWindow()`. Tasks that are queued
+on it then are not woken.
+
+The Layer_Info in the Screen copy that `OpenScreen()` gives the program
+works the same way. `open_screen()` clears it and sets up its `Lock` as a
+free 68k semaphore, private to the program. All its other fields are zero
+and stay zero, and nothing writes there later. A library call such as
+`LockLayerInfo()` on its address reaches the native Layer_Info, so it does
+not take this lock. The generated copy of a screen is different: each
+refresh writes a snapshot of the native fields there, the lock included.
+
+The layer copy of a child window, one with a parent, is left as the open
+made it: `rp`, the bounds, the lock, and zero in all other fields. The
+child's layer is placed in its parent's layer, which the child's fields do not
+give, so nothing could keep its bounds current without a layer call, and
+newer values in other fields would not match them. The native origin of
+a layer that was scrolled and moved is its new bounds less its new
+scroll offsets, for one. The refresh calls and `IDCMP_REFRESHWINDOW` do
+not show their flags and rectangles in it: a program that redraws its
+whole window is clipped by the native layer. Setup tests
+`Window.parent`, which Intuition sets at open only, and notes the answer
+as `child_window` in the record of the window. `m68k_layer_shadow()`
+copies it to the records of the pairs made for that window.
+`shadow_register()` clears a slot before it fills it, and a record that
+moves to a vacated slot takes its own value along, so a later window at
+the same address does not inherit it.
+
+The Intuition and GadTools refresh calls copy the native Layer flags on
+return and publish or hide the clip rectangles. They do not copy the
+bounds, and leave the layer copy of a child window alone. An
+`IDCMP_REFRESHWINDOW` message sets `LAYERREFRESH` in the copy,
+so that a program can test it before it draws. The message proves that the
+layer had damage when Intuition sent it, not that it still has: a program
+that has repaired it since sees the flag until `BeginRefresh`, which writes
+the flags of the layer and publishes no rectangles if nothing is left. The
+bridge does not read the layer on delivery, nor while it polls the window
+flags: a window's entry can outlive the window. The other layer flags can
+be old until the next refresh or layer call. Only `WFLG_WINDOWREFRESH` changes in the window
+flags and their saved copy during these calls and message delivery.
+Pending edits to `RMBTRAP` and `REPORTMOUSE` survive.
+
+A successful `BeginRefresh` or `BeginUpdate` exposes the locked damage
+ClipRects in native list order, with screen coordinates. `InstallClipRegion`
+can replace the list during an update. The bridge holds the layer lock
+while copying the replacement. A nonzero `lobs` marks an obscured rectangle.
+Its value is the borrowed layer address and gives no information about
+which layer covers it. Composited surfaces can draw their whole damage
+and report zero. BitMap stays zero.
+
+EndRefresh and EndUpdate clear the list pointer. The program heap block
+is reused until it needs to grow or the layer copy is released. An empty
+list, a failed begin or insufficient memory leaves the pointer zero.
+If allocation fails, the program can see `LAYERREFRESH` with no rectangles.
+Calling `EndRefresh(TRUE)` then clears damage the program never drew.
+The bridge skips native `EndUpdate` unless the layer is updating, so a
+failed begin or a failed restart in `InstallClipRegion` keeps the regular
+ClipRects. `SwapBitsRastPortClipRect` only logs, because the published
+ClipRects have the program's layout and no BitMap.
+LockLayer and LockLayerRom alone expose no list. DamageList stays zero.
+
+Intuition holds LayerInfo and the layer across a refresh. The emulator
+can yield the program lock between calls. A second task drawing into
+the same window can wait for the layer while holding the program lock,
+preventing the refreshing task from reaching EndRefresh. Copying the
+list adds work under the existing lock and more programs can now enter
+this path. The lock order and yield rules are unchanged.
+
+`MoveWindow` and `SizeWindow` refresh the bounds when
+`sync_window_box()` finishes polling. `window_layer_box_out()` works
+them out from the window's own fields and does not read the native
+layer. The bounds in the layer copy of a child window stay as at the
+open. A change to one window field ends the wait, so the layer may still
+be moving. Polling holds the program lock for up to 50 ticks.
+
+`ChangeWindowBox` and `ZipWindow` return without polling. The program
+still sees the previous box until the bridge converts an
+`IDCMP_NEWSIZE`, `IDCMP_CHANGEWINDOW` or `IDCMP_REFRESHWINDOW` message
+for that window. Conversion copies the current native box, borders, GZZ
+dimensions and, except for a child window, the layer bounds. Every
+converted window message updates both pairs of mouse coordinates.
+
+After `SizeWindow`, the window copy keeps its previous GZZ sizes until
+the bridge converts one of those messages for that window. After the
+user drags the window to move or resize it, the copy keeps its previous
+box until the bridge converts one of those messages for that window.
+
+As at open, the bridge subtracts the extra border space from the outer
+size. `ChangeWindowBox` passes the requested dimensions through unchanged,
+so reusing the reported size after each message can shrink a grown window.
+
+`CloseWindow` and `FreeSysRequest` release a window's pair before they
+destroy the window's copy. `m68k_layer_release()` finds it by the recorded
+program address of the window. No other close releases it. When
+`window.class` has closed a window in `WM_CLOSE`, `WM_ICONIFY` or
+disposal, `window_unmap()` destroys the window's copy, but a program
+dispatcher around that call can still read the pair through addresses it
+saved. The pair keeps its block and its entries until the program ends.
+The entries name a native layer and port that are gone, so drawing
+through that port is an error of the program that nothing catches. As
+the address of the window's copy can be given out again,
+`m68k_layer_disown()` clears the recorded address, so no later window or
+screen finds or releases the pair. The bridge cannot see every close:
+other native code can close a window that the program knows. The record
+of the window then stays as well.
+
+A kept pair, and such a record, can meet a new window at the same native
+address. A window that the bridge copies always gets a pair of its own.
+Every lookup that has a native layer in hand goes through
+`m68k_layer_pair()`. The pair of a window answers only if the window
+that its owner's record maps is the one the layer names. Otherwise its
+own layer is gone, and `layer_retire()` marks both of its records
+`saved_addr_only`: the program's addresses still resolve, but no lookup
+by native address gives them, and no refresh writes into the kept block.
+`m68k_layer_disown()` marks them at once at a class close, and
+`layer_supersede()` when a new pair is made for the layer. The pair of a
+title bar has a screen as its owner and is not held to that rule: it is
+released with the screen's hold on it. The window record has no such
+mark, so that lookup still finds the old window copy first, and an
+object's answer gives that copy.
+
+`DisposeLayerInfo`, and a `CloseScreen` or `CloseWorkBench` that
+succeeds, can leave layers of the program behind. Native code keeps them,
+as nothing deletes them. `m68k_program_layers_dead()` retires their pairs
+and also takes the native pointer out of the entry of the Layer, so the
+program's address gives no native layer, and never the bytes there. The
+thunks that take a layer then return zero without a native call. The
+port loses its entry and becomes a RastPort of the program over an empty
+BitMap. The copy keeps its block, its Lock, which another task can hold
+or wait for, and in `rp` the address of that port. A program that goes on
+drawing through the layer then draws nothing. The rest of the copy reads
+zero. The record is freed, since the next `Layer_Info` can have the same
+native address. `DisposeLayerInfo` also drops the handle, so the thunks
+that take a `Layer_Info` get NULL for it and return zero too.
+
+If a layer went away unseen and the program made a new one at the same
+native address, the new pair has retired the old one. `DeleteLayer` on the
+old address only drops its record and returns zero.
+
+Limit: `native_to_m68k()` with type 0, for a pointer that an attribute
+or a method returns, has a bare address and cannot tell that it is a
+layer, so it does not check the owner. After a close that the bridge did
+not see, it can still give the kept copy for a native address that is
+used again, as it gives a stale copy of any structure. That ends when a
+lookup with the new layer in hand, or a new pair for that layer, retires
+the kept one. If only the address of the port is used again nothing
+retires the pair: `m68k_method_rp()` makes a port of its own, but a
+lookup without a type goes on giving the old port.
+
+**Screen bars** (`m68kemu_shadow.c`, `m68kemu_thunks.c`)
+
+`m68k_screen_bar()` publishes one borrowed pair through every mapped
+alias of the same screen. The program's own screen holds the pair until
+close or replacement. For a foreign screen, `screen_bar_ref()` counts the
+visitors, including the locks taken for a public screen list. Balance each
+lock with its unlock. The final release clears BarLayer and retires the
+pair before the native visitor lock goes away. A snapshot alone gets a
+zero BarLayer, and so does one that the program reached through a window
+on the screen: the window can close where nothing tells the bridge, and
+the pair would then outlive the screen. `m68k_same_screen()` matches the
+owner of a pair among the copies of a screen, and never a window that was
+once at the screen's address.
+
+`ShowTitle` sets or clears `SHOWTITLE` in the `Flags` of the copy that
+`OpenScreen` gave the program, from the `BOOL` in D0. Intuition changes
+the native flag later on a task of its own, and nothing else writes that
+field after the open. The generated copy of a screen takes the native
+flag each time a call returns the screen. A `ShowTitle` by another
+program is not seen in the program's own copy.
+
+**Depth calls** (`layer_answer()` in `m68kemu_thunks.c`)
+
+Programs call `WindowToBack` or `WindowToFront` and then read
+`WLayer->front` in a loop until it changes. Intuition does not move a
+backdrop window, and the pair does not follow the order of the layers, so
+the call answers instead. For a backdrop window that the program opened on
+a screen that it opened, `front` becomes the pair of the title bar if
+`SHOWTITLE` is set in the program's Screen copy, else zero. Whether it is
+a backdrop window comes from the native flags that the bridge last wrote
+(`M68K_WIN_FLAGS_SYNC`), as programs edit the flag in their copy. Nothing
+native is read.
+
+The answer lasts until the next library call of the same task. Both CPU
+cores start one in `handleLineA()`, which calls `m68k_layer_answer_call()`.
+A call from an interrupt server or a software interrupt that borrows the
+task does not end it, as the task may not have read it yet. Nor does a call
+with an interrupt level in `SR`, as a handler that the program wrote into
+an autovector has no other mark. So the program's own calls at a raised
+level leave the answer too. Each task state has the address of the `front`
+that holds its answer, or zero:
+
+- The dispatcher ends the answer before a depth call starts, and
+  `layer_answer()` ends one that is still there, as in a depth call from an
+  interrupt. So a task has one at most.
+- `layer_answer()` makes every other task forget the pair first, also when
+  it writes zero. The task that asked last ends the answer.
+- `m68k_layer_release()` makes every task forget a pair that is about to
+  go, so the address never names a block with another use. It also clears
+  each `front` that leads to that pair, in kept pairs too.
+- `m68k_ts_drop()` ends the answer of a task that ends.
+
+A task without a state of its own gets no answer.
+
+`CloseScreen` preserves mappings on refusal. On success,
+`screen_forget()` splices each alias out of the published NextScreen
+chain, makes the successor of a removed head the new `FirstScreen` and
+drops the bar, the aliases and their embedded Layer_Info, ViewPort and
+RastPort entries. `CloseWorkBench` requires the public Workbench node to
+match the ColorMap and BarLayer from `GetScreenData`. A missing or
+mismatched node returns FALSE. The bridge drops the list lock before
+native close and retires the identified screen on success.
+
+**layers.library** (`m68kemu_thunks.c`)
+
+The manual depth, move, size, scroll, clip, shape, scale, visibility
+and BeginUpdate/EndUpdate calls refresh the paired copy after the
+native call, unless it belongs to a child window.
+`MoveLayerInFrontOf` refreshes both arguments. A refused
+shape callback still returns zero without a native call. No refresh walks
+the layer stack.
+
+`WhichLayer` returns the existing window or bar pair and refreshes it,
+with the same exception. A hit on a window thus gives the address in its
+`WLayer`. The border of a GimmeZeroZero window and a requester have a
+layer of their own that names the window. A hit on one that names a
+mapped window gives the plain generated copy, whose `rp` is zero, so a
+program gets no port for it to draw through or to copy. The address in
+the layer is only compared with the entries: the window can have closed
+where the bridge did not see it. A hit on an unmapped window, on a bar
+without a live pair or on any other layer the bridge cannot place
+returns zero. Nothing tells the bridge when to retire a plain copy.
+A hit on a layer that the program made returns the address its creator
+gave. The standalone copy of a layer without a pair receives no paired
+writes.
+
 **graphics.library** (`m68kemu_thunks.c`)
 
 - RastPorts: `resolve_rp()` returns the native RastPort behind a shadow, or
@@ -1725,7 +2136,14 @@ original message, as it does for calls outside the program's tasks.
   all remaining `SHADOW_OWNRP` entries in `shadow_map[]`. Limit: a RastPort on
   the stack or in the program's static data never passes through
   `M68KEmu_HeapFree()`, so its twin stays until the context ends and a later
-  structure at that address still resolves to it
+  structure at that address still resolves to it. The twin's BitMap is empty
+  (no rows, no planes) when the BitMap field is 0 or holds an address that
+  `m68k_bitmap_in()` does not resolve, and its Layer is the one the program
+  named. Nothing is looked up through that Layer. Limit: such a port draws
+  nothing on the visible parts of its Layer. Where a graphics.library call
+  draws on hidden parts, it still uses the BitMaps of their ClipRects. The
+  write mask of the RastPort counts there, on a truecolor screen too, where a
+  port with the screen's BitMap ignores it
 - BitMaps: `m68k_bitmap_in()` accepts a native BitMap (shadow or handle), a
   screen's `sc_BitMap`, or planes in the program's memory, for which a native
   planar BitMap is built; `BltBitMap`, `BltBitMapRastPort`,
@@ -1733,7 +2151,13 @@ original message, as it does for calls outside the program's tasks.
   `InitRastPort`, `GetBitMapAttr`, `UpdateBitMap`, `ChangeVPBitMap`.
   `FreeBitMap` frees only the guest BitMap that `AllocBitMap` returned, with
   its registry entry and its guest structure; any other argument is not passed
-  to the native call. `UpdateBitMap` forwards only HIDD BitMaps
+  to the native call. `AllocRaster` reads the width and the height as words.
+  This is a choice: the SFD file of the NDK has words, and so has the GCC
+  inline header, and a program compiled with that one may leave the upper half
+  of each register dirty, while the autodoc and the headers of the NDK have
+  longs. Limit: a width or height that does not fit in 16 bits is cut, and the
+  plane is smaller than the program asked for. `FreeRaster` takes 16 bits for
+  both in the autodoc as well. `UpdateBitMap` forwards only HIDD BitMaps
   (`HIDD_BM_PAD_MAGIC`), refreshes mirrored screen planes via
   `planar_refresh()`, and ignores non-HIDD planar BitMaps and NULL.
   `ChangeVPBitMap` forwards only a native ViewPort (handle or type-6 ViewPort
@@ -1804,6 +2228,49 @@ buffer pointer differs from the one recorded at creation.
 Values flow from native to 68k only. Writing `Buffer` or `LongInt` and
 refreshing has no native effect. `Extension` and `AltKeyMap` stay 0.
 The contents are a snapshot from the last successful message or attribute sync.
+
+`CreateGadgetA` returns the last native gadget it creates. At creation
+`gt_mirror()` records the first child and the number of unmapped gadgets
+between the previous gadget and that result. A level display precedes its
+slider. The increment and decrement arrows precede their scroller. A
+listview has both arrows and the scroller before it. A show-selected string
+has its own mirror. Relinking moves each prefix with its owner and cuts
+the link after the last requested owner. Classic copies have no prefix.
+Removal keeps detached GadTools groups linked across released classic
+copies and cuts the link back into the window. `FreeGadgets` follows the
+program's links from the given gadget. It collects the GadTools groups,
+joins them for the native call and steps over classic gadgets and objects,
+which are not GadTools' to free. A native link may lead to an object that
+the program has disposed since. The walk ends at a gadget without a native
+successor, where a removal cut the list.
+
+For `SLIDER_KIND`, `gt_tags_in()` reserves a 68k gadget before installing
+the native bridge for `GTSL_DispFunc`. During `CreateGadgetA` the bridge
+finds the pending registration by task. Its first stack argument is the
+address that creation will return. The mirror already contains `GadgetID`,
+`UserData` and the geometry from the program's `NewGadget`. On success
+`gt_mirror()` fills the same block from the native slider and links it
+into the list. Later calls find the registration by native slider. The
+second stack argument holds the sign-extended level. The bridge reads D0
+as a signed long. Failed creation releases the reservation and removes
+the pending registration. `FreeGadgets` and context teardown remove live
+registrations.
+
+The bridge supports numeric results only. With a display function and a
+`GTSL_LevelFormat` containing a C or BCPL string conversion (`%s` or `%b`,
+including modifiers), GadTools receives no function and a static `%ld`
+format for the plain level. An escaped `%%` is literal. The same fallback
+applies if a non-null format cannot be read as a terminated string in
+program memory. The native level text passes a single `ULONG` to `RawDoFmt`,
+which cannot supply a native string pointer on 64-bit targets.
+`GT_SetGadgetAttrsA` can change the level. Both the display function and
+the slider's level format are fixed at creation.
+
+Creation, updates and knob drags use the bounded input callback CPU and
+stack under the program lock. A program task already holds the lock.
+The input task tries it once without waiting or publishing itself as
+`ThisTask`. Context teardown takes the lock and removes the registrations
+before freeing the CPU.
 
 `gt_tags_in()` rebuilds `GTLV_Labels` as a native Exec list on every attachment,
 including reuse of the same program address. Each gadget keeps its own nodes
@@ -1933,7 +2400,7 @@ requesters are released by `m68k_asl_cleanup()` on context teardown.
 12 functions in `m68kemu_tags.c`) work directly on tag lists in the program's
 memory; `CallHookPkt` calls a 68k hook; `SDivMod32`, `UDivMod32`, `SMult64`,
 `UMult64` return their second result in D1; `Amiga2Date`, `Date2Amiga`,
-`CheckDate` translate `ClockData`.
+`CheckDate` translate `ClockData`; `ToUpper` and `ToLower` read a byte.
 
 **locale.library**: `FormatDate` and `FormatString` use the character-hook
 mechanism (the native call collects the characters; a 68k stub run through
@@ -1996,10 +2463,10 @@ are set through `ts->ccr_val`.
 
 ### Auto-Generated Thunk Type Translations
 
-`m68kemu_thunks_gen.c` holds 786 thunks for 17 libraries
-(`m68kemu_all_gen_libs_count`): asl 8, commodities 29, cybergraphics 23,
-datatypes 30, diskfont 3, dos 112, exec 77, expansion 22, gadtools 17, graphics
-167, icon 21, iffparse 40, intuition 127, keymap 4, layers 40, locale 25,
+`m68kemu_thunks_gen.c` holds 742 thunks for 17 libraries
+(`m68kemu_all_gen_libs_count`): asl 8, commodities 29, cybergraphics 22,
+datatypes 30, diskfont 3, dos 111, exec 72, expansion 22, gadtools 15, graphics
+164, icon 21, iffparse 40, intuition 122, keymap 4, layers 14, locale 24,
 utility 41. The generator (`m68kemu_thunkgen.py`) classifies each parameter from
 the NDK prototype:
 
@@ -2019,8 +2486,17 @@ Return values: the 425 names in `VOID_FUNCTIONS` return 0; the 21 functions in
 `LockPubScreen`, `CreateGadgetA`, `CreateMenusA`, ...) wrap the result with
 `shadow_create_by_name()`; a `BPTR` result goes through `m68k_bptr_out()`;
 anything else is cast to IPTR and translated by the dispatcher. `SKIP_LIBRARIES`
-(78 names) and `SKIP_FUNCTIONS` (155 names, the manually implemented and the
-private ones) are left out.
+(78 names) and `SKIP_FUNCTIONS` (200 names, the manually implemented and the
+private ones) are left out. `CHECKED_ARGS` names the calls that take a layer
+or a `Layer_Info` which can be gone while the program still has its address:
+their thunk returns zero when the argument gives no native object.
+
+A generated thunk passes a scalar with all 32 bits of the register, and the
+native prototype decides how many count. AmigaOS reads some arguments as a byte
+or a word where the native prototype has a long. `AllocSignal` and
+`WriteChunkyPixels` cut the value in the native function. For others a manual
+thunk cuts the register, among them `MapRawKey`, `FreeSignal`,
+`ToUpper`, `ToLower`, `SplitName`, `WhichLayer`, `SortLayerCR`.
 
 ## Shadow Struct Engine
 
@@ -2078,7 +2554,12 @@ A flat array in `M68KEmuContext`:
 struct {
     ULONG m68k_addr; void *native_ptr; UWORD type;
     UBYTE streams_valid;        /* a Process entry: its streams were written once */
-    UBYTE saved_addr_only;      /* the first Task or port after native address reuse */
+    UBYTE saved_addr_only;      /* the older Task, port or paired Layer after native address reuse */
+    UBYTE child_window;         /* a Window with a parent, or a Layer copy of one */
+    ULONG layer_owner;          /* owner address of a paired Layer, its own for a program's */
+    ULONG window_layer;         /* the Layer copy made for this Window */
+    ULONG clip_addr, clip_bytes; /* program heap block for refresh rectangles */
+    ULONG bar_refs;             /* visitors of a foreign Screen */
     BPTR  stream_native[3];     /* the native pr_CIS, pr_COS, pr_CES last written ... */
     ULONG stream_handle[3];     /* ... and the handles they had */
     UBYTE exec_task;            /* a Task the program started with AddTask() */
@@ -2170,12 +2651,13 @@ UWORD num_shadows;
 
 Hand-assigned type tags: 1 Window, 3 RastPort, 4 MsgPort, 5 Screen, 6 ViewPort,
 9 DrawInfo pen table, 12 DosList copy, 13 font glyph block, 14 program-owned
-RastPort twin, 17 ExecBase list, 18 ExAllControl, 19 port twin, 30 Layer, 31 BOOPSI object,
+RastPort twin, 17 ExecBase list, 18 ExAllControl, 19 port twin, 31 BOOPSI object,
 32 BOOPSI class, 33 BOOPSI label node, 34 DiskObject, 36 DevProc, 40 AreaInfo,
-41 TmpRas, 42 TextAttr. The generated layouts are numbered 20–316 in table order
-(`gen_shadow_layouts.py` reserves 0–19), so the hand-assigned tags from 30 up
-share their numbers with generated layouts (30 is also `AppWindowDropZoneMsg`,
-31 `AreaInfo`, 32 `AssignList`, 33 `BadBlockBlock`, 34 `BadBlockEntry`, 36
+41 TmpRas, 42 TextAttr, 401 paired Layer. The generated Layer (172)
+has room only for the Layer itself. The generated layouts are numbered
+20–316 in table order (`gen_shadow_layouts.py` reserves 0–19). Some
+manual tags still share numbers with generated layouts (31 `AreaInfo`,
+32 `AssignList`, 33 `BadBlockBlock`, 34 `BadBlockEntry`, 36
 `BitMapHeader`, 40 `BootNode`, 41 `Border`, 42 `CDInfo`). Lookups by address
 are unaffected; the dedup by `(native_ptr, type)` would only be confused if the
 same native object were registered under both. No hand-assigned tag may share
@@ -2189,7 +2671,7 @@ recursively, but every generated layout sets `sub_layout = NULL`, so an SF_PTR
 field is either an already registered shadow or 0. The embedded structures a
 program needs are wired by hand: `setup_window_shadow()` (RPort, WLayer,
 UserPort, WScreen), `open_screen()` and `m68k_screen_extras()` (ViewPort,
-RastPort, ColorMap, BitMap), `m68k_drawinfo_extras()` (pens, font),
+RastPort, Layer_Info, BarLayer, ColorMap, BitMap), `m68k_drawinfo_extras()` (pens, font),
 `m68k_textfont_extras()` (glyph data for programs that render text themselves),
 `m68k_process_of()` (`pr_MsgPort`, CLI).
 
@@ -3151,6 +3633,29 @@ this mechanism.
    reuse. Discarding a queued verify request clears its window, code
    and qualifier as in Intuition's close drain.
 
+`GT_FilterIMsg()` reads the gadget of an `IDCMP_GADGETDOWN` message, and
+a program can remove and free that gadget while the message is queued.
+`gt_filter()` lets GadTools see the gadget only if it is in the window's
+list or in the gadget map, and otherwise shows it an empty one for the
+duration of the call. `GT_GetIMsg` runs the same loop as the native
+function, `GetMsg`, filter, `ReplyMsg`, so that each message is checked.
+
+An `IDCMP_IDCMPUPDATE` message carries the attributes of an object with
+`ICTARGET_IDCMP` as a tag list in `IAddress`, which Intuition frees after
+the reply. `update_tags_out()` makes the copy of such a message with room
+for the tags behind it, in one block, and `imsg_to_m68k()` puts their
+address in `IAddress`, never the address of a gadget. A message that is
+met again keeps the tags it has. The attributes in `update_number_tag()`
+keep their low 32 bits, whatever the value. Under any other tag, a pointer
+into the program's memory, to a mapped gadget or to anything else with a
+copy becomes the program's address of it. `DTA_Title`, `DTA_ErrorString`,
+`DTA_Data` and `CLICKTAB_NodeClosed`, the tags in `update_pointer_tag()`,
+never pass a native pointer on. If the program has no address for theirs, the
+item becomes `TAG_IGNORE`. `STRINGA_TextVal` names the string
+gadget's buffer. If the class allocated that, `update_text()` looks for the
+gadget in the message's window, and the text goes behind the tags as it is
+when the message is converted.
+
 `OpenWindow`, `OpenWindowTagList` and system requester windows copy the native
 `IDCMPFlags` to offset 82, including zero. The `ModifyIDCMP` thunk writes back
 the resulting mask. A program can save the opening mask and restore it after
@@ -3458,7 +3963,7 @@ stub remaining installed for that level).
   Translations](#auto-generated-thunk-type-translations); without a prototype the
   generator falls back to register class (A registers are pointers, D registers
   scalars unless listed in `DPTR_OVERRIDES`)
-- **Skip lists**: `SKIP_LIBRARIES` (78), `SKIP_FUNCTIONS` (155), `VOID_FUNCTIONS`
+- **Skip lists**: `SKIP_LIBRARIES` (78), `SKIP_FUNCTIONS` (200), `VOID_FUNCTIONS`
   (425)
 
 ### gen_offset_extractor.py and gen_shadow_layouts.py
@@ -3623,8 +4128,9 @@ Messages the code prints mark the first group.
 - When tasks of the same program close the same Window through
   `CloseWindow` or `FreeSysRequest`, the later close can match a
   replacement Window that reuses its native and program addresses.
-- Closing a window drops the entries of its Window and port. The copies
-  of its `RastPort` and `Layer` stay until the program ends.
+- A window that `window.class` closes drops the entries of its Window and
+  port. The copies of its `RastPort` and `Layer` stay until the program
+  ends.
 - If `WM_ICONIFY` leaves the window open, device requests on its
   `UserPort` have already been detached. A finished one keeps its result
   for `WaitIO` and posts no message to the port.
@@ -3730,11 +4236,98 @@ Messages the code prints mark the first group.
   superclass mapping.
 - Commodities creates `CX_CUSTOM` without its 68k action.
   `CX_TRANSLATE` swallows its events (`m68kemu_math.c`).
+- Window creation drops a program's `WA_ShapeHook`. An explicit NULL still
+  suppresses the default window shape. `ChangeWindowShape` with a callback
+  returns NULL without changing the window. `ChangeDecoration` does nothing.
+- `StartScreenNotifyTagList` drops a program's `SNA_Hook` when a message
+  port or signal task takes precedence. A hook alone returns NULL.
+- Native BOOPSI classes get the default prop drawing in place of
+  `PGA_DisplayHook`. A screen update drops a program's
+  `SA_AlphaPreCompositingHook`. NULL still clears it (`m68kemu_boopsi.c`).
 - The window and screen tag bridges pass `LAYERS_BACKFILL` and
   `LAYERS_NOBACKFILL`. A real 68k backfill hook becomes the default
   backfill, and the window bridge drops `WA_SuperBitMap`. A new screen is
   cleared once whatever its backfill, since `SA_BitMap` is not passed on
   (`m68kemu_thunks.c`).
+- A program's backfill hook is never called. On a `Layer_Info` from
+  `NewLayerInfo` it stands for no backfill: nothing paints the areas that
+  become visible, also where the hook would have.
+- On the `Layer_Info` of a screen or one from `InitLayers`,
+  `InstallLayerHook`, `InstallLayerInfoHook`, `CreateUpfrontHookLayer` and
+  `CreateBehindHookLayer` use the default backfill for a program hook.
+  `CreateUpfrontLayerTagList` and `CreateBehindLayerTagList` do the same
+  for `LA_BackfillHook`. On every list they drop a program's `LA_ShapeHook`.
+  `LAYERS_BACKFILL`, `LAYERS_NOBACKFILL` and a native hook that an
+  installer returned pass unchanged, in both directions. There, after a
+  program hook, the installers return `LAYERS_BACKFILL` as the previous
+  hook, not the program's address. A new layer whose hook is the program's own is
+  cleared, so a picture that was already in the bitmap at that place is
+  lost. With `LAYERS_NOBACKFILL` it stays.
+- On a `Layer_Info` from `NewLayerInfo`, a BitMap that the program built
+  itself can be followed by another only when no layer is left, and only by
+  one that is at least as wide and high as all before it, or has no plane in
+  program memory. A program-built BitMap and one from `AllocBitMap` cannot
+  be mixed there. A new `Layer_Info` has no such limit. A program-built
+  BitMap is also refused if its depth is 0 or more than 8, if its BytesPerRow
+  is 0, odd or more than 4094, if its Rows are 0 or more than 32767, if its
+  address is odd, if it is interleaved or in a special format, if it is the
+  one inside a Screen, or if the layer has `LAYERSUPER`. The constructor then
+  returns zero. It reads the BitMap once, so later changes to its fields are
+  not seen through the layer's port (`m68kemu_thunks.c`).
+- If such a BitMap has a plane that is unset, not in program memory or
+  `ffffffff` in front of a real one, native calls that move whole chunky
+  images in or out of it leave out that plane and all behind it, so the
+  picture can be wrong (`rom/hidds/gfx/gfx_planarbitmapclass.c`).
+- A program cannot yet create a layer over a BitMap that it built itself on
+  the `Layer_Info` of a screen or on one that it set up with `InitLayers`.
+  The six layer constructors return zero and call nothing native, because
+  native code would take the byte-swapped fields and the 68k plane
+  addresses for its own. That includes a BitMap without planes that serves
+  only to clip. It could work before, depending on what its size was with
+  the bytes swapped. Where that gave an empty area, the layer drew nothing.
+  A BitMap from `AllocBitMap` is native and works. A handle or a record is
+  not checked for its type, as before.
+- The `sc_BitMap` of a Screen copy is accepted only for a layer on the
+  `Layer_Info` of that same screen. On another `Layer_Info` the layer could
+  outlive the screen and its native BitMap, so the call returns zero. A
+  layer on a screen's own `Layer_Info` must be deleted before the screen
+  closes, as on AmigaOS. A layer that is left there cannot be used
+  afterwards, and native code never frees it. The same holds for the layers
+  of a `Layer_Info` from `NewLayerInfo` that the program disposes of first.
+- Each live layer of the program with a pair takes two entries of the shadow
+  registry, one for the copy and one for the port. If two are not free, the
+  constructor returns zero. A layer left behind keeps one, and its port
+  takes the other again when the program draws through it.
+- `LAYERSUPER` needs two native BitMaps, and `sc_BitMap` is refused as
+  either of them. On a screen that the program did not open, the call used
+  to return a layer whose super BitMap never showed. It returns zero now.
+  Without the flag a second BitMap that is not native becomes NULL.
+- With `LAYERS_NOBACKFILL` as the hook of the new layer and without
+  `LAYERSUPER`, on the `Layer_Info` of a screen or one from `InitLayers`,
+  the four constructors that take a hook still pass on a BitMap that is
+  refused otherwise, as the address of the program's bytes.
+  Native code reads a wrong size from it and must not draw through the
+  layer, so the layer has no port: its `rp` reads zero. At most the layer
+  clips what the program draws through a RastPort of its own.
+  Native code can fault when a later layer comes in front of a smart
+  refresh layer over that BitMap, because it saves the covered pixels, and
+  in `DeleteLayer`, which clears with the hook of the `Layer_Info`, unless
+  the program has set that to `LAYERS_NOBACKFILL` too (`m68kemu_thunks.c`).
+- A `Layer_Info` that the program allocated is used by native layers in
+  place, with the native layout, which is longer than the program's
+  structure. The layer constructors and `InstallLayerInfoHook` keep only
+  `LAYERS_BACKFILL` or `LAYERS_NOBACKFILL` in its `BlankHook` and replace
+  any other value with the default, also a native hook that an installer
+  had returned. The other fields are not checked: a program that writes to
+  them, or to memory of its own behind its structure, changes what native
+  code reads. A `Layer_Info` from `NewLayerInfo` or of a screen is native
+  and is not touched (`m68kemu_thunks.c`).
+- `DoHookClipRects` does nothing for a program hook.
+  `ChangeLayerShape` with a callback returns NULL without changing the
+  layer. `CollectPixelsLayer` does nothing.
+- `SystemTagList` drops `NP_ExitCode` and `NP_ExitData`. The command still
+  runs. `ScanVars` returns 0 without visiting any variables. Locale
+  `ParseDate` returns FALSE without reading characters or changing the date.
 - `ReadArgs` accepts one live result per supplied `RDArgs`. A supplied
   source needs a readable byte at `CS_Length` for native `/F` parsing.
   AROS uses `RDA_Buffer` only with `RDAF_NOALLOC`. The bridge requires a
@@ -3810,6 +4403,20 @@ Further limitations visible in the code:
 - On SMP a sender on another CPU may already hold a port pointer when
   the bridge clears `UserPort`. The queue lock protects list operations
   and cannot keep that pointer alive across deletion.
+- In an `IDCMP_IDCMPUPDATE` message `STRINGA_TextVal` is 0 unless the
+  string gadget itself is in the message's window or the buffer is the
+  program's own. The title and the error text of a datatype object are left
+  out unless they lie in the program's memory, because nothing tells how
+  long the class keeps them. If the program frees the object that `DTA_Data`
+  names or the node of `CLICKTAB_NodeClosed` while the message is queued, the
+  item can name whatever has taken that address since.
+- An update message can carry a tag that neither `update_number_tag()` nor
+  `update_pointer_tag()` knows, also one renamed with `ICA_MAP`. Under such a
+  tag a native pointer the program has no address for arrives as 0, but one
+  that fits in 32 bits cannot be told from a number and is passed on as one.
+  A number that falls in the native range of the program's memory, or equals
+  the native address of anything that has a copy, is changed into the
+  program's address.
 - `create_proc` stops reading `CreateNewProc()` tags once it has twelve
   to pass on, so an exit tag after them is missed. If `NP_ExitCode` or
   `NP_ExitData` appears twice, the last value counts. Native dos uses the
@@ -3823,16 +4430,110 @@ Further limitations visible in the code:
 - The Window copy leaves `NextWindow`, `FirstRequest`, `DMRequest`,
   `BorderRPort`, `Parent`, `Descendant`, `Pointer`, `WindowPort`, `MessageKey`,
   `CheckMark`, `ScreenTitle`, `ExtData` and `IFont` untranslated and initially
-  zero. `FirstGadget` starts at zero until a gadget add or removal updates it.
+  zero. `FirstGadget` starts at the program's first gadget and changes with
+  each gadget add or removal.
   `UserData` starts at zero and belongs to the program. Size limits, requester
-  count, pens, pointer dimensions and offsets, GZZ fields and `MoreFlags` are
-  snapshots at open. A native class that calls `ModifyIDCMP` directly, such as
+  count, pens, pointer dimensions and offsets, and `MoreFlags` are snapshots at
+  open, while the bridge updates GZZ mouse coordinates on every converted window
+  message and GZZ sizes on converted `IDCMP_NEWSIZE`, `IDCMP_CHANGEWINDOW` and
+  `IDCMP_REFRESHWINDOW` messages.
+  A native class that calls `ModifyIDCMP` directly, such as
   `window.class` setting `WA_IDCMP` on an open window, bypasses the mask update.
+- The gadget map holds `M68KEMU_MAX_GADGETS` (256) groups, and the count
+  and position conversions stop there. So do the count for a requester, the
+  walk that finishes `GENERIC_KIND` gadgets and the one that cleans up after a
+  removal. The other walks over a program's gadget list stop at 768 gadgets.
+  One list call links at most 512 gadget objects that the program's lists
+  name. An object beyond that is missing from the program's list, gets no
+  `IAddress`, and is not taken out of the window when it is disposed.
+  A repeated
+  program address ends conversion. Only native children recorded during
+  creation move with a mirror. Adding a list that is still attached to a
+  window relinks it, as on a classic system, up to the first gadget object
+  that is still attached. Classic `Requester.ReqGadget`
+  lists require fresh, unmapped gadgets and cannot include GadTools
+  mirrors, also when `AddGList` adds to a requester. It returns -1 for them,
+  for a requester of another window, for an ended requester that is kept for
+  queued messages, and for one whose gadget list, texts, images or
+  `StringInfo` the program has replaced since it was shown.
+  `RemoveGList` searches the window's list only.
+- The program's `NextGadget` of the last gadget that a call removes stays as
+  it is; AROS' Intuition does not clear it either. After removing two
+  neighbours one by one and disposing the second, adding the first with a
+  count of -1, or opening a window with it, follows its old link to a gadget
+  that is gone. Clear the link, or give the count when adding.
+- The `Flags` of a gadget object do not show `GFLG_SELECTED` while a gadget
+  without `GACT_TOGGLESELECT` is held, or a string gadget is active. If its
+  native class keeps the flag set after the release, the program reads 0.
+  `SetAttrs`, `SetGadgetAttrs` and `DoGadgetMethod` copy all flags, so one
+  made while the gadget is held can leave `GFLG_SELECTED` set in the
+  program's structure until the next `IDCMP_GADGETUP`. What the program itself
+  writes into the structure of an object, apart from `NextGadget`, does not
+  reach the object.
+- The `StringInfo` of a string gadget object is a copy. The calls that set
+  attributes, the return of `WM_HANDLEINPUT`, a message of the object's window
+  and the closing of that window update it. Text typed just before a click on a
+  tab is not in it: the gadget has left the window by the time the message
+  arrives. The program then reads the text from before the typing, and may for
+  example save under the previous name. The same holds for text read without
+  one of these calls, for a string set by another object, and for a window
+  class of the program between the call of its superclass for `WM_HANDLEINPUT`
+  and its own return. Only the first 768 gadgets of a window are looked at. A
+  message of one window does not update a string gadget of another. A string
+  gadget object in a requester is not in the window's list, so only the calls
+  that set attributes update its copy. A copy taken while the user types can
+  mix two states of the text. The copy never grows beyond its size at creation,
+  so a longer text is cut. When all 512 object records are in use, a new string
+  gadget object has no copy and its `SpecialInfo` reads 0. After Intuition has
+  closed a child window, an AROS extension, with its parent, a message of the
+  child that is still waiting can start the search from a window that is gone.
+  `GetAttr` returns the current text. What the program writes into the copy
+  does not reach the gadget. `Extension` and `AltKeyMap` are 0.
+- Intuition sends `IDCMP_GADGETDOWN` before the class changes the flags. If
+  the program takes the message before that, the structure of a toggle-select
+  object shows the old `GFLG_SELECTED` until its `IDCMP_GADGETUP`, another
+  gadget message or one of the three calls above.
+- A class of the program does not run for input, which arrives on the input
+  task: its native superclass handles that alone. A toggle-select object
+  whose class keeps `GFLG_SELECTED` itself loses that value with
+  `IDCMP_GADGETDOWN` and `IDCMP_GADGETUP`. For any other object of a program's
+  class `IDCMP_GADGETUP` does not clear the flag, so a `SetAttrs` call while
+  it is held leaves `GFLG_SELECTED` set until the next of the three calls.
+- A gadget object that a native class puts in the window by itself, such as
+  the children of a page, clicktab or layout gadget or a datatype object
+  attached with `AddDTObject`, is not in the program's list. Its messages
+  arrive with an `IAddress` of 0, although the object is alive.
+- A gadget object that native code disposes while it is in an open window
+  leaves the window's list with a link into freed memory. This happens to a
+  member of a group that is disposed while attached, and to the page or the
+  children that a page, clicktab or layout gadget puts in the window by
+  itself. Close the window first. A program that ends without closing its
+  window leaves its gadget objects in it. Those of a class of the program
+  have no class behind them any more, and those of a native class still
+  point to texts, buffers and targets in the program's memory.
+  If the program has a string gadget object, the bridge reads that list too,
+  at each `WM_HANDLEINPUT`, message and close of the window. It is the same
+  defect of the list, read sooner and more often. The bridge follows at most
+  768 links and writes nothing to the gadgets. `FreeGadgets` followed by
+  `CloseWindow` while the gadgets are still in the window is a case of it too.
+  `FreeMem` itself can overwrite the link of a gadget, before the memory is
+  used again.
+- `FreeGadgets` trusts the program's links. If one still names a gadget
+  that is gone and that memory has been used again, gadgets behind it may
+  not be freed, and a live GadTools gadget found there would be.
+- `GA_Next` sets only the native link of an object. The next list call or
+  open takes the program's links instead.
+- `GA_Previous` cannot name a classic or GadTools gadget that has a
+  successor other than an object.
 - `WaitPort` returns the address of the port, not of the message, when
   the first message is a native one that has no copy yet and is no
   device reply. Take the message with `GetMsg`.
 - The bridge ignores `GTLV_CallBack` and uses the native listview renderer.
   An unrecognized `GTLV_ShowSelected` gadget becomes `NULL`.
+- `GTSL_DispFunc` has the same instruction budget and library call limits
+  as an input handler, even during creation and updates. A busy lock,
+  a stopped program, failed setup or a failed call gives the plain level.
+  The bridge does not replay a missed call.
 - `m68kjit` sees current memory where uninterrupted execution in Moira
   can still use the old next opcode or the word after it if fetched
   before the write. The slice transfers the PC without the prefetch
@@ -3840,6 +4541,11 @@ Further limitations visible in the code:
 - Changes to code during a run outside the program's own stores, cache
   calls and library calls can go unseen until the next entry into
   `m68kjit`.
+- `VideoControl` ignores a program's `VTAG_ALPHAHOOK_SET` and passes a
+  NULL clear. The native walk stops at `VTAG_NEXTBUF_CM`.
+  `SetDisplayDriverCallback` does nothing.
+- `DoRenderFunc` returns 0 and `DoPixelFunc` returns -1 without drawing.
+  Cybergraphics `DoCDrawMethodTagList` does nothing.
 - `VideoControl` cannot project a native `VTAG_BATCH_ITEMS_GET` list or a
   `VTAG_ALPHAHOOK_GET` callback. For these non-NULL results and failed shadow
   or handle allocations, the program keeps the GET tag with zero data.
@@ -3894,6 +4600,11 @@ Further limitations visible in the code:
   See [Device I/O Path](#device-io-path).
 - `RawDoFmt` writes the formatted text (at most 1024 bytes) into the `PutChData`
   buffer and does not call the `PutChProc`.
+- `NewCreateTaskA` and `NewAddTask` return NULL. Neither the entry and
+  final PCs nor `TASKTAG_PRELAUNCHHOOK` run. `NewStackSwap` returns 0
+  without switching stacks or calling the function.
+- `AVL_RemNodeByKey`, `AVL_FindPrevNodeByKey` and `AVL_FindNextNodeByKey`
+  return NULL without calling the comparator or changing the tree.
 - `AVL_AddNode`, `AVL_RemNodeByAddress`, `AVL_FindNode` return 0;
   `CloseLibrary` does nothing; `OpenResource` finds only bases that already
   have thunks.
@@ -4065,6 +4776,46 @@ Further limitations visible in the code:
   after it has exited.
 - `workbench.library` App* registrations succeed with a token, but no
   AppMessage is ever delivered.
+- `Layer.Lock` in the layer copy of a window or a title bar is private to
+  the program. A program that holds it does not exclude Intuition, nor a
+  task that locked the layer through `LockLayer()`, and they do not
+  exclude it. Intuition can move the window between two drawing calls.
+  Closing the window does not wake a task that waits for the lock. If a
+  window closes where the bridge does not see it, and a new window that the
+  bridge has not copied gets both native addresses, of the window and of its
+  layer, the old copy answers for it with the lock as the program left it.
+- `Screen.LayerInfo.Lock` in the copy that `OpenScreen()` gave the program
+  is private to the program too. `ObtainSemaphore()` on it does not exclude
+  Intuition or a task that uses `LockLayerInfo()`. The other fields of that
+  Layer_Info read zero, `top_layer` among them.
+- `Layer.front` after `WindowToBack()` or `WindowToFront()` is an answer to
+  that call and not the order of the layers. It is there until the task's
+  next library call, and a wait ends only if the answer differs from what
+  the program compares it with. `Layer.back` is always zero. What follows
+  from that:
+  - `WindowToFront(w); while (w->WLayer->front) ;` does not end while the
+    title is shown. The program sees the title bar there also if another
+    window is in front.
+  - With the title unchanged two depth calls give the same answer. A wait
+    after the second one for a change since the first does not end.
+  - After `ShowTitle(FALSE)` `front` reads zero, and the answer to the next
+    depth call is zero too. A program that reads `front` between the two
+    calls and then waits for it to change does not go on. One that read it
+    before `ShowTitle()`, while it named the title bar, does.
+  - A wait that makes a library call before each compare, such as
+    `do Delay(1); while (w->WLayer->front == old);`, sees zero each time and
+    does not end if `old` is zero.
+  - A program must keep the pointer that it read. Two reads of `front` with
+    a library call between them do not agree. A lock taken through the first,
+    as with `LockLayer(0, w->WLayer->front)`, and released through the second
+    is not released: the second read gives zero.
+  - If the title bar has no pair, because the program's heap or the record
+    table is full, the answer is zero.
+  - A `ShowTitle()` of another program on the screen is not seen.
+  - `MoveWindowInFrontOf()` and the depth calls of `layers.library` give no
+    answer. Neither does a call on a window that is no backdrop window, on a
+    window of a class, on a requester, or on a screen that the program did
+    not open. `front` stays zero, and a wait for a change does not end.
 - `FindSemaphore` on a system semaphore returns a handle whose fields the
   program cannot read.
 - A 68k seglist that `CreateNewProc` copied for a child started with

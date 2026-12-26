@@ -9,12 +9,14 @@
     The fixture uses the production thunks, port twins and shadow table with doubles for native calls,
     the heap and layout conversion. No CPU runs.
 */
+#include <stddef.h>
 #include <stdint.h>
 #include "imsg_constants.inc"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-typedef uint8_t UBYTE; typedef int8_t BYTE; typedef uint16_t UWORD; typedef int16_t WORD; typedef uint32_t ULONG;
+typedef uint8_t UBYTE; typedef int8_t BYTE; typedef uint16_t UWORD; typedef int16_t WORD; typedef uint32_t ULONG; typedef int32_t LONG;
 typedef intptr_t IPTR; typedef void *APTR; typedef int BOOL;
 #define TRUE 1
 #define FALSE 0
@@ -22,10 +24,15 @@ typedef intptr_t IPTR; typedef void *APTR; typedef int BOOL;
 #define NT_MSGPORT 4
 #define IDCMP_SIZEVERIFY 0x1
 #define IDCMP_GADGETUP 0x40
+#define IDCMP_GADGETDOWN 0x20
 #define IDCMP_REQVERIFY 0x800
 #define IDCMP_MENUPICK 0x100
 #define IDCMP_MENUVERIFY 0x2000
 #define IDCMP_MOUSEBUTTONS 0x8
+#define IDCMP_IDCMPUPDATE 0x800000
+#define TAG_DONE 0
+#define TAG_IGNORE 1
+#define M68KEMU_MAX_BOBJS 512
 #define GENERIC_KIND 0
 #define M68KEMU_MAX_GADGETS 4
 #define M68K_SIZEOF_GADGET 44
@@ -35,25 +42,34 @@ typedef intptr_t IPTR; typedef void *APTR; typedef int BOOL;
 #define M68K_GAD_SPECIAL 34
 #define GTYP_GTYPEMASK 0x0007
 #define GTYP_PROPGADGET 0x0003
+#define GTYP_CUSTOMGADGET 0x0005
 #define GFLG_GADGIMAGE 0x0004
 #define GFLG_SELECTED 0x0080
 #define GFLG_DISABLED 0x0100
+#define GACT_TOGGLESELECT 0x0100
 
 struct __attribute__((__may_alias__)) Node { struct Node *ln_Succ, *ln_Pred; UBYTE ln_Type; BYTE ln_Pri; char *ln_Name; };
 struct __attribute__((__may_alias__)) List { struct Node *lh_Head, *lh_Tail, *lh_TailPred; UBYTE lh_Type, l_pad; };
 struct MsgPort { struct Node mp_Node; UBYTE mp_Flags, mp_SigBit; void *mp_SigTask; struct List mp_MsgList; };
 struct Message { struct Node mn_Node; struct MsgPort *mn_ReplyPort; UWORD mn_Length; };
 struct Task { int id; };
+struct TagItem { ULONG ti_Tag; uintptr_t ti_Data; };
 struct Image;
 struct Border;
 struct Screen;
 struct DrawInfo { struct Image *dri_CheckMark; };
+struct Layer { UWORD Flags; struct { WORD MinX, MinY, MaxX, MaxY; } bounds; };
 struct Window {
-    WORD MouseY, MouseX;
+    WORD MouseY, MouseX, LeftEdge, TopEdge, Width, Height;
+    WORD GZZWidth, GZZHeight, GZZMouseX, GZZMouseY;
+    BYTE BorderLeft, BorderTop, BorderRight, BorderBottom;
+    struct Layer *WLayer;
+    ULONG Flags;
     struct MsgPort *UserPort, *WindowPort;
     ULONG IDCMPFlags;
     struct Image *CheckMark;
     struct Screen *WScreen;
+    struct Gadget *FirstGadget;
 };
 struct NotifyMessage { struct Message nm_ExecMessage; ULONG nm_Class; UWORD nm_Code; APTR nm_NReq; };
 #define NOTIFY_CLASS 0x40000000
@@ -74,13 +90,18 @@ struct IntuiMessage
 struct Gadget
 {
     struct Gadget *NextGadget;
-    UWORD Flags, GadgetType;
+    UWORD Flags, Activation, GadgetType;
     APTR GadgetRender, SelectRender, SpecialInfo;
 };
 struct PropInfo { UWORD HorizPot, VertPot, HorizBody, VertBody; };
+struct StringInfo { char *Buffer; WORD MaxChars; };
+typedef struct IClass { struct IClass *cl_Super; const char *cl_ID; } Class;
+struct GadgetObject { Class *o_Class; struct Gadget gadget; };   /* the class lies before the object */
+#define OCLASS(g) (((struct GadgetObject *)((char *)(g) - offsetof(struct GadgetObject, gadget)))->o_Class)
 
 struct M68KStructLayout { const char *name; ULONG m68k_size; UWORD shadow_type; };
 #define M68KEMU_MAX_SHADOWS 32
+#define M68KEMU_MAX_GROWN 1
 struct M68KEmuContext
 {
     UBYTE mem[0x6000]; ULONG mem_size;
@@ -93,15 +114,18 @@ struct M68KEmuContext
     struct Message *wb_startup;
     UWORD num_port_twins, num_owned_ports, num_requesters;
     ULONG pubports[16];
+    struct { APTR win; WORD dw, dh; } grown[M68KEMU_MAX_GROWN];
     struct {
         ULONG m68k_addr; void *native_ptr; UWORD type;
         UBYTE saved_addr_only, streams_valid, program_window, idcmp_owed; ULONG idcmp_port;
+        UBYTE child_window; ULONG window_layer;
     } shadow_map[M68KEMU_MAX_SHADOWS];
     UWORD num_shadows;
     BOOL shadow_full_logged, trace_calls, trace_end, trace_after_msg;
     char program_name[16];
-    struct { ULONG m68k; APTR native; UWORD gt; ULONG msi; UWORD msi_maxc; } gadmap[M68KEMU_MAX_GADGETS];
+    struct { ULONG m68k; APTR native; struct Gadget *first; UWORD children, gt; ULONG msi; UWORD msi_maxc; } gadmap[M68KEMU_MAX_GADGETS];
     ULONG num_gadmap, num_menumap;
+    UWORD strinfo_top;
     struct { APTR nr; ULONG m68k; } notify[1];
     UWORD num_notify;
 };
@@ -196,10 +220,13 @@ static ULONG shadow_create(struct M68KEmuContext *ctx, const struct M68KStructLa
         if (layout == &L_NMSG) return m;
         m68k_write32(ctx, m + 20, im->Class);
         m68k_write16(ctx, m + 24, im->Code);
+        m68k_write32(ctx, m + 28, 0);
         m68k_write32(ctx, m + 44, 0);
     }
     return m;
 }
+/* the layer pair is under test in rastport-fields-in */
+#define m68k_layer_release(ctx, mw) ((void)(ctx), (void)(mw))
 static void shadow_destroy(struct M68KEmuContext *ctx, const struct M68KStructLayout *l, ULONG a)
 {
     shadow_remove(ctx, a);
@@ -218,6 +245,8 @@ static void m68k_reply(struct M68KEmuContext *ctx, ULONG m) { (void)ctx; (void)m
 static BOOL m68k_wbstartup_reply(struct M68KEmuContext *ctx, ULONG m) { (void)ctx; (void)m; return FALSE; }
 static BOOL m68k_fh_putmsg(struct M68KEmuContext *ctx, ULONG port, ULONG m) { (void)ctx; (void)port; (void)m; return FALSE; }
 
+static BOOL m68k_object_of_program(const struct M68KEmuContext *ctx, const void *o) { (void)ctx; (void)o; return FALSE; }
+static BOOL window_has_gadget(const struct Window *w, const struct Gadget *g);
 static unsigned released_gadgets, released_renders;
 static void image_free(struct Image *render) { (void)render; released_renders++; }
 static void border_free(struct Border *render) { (void)render; released_renders++; }
@@ -236,12 +265,20 @@ static void FreeGadgets(struct Gadget *g)
 /* Only that the state is copied back, for which message, and when. */
 static struct IntuiMessage *gadget_end;
 static int gadget_ends, replies_at_end;
-static void requester_end_on_gadgetup(const struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
+static BOOL end_moves;
+void shadow_remove(struct M68KEmuContext *ctx, ULONG m68k_addr);
+static void requester_end_on_gadgetup(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
 {
     if (ctx->publishing) return;
     gadget_end = imsg;
     gadget_ends++;
     replies_at_end = num_replied;
+    if (end_moves)
+    {
+        /* Entries go, and the message's old one is used for something else. */
+        shadow_remove(ctx, ctx->shadow_map[0].m68k_addr);
+        ctx->shadow_map[ctx->num_shadows].native_ptr = NULL;
+    }
 }
 static BOOL requester_gadget_ended(struct M68KEmuContext *ctx, struct Gadget *g) { (void)ctx; (void)g; return FALSE; }
 /* Model only the table compaction when synchronized twins are released. */
@@ -253,6 +290,20 @@ static void requesters_drop_ended(struct M68KEmuContext *ctx)
 }
 static int string_syncs;
 static void gadget_strinfo_sync(struct M68KEmuContext *ctx) { (void)ctx; string_syncs++; }
+/* Only for which window the texts are copied, and when. */
+static const struct Window *strings_window;
+static int string_copies, ends_at_copy;
+static BOOL window_closing;
+static void m68k_string_objects_out(const struct M68KEmuContext *ctx, const struct Window *w)
+{
+    (void)ctx;
+    if (window_closing) return;         /* the gadgets have left it */
+    strings_window = w;
+    string_copies++;
+    ends_at_copy = gadget_ends;
+}
+static void gt_disp_drop(struct M68KEmuContext *ctx, struct Gadget *g)
+{ (void)ctx; (void)g; }
 static void gt_labels_drop(struct M68KEmuContext *ctx, struct Gadget *g)
 { (void)ctx; (void)g; } /* Only generic gadgets in this chain. */
 static void menus_sync_back(struct M68KEmuContext *ctx) { (void)ctx; }
@@ -348,6 +399,7 @@ static BOOL ModifyIDCMP(struct Window *w, ULONG flags)
 static void CloseWindow(struct Window *w)
 {
     closes++;
+    window_closing = TRUE;
     if (!w->UserPort) return;
     struct IntuiMessage *im;
     while ((im = (struct IntuiMessage *)GetMsg(w->UserPort)))
@@ -361,26 +413,27 @@ static void CloseWindow(struct Window *w)
 }
 static struct DrawInfo *GetScreenDrawInfo(const struct Screen *s) { return NULL; }
 static void FreeScreenDrawInfo(const struct Screen *s, const struct DrawInfo *d) {}
+static struct TagItem *NextTagItem(struct TagItem **state)
+{
+    while (*state && (*state)->ti_Tag == TAG_IGNORE) (*state)++;
+    return *state && (*state)->ti_Tag != TAG_DONE ? (*state)++ : NULL;
+}
 static int ends_at_filter;
+static const struct Gadget *gadget_down;
+static UWORD gadget_type;
 static struct IntuiMessage *GT_FilterIMsg(struct IntuiMessage *im)
 {
     filtered = im;
     ends_at_filter = gadget_ends;
+    if (im->Class == IDCMP_GADGETDOWN)
+    {
+        gadget_down = im->IAddress;
+        gadget_type = gadget_down->GadgetType;   /* as GadTools, which trusts the message */
+    }
     if (im == consumed) return NULL;
     replacement = *im;
     replacement.Code++;
     return &replacement;
-}
-static struct IntuiMessage *GT_GetIMsg(struct MsgPort *port)
-{
-    struct IntuiMessage *im;
-    while ((im = (struct IntuiMessage *)GetMsg(port)))
-    {
-        struct IntuiMessage *result = GT_FilterIMsg(im);
-        if (result) return result;
-        ReplyMsg(&im->ExecMessage);
-    }
-    return NULL;
 }
 static void GT_ReplyIMsg(const struct IntuiMessage *im)
 {
@@ -407,7 +460,6 @@ static void m68k_signal_allocated(const struct M68KEmuContext *ctx, BYTE signal)
 static BOOL m68k_soft_delay_ready(const struct M68KEmuContext *ctx) { return FALSE; }
 static void m68k_gil_release(const struct M68KEmuContext *ctx) {}
 static void m68k_gil_obtain(const struct M68KEmuContext *ctx) {}
-static void m68k_window_flags_in(const struct M68KEmuContext *ctx) {}
 static BOOL m68k_port_is_68k(const struct M68KEmuContext *ctx, ULONG mp) { return FALSE; }
 static ULONG m68k_port_wait(const struct M68KEmuContext *ctx, ULONG mp) { return 0; }
 static ULONG m68k_port_getmsg(const struct M68KEmuContext *ctx, ULONG mp) { return 0; }
@@ -436,6 +488,9 @@ static ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
     window_userport_sync(ctx, mw, w);
     return mw;
 }
+#define AROS_ATOMIC_OR(a, b) ((a) |= (b))
+#define AROS_ATOMIC_AND(a, b) ((a) &= (b))
+static void m68k_screen_bitmap_flush(struct M68KEmuContext *c) { (void)c; }
 
 #include "imsg_reply_port.inc"
 
@@ -456,6 +511,114 @@ static void native_msg(struct IntuiMessage *m, struct MsgPort *reply)
 }
 static void reply_msg(ULONG m) { regs_a[1] = m; thunk_exec_ReplyMsg(&ctx, NULL); }
 
+static void check_refresh_message(void)
+{
+    struct Layer layer = { 0 };
+    struct Window win = { 0 };              /* a read of its layer is a fault */
+    struct IntuiMessage msg;
+    ULONG mw = 0x400, ml = 0x600, decoy = 0x800;
+    shadow_register(&ctx, mw, &win, M68K_SHADOW_WINDOW);
+    ctx.shadow_map[ctx.num_shadows - 1].window_layer = ml;
+    shadow_register(&ctx, ml, &layer, M68K_SHADOW_LAYER);
+    m68k_write16(&ctx, ml + M68K_LAYER_FLAGS, LAYERSIMPLE);
+    m68k_write32(&ctx, mw + M68K_WIN_WLAYER, decoy);
+    m68k_write32(&ctx, mw + M68K_WIN_FLAGS, WFLG_RMBTRAP);
+    native_msg(&msg, NULL);
+    msg.IDCMPWindow = &win;
+    msg.Class = IDCMP_REFRESHWINDOW;
+    ULONG mi = imsg_to_m68k(&ctx, &msg);
+    CHECK(mi && m68k_read32(&ctx, mi + M68K_IMSG_IDCMPWINDOW) == mw &&
+          m68k_read16(&ctx, ml + M68K_LAYER_FLAGS) == (LAYERSIMPLE | LAYERREFRESH) &&
+          !m68k_read16(&ctx, decoy + M68K_LAYER_FLAGS),
+          "REFRESHWINDOW reaches the registered layer despite an edited WLayer");
+    reply_msg(mi);
+    m68k_write16(&ctx, ml + M68K_LAYER_FLAGS, LAYERSIMPLE);
+    msg.Class = IDCMP_MOUSEBUTTONS;
+    mi = imsg_to_m68k(&ctx, &msg);
+    m68k_window_flags_in(&ctx);
+    CHECK(mi && m68k_read16(&ctx, ml + M68K_LAYER_FLAGS) == LAYERSIMPLE && (win.Flags & WFLG_RMBTRAP),
+          "polling submits the pending window edit; it and other messages leave the layer alone");
+    reply_msg(mi);
+    shadow_remove(&ctx, ml);
+    shadow_remove(&ctx, mw);
+
+    /* The message was taken before its window closed and WM_CLOSE unmapped it */
+    struct Window *gone = calloc(1, sizeof(*gone));
+    msg.IDCMPWindow = gone;
+    msg.Class = IDCMP_REFRESHWINDOW;
+    free(gone);
+    mi = imsg_to_m68k(&ctx, &msg);
+    CHECK(mi && !m68k_read32(&ctx, mi + M68K_IMSG_IDCMPWINDOW), "a message of an unmapped window shows no window and reads none");
+    reply_msg(mi);
+}
+
+static void check_user_resize(void)
+{
+    struct Layer layer = { .bounds = { 1, 2, 3, 4 } };      /* not read */
+    struct Window win = { .LeftEdge = -9, .TopEdge = 24,
+        .Width = 329, .Height = 178, .GZZWidth = 319, .GZZHeight = 158,
+        .BorderLeft = 4, .BorderRight = 6, .BorderTop = 13, .BorderBottom = 7,
+        .GZZMouseX = -2, .GZZMouseY = 37 };
+    struct IntuiMessage msg;
+    ULONG mw = 0x400, ml = 0x600;
+    shadow_register(&ctx, mw, &win, M68K_SHADOW_WINDOW);
+    ctx.shadow_map[ctx.num_shadows - 1].window_layer = ml;
+    shadow_register(&ctx, ml, &layer, M68K_SHADOW_LAYER);
+    ctx.grown[0].win = &win;
+    ctx.grown[0].dw = 2;
+    ctx.grown[0].dh = 6;
+    native_msg(&msg, NULL);
+    msg.IDCMPWindow = &win;
+    msg.Class = IDCMP_NEWSIZE;
+    ULONG mi = imsg_to_m68k(&ctx, &msg);
+    CHECK(mi && (WORD)m68k_read16(&ctx, mw + M68K_WIN_LEFTEDGE) == -9 &&
+          m68k_read16(&ctx, mw + M68K_WIN_TOPEDGE) == 24 &&
+          m68k_read16(&ctx, mw + M68K_WIN_WIDTH) == 327 &&
+          m68k_read16(&ctx, mw + M68K_WIN_HEIGHT) == 172,
+          "NEWSIZE reports the user resize with the opening size adjustment");
+    CHECK(m68k_read16(&ctx, mw + M68K_WIN_GZZWIDTH) == 319 &&
+          m68k_read16(&ctx, mw + M68K_WIN_GZZHEIGHT) == 158 &&
+          (WORD)m68k_read16(&ctx, mw + M68K_WIN_GZZMOUSEX) == -2 &&
+          m68k_read16(&ctx, mw + M68K_WIN_GZZMOUSEY) == 37 &&
+          ctx.mem[mw + M68K_WIN_BORDERLEFT] == 4 && ctx.mem[mw + M68K_WIN_BORDERTOP] == 13 &&
+          ctx.mem[mw + M68K_WIN_BORDERRIGHT] == 6 && ctx.mem[mw + M68K_WIN_BORDERBOTTOM] == 7 &&
+          m68k_read16(&ctx, ml + M68K_LAYER_BOUNDS + 6) == 201,
+          "the inner area, borders and layer bounds follow the native window");
+    reply_msg(mi);
+    msg.Class = IDCMP_CHANGEWINDOW;
+    win.LeftEdge = 83;
+    mi = imsg_to_m68k(&ctx, &msg);
+    CHECK(mi && m68k_read16(&ctx, mw + M68K_WIN_LEFTEDGE) == 83 &&
+          m68k_read16(&ctx, ml + M68K_LAYER_BOUNDS) == 83, "CHANGEWINDOW follows a user drag");
+    reply_msg(mi);
+    msg.Class = IDCMP_REFRESHWINDOW;
+    win.Height = 298;
+    mi = imsg_to_m68k(&ctx, &msg);
+    CHECK(mi && m68k_read16(&ctx, mw + M68K_WIN_HEIGHT) == 292 &&
+          m68k_read16(&ctx, ml + M68K_LAYER_BOUNDS + 6) == 321,
+          "REFRESHWINDOW alone picks up the latest height");
+    reply_msg(mi);
+    win.Flags = WFLG_GIMMEZEROZERO;
+    mi = imsg_to_m68k(&ctx, &msg);
+    CHECK(mi && m68k_read16(&ctx, ml + M68K_LAYER_BOUNDS) == 87 && m68k_read16(&ctx, ml + M68K_LAYER_BOUNDS + 2) == 37 &&
+          m68k_read16(&ctx, ml + M68K_LAYER_BOUNDS + 4) == 405 && m68k_read16(&ctx, ml + M68K_LAYER_BOUNDS + 6) == 194,
+          "the layer of a GimmeZeroZero window covers its inner area");
+    reply_msg(mi);
+    msg.Class = IDCMP_MOUSEBUTTONS;
+    win.GZZMouseX = 12;
+    win.GZZMouseY = -3;
+    win.Height = 320;
+    mi = imsg_to_m68k(&ctx, &msg);
+    CHECK(mi && m68k_read16(&ctx, mw + M68K_WIN_GZZMOUSEX) == 12 &&
+          (WORD)m68k_read16(&ctx, mw + M68K_WIN_GZZMOUSEY) == -3 &&
+          m68k_read16(&ctx, mw + M68K_WIN_HEIGHT) == 292,
+          "a mouse message updates the GZZ pointer and leaves the box alone");
+    reply_msg(mi);
+    ctx.grown[0].win = NULL;
+    shadow_remove(&ctx, ml);
+    shadow_remove(&ctx, mw);
+}
+
 static void check_cut_gadget_chain(void)
 {
     static struct Gadget tail = { .GadgetRender = &ctx };
@@ -472,6 +635,8 @@ static void check_cut_gadget_chain(void)
         ctx.gadmap[i].gt = GENERIC_KIND + 1;
         ctx.num_gadmap++;
     }
+    ctx.gadmap[1].first = &helper;
+    ctx.gadmap[1].children = 1;
     ULONG head_addr = ctx.gadmap[0].m68k, tail_addr = ctx.gadmap[1].m68k;
     ULONG other_addr = ctx.gadmap[2].m68k;
     m68k_write32(&ctx, head_addr + M68K_GAD_NEXT, tail_addr);
@@ -481,11 +646,16 @@ static void check_cut_gadget_chain(void)
     m68k_write32(&ctx, head_addr + M68K_GAD_NEXT, 0);
     regs_a[0] = head_addr;
     thunk_gadtools_FreeGadgets_g(&ctx, NULL);
+    CHECK(released_gadgets == 1 && !released_renders && ctx.num_gadmap == 2 &&
+          heap_is_free(head_addr) && !heap_is_free(tail_addr),
+          "a link the program has cut ends the list it frees");
+    regs_a[0] = tail_addr;
+    thunk_gadtools_FreeGadgets_g(&ctx, NULL);
     CHECK(released_gadgets == 3 && released_renders == 1 && tail.GadgetRender == NULL,
-          "native list and its rendered imagery are released across the cut mirror link");
+          "the rest is released with its rendered imagery and the child before it");
     CHECK(ctx.num_gadmap == 1 && ctx.gadmap[0].native == &other &&
           heap_is_free(head_addr) && heap_is_free(tail_addr) && !heap_is_free(other_addr),
-          "only mirrors in the released native list are removed and freed");
+          "only the mirrors of the released gadgets are removed and freed");
 
     native_msg(&msg, NULL);
     msg.IAddress = &other;
@@ -555,7 +725,7 @@ static void setup_port(enum PortKind kind)
         if (kind != TWIN && kind != OWNED) win[i].UserPort = &user_port;
         if (kind == SYSTEM_REQUEST) mw[i] = setup_window_shadow(&ctx, &win[i]);
         else if (kind == CLASS_WINDOW) mw[i] = m68k_window_shadow(&ctx, &win[i]);
-        else mw[i] = program_window_shadow(&ctx, &win[i]);
+        else mw[i] = program_window_shadow(&ctx, &win[i], 0);
         if (win[i].UserPort)
             mp = m68k_read32(&ctx, mw[i] + M68K_WIN_USERPORT);
         else
@@ -575,7 +745,7 @@ static void check_shared_copy(void)
     {
         setup_port(COPIED);
         win[1].WindowPort = &intui_port;
-        mw[1] = program_window_shadow(&ctx, &win[1]);
+        mw[1] = program_window_shadow(&ctx, &win[1], 0);
         m68k_write32(&ctx, mw[1] + M68K_WIN_USERPORT, mp);
         CHECK(change(1, IDCMP_MOUSEBUTTONS) && win[1].UserPort == win[0].UserPort &&
               !ctx.num_port_twins && !ctx.num_owned_ports, "both windows use Intuition's port");
@@ -753,7 +923,7 @@ static void check_native_readers(void)
     ReplyMsg(&msg_a.ExecMessage);
 
     setup_port(CLASS_WINDOW);
-    mw[0] = program_window_shadow(&ctx, &win[0]);
+    mw[0] = program_window_shadow(&ctx, &win[0], 0);
     mp = m68k_read32(&ctx, mw[0] + M68K_WIN_USERPORT);
     enqueue(&msg_a);
     thunk_gfx_WaitTOF_m(&ctx, NULL);
@@ -1141,6 +1311,95 @@ static void check_gadget_state(void)
     CHECK(string_syncs == 1 && replies_of(&msg_a) == 1, "the reply does not copy it again");
 }
 
+/* The texts of the string gadget objects in a message's window are there
+   when the program has the message, and when the window goes. */
+static void check_string_objects(void)
+{
+    setup_port(COPIED);
+    string_copies = 0;
+    window_closing = FALSE;
+    ULONG mi = imsg_to_m68k(&ctx, &msg_a);
+    CHECK(!string_copies, "a message costs nothing until a string gadget object has a copy");
+    reply_msg(mi);
+    ctx.strinfo_top = 1;
+    mi = imsg_to_m68k(&ctx, &msg_a);
+    CHECK(string_copies == 1 && strings_window == &win[0], "a message brings the texts of its window");
+    reply_msg(mi);
+    CHECK(string_copies == 1, "its reply does not");
+
+    /* The first entry of the table is not the window's. */
+    ULONG other = M68KEmu_HeapAlloc(&ctx, 32, 0);
+    shadow_register(&ctx, other, &other, SHADOW_CLASSIC_REQUESTER);
+    ctx.shadow_map[ctx.num_shadows] = ctx.shadow_map[0];
+    ctx.shadow_map[0] = ctx.shadow_map[ctx.num_shadows - 1];
+    ctx.shadow_map[ctx.num_shadows - 1] = ctx.shadow_map[ctx.num_shadows];
+    string_copies = gadget_ends = 0;
+    enqueue(&msg_b);
+    thunk_gfx_WaitTOF_m(&ctx, NULL);
+    mi = head();
+    CHECK(shadow_lookup(&ctx, mi) == &msg_b && !string_copies, "a published message leaves the texts alone");
+    end_moves = TRUE;
+    CHECK(get() == mi && string_copies == 1 && strings_window == &win[0] && ends_at_copy == 1,
+          "GetMsg brings those of its window, after the end of a requester has moved its entry");
+    end_moves = FALSE;
+    CHECK(!shadow_lookup(&ctx, other), "the entry of the requester has gone");
+    reply_msg(mi);
+
+    struct Window unknown = { 0 };
+    string_copies = 0;
+    msg_a.IDCMPWindow = &unknown;
+    reply_msg(imsg_to_m68k(&ctx, &msg_a));
+    CHECK(!string_copies, "a window the program does not know is not looked at");
+    shadow_register(&ctx, 0x400, &unknown, M68K_SHADOW_WINDOW);
+    ctx.shadow_map[ctx.num_shadows - 1].saved_addr_only = TRUE;
+    reply_msg(imsg_to_m68k(&ctx, &msg_a));
+    CHECK(!string_copies, "nor one of which only the address is kept");
+    shadow_remove(&ctx, 0x400);
+
+    close_window(0);
+    CHECK(closes == 1 && string_copies == 1 && strings_window == &win[0], "CloseWindow brings them before the window goes");
+}
+
+/* A program can wait for the state of a gadget object with Delay() or
+   WaitTOF() and leave the messages in its port. */
+static void check_object_state(void)
+{
+    struct Gadget gadget = { .Flags = GFLG_SELECTED };
+    setup_port(COPIED);
+    const ULONG mg = M68KEmu_HeapAlloc(&ctx, M68K_SIZEOF_GADGET, 0);
+    shadow_register(&ctx, mg, &gadget, GAD_SHADOW_BOBJ);
+    win[0].FirstGadget = &gadget;
+    m68k_write32(&ctx, mw[0] + M68K_WIN_FIRSTGADGET, mg);
+    m68k_write16(&ctx, mg + M68K_GAD_FLAGS, GFLG_SELECTED);
+    msg_a.Class = IDCMP_GADGETUP;
+    msg_b.Class = IDCMP_GADGETDOWN;
+    msg_a.IAddress = msg_b.IAddress = &gadget;
+    enqueue(&msg_a); enqueue(&msg_b);
+    thunk_gfx_WaitTOF_m(&ctx, NULL);
+    ULONG mi = head();
+    CHECK(shadow_lookup(&ctx, mi) == &msg_a && !m68k_read16(&ctx, mg + M68K_GAD_FLAGS),
+          "a published release shows the button released, also when it is held again");
+    CHECK(get() == mi && m68k_read32(&ctx, mi + 28) == mg && !m68k_read16(&ctx, mg + M68K_GAD_FLAGS),
+          "and it stays so when the program takes the message");
+    reply_msg(mi);
+    mi = get();
+    CHECK(mi && m68k_read32(&ctx, mi + 28) == mg && !m68k_read16(&ctx, mg + M68K_GAD_FLAGS),
+          "or the press behind it");
+    reply_msg(mi);
+
+    native_msg(&msg_a, &intui_port); msg_a.IDCMPWindow = &win[0];
+    gadget.Activation = GACT_TOGGLESELECT;
+    msg_a.Class = IDCMP_GADGETDOWN;
+    msg_a.IAddress = &gadget;
+    enqueue(&msg_a);
+    thunk_gfx_WaitTOF_m(&ctx, NULL);
+    CHECK(shadow_lookup(&ctx, head()) == &msg_a && m68k_read16(&ctx, mg + M68K_GAD_FLAGS) == GFLG_SELECTED,
+          "a published press shows a toggle-select gadget's new state");
+    reply_msg(get());
+    win[0].FirstGadget = NULL;
+    close_window(0);
+}
+
 static void check_retry(void)
 {
     setup_port(TWIN);
@@ -1331,6 +1590,240 @@ static void check_notify(void)
     reply_msg(mi);
 }
 
+/* GadTools reads the gadget of a GADGETDOWN message. One that has left its
+   window, or has been freed, must not reach it. */
+static void check_gone_gadget(void)
+{
+    static struct Gadget listed = { .GadgetType = 0x105 }, child = { .GadgetType = 0x105 };
+    static struct Gadget scroller = { .GadgetType = 0x105 }, copy = { .GadgetType = 1 };
+    struct { struct Gadget *gadget; BOOL shown; const char *what; } cases[] = {
+        { NULL, FALSE, "GadTools does not see a gadget that has been freed" },
+        { &listed, TRUE, "GadTools sees a gadget of the window" },
+        { &copy, TRUE, "GadTools sees a mapped gadget that is in no window, as a requester's" },
+        { &child, TRUE, "GadTools sees the child of a group taken out of the window" },
+    };
+
+    for (int form = 0; form < 3; form++)
+        for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        {
+            struct Gadget *g = cases[i].gadget, *dead = malloc(sizeof(*dead));
+            if (!dead) abort();
+            dead->GadgetType = 0x105;
+            if (!g) g = dead;
+            setup_port(COPIED);
+            child.NextGadget = &scroller;
+            scroller.NextGadget = dead;            /* a link nobody may follow */
+            win[0].FirstGadget = &listed;
+            ctx.gadmap[0].m68k = 0x480; ctx.gadmap[0].native = &copy; ctx.gadmap[0].first = NULL;
+            ctx.gadmap[1].m68k = 0x4c0; ctx.gadmap[1].native = &scroller; ctx.gadmap[1].first = &child;
+            ctx.num_gadmap = 2;
+            msg_a.Class = IDCMP_GADGETDOWN;
+            msg_a.IAddress = g;
+            enqueue(&msg_a);
+            free(dead);
+            ULONG mi, original = 0;
+            if (form == 1) thunk_gfx_WaitTOF_m(&ctx, NULL);
+            if (form == 2)
+            {
+                original = get();
+                regs_a[1] = original;
+                mi = thunk_gadtools_GT_FilterIMsg_m(&ctx, NULL);
+            }
+            else
+            {
+                regs_a[0] = mp;
+                mi = thunk_gadtools_GT_GetIMsg_t(&ctx, NULL);
+            }
+            CHECK(mi && filtered == &msg_a && (gadget_down == g) == cases[i].shown &&
+                  (cases[i].shown || !gadget_type), cases[i].what);
+            CHECK(msg_a.IAddress == g && replacement.IAddress == g && shadow_lookup(&ctx, mi) == &replacement,
+                  "and the message and its copy keep naming it");
+            ctx.num_gadmap = 0;
+            regs_a[1] = mi;
+            if (form == 2) reply_msg(original);
+            else thunk_gadtools_GT_ReplyIMsg_t(&ctx, NULL);
+            win[0].FirstGadget = NULL;
+        }
+}
+
+/* An update message shows its attributes as tags of the program's own, which
+   end with the copy. Published or not, and met again, it shows the same. */
+static void check_update_message(void)
+{
+    static const ULONG target = 0x480, gone = 0x4c0, LEFT_OUT = 0xffff0001;
+    static struct Gadget gadget;
+    static int known;
+    struct IntuiMessage *im = &msg_a;
+    const struct { ULONG tag; uintptr_t value; ULONG expected; } attrs[] = {
+        { PGA_Top, 37, 37 },
+        { GA_ID, (uintptr_t)(intptr_t)-5, 0xfffffffb },       /* a number, sign-extended */
+        { STRINGA_LongVal, (uintptr_t)(ctx.mem + 0x340), (ULONG)(uintptr_t)(ctx.mem + 0x340) },
+        { WHEEL_Hue, (uintptr_t)&known, (ULONG)(uintptr_t)&known },   /* numbers that look like pointers */
+        { STRINGA_Buffer, (uintptr_t)(ctx.mem + 0x340), 0x340 },
+        { STRINGA_TextVal, (uintptr_t)(ctx.mem + 0x344), 0x344 },
+        { STRINGA_TextVal, 0x12345678, 0 },                   /* no text of a gadget in the window */
+        { GA_Image, (uintptr_t)&known, target },
+        { GA_Next, (uintptr_t)&gadget, gone },
+        { GA_Text, (uintptr_t)&im, 0 },                       /* nothing the program knows */
+        { GA_Text, 0, 0 },
+        { TAG_USER + 5, 0x12345678, 0x12345678 },             /* a tag the bridge does not know */
+        { DTA_Title, 0x12345678, LEFT_OUT },                   /* pointers below 4 GB */
+        { DTA_ErrorString, 0x12345678, LEFT_OUT },
+        { DTA_Data, 0x12345678, LEFT_OUT },
+        { CLICKTAB_NodeClosed, 0x12345678, LEFT_OUT },
+        { DTA_Title, (uintptr_t)&known, LEFT_OUT },            /* a text where something else used to be */
+        { DTA_Title, (uintptr_t)(ctx.mem + 0x348), 0x348 },
+        { DTA_Data, (uintptr_t)&known, target },
+        { CLICKTAB_NodeClosed, (uintptr_t)&known, target },
+        { DTA_Data, 0, 0 },
+    };
+    enum { N = sizeof(attrs) / sizeof(attrs[0]) };
+    struct TagItem tags[N + 2];
+
+    for (int linked = 0; linked < 2; linked++)
+    {
+        setup_port(COPIED);
+        shadow_register(&ctx, target, &known, 31);
+        ctx.gadmap[0].m68k = gone;
+        ctx.gadmap[0].native = &gadget;
+        ctx.num_gadmap = 1;
+        tags[0].ti_Tag = TAG_IGNORE;
+        for (int i = 0; i < N; i++)
+        {
+            tags[i + 1].ti_Tag = attrs[i].tag;
+            tags[i + 1].ti_Data = attrs[i].value;
+        }
+        tags[N + 1].ti_Tag = TAG_DONE;
+        im->Class = IDCMP_IDCMPUPDATE;
+        im->IAddress = tags;
+        enqueue(im);
+        if (linked) thunk_gfx_WaitTOF_m(&ctx, NULL);
+        ULONG mi = linked ? head() : get(), mt = m68k_read32(&ctx, mi + 28);
+        BOOL same = mi && mt && shadow_lookup(&ctx, mi) == im;
+        for (int i = 0; same && i < N; i++)
+        {
+            const BOOL out = attrs[i].expected == LEFT_OUT;
+            same = m68k_read32(&ctx, mt + 8 * i) == (out ? TAG_IGNORE : attrs[i].tag) &&
+                m68k_read32(&ctx, mt + 8 * i + 4) == (out ? 0 : attrs[i].expected);
+        }
+        CHECK(same && m68k_read32(&ctx, mt + 8 * N) == TAG_DONE && m68k_read16(&ctx, mi + 18) == 52,
+              "an update message carries its attributes in the program's format");
+        CHECK(mi && (!linked || get() == mi) && imsg_to_m68k(&ctx, im) == mi &&
+              m68k_read32(&ctx, mi + 28) == mt && m68k_read32(&ctx, mt + 4) == 37,
+              "and keeps them when it is met again");
+        int frees = heap_frees;
+        reply_msg(mi);
+        CHECK(replies_of(im) == 1 && heap_frees == frees + 1 && heap_is_free(mi) && !shadow_lookup(&ctx, mi),
+              "message and tags are one block, freed once");
+
+        /* The tag list sits where a gadget of the program was. */
+        ctx.gadmap[0].native = tags;
+        native_msg(im, NULL);
+        im->IDCMPWindow = NULL;
+        im->Class = IDCMP_IDCMPUPDATE;
+        im->IAddress = tags;
+        mi = imsg_to_m68k(&ctx, im);
+        CHECK(mi && m68k_read32(&ctx, mi + 28) == mi + 52, "the address of the tags is never taken for a gadget");
+        reply_msg(mi);
+        tags[0].ti_Tag = TAG_DONE;
+        native_msg(im, NULL);
+        im->IDCMPWindow = NULL;
+        im->Class = IDCMP_IDCMPUPDATE;
+        im->IAddress = tags;
+        mi = imsg_to_m68k(&ctx, im);
+        CHECK(mi && !m68k_read32(&ctx, mi + 28), "an update message without tags has none");
+        reply_msg(mi);
+        ctx.num_gadmap = 0;
+        shadow_remove(&ctx, target);
+        close_window(0);
+    }
+
+    /* GadTools hands the program a copy of its own of the message. */
+    setup_port(COPIED);
+    tags[0].ti_Tag = TAG_IGNORE;
+    tags[2].ti_Tag = TAG_DONE;
+    im->Class = IDCMP_IDCMPUPDATE;
+    im->IAddress = tags;
+    enqueue(im);
+    regs_a[0] = mp;
+    ULONG mi = thunk_gadtools_GT_GetIMsg_t(&ctx, NULL), mt = m68k_read32(&ctx, mi + 28);
+    CHECK(shadow_lookup(&ctx, mi) == &replacement && mt && m68k_read32(&ctx, mt + 4) == 37 &&
+          m68k_read32(&ctx, mt + 8) == TAG_DONE, "a message read with GT_GetIMsg carries its attributes too");
+    regs_a[1] = mi;
+    thunk_gadtools_GT_ReplyIMsg_t(&ctx, NULL);
+    CHECK(replies_of(im) == 1 && heap_is_free(mi), "and is freed with the reply");
+}
+
+/* A string gadget reports the buffer its class allocated. The program gets
+   the text, in the block of the message, while the gadget is in the window. */
+static void check_update_text(void)
+{
+    static Class gadgetclass = { NULL, "gadgetclass" }, strgclass = { &gadgetclass, "strgclass" };
+    static Class own = { &strgclass, NULL };       /* a class of the program's on top of it */
+    static struct Gadget classic = { .GadgetType = 1 };
+    static struct GadgetObject button = { &gadgetclass, { .GadgetType = GTYP_CUSTOMGADGET } };
+    static struct GadgetObject other = { &strgclass, { .GadgetType = GTYP_CUSTOMGADGET } };
+    static struct GadgetObject string = { &own, { .GadgetType = GTYP_CUSTOMGADGET } };
+    static char beside[] = "wrong";
+    static struct StringInfo si, si_other = { beside, sizeof(beside) };
+    char *text = malloc(6);
+    if (!text) abort();
+    si.Buffer = text;
+    si.MaxChars = 6;
+    struct IntuiMessage *im = &msg_a;
+    struct TagItem tags[] = { { STRINGA_TextVal, (uintptr_t)text }, { GA_ID, 9 }, { TAG_DONE, 0 } };
+    static const struct { char text[7]; const char *seen; BOOL attached; const char *what; } cases[] = {
+        { "hello", "hello", TRUE, "a string gadget's text reaches the program" },
+        { "", "", TRUE, "so does an empty one" },
+        { "123456", "123456", TRUE, "a text without an end stops at the buffer's" },
+        { "hello", NULL, FALSE, "there is no text once the gadget has left the window" },
+    };
+
+    classic.NextGadget = &button.gadget;
+    button.gadget.NextGadget = &other.gadget;
+    button.gadget.SpecialInfo = &si;               /* not a string gadget: not looked at */
+    other.gadget.SpecialInfo = &si_other;
+    string.gadget.SpecialInfo = &si;
+    for (unsigned i = 0; i < 2 * sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        const BOOL linked = i & 1;
+        setup_port(COPIED);
+        memcpy(text, cases[i / 2].text, 6);
+        other.gadget.NextGadget = cases[i / 2].attached ? &string.gadget : NULL;
+        win[0].FirstGadget = &classic;
+        im->Class = IDCMP_IDCMPUPDATE;
+        im->IAddress = tags;
+        enqueue(im);
+        if (linked) thunk_gfx_WaitTOF_m(&ctx, NULL);
+        ULONG mi = linked ? head() : get(), mt = m68k_read32(&ctx, mi + 28);
+        ULONG seen = mt ? m68k_read32(&ctx, mt + 4) : 0;
+        if (linked) get();
+        memset(text, 'x', 5);                      /* the user goes on typing */
+        CHECK(mt && (cases[i / 2].seen ? seen > mt && !strcmp((char *)ctx.mem + seen, cases[i / 2].seen) : !seen) &&
+              m68k_read32(&ctx, mt + 12) == 9, cases[i / 2].what);
+        int frees = heap_frees;
+        reply_msg(mi);
+        CHECK(replies_of(im) == 1 && heap_frees == frees + 1 && heap_is_free(mi), "and ends with the message");
+        win[0].FirstGadget = NULL;
+        close_window(0);
+    }
+
+    setup_port(COPIED);
+    si.Buffer = (char *)ctx.mem + 0x344;
+    tags[0].ti_Data = (uintptr_t)si.Buffer;
+    other.gadget.NextGadget = &string.gadget;
+    win[0].FirstGadget = &classic;
+    im->Class = IDCMP_IDCMPUPDATE;
+    im->IAddress = tags;
+    enqueue(im);
+    ULONG mi = get();
+    CHECK(m68k_read32(&ctx, m68k_read32(&ctx, mi + 28) + 4) == 0x344, "a buffer of the program's own is named, not copied");
+    reply_msg(mi);
+    win[0].FirstGadget = NULL;
+    close_window(0);
+    free(text);
+}
+
 int main(void)
 {
     ULONG ma, mb, mc, md, me, mf, plain, rp;
@@ -1409,6 +1902,8 @@ int main(void)
     CHECK(replies_of(&msg_b) == 1 && replies_of(&msg_c) == 0 && replies_of(&msg_d) == 0, "no message was replied twice or by mistake");
 
     check_cut_gadget_chain();
+    check_refresh_message();
+    check_user_resize();
     CHECK(bad_frees == 0, "no block was freed that the heap did not hand out");
     /* Stand in for publication of a new process port at the old native address. */
     for (UWORD i = 0; i < ctx.num_shadows; i++)
@@ -1437,9 +1932,14 @@ int main(void)
     check_class_detach();
     check_guards();
     check_gadget_state();
+    check_string_objects();
+    check_object_state();
     check_retry();
     check_notify();
     check_filter();
+    check_gone_gadget();
+    check_update_message();
+    check_update_text();
     CHECK(!bad_frees && !lock_depth, "balanced native locks and valid frees");
     printf("m68kemu IntuiMessage reply port: %u checks, %u failed\n", checks, failed);
     return failed ? 1 : 0;

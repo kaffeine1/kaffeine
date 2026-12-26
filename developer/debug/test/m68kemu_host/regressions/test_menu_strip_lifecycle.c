@@ -334,6 +334,8 @@ static const struct M68KStructLayout *shadow_find_layout(const char *name)
     return strcmp(name, "Window") == 0 ? &g_win_layout : NULL;
 }
 
+/* the layer pair is under test in rastport-fields-in */
+#define m68k_layer_release(ctx, mw) ((void)(ctx), (void)(mw))
 static void shadow_destroy(struct M68KEmuContext *ctx, const struct M68KStructLayout *l, ULONG addr)
 {
     (void)l;
@@ -622,6 +624,8 @@ static ULONG gadget_m68k(struct M68KEmuContext *ctx, APTR gadget)
 }
 
 static void gadget_strinfo_sync(struct M68KEmuContext *ctx) { (void)ctx; }
+#define window_strings_out(ctx, w) ((void)(w))   /* under test in intuimessage-reply-port */
+#define m68k_string_objects_out(ctx, w) ((void)(w))   /* under test in string-objects */
 static void gadgets_sync_back(struct M68KEmuContext *ctx) { (void)ctx; }
 static void bug(const char *format, ...) { (void)format; }
 
@@ -641,6 +645,16 @@ static BOOL m68k_console_close_window(const struct M68KEmuContext *ctx, const vo
     (void)window;
     return TRUE;
 }
+static void imsg_window_out(struct M68KEmuContext *ctx, ULONG mw, const struct IntuiMessage *imsg)
+{
+    (void)ctx;
+    (void)mw;
+    (void)imsg;
+}
+
+#define IDCMP_IDCMPUPDATE (1UL << 23)
+#define update_tags_out(ctx, imsg, w) 0   /* under test in intuimessage-reply-port */
+#define message_gadget_m68k(ctx, imsg, mw) gadget_m68k(ctx, (imsg)->IAddress)   /* under test in gadget-objects */
 #include "production.inc"
 
 static int g_checks = 0;

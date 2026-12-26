@@ -30,6 +30,32 @@ SKIP_LIBRARIES = {
 
 # ── Functions to SKIP (manual impl, dangerous, or internal) ──
 SKIP_FUNCTIONS = {
+    # Window refresh also projects the locked damage rectangles
+    "BeginRefresh", "EndRefresh", "GT_BeginRefresh", "GT_EndRefresh",
+    # Intuition callbacks and retained decorator classes
+    "ChangeWindowShape", "StartScreenNotifyTagList", "ChangeDecoration",
+    # Refresh borrowed Intuition layers after updates and hit testing
+    "UpfrontLayer", "BehindLayer", "MoveLayer", "SizeLayer", "ScrollLayer",
+    "BeginUpdate", "EndUpdate", "WhichLayer", "MoveLayerInFrontOf",
+    "InstallClipRegion", "MoveSizeLayer", "ScaleLayer", "ChangeLayerVisibility",
+    # A ClipRect in program memory has another layout than the native one
+    "SwapBitsRastPortClipRect",
+    # Layers callbacks and literal backfill controls
+    "InstallLayerHook", "InstallLayerInfoHook", "DoHookClipRects",
+    "CreateUpfrontLayer", "CreateBehindLayer",
+    "CreateUpfrontHookLayer", "CreateBehindHookLayer",
+    "CreateUpfrontLayerTagList", "CreateBehindLayerTagList",
+    "ChangeLayerShape", "CollectPixelsLayer",
+    # The program's layers and the handle go with their Layer_Info
+    "DisposeLayerInfo",
+    # DOS and locale input hooks
+    "ScanVars", "ParseDate",
+    # Exec task entry points and comparators
+    "NewCreateTaskA", "NewAddTask", "NewStackSwap", "AVL_RemNodeByKey",
+    "AVL_FindPrevNodeByKey", "AVL_FindNextNodeByKey",
+    # Graphics and cybergraphics callbacks
+    "SetDisplayDriverCallback", "DoRenderFunc", "DoPixelFunc",
+    "DoCDrawMethodTagList",
     "AddPort", "AllocMem", "AllocPooled", "AllocSignal", "AllocVec", "AllocVecPooled",
     "AvailMem", "CacheClearU", "Close", "CloseLibrary", "CloseScreen",
     "CloseWindow", "CopyMem", "CreatePool", "CurrentDir", "Delay",
@@ -496,6 +522,20 @@ def get_func_properties(funcname, proto):
     return is_void, shadow_ret, bptr_ret, ptr_ret
 
 
+# ── Arguments that a program can still name when the object is gone ──
+# The address of a layer left on a closed Layer_Info and the handle of that
+# Layer_Info give no native object. The thunk then returns zero.
+CHECKED_ARGS = {
+    "LockLayer": "layer", "UnlockLayer": "layer",
+    "IsLayerVisible": "l", "IsLayerHiddenBySibling": "l",
+    "LockLayers": "li", "UnlockLayers": "li",
+    "LockLayerInfo": "li", "UnlockLayerInfo": "li",
+    "FattenLayerInfo": "li", "ThinLayerInfo": "li",
+    "LockLayerRom": "l", "UnlockLayerRom": "l", "AttemptLockLayerRom": "l",
+    "SyncSBitMap": "l", "CopySBitMap": "l",
+}
+
+
 def gen_typed_param(funcname, ctype, arg, rtype, rnum, sname):
     """Generate C code line for typed parameter."""
     if ctype == "shadow":
@@ -658,6 +698,9 @@ def gen_thunk(libname, funcname, bias, args, regs, protos):
         if cls and cls[0] == "string":
             fmt_var = f"arg_{arg}"
         call_args.append(f"arg_{arg}")
+
+    if funcname in CHECKED_ARGS:
+        lines.append(f"    if (!arg_{CHECKED_ARGS[funcname]}) return 0;")
 
     call = f"{funcname}({', '.join(call_args)})"
     lock_ret = funcname in LOCK_RETURN_FUNCTIONS

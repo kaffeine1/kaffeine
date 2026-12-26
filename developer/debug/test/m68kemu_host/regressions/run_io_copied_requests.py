@@ -57,7 +57,7 @@ def prepare(root, output):
     offsets += definitions((bridge / 'm68kemu_shadow.h').read_text(), ('M68K_SHADOW_WINDOW',))
     (output / 'console_thunks.inc').write_text(
         offsets + ''.join(extract_function(bridge / 'm68kemu_thunks.c', name) for name in (
-            'thunk_intuition_CloseWindow', 'm68k_window_flags_in', 'thunk_exec_GetMsg',
+            'window_close_native', 'thunk_intuition_CloseWindow', 'm68k_window_flags_in', 'thunk_exec_GetMsg',
             'thunk_exec_Wait_m', 'thunk_exec_WaitPort', 'sysrequest_window',
             'thunk_intuition_FreeSysRequest_m', 'idcmp_program_port', 'm68k_window_detach')))
 
@@ -73,7 +73,7 @@ def prepare(root, output):
             ('utility/tagitem.h', ('TAG_USER',)),
             ('reaction/reaction.h', ('REACTION_Dummy',)),
             ('classes/window.h', ('WINDOW_Dummy', 'WINDOW_Window', 'WM_CLOSE', 'WM_ICONIFY')),
-            ('intuition/classusr.h', ('OM_Dummy', 'OM_DISPOSE', 'OM_GET'))):
+            ('intuition/classusr.h', ('OM_Dummy', 'OM_DISPOSE', 'OM_SET', 'OM_GET', 'OM_UPDATE'))):
         constants += definitions((headers / path).read_text(encoding='latin1'), names)
     (output / 'console_method_defs.inc').write_text(constants)
     # Use both forwarding sites, omitting unrelated message conversion.

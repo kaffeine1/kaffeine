@@ -153,6 +153,9 @@ struct M68KFileHandle
     BOOL busy;
 };
 
+struct M68KProgramLayer { struct M68KProgramLayer *next; };
+struct M68KProgramList { struct M68KProgramList *next; };
+
 struct M68KHeapRegion {
     ULONG start;
     ULONG end;
@@ -184,6 +187,8 @@ struct M68KEmuContext {
     ULONG num_handles;
     struct M68KFileHandle *files;
     struct M68KFileHandle *files_closed;
+    struct M68KProgramLayer *program_layers;
+    struct M68KProgramList *program_lists;
     UWORD num_gobjs;
     BOOL low_guard;
     BOOL trace_calls;
@@ -325,6 +330,14 @@ static void m68k_heap_track_del(struct M68KEmuContext *ctx, ULONG blk) { (void)c
 static BOOL heap_free_pinned(struct M68KEmuContext *ctx, ULONG addr, ULONG size)
 { (void)ctx; (void)addr; (void)size; return FALSE; }
 static void m68k_heap_track_done(struct M68KEmuContext *ctx) { (void)ctx; }
+
+/* This fixture registers no layers. */
+static struct Layer *own_rp_layer(const struct M68KEmuContext *ctx, ULONG ml)
+{
+    (void)ctx;
+    (void)ml;
+    return NULL;
+}
 
 #include "production.inc"
 
@@ -545,9 +558,26 @@ static void test_churn_and_teardown_past_32(void)
           shadow_lookup(&ctx, addrs[33]) == NULL && shadow_lookup(&ctx, addrs[34]) == NULL,
           "HeapFree evicts and frees twins past 32");
 
+    /* and the records of two layers and two lists that the program left */
+    for (int i = 0; i < 2; i++)
+    {
+        struct M68KProgramLayer *layer = AllocVec(sizeof(*layer), MEMF_CLEAR);
+        if (!layer)
+            abort();
+        layer->next = ctx.program_layers;
+        ctx.program_layers = layer;
+        struct M68KProgramList *list = AllocVec(sizeof(*list), MEMF_CLEAR);
+        if (!list)
+            abort();
+        list->next = ctx.program_lists;
+        ctx.program_lists = list;
+    }
+
     M68KEmu_DestroyContext(&ctx);
+    CHECK(ctx.program_layers == NULL && ctx.program_lists == NULL,
+          "production DestroyContext frees the records of the program's layers");
     CHECK(g_live_count == 0 && ctx.num_own_rps == 0 && count_ownrp_shadows(&ctx) == 0 &&
-          g_free_count == 40 && g_double_free_count == 0,
+          g_free_count == 44 && g_double_free_count == 0,
           "production DestroyContext frees all 34 surviving twins (including >32) and their RP_Extra");
 }
 

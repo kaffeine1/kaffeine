@@ -80,6 +80,7 @@ static TagItem *NextTagItem(TagItem **tp)
 struct Hook { void *h_Entry; void *h_Data; };
 struct IClass { Hook cl_Dispatcher; IClass *cl_Super; const char *cl_ID; ULONG m68k; };
 typedef struct IClass Class;
+struct Gadget { APTR UserData; };
 struct _Object { void *o_Node[2]; Class *o_Class; };
 typedef struct _Object Object;
 #define OCLASS(o) ((reinterpret_cast<_Object *>(o) - 1)->o_Class)
@@ -198,6 +199,7 @@ static M68KClassRec *class_rec(M68KEmuContext *, Class *cl)
 }
 static ULONG m68k_class_of(M68KEmuContext *, Class *cl) { return cl ? cl->m68k : 0; }
 static ULONG m68k_object_of(M68KEmuContext *, Object *) { return 0; }
+static ULONG m68k_object_new(M68KEmuContext *c, Object *o, const Class *) { return m68k_object_of(c, o); }
 static IPTR do_method(M68KEmuContext *, ULONG, Object *, ULONG, Window *, Requester *, BOOL) { return 0; }
 static IPTR CoerceMethodA(Class *, APTR, Msg) { return 0; }
 static IPTR CoerceMethod(Class *, APTR, ULONG) { return 0; }
@@ -208,6 +210,7 @@ static ULONG get_attr(M68KEmuContext *, ULONG, Object *, ULONG, ULONG) { return 
 static void keep_discard(M68KEmuContext *, UWORD) {}
 static void keep_adopt(M68KEmuContext *, UWORD, ULONG) {}
 static void sync_gadget(M68KEmuContext *, ULONG, Object *) {}
+#define m68k_string_object_out(ctx, b) ((void)0)   /* under test in guest-objects */
 static void forget_object(M68KEmuContext *, ULONG mo) { remove_shadow(mo); }
 
 static unsigned block_allocs = 0, block_frees = 0, fail_next_alloc = 0;
@@ -295,6 +298,7 @@ static BOOL method_out(M68KEmuContext *, ULONG, Msg, struct MethodShadows *) { r
 static void method_done(M68KEmuContext *, const struct MethodShadows *) {}
 /* No window.class objects in this fixture. */
 struct WindowClose { int unused; };
+static void m68k_gadget_detach(M68KEmuContext *, ULONG, APTR) {}
 static IPTR window_close_method(M68KEmuContext *, ULONG, APTR, ULONG, Class *, WindowClose *) { return TRUE; }
 static BOOL window_close_finish(M68KEmuContext *, const WindowClose *) { return TRUE; }
 static BOOL window_super_ready(M68KEmuContext *, ULONG, APTR, ULONG, Class *, WindowClose *) { return TRUE; }

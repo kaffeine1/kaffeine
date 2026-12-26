@@ -30,13 +30,14 @@ DEFINES = {
                                              'GTCY_Labels', 'GTMX_Labels', 'GTIN_Number', 'GTST_String',
                                              'GTIN_MaxChars', 'GTST_MaxChars', 'GTNM_Number',
                                              'GTSL_Min', 'GTSL_Max', 'GTSL_Level', 'GTSL_MaxPixelLen',
+                                             'SLIDER_KIND', 'GTSL_DispFunc', 'GTSL_LevelFormat',
                                              'GTSC_Top', 'GTSC_Total', 'GTSC_Visible', 'GTLV_Top',
                                              'GTLV_MakeVisible', 'GTCY_Active', 'GTMX_Active',
                                              'GTPA_Color', 'GTPA_ColorOffset', 'GTPA_NumColors',
                                              'STRING_KIND', 'GENERIC_KIND'),
     'rom/m68kemu/m68kemu_offsets.h': ('M68K_SIZEOF_NODE', 'M68K_SIZEOF_STRINGINFO'),
     'rom/m68kemu/m68kemu_intern.h': ('M68KEMU_HANDLE_BASE', 'M68KEMU_HEAP_BASE'),
-    'rom/m68kemu/m68kemu_thunks.c': ('M68K_GAD_FLAGS', 'GT_MIRROR_FLAGS', 'M68K_SIZEOF_GADGET'),
+    'rom/m68kemu/m68kemu_thunks.c': ('M68K_GAD_NEXT', 'M68K_GAD_FLAGS', 'GT_MIRROR_FLAGS', 'M68K_SIZEOF_GADGET'),
 }
 LISTVIEW = ('gt_labels_walk', 'gt_labels_in', 'gt_labels_slot', 'gt_labels_drop',
             'gt_tags_done', 'gt_show_selected')
@@ -92,6 +93,7 @@ def prepare(root, output):
         raise ValueError('GadTools thunk table selection changed')
 
     definitions = read_defines(root, DEFINES)
+    definitions.extend(read_defines(root, {'rom/m68kemu/m68kemu_intern.h': ('M68KEMU_MAX_GADGETS',)}))
     selected = []
     for offset, alias in ((30, 'call_create'), (36, 'call_free'), (42, 'call_set'),
                           (174, 'call_get')):
@@ -107,7 +109,7 @@ def prepare(root, output):
     body.append(listview_types(root))
     body.extend(extract_function(thunks, name) for name in (
         'shadow_lookup', 'gadget_native', 'gt_gadget_native', 'gt_strinfo_stride',
-        'gt_numeric_tag', *LISTVIEW, 'gt_tags_in'))
+        'gadget_index', 'gadget_first', 'gt_numeric_tag', *LISTVIEW, 'gt_level_needs_string', 'gt_tags_in'))
     body.extend(selected)
     output.mkdir(parents=True, exist_ok=True)
     (output / 'gtlv_defines.inc').write_text('\n'.join(definitions) + '\n')

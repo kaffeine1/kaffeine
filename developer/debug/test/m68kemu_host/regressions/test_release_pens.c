@@ -10,10 +10,10 @@ typedef int32_t LONG;
 typedef uintptr_t IPTR;
 typedef void *APTR;
 struct ColorMap { int fixture_id; };
-struct Screen { struct Screen *NextScreen; struct { struct ColorMap *ColorMap; } ViewPort; };
+struct Layer_Info { int fixture_id; };
+struct Screen { struct Screen *NextScreen; struct { struct ColorMap *ColorMap; } ViewPort; struct Layer_Info LayerInfo; };
 typedef int BOOL;
 #define FALSE 0
-#define WBENCHSCREEN 1
 struct IntuitionBase { struct Screen *FirstScreen; };
 struct TagItem { ULONG fixture_tag; };
 struct M68KTaskState { int fixture_dummy; };
@@ -21,12 +21,16 @@ struct Node { int ln_Type; };
 struct List { int fixture_dummy; };
 struct M68KPen { struct ColorMap *cm; ULONG pen, count; };
 struct M68KFileHandle { struct M68KFileHandle *next; };
+struct M68KProgramLayer { struct M68KProgramLayer *next; };
+struct M68KProgramList { struct M68KProgramList *next; };
 #include "release_pens_defs.inc"
 
 struct M68KEmuContext {
     struct M68KPen pens[M68KEMU_MAX_PENS];
     ULONG num_pens;
     struct M68KFileHandle *files, *files_closed;
+    struct M68KProgramLayer *program_layers;
+    struct M68KProgramList *program_lists;
     struct M68KTaskState tasks[1], orphan;
     struct List more_tasks, gfx_owned;
     UWORD num_notify;
@@ -44,13 +48,13 @@ static unsigned fixture_failures, fixture_obtains, fixture_total, fixture_frees,
 static unsigned fixture_releases[4][260];
 static int fixture_locked, fixture_exiting, fixture_tags_live;
 static struct ColorMap fixture_maps[] = {{0}, {1}, {2}, {3}};
-static struct Screen fixture_back = {NULL, {&fixture_maps[0]}};
-static struct Screen fixture_middle = {&fixture_back, {&fixture_maps[1]}};
-static struct Screen fixture_front = {&fixture_middle, {&fixture_maps[2]}};
+static struct Screen fixture_back = {NULL, {&fixture_maps[0]}, {0}};
+static struct Screen fixture_middle = {&fixture_back, {&fixture_maps[1]}, {0}};
+static struct Screen fixture_front = {&fixture_middle, {&fixture_maps[2]}, {0}};
 static struct IntuitionBase fixture_ibase = {&fixture_front};
 /* the program's own screen (A0=0x3000), and one opened later by anybody */
-static struct Screen fixture_own = {NULL, {&fixture_maps[3]}};
-static struct Screen fixture_later = {NULL, {&fixture_maps[3]}};
+static struct Screen fixture_own = {NULL, {&fixture_maps[3]}, {0}};
+static struct Screen fixture_later = {NULL, {&fixture_maps[3]}, {0}};
 static BOOL fixture_close_result;
 static LONG fixture_wb_close_result;
 static unsigned fixture_screen_closes, fixture_wb_closes;
@@ -152,11 +156,10 @@ static void FreeColorMap(struct ColorMap *fixture_map)
 }
 
 /* the Workbench screen is the back one */
-static BOOL GetScreenData(void *fixture_buffer, ULONG fixture_size, ULONG fixture_type, struct Screen *fixture_screen)
+static struct Screen *workbench_screen(struct ColorMap **cm)
 {
-    CHECK(fixture_size == sizeof(struct Screen) && fixture_type == WBENCHSCREEN && !fixture_screen);
-    *(struct Screen *)fixture_buffer = fixture_back;
-    return 1;
+    *cm = fixture_back.ViewPort.ColorMap;
+    return &fixture_back;
 }
 
 static LONG CloseWorkBench(void)
@@ -168,9 +171,7 @@ static LONG CloseWorkBench(void)
 
 #define bug(...) ((void)0)
 #define M68KEmu_HeapFree(fixture_context, fixture_addr, fixture_size) ((void)(fixture_addr))
-#define note_screen_in_bases(fixture_context, fixture_addr, fixture_add) ((void)(fixture_addr))
-#define shadow_find_layout(fixture_name) (fixture_name)
-#define shadow_destroy(fixture_context, fixture_layout, fixture_addr) ((void)(fixture_layout), (void)(fixture_addr))
+#define screen_forget(fixture_context, scr) ((void)(scr))
 #define m68k_sysrequest_cleanup(fixture_context) ((void)(fixture_context))
 #define m68k_port_twins_cleanup(fixture_context) ((void)(fixture_context))
 #define m68k_own_rps_cleanup(fixture_context) ((void)(fixture_context))
@@ -215,6 +216,9 @@ static void screen_bitmap_drop(struct M68KEmuContext *fixture_context)
 {
     fixture_context->cbm_screen = NULL;
 }
+
+/* nor are the program's layers on a screen */
+static void m68k_program_layers_dead(const struct M68KEmuContext *fixture_context, const struct Layer_Info *fixture_li) { }
 
 #include "release_pens.inc"
 
