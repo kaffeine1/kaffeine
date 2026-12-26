@@ -182,6 +182,7 @@ def prepare(root, output):
         parts.append(extract_function(tasks, name))
     parts.append(extract_function(thunks, 'thunk_exec_WaitPort'))
     parts.append(extract_function(thunks, 'thunk_gfx_WaitTOF_m'))
+    parts.append(extract_function(header, 'm68k_layer_answer_end'))
     parts.append(extract_function(tasks, 'm68k_ts_drop'))
 
     (output / 'production.inc').write_text('\n'.join(parts) + '\n')

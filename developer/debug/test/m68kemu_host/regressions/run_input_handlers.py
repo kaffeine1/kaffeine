@@ -109,7 +109,7 @@ def prepare_lock(rom, output, intern, written):
     max_tasks = re.search(r'^#define M68KEMU_MAX_TASKS\b[^\n]*', intern, re.M)[0]
     lifetime = ('m68k_ts_drop', 'm68k_forget_entry', 'm68k_process_forget')
     (output / 'input_lifetime.inc').write_text('\n'.join(
-        [definition(written, 'shadow_remove')] + [definition(tasks, n) for n in lifetime]))
+        [definition(written, 'shadow_remove'), definition(intern, 'm68k_layer_answer_end')] + [definition(tasks, n) for n in lifetime]))
     signal = re.search(r'^#ifndef SIGB_M68KEMU\n.*?^#endif', intern, re.M | re.S)[0]
     (output / 'input_gil_type.inc').write_text(gil_type + '\n' + signal + '\n' + max_tasks + '\n')
     waiter = re.search(r'^struct M68KGilWaiter\n\{[^}]+\};', tasks, re.M)[0]

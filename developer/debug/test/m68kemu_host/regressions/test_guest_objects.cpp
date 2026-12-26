@@ -35,6 +35,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -219,19 +220,26 @@ static void remove_shadow(ULONG a)
     for (UWORD i = 0; i < ctx.num_shadows; i++)
         if (ctx.shadow_map[i].m68k_addr == a) { ctx.shadow_map[i] = ctx.shadow_map[--ctx.num_shadows]; return; }
 }
-static std::vector<M68KClassRec> recs;
+static std::deque<M68KClassRec> recs;   /* the hooks keep pointers to them */
 static M68KClassRec *class_rec(M68KEmuContext *, Class *cl) { for (auto &r : recs) if (r.native == cl) return &r; return nullptr; }
 static ULONG m68k_class_of(M68KEmuContext *, Class *cl) { return cl ? cl->m68k : 0; }
 static std::map<void *, ULONG> standins;   /* native object -> its m68k stand-in */
 static ULONG m68k_object_of(M68KEmuContext *, Object *o) { auto i = standins.find(o); return i == standins.end() ? 0 : i->second; }
+static const Object *constructed;   /* the last result a constructor handed over */
+static const Class *constructed_class;   /* and the class it was making, if that is a 68k one */
+static ULONG m68k_object_new(M68KEmuContext *c, Object *o, const Class *made)
+{
+    constructed = o;
+    constructed_class = made;
+    return m68k_object_of(c, o);
+}
 static int native_dispose, native_setattrs, native_getattr, super_calls, keep_discards, keep_adopts, forgets;
 static std::vector<IPTR> native_results;   /* what native NewObjectA got from the class hook */
 static IPTR m68k_class_hook(struct Hook *h, Object *o, Msg msg);
 struct Window;
 struct Requester;
-struct Gadget { int unused; };
+struct Gadget { APTR UserData; };
 
-#ifdef HAS_BITMAP_HANDOFF
 using PLANEPTR = UBYTE *;
 struct BitMap { UWORD BytesPerRow, Rows; UBYTE Flags, Depth; UWORD pad; PLANEPTR Planes[8]; };
 void m68k_bitmap_detach(M68KEmuContext *c, BitMap *bm);
@@ -282,20 +290,15 @@ static IPTR picture_dispatch(Object *o, Msg msg)
     }
     return 1;
 }
-#endif
 
 static void DisposeObject(Object *o)
 {
     ++native_dispose;
-#ifdef HAS_BITMAP_HANDOFF
     if (o == picture_object && picture_bitmap)
     {
         FreeBitMap(picture_bitmap);
         picture_bitmap = nullptr;
     }
-#else
-    (void)o;
-#endif
 }
 
 static Class string_class = { {}, nullptr, "string.gadget", 0x0d80 };
@@ -315,7 +318,6 @@ static IPTR SetAttrsA(Object *o, TagItem *tags)
     ++native_setattrs;
     if (o == string_object)
         record_string_tags(tags);
-#ifdef HAS_BITMAP_HANDOFF
     if (o == picture_object)
     {
         opSet msg = { OM_SET, tags, nullptr };
@@ -324,10 +326,6 @@ static IPTR SetAttrsA(Object *o, TagItem *tags)
             return m68k_class_hook(&cl->cl_Dispatcher, o, reinterpret_cast<Msg>(&msg));
         return picture_dispatch(o, reinterpret_cast<Msg>(&msg));
     }
-#else
-    (void)o;
-    (void)tags;
-#endif
     return native_setattrs;
 }
 
@@ -349,6 +347,8 @@ static Object *link_gadget(TagItem *tags)
 {
     for (TagItem *ti; (ti = NextTagItem(&tags)); )
     {
+        if (ti->ti_Tag == GA_UserData)
+            reinterpret_cast<Gadget *>(link_result)->UserData = reinterpret_cast<APTR>(ti->ti_Data);
         if (ti->ti_Tag != GA_Previous || !ti->ti_Data)
             continue;
         auto *previous = reinterpret_cast<void *>(ti->ti_Data);
@@ -360,21 +360,15 @@ static Object *link_gadget(TagItem *tags)
 
 static IPTR CoerceMethodA(Class *cl, APTR o, Msg msg)
 {
-    if (cl == &link_class && msg->MethodID == OM_NEW)
+    if (cl == &link_class && (msg->MethodID == OM_NEW || msg->MethodID == OM_SET || msg->MethodID == OM_UPDATE))
         return reinterpret_cast<IPTR>(link_gadget(reinterpret_cast<opUpdate *>(msg)->opu_AttrList));
     if (cl == &string_class)
     {
         record_string_tags(reinterpret_cast<opSet *>(msg)->ops_AttrList);
         return 0;
     }
-#ifdef HAS_BITMAP_HANDOFF
     if (cl == &picture_class)
         return picture_dispatch(static_cast<Object *>(o), msg);
-#else
-    (void)cl;
-    (void)o;
-    (void)msg;
-#endif
     std::abort();
 }
 static IPTR CoerceMethod(Class *, APTR, ULONG) { std::abort(); }
@@ -382,6 +376,16 @@ static IPTR do_method(M68KEmuContext *, ULONG, Object *, ULONG, Window *, Reques
 static void keep_discard(M68KEmuContext *, UWORD) { keep_discards++; }
 static void keep_adopt(M68KEmuContext *, UWORD, ULONG) { keep_adopts++; }
 static void sync_gadget(M68KEmuContext *, ULONG, Object *) {}
+/* The copy itself is under test in class-layout. Here: for which object it is
+   made, and that the class has taken the attributes by then. */
+static ULONG string_shown;
+static APTR string_state;
+static ULONG bobj_of(M68KEmuContext *, ULONG mo) { return mo; }
+static void m68k_string_object_out(M68KEmuContext *, ULONG mo)
+{
+    string_shown = mo;
+    string_state = link_result ? reinterpret_cast<Gadget *>(link_result)->UserData : nullptr;
+}
 static void forget_object(M68KEmuContext *, ULONG mo) { forgets++; remove_shadow(mo); }
 static AnyPtr AllocVec(size_t n, ULONG) { return AnyPtr(std::calloc(1, n)); }
 static void FreeVec(void *p) { std::free(p); }
@@ -448,13 +452,11 @@ static Object *NewObjectA(Class *cl, unsigned char *id, TagItem *t)
         string_gadget.header.o_Class = cl;
         return string_object;
     }
-#ifdef HAS_BITMAP_HANDOFF
     if (cl == &picture_class)
     {
         opSet m = { OM_NEW, t, nullptr };
         return reinterpret_cast<Object *>(picture_dispatch(reinterpret_cast<Object *>(cl), reinterpret_cast<Msg>(&m)));
     }
-#endif
     if (!cl || !class_rec(nullptr, cl))
         return nullptr;   /* a native class: only what it got is looked at */
     if (constructor_override)
@@ -472,6 +474,7 @@ static BOOL method_out(M68KEmuContext *, ULONG, Msg, MethodShadows *);
 static void method_done(M68KEmuContext *, const MethodShadows *);
 /* No window.class objects in this fixture. */
 struct WindowClose { int unused; };
+static void m68k_gadget_detach(M68KEmuContext *, ULONG, APTR) {}
 static IPTR window_close_method(M68KEmuContext *, ULONG, APTR, ULONG, Class *, WindowClose *) { return TRUE; }
 static BOOL window_close_finish(M68KEmuContext *, const WindowClose *) { return TRUE; }
 static BOOL window_super_ready(M68KEmuContext *, ULONG, APTR, ULONG, Class *, WindowClose *) { return TRUE; }
@@ -480,7 +483,6 @@ static BOOL window_dispose_refused(const M68KTaskState *, APTR) { return FALSE; 
 #include "boopsi.inc"
 #include "shadow.inc"
 
-#ifdef HAS_BITMAP_HANDOFF
 static BitMap *m68k_bitmap_in(M68KEmuContext *c, ULONG addr, BitMap *) { return shadow_lookup(c, addr); }
 static BitMap *AllocBitMap(ULONG width, ULONG rows, ULONG depth, ULONG flags, BitMap *friend_bitmap)
 {
@@ -502,6 +504,7 @@ static void shadow_remove(M68KEmuContext *, ULONG addr) { remove_shadow(addr); }
 /* the layout rows name their field tables, which this fixture does not use */
 static constexpr const M68KFieldMap *shadow_fields_GadgetInfo = nullptr;
 static constexpr const M68KFieldMap *shadow_fields_DrawInfo = nullptr;
+static constexpr const M68KFieldMap *shadow_fields_Layer = nullptr;
 static const M68KStructLayout *shadow_find_layout(const char *name)
 {
     static const M68KStructLayout layouts[] = {
@@ -539,9 +542,6 @@ static void CopyMem(const void *src, void *dst, ULONG size) { std::memcpy(dst, s
 static ULONG value_to_m68k(M68KEmuContext *, IPTR value) { return (ULONG)value; }
 #include "bitmap-planes.inc"
 #include "bitmap-methods.inc"
-#else
-static IPTR do_method(M68KEmuContext *, ULONG, Object *, ULONG, Window *, Requester *, BOOL) { std::abort(); }
-#endif
 
 struct Layer {};
 static RastPort *painted;
@@ -553,6 +553,12 @@ static void SetAPen(RastPort *rp, ULONG pen)
 static void SetABPenDrMd(RastPort *, ULONG, ULONG, ULONG) { std::abort(); }
 static void SetFont(RastPort *, TextFont *) { std::abort(); }
 static void InitRastPort(RastPort *) { std::abort(); }
+/* The choice of the pair is under test in rastport-fields-in. */
+static ULONG m68k_layer_pair(struct M68KEmuContext *c, const struct Layer *l)
+{
+    return native_to_m68k(c, const_cast<struct Layer *>(l), M68K_SHADOW_LAYER);
+}
+static BOOL m68k_layer_borrowed(const struct M68KEmuContext *, ULONG) { return FALSE; }
 #include "method-functions.inc"
 
 static unsigned checks;
@@ -620,6 +626,7 @@ static void test_invalid_previous(ULONG tags, ULONG head)
 static void test_previous()
 {
     constexpr ULONG tags = 0x3800, message = 0x3840, head = 0x30000, canary = 0x00bf5326;
+    const Class *in_super = nullptr;
     constexpr ULONG first = 0x31020, second = 0x32040, third = 0x33060;
     ExtGadget a = {}, b = {}, c = {};
     add_shadow(link_class.m68k, &link_class, SHADOW_BCLASS);
@@ -670,8 +677,31 @@ static void test_previous()
     cpu.a[1] = message;
     link_result = &a;
     w32(head, 0);
+    constructed = nullptr;
     CHECK(thunk_boopsi_dispatch(&ctx, &cpu) == first && m68k_read32(&ctx, head) == first &&
-          m68k_read32(&ctx, head + 4) == canary);
+          m68k_read32(&ctx, head + 4) == canary &&
+          constructed == reinterpret_cast<const Object *>(&a) && !constructed_class);
+
+    /* m68k_object_new() hears which class a 68k constructor was making: the
+       one asked for, whichever superclass gets the message. */
+    Class *subclass = make(0x5400, 0x15400);
+    subclass->cl_Dispatcher.h_Data = class_rec(&ctx, subclass);
+    add_shadow(first, &a, SHADOW_BOBJ);
+    dispatchers[0x15400] = [&](const ULONG *regs) -> ULONG {
+        FakeCpu forward = {{}, {link_class.m68k, regs[9], regs[10]}};
+        thunk_boopsi_dispatch(&ctx, &forward);
+        in_super = constructed_class;
+        return first;
+    };
+    link_result = &a;
+    CHECK(new_object(subclass->m68k) == first && !in_super && constructed_class == subclass);
+    recs.push_back({ &ctx, link_class.m68k, &link_class, 0, nullptr });
+    CHECK(new_object(subclass->m68k) == first && in_super == subclass);
+    cpu.a[2] = subclass->m68k;
+    CHECK(thunk_boopsi_dispatch(&ctx, &cpu) == first && constructed_class == subclass);
+    recs.pop_back();
+    dispatchers.erase(0x15400);
+    remove_shadow(first);
 
     remove_shadow(second);
     remove_shadow(link_class.m68k);
@@ -680,6 +710,75 @@ static void test_previous()
     standins.erase(&a);
     link_result = nullptr;
     test_invalid_previous(tags, head);
+}
+
+/* A 68k class passes the message it was given on to its superclass. When that
+   returns, the class can read the new text of a string gadget. */
+static void test_forwarded_string(Class *subclass, ULONG mo, Object *o)
+{
+    static int data;
+    const ULONG entry = m68k_read32(&ctx, subclass->m68k + CL_ENTRY);
+
+    for (ULONG method : { OM_SET, OM_UPDATE })
+    {
+        TagItem tags[] = { { GA_UserData, reinterpret_cast<IPTR>(&data) }, { TAG_DONE, 0 } };
+        opUpdate update = { method, tags, nullptr, 0 };
+        bool current = false;
+        dispatchers[entry] = [&](const ULONG *regs) -> ULONG {
+            FakeCpu cpu = {{}, {link_class.m68k, regs[9], regs[10]}};
+            thunk_boopsi_dispatch(&ctx, &cpu);
+            current = string_shown == mo && string_state == &data;
+            return 1;
+        };
+        string_shown = 0;
+        m68k_class_hook(&subclass->cl_Dispatcher, o, reinterpret_cast<Msg>(&update));
+        CHECK(current);
+    }
+    dispatchers.erase(entry);
+}
+
+/* A 68k class gives GA_UserData to its superclass in a message of its own. */
+static void test_user_data(Class *subclass)
+{
+    constexpr ULONG tags = 0x3800, message = 0x3840, mo = 0x31020, address = 0x21000;
+    static Class gadgetclass = { {}, nullptr, "gadgetclass", 0 };
+    struct { _Object head = {}; ExtGadget g = {}; } o;
+
+    link_class.cl_Super = &gadgetclass;
+    o.head.o_Class = subclass;
+    subclass->cl_Super = &link_class;
+    link_result = &o.g;
+    standins[&o.g] = mo;
+    add_shadow(link_class.m68k, &link_class, SHADOW_BCLASS);
+    add_shadow(mo, &o.g, SHADOW_BOBJ);
+    w32(mo - 4, subclass->m68k);
+    w32(mo + G_USERDATA, 0);
+    w32(tags, GA_UserData);
+    w32(tags + 4, address);
+    w32(tags + 8, TAG_DONE);
+    w32(message + 4, tags);
+    FakeCpu cpu = {{}, {link_class.m68k, message, link_class.m68k}};
+    w32(message, OM_NEW);
+    CHECK(thunk_boopsi_dispatch(&ctx, &cpu) == mo && m68k_read32(&ctx, mo + G_USERDATA) == address);
+    cpu.a[2] = mo;
+    w32(message, OM_SET);
+    w32(tags + 4, 0xc0de0001);
+    string_shown = 0;
+    CHECK(thunk_boopsi_dispatch(&ctx, &cpu) && m68k_read32(&ctx, mo + G_USERDATA) == 0xc0de0001);
+    CHECK(string_shown == mo && string_state == reinterpret_cast<Gadget *>(&o.g)->UserData);
+    w32(message, OM_UPDATE);
+    w32(tags + 4, address + 8);
+    string_shown = 0;
+    CHECK(thunk_boopsi_dispatch(&ctx, &cpu) && m68k_read32(&ctx, mo + G_USERDATA) == address + 8);
+    CHECK(string_shown == mo && string_state == arena + address + 8);
+    test_forwarded_string(subclass, mo, reinterpret_cast<Object *>(&o.g));
+
+    remove_shadow(mo);
+    remove_shadow(link_class.m68k);
+    standins.erase(&o.g);
+    link_result = nullptr;
+    link_class.cl_Super = nullptr;
+    subclass->cl_Super = nullptr;
 }
 
 static bool forward_edit_hook(Class *subclass, ULONG attrs, ULONG hook)
@@ -696,10 +795,11 @@ static bool forward_edit_hook(Class *subclass, ULONG attrs, ULONG hook)
         FakeCpu cpu = {{}, {string_class.m68k, regs[9], regs[10]}};
         return static_cast<ULONG>(thunk_boopsi_dispatch(&ctx, &cpu));
     };
+    constructed = string_object;
     new_object(subclass->m68k, attrs);
     dispatchers.erase(entry);
     subclass->cl_Super = super;
-    return intact && m68k_read32(&ctx, attrs + 8) == STRINGA_EditHook &&
+    return intact && !constructed && m68k_read32(&ctx, attrs + 8) == STRINGA_EditHook &&
         m68k_read32(&ctx, attrs + 12) == hook;
 }
 
@@ -742,6 +842,13 @@ static void test_edit_hook(Class *subclass)
 
     string_tags.clear();
     CHECK(forward_edit_hook(subclass, attrs, hook) && filtered());
+
+    /* The same with an entry left at the hook's address by another object. */
+    int other = 0;
+    string_tags.clear();
+    add_shadow(hook, &other, SHADOW_BOBJ);
+    CHECK(forward_edit_hook(subclass, attrs, hook) && filtered());
+    remove_shadow(hook);
     remove_shadow(string_class.m68k);
 }
 
@@ -750,8 +857,9 @@ static void test_native_hooks()
     constexpr ULONG attrs = 0x3800, hook = 0x21000;
     w32(attrs + 4, hook);
     w32(attrs + 8, TAG_DONE);
+    for (ULONG tag : {WINDOW_IDCMPHook, PGA_DisplayHook, SA_AlphaPreCompositingHook})
     {
-        w32(attrs, WINDOW_IDCMPHook);
+        w32(attrs, tag);
         TagItem *tags = tags_in(&ctx, attrs, 0);
         TagItem *state = tags;
         CHECK(tags && !NextTagItem(&state));
@@ -770,9 +878,27 @@ static void test_native_hooks()
               tags[1].ti_Data == reinterpret_cast<IPTR>(LAYERS_BACKFILL));
         FreeVec(tags);
     }
+
+    /* A list kept for a 68k class: the program's hook is known by its value,
+       not by what an entry at its address names. */
+    int other = 0;
+    add_shadow(hook, &other, SHADOW_BOBJ);
+    ctx.tags_keep_guest = TRUE;
+    for (ULONG tag : {GA_BackFill, WA_BackFill, WINDOW_IDCMPHook, STRINGA_EditHook,
+                      PGA_DisplayHook, SA_AlphaPreCompositingHook})
+    {
+        w32(attrs, tag);
+        w32(attrs + 4, hook);
+        w32(attrs + 8, TAG_DONE);
+        TagItem *tags = tags_in(&ctx, attrs, 0);
+        CHECK(tags && tags[0].ti_Tag == tag &&
+              tags[0].ti_Data == reinterpret_cast<IPTR>(arena + hook));
+        FreeVec(tags);
+    }
+    ctx.tags_keep_guest = FALSE;
+    remove_shadow(hook);
 }
 
-#ifdef HAS_BITMAP_HANDOFF
 static unsigned test_bitmap_handoff(Class *subclass)
 {
     enum Route { SET_ATTRS, SET_GADGET_ATTRS, NEW_OBJECT, DO_METHOD, SUPER_NEW, SUPER_SET,
@@ -899,7 +1025,6 @@ static unsigned test_bitmap_handoff(Class *subclass)
     std::printf("m68kemu bitmap hand-back: %zu cases, %u failed\n", sizeof(cases) / sizeof(cases[0]), failed);
     return failed;
 }
-#endif
 
 static bool released(ULONG addr)
 {
@@ -1437,6 +1562,7 @@ int main()
     CHECK(native_results.size() == native_before + depth_limit && super_calls == super_before);
     dispatchers[0x9000] = dispatch_g;
     test_edit_hook(h);
+    test_user_data(h);
     test_native_hooks();
     CHECK(the_ts->msgdepth == 0 && call(m68k_GetAttr, pending, 0x3000, 1) == 0);
     CHECK(new_object(0x0e00) != 0);
@@ -1444,7 +1570,5 @@ int main()
     test_previous();
     test_render_methods(h);
     std::printf("m68kemu guest objects: %u checks, 0 failed\n", checks);
-#ifdef HAS_BITMAP_HANDOFF
     return test_bitmap_handoff(h) ? 1 : 0;
-#endif
 }

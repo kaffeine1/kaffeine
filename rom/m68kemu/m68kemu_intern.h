@@ -181,6 +181,7 @@ struct M68KTaskState
     BOOL    process;                      /* the program's main process or a child it started, until its end: m68k_lock_in_use() reads its directories */
     ULONG   handler_port[2];              /* the fh_Type port this process last gave SetConsoleTask() [0] and SetFileSysTask() [1] ... */
     struct MsgPort *handler_native[2];    /* ... and the native port that went in its place */
+    ULONG   layer_answer;                 /* where Layer.front answers this task's last call, a depth call; 0: nowhere */
 };
 
 /* A copy LoadSeg() or NewLoadSeg() made for the program: its entry (the
@@ -243,6 +244,28 @@ struct M68KReadArgs
     BOOL temporary; /* native copy of a structure built by the program */
 };
 
+/* A layer that the program made on a Layer_Info of native code, for as long
+   as the layer can be used. li is only compared: it can be gone. */
+struct M68KProgramLayer
+{
+    struct M68KProgramLayer *next;
+    const struct Layer_Info *li;
+    struct Layer *native;
+    ULONG ml;       /* the pair in program memory */
+    ULONG hook;     /* the program's own backfill hook, not called */
+};
+
+/* A Layer_Info from NewLayerInfo() on which the program made a layer. */
+struct M68KProgramList
+{
+    struct M68KProgramList *next;
+    const struct Layer_Info *li;
+    struct BitMap *header;      /* native one over the program's own planes, for all its layers */
+    BOOL native_bm;             /* a native BitMap was used */
+    UWORD max_bpr, max_rows;    /* largest values of the program's BitMaps so far */
+    ULONG hook;                 /* the program's own backfill hook, not called */
+};
+
 struct M68KEmuContext
 {
     UBYTE  *mem;
@@ -256,7 +279,7 @@ struct M68KEmuContext
     ULONG   pch_stub;           /* 68k routine feeding characters to a hook */
     ULONG   fmt_stub;           /* 68k routine feeding characters to a PutChProc */
     UWORD   num_own_rps;        /* live SHADOW_OWNRP twins in shadow_map[] */
-    struct                      /* rp_seen(): window and screen RastPorts */
+    struct                      /* rp_seen(): native RastPorts */
     {
         ULONG   mrp;
         APTR    rp;
@@ -309,7 +332,8 @@ struct M68KEmuContext
 
     /* m68k Gadget <-> native copy (AddGList & co translate the list) */
     #define M68KEMU_MAX_GADGETS 256
-    struct { ULONG m68k; APTR native; UWORD gt; ULONG msi; UWORD msi_maxc; STRPTR msi_buffer, msi_undo; } gadmap[M68KEMU_MAX_GADGETS];  /* gt: GadTools kind + 1, GadTools owns the native one */
+    /* first and children describe the native prefix of a GadTools mirror. */
+    struct { ULONG m68k; APTR native; struct Gadget *first; UWORD children, gt; ULONG msi; UWORD msi_maxc; STRPTR msi_buffer, msi_undo; } gadmap[M68KEMU_MAX_GADGETS];  /* gt: GadTools kind + 1, GadTools owns the native one */
     ULONG   num_gadmap;
     struct GTLabels *gt_labels; /* attached listview copies in gfx_owned */
     UWORD   num_requesters;     /* classic Requester twins in the shadow map */
@@ -389,7 +413,11 @@ struct M68KEmuContext
     struct M68KBoopsiObj { ULONG m68k; APTR native; ULONG strbuf, strsize, boxbuf, boxsize; APTR owned[8];
                            ULONG dt_bmh, dt_colors, dt_colorsize, dt_bm[2];
                            ULONG dt_palette[2], dt_palettesize[2]; BOOL dt_object;
-                           ULONG dt_planes[2], dt_planesize[2]; UBYTE dt_own[2]; } bobjs[M68KEMU_MAX_BOBJS];   /* dt_*: RDT1/RDT2, a datatype object's 68k copies, BitMaps and plane snapshots */
+                           ULONG dt_planes[2], dt_planesize[2]; UBYTE dt_own[2];
+                           ULONG strinfo; UWORD strinfo_chars;
+                           APTR str_class, str_info; STRPTR str_buffer, str_undo; } bobjs[M68KEMU_MAX_BOBJS];   /* dt_*: RDT1/RDT2, a datatype object's 68k copies, BitMaps and plane snapshots;
+                                              str*: a string gadget's StringInfo copy (0 = none), the size of each text, and the native state seen at creation */
+    UWORD   strinfo_top;           /* the highest entry of bobjs that ever had such a copy, plus 1; 0 = none yet */
     struct { ULONG m68k; struct List *native; } blists[M68KEMU_MAX_BLISTS];
     struct M68KClassLib { ULONG m68k; struct Library *native; UBYTE kind; char name[32]; } clibs[M68KEMU_MAX_CLIBS];
     BOOL    trace_after_msg;
@@ -552,6 +580,11 @@ struct M68KEmuContext
         ULONG m68k_addr; void *native_ptr; UWORD type;
         UBYTE streams_valid;
         UBYTE saved_addr_only;
+        UBYTE child_window;         /* a Window with a parent, or a Layer copy of one */
+        ULONG layer_owner;          /* Window or Screen of a paired Layer, or the pair itself for a program's */
+        ULONG window_layer;         /* the Layer copy made for this Window */
+        ULONG clip_addr, clip_bytes; /* reusable ClipRect storage for this Layer */
+        ULONG bar_refs;             /* visitors of a foreign Screen */
         BPTR  stream_native[3];
         ULONG stream_handle[3];
         UBYTE curdir_valid;
@@ -563,6 +596,8 @@ struct M68KEmuContext
         ULONG child_stack_lower, child_stack_upper;   /* a 68k child's allocated stack */
     } shadow_map[M68KEMU_MAX_SHADOWS];
     UWORD num_shadows;
+    struct M68KProgramLayer *program_layers;
+    struct M68KProgramList *program_lists;
 
     struct IntuiMessage *publishing;   /* protects requester gadgets during conversion */
     struct M68KSysRequestText *sysrequest_texts;
@@ -658,6 +693,14 @@ void  m68k_wbstartup_done(struct M68KEmuContext *ctx);
 /* m68kemu_boopsi.c */
 ULONG m68k_open_class_library(struct M68KEmuContext *ctx, const char *name, ULONG version);
 void  m68k_boopsi_cleanup(struct M68KEmuContext *ctx);
+struct Gadget *m68k_gadget_object(struct M68KEmuContext *ctx, ULONG mo);   /* the native gadget behind a gadget object's stand-in, or NULL */
+BOOL  m68k_object_of_program(struct M68KEmuContext *ctx, const void *o);   /* whether an object's class is one the program made */
+/* m68kemu_thunks.c: take an object that is about to be disposed out of the program's window */
+void  m68k_gadget_detach(struct M68KEmuContext *ctx, ULONG mo, APTR object);
+/* m68kemu_thunks.c: the StringInfo copies of string gadget objects, of one object or of those in a window's list */
+ULONG gt_strinfo_stride(ULONG maxc);
+void  m68k_string_object_out(struct M68KEmuContext *ctx, const struct M68KBoopsiObj *b);
+void  m68k_string_objects_out(struct M68KEmuContext *ctx, const struct Window *w);
 /* m68kemu_thunks.c: a native copy of a plain m68k struct Image (chain), kept for the run */
 APTR  m68k_image_cached(struct M68KEmuContext *ctx, ULONG mi);
 void  m68k_image_cache_free(struct M68KEmuContext *ctx);
@@ -673,6 +716,7 @@ BOOL  m68k_sendpkt_program(struct M68KEmuContext *ctx, ULONG packet, ULONG port,
 struct M68KFileHandle *m68k_fh_port(struct M68KEmuContext *ctx, ULONG port);
 struct MsgPort *m68k_port_in(struct M68KEmuContext *ctx, ULONG port);
 BOOL  m68k_port_remembered(struct M68KEmuContext *ctx, ULONG port);
+void  m68k_layer_answer_forget(struct M68KEmuContext *ctx, ULONG ml);
 ULONG m68k_native_out(struct M68KEmuContext *ctx, APTR p);
 void  m68k_low_write_trap(struct M68KEmuContext *ctx, ULONG addr, const char *who);
 void  m68k_planar_touch(struct M68KEmuContext *ctx, ULONG addr, ULONG nbytes);
@@ -731,6 +775,7 @@ void  m68k_console_refresh(struct M68KEmuContext *ctx);
 void  m68k_input_init(struct M68KEmuContext *ctx);
 void  m68k_input_task_end(struct M68KEmuContext *ctx);
 void  m68k_input_cleanup(struct M68KEmuContext *ctx);
+void  m68k_gt_disp_cleanup(struct M68KEmuContext *ctx);
 BOOL  m68k_release_copy(struct M68KEmuContext *ctx, struct M68KIoMap *m);
 BOOL  m68k_devices_detach_port(struct M68KEmuContext *ctx, struct MsgPort *port);
 BOOL  m68k_devices_need_window(const struct M68KEmuContext *ctx, const struct Window *w);
@@ -745,6 +790,7 @@ BOOL  M68KEmu_CallBlitNode(struct M68KEmuContext *ctx, void *outer_cpu, ULONG en
 void  M68KEmu_ServiceWaitIRQs(struct M68KEmuContext *ctx, void *cpu);
 BOOL  M68KEmu_PrepareInputCallback(struct M68KEmuContext *ctx);
 BOOL  M68KEmu_CallInputCallback(struct M68KEmuContext *ctx, ULONG entry, const ULONG regs[15], ULONG *result);
+BOOL  M68KEmu_CallSlider(struct M68KEmuContext *ctx, ULONG entry, ULONG gadget, WORD level, ULONG *result);
 void  M68KEmu_FreeInputCallback(struct M68KEmuContext *ctx);
 void  M68KEmu_FreeNestCpus(struct M68KEmuContext *ctx, struct M68KTaskState *ts);
 void  M68KEmu_StopCpu(struct M68KEmuContext *ctx, void *cpu);
@@ -939,6 +985,25 @@ static inline void m68k_write32(struct M68KEmuContext *ctx, ULONG addr, ULONG va
     p[1] = (UBYTE)(val >> 16);
     p[2] = (UBYTE)(val >> 8);
     p[3] = (UBYTE)(val);
+}
+
+/* A depth call answers through Layer.front of the window's copy, see
+   layer_answer() in m68kemu_thunks.c. The answer is over: back to zero. */
+static inline void m68k_layer_answer_end(struct M68KEmuContext *ctx, struct M68KTaskState *ts)
+{
+    if (!ts->layer_answer)
+        return;
+    m68k_write32(ctx, ts->layer_answer, 0);
+    ts->layer_answer = 0;
+}
+
+/* It lasts until the task's next library call. An interrupt of the program
+   that borrows the task can call one before the task has read the answer.
+   The caller has looked at the interrupt level in SR. */
+static inline void m68k_layer_answer_call(struct M68KEmuContext *ctx, struct M68KTaskState *ts)
+{
+    if (ts->layer_answer && !ts->cause_depth && !m68k_chipset_irq_active_for(&ctx->chipset, ts->task))
+        m68k_layer_answer_end(ctx, ts);
 }
 
 /* the emulator's own writes below 0x400: the guard is for the program's */

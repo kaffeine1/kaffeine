@@ -84,8 +84,8 @@ def check_generator_parity(root, gen_src):
                 f'--- emitted ---\n{emitted}\n--- checked_in ---\n{checked_in}'
             )
 
-    has_create = hasattr(mod, 'SHADOW_CREATES') and mod.SHADOW_CREATES.get('CreateMsgPort') == ('MsgPort', 'm68k_msgport_own')
-    has_destroy = hasattr(mod, 'SHADOW_DESTROYS') and mod.SHADOW_DESTROYS.get('DeleteMsgPort') == ('MsgPort', 'm68k_msgport_destroy')
+    has_create = mod.SHADOW_CREATES.get('CreateMsgPort') == ('MsgPort', 'm68k_msgport_own')
+    has_destroy = mod.SHADOW_DESTROYS.get('DeleteMsgPort') == ('MsgPort', 'm68k_msgport_destroy')
     return has_create, has_destroy
 
 
@@ -119,6 +119,8 @@ def run(args, output):
         raise ValueError('M68K_PR_MSGPORT not found in m68kemu_offsets.h')
     # shadow_destroy() also removes the entry of a Screen's embedded Layer_Info
     m_scr_li = re.search(r'^\s*#define\s+M68K_SCR_LAYERINFO\s+(\d+)', offsets_src, re.M)
+    if not m_scr_li:
+        raise ValueError('M68K_SCR_LAYERINFO not found in m68kemu_offsets.h')
 
     shadow_field_macros = extract_regex(
         layouts_src,
@@ -150,9 +152,11 @@ def run(args, output):
         f'#define M68KEMU_MAX_SHADOWS {m_max_sh.group(1)}\n',
         f'#define M68KEMU_MAX_OWNED_PORTS {m_max_op.group(1)}\n',
         f'#define M68K_PR_MSGPORT {m_pr_mp.group(1)}\n',
-        f'#define M68K_SCR_LAYERINFO {m_scr_li.group(1)}\n' if m_scr_li else '',
+        f'#define M68K_SCR_LAYERINFO {m_scr_li.group(1)}\n',
         f'#define THUNKGEN_HAS_CREATEMSGPORT_OWN {1 if gen_has_create else 0}\n',
         f'#define THUNKGEN_HAS_DELETEMSGPORT_DESTROY {1 if gen_has_destroy else 0}\n',
+        *(extract_regex(offsets_src, rf'(?m)^#define\s+{name}\s+\d+\n', name, 'm68kemu_offsets.h')
+          for name in ('M68K_SCR_RASTPORT', 'M68K_SCR_VIEWPORT')),
     ]
 
     consts.extend(shadow_trap_definitions(intern_src, offsets_src))

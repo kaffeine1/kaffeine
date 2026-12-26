@@ -22,6 +22,7 @@
 #include <exec/lists.h>
 #include <graphics/layers.h>
 #include <intuition/intuition.h>
+#include <intuition/screens.h>
 #include <intuition/classes.h>
 #include <intuition/classusr.h>
 #include <intuition/gadgetclass.h>
@@ -59,7 +60,7 @@
 void *shadow_lookup(struct M68KEmuContext *ctx, ULONG m68k_addr);
 void  shadow_remove(struct M68KEmuContext *ctx, ULONG m68k_addr);
 ULONG shadow_register(struct M68KEmuContext *ctx, ULONG m68k_addr, void *native, UWORD type);
-ULONG m68k_window_shadow(struct M68KEmuContext *ctx, struct Window *w);
+ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w);
 
 #define SHADOW_BOBJ   31
 #define SHADOW_BCLASS 32
@@ -74,7 +75,9 @@ ULONG m68k_window_shadow(struct M68KEmuContext *ctx, struct Window *w);
 #define CL_ENTRY      8         /* cl_Dispatcher.h_Entry */
 #define CL_ID         28
 #define NODE_SIZE     16        /* struct Node, padded */
+#define G_SPECIALINFO 34
 #define G_GADGETID    38
+#define G_USERDATA    40
 
 /* kinds of class library: which functions it has after GetClass */
 enum { CK_PLAIN, CK_LAYOUT, CK_NODES, CK_NODES_N, CK_LISTBROWSER };
@@ -89,6 +92,16 @@ static ULONG native_to_m68k(struct M68KEmuContext *ctx, APTR native, UWORD type)
             (!type || ctx->shadow_map[i].type == type))
             return ctx->shadow_map[i].m68k_addr;
     return 0;
+}
+
+struct Gadget *m68k_gadget_object(struct M68KEmuContext *ctx, ULONG mo)
+{
+    for (UWORD i = 0; mo && i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == mo && ctx->shadow_map[i].type == SHADOW_BOBJ)
+            for (Class *cl = OCLASS(ctx->shadow_map[i].native_ptr); cl; cl = cl->cl_Super)
+                if (cl->cl_ID && !strcmp((const char *)cl->cl_ID, "gadgetclass"))
+                    return (struct Gadget *)ctx->shadow_map[i].native_ptr;
+    return NULL;
 }
 
 static struct M68KBoopsiObj *bobj_of(struct M68KEmuContext *ctx, ULONG m68k)
@@ -145,6 +158,11 @@ static struct M68KClassRec *class_rec(struct M68KEmuContext *ctx, Class *cl)
             return r;
     }
     return NULL;
+}
+
+BOOL m68k_object_of_program(struct M68KEmuContext *ctx, const void *o)
+{
+    return class_rec(ctx, OCLASS(o)) != NULL;
 }
 
 /* rootclass keeps no instance data and is no gadget: a 68k class built
@@ -207,10 +225,23 @@ static ULONG m68k_class_of(struct M68KEmuContext *ctx, Class *cl)
     return mc;
 }
 
-/* the m68k stand-in for a native object, made on first sight */
+/* The native StringInfo of a string gadget object, or NULL */
+static const struct StringInfo *string_info(Object *o)
+{
+    for (const Class *cl = OCLASS(o); cl; cl = cl->cl_Super)
+        if (cl->cl_ID && !strcmp((const char *)cl->cl_ID, "strgclass"))
+            return (const struct StringInfo *)((const struct Gadget *)o)->SpecialInfo;
+    return NULL;
+}
+
+/* The m68k stand-in for a native object, made on first sight. That of a
+   string gadget has a copy of the StringInfo and its two texts behind the
+   body. Without a record for the object, or memory for it, there is none. */
 static ULONG m68k_object_of(struct M68KEmuContext *ctx, Object *o)
 {
-    ULONG stub, mo, mc, body;
+    const struct StringInfo *si;
+    struct M68KBoopsiObj *b = NULL;
+    ULONG stub = 0, mo, mc, body, size, chars = 0;
     int i;
 
     if (!o)
@@ -219,9 +250,22 @@ static ULONG m68k_object_of(struct M68KEmuContext *ctx, Object *o)
         return mo;
     mc = m68k_class_of(ctx, OCLASS(o));
     body = class_body(ctx, OCLASS(o));
-    if (!(stub = M68KEmu_HeapAlloc(ctx, O_HEADER + body, MEMF_CLEAR)))
+    for (i = 0; i < M68KEMU_MAX_BOBJS && !b; i++)
+        if (!ctx->bobjs[i].m68k)
+            b = &ctx->bobjs[i];
+    size = O_HEADER + body;
+    if ((si = b ? string_info(o) : NULL))
+    {
+        chars = si->MaxChars > 0 ? si->MaxChars : 1;
+        const ULONG more = M68K_SIZEOF_STRINGINFO + 2 * gt_strinfo_stride(chars);
+        if ((stub = M68KEmu_HeapAlloc(ctx, size + more, MEMF_CLEAR)))
+            size += more;
+        else
+            si = NULL;
+    }
+    if (!stub && !(stub = M68KEmu_HeapAlloc(ctx, size, MEMF_CLEAR)))
         return 0;
-    memset(ctx->mem + stub, 0, O_HEADER + body);
+    memset(ctx->mem + stub, 0, size);
     mo = stub + O_HEADER;
     m68k_write32(ctx, mo - 4, mc);
     if (!shadow_register(ctx, mo, o, SHADOW_BOBJ))
@@ -229,14 +273,25 @@ static ULONG m68k_object_of(struct M68KEmuContext *ctx, Object *o)
         M68KEmu_HeapFree(ctx, stub, 0);
         return 0;
     }
-    for (i = 0; i < M68KEMU_MAX_BOBJS; i++)
-        if (!ctx->bobjs[i].m68k)
+    if (b)
+    {
+        memset(b, 0, sizeof(*b));
+        b->m68k = mo;
+        b->native = o;
+        if (si)
         {
-            memset(&ctx->bobjs[i], 0, sizeof(ctx->bobjs[i]));
-            ctx->bobjs[i].m68k = mo;
-            ctx->bobjs[i].native = o;
-            break;
+            b->strinfo = mo + body;
+            b->strinfo_chars = (UWORD)chars;
+            if (ctx->strinfo_top <= b - ctx->bobjs) ctx->strinfo_top = (UWORD)(b - ctx->bobjs + 1);
+            b->str_class = OCLASS(o);
+            b->str_info = (APTR)si;
+            b->str_buffer = si->Buffer;
+            b->str_undo = si->UndoBuffer;
+            /* Only here: the program can store there itself later. */
+            m68k_write32(ctx, mo + G_SPECIALINFO, b->strinfo);
+            m68k_string_object_out(ctx, b);
         }
+    }
     return mo;
 }
 
@@ -252,6 +307,7 @@ static void sync_gadget(struct M68KEmuContext *ctx, ULONG mo, Object *o)
     m68k_write16(ctx, mo + 10, (UWORD)g->Height);
     m68k_write16(ctx, mo + 12, g->Flags);
     m68k_write16(ctx, mo + G_GADGETID, g->GadgetID);
+    m68k_string_object_out(ctx, bobj_of(ctx, mo));
 }
 
 /* RDT1: what a datatype object's attributes were shown as goes with it:
@@ -345,6 +401,33 @@ static BOOL object_dispose_active(const struct M68KTaskState *ts, APTR object)
         if (ts->msgstack[i].obj == object && ((Msg)ts->msgstack[i].native)->MethodID == OM_DISPOSE)
             return TRUE;
     return FALSE;
+}
+
+/* The stand-in of an object that its constructor has just returned. If one
+   is known for this address already, its object died without the bridge
+   seeing it, as the members of a disposed group do, and it goes first. An
+   object of a 68k class can have got its stand-in while it was being
+   built: that one names the object's class, and stays. The memory of a
+   stand-in whose 68k destructor still runs is left to that destructor.
+   made: the class of the new object if a 68k class constructed it, else
+   NULL. A 68k class can answer with a live object of another class, which
+   the program got from a constructor of its own: that one is known. */
+static ULONG m68k_object_new(struct M68KEmuContext *ctx, Object *o, Class *made)
+{
+    ULONG mo = o ? native_to_m68k(ctx, o, SHADOW_BOBJ) : 0;
+
+    if (mo && (!made || OCLASS(o) == made))
+    {
+        struct M68KClassRec *rec = class_rec(ctx, OCLASS(o));
+
+        if (!rec || m68k_read32(ctx, mo - 4) != rec->m68k)
+        {
+            forget_object(ctx, mo);
+            if (!object_dispose_active(m68k_ts(ctx), o))
+                M68KEmu_HeapFree(ctx, mo - O_HEADER, 0);
+        }
+    }
+    return m68k_object_of(ctx, o);
 }
 
 /* a native value read back by the program */
@@ -740,6 +823,10 @@ static void native_hook_tags(struct M68KEmuContext *ctx, struct TagItem *tags, B
             if (data != (IPTR)LAYERS_NOBACKFILL)
                 ti->ti_Data = (IPTR)LAYERS_BACKFILL;
             break;
+        case PGA_DisplayHook:
+        case SA_AlphaPreCompositingHook:
+            if (!data) break;   /* NULL clears the compositor hook */
+            /* fall through */
         case STRINGA_EditHook:
         case WINDOW_IDCMPHook:
             ti->ti_Tag = TAG_IGNORE;
@@ -934,6 +1021,18 @@ static struct TagItem *tags_in(struct M68KEmuContext *ctx, ULONG mtags, ULONG mo
         case ICA_TARGET:
             if (raw == ICTARGET_IDCMP) ti->ti_Data = (IPTR)ICTARGET_IDCMP;
             break;
+        /* An address in program memory is the program's hook. An old shadow
+           entry there must not make it look native when native_hook_tags()
+           sees a forwarded list. */
+        case WA_BackFill:
+        case GA_BackFill:
+        case PGA_DisplayHook:
+        case SA_AlphaPreCompositingHook:
+        case STRINGA_EditHook:
+        case WINDOW_IDCMPHook:
+            if (raw > 1 && raw < ctx->mem_size)
+                ti->ti_Data = (IPTR)m68k_to_host(ctx, raw);
+            break;
         }
     }
     if (!ctx->tags_keep_guest)
@@ -960,7 +1059,8 @@ static struct TagItem *object_tags_in(struct M68KEmuContext *ctx, ULONG mtags, U
    predecessor for the duration of construction, in the same tag position. */
 struct GadgetHead
 {
-    ULONG addr;
+    ULONG addr;                   /* the program's predecessor */
+    struct ExtGadget *native;     /* what the class links the new gadget to */
     struct ExtGadget previous;
 };
 
@@ -978,6 +1078,7 @@ static BOOL previous_in(struct M68KEmuContext *ctx, ULONG p, struct TagItem *t,
     ULONG guard = 0;
 
     head->addr = 0;
+    head->native = NULL;
     if (!t)
         return !p;
     for (; t->ti_Tag != TAG_DONE; t++, p += 8)
@@ -994,30 +1095,77 @@ static BOOL previous_in(struct M68KEmuContext *ctx, ULONG p, struct TagItem *t,
         if (mapped)
         {
             t->ti_Data = (IPTR)mapped;
+            if (head->native != &head->previous)
+            {
+                head->addr = addr;
+                head->native = (struct ExtGadget *)mapped;
+            }
             continue;
         }
-        if (head->addr || !head_in_ram(ctx, addr) || !!shadow_lookup(ctx, addr))
+        if (head->native == &head->previous || !head_in_ram(ctx, addr) || !!shadow_lookup(ctx, addr))
             return FALSE;
         next = m68k_read32(ctx, addr);
         head->previous.NextGadget = (struct ExtGadget *)shadow_typed(ctx, next, SHADOW_BOBJ);
         if (next && !head->previous.NextGadget)
             return FALSE;
         head->addr = addr;
+        head->native = &head->previous;
         t->ti_Data = (IPTR)&head->previous;
     }
     return TRUE;
 }
 
+/* Splice the program's links as the class did the native ones. An inner
+   OM_NEW of a 68k class can have done it already. */
 static void previous_out(struct M68KEmuContext *ctx, const struct GadgetHead *head,
                          ULONG mo, Object *o)
 {
     struct ExtGadget *g = (struct ExtGadget *)o;
 
-    if (mo && head->addr && head->previous.NextGadget == g)
+    if (mo && head->native && head->native->NextGadget == g && m68k_read32(ctx, head->addr) != mo)
     {
-        m68k_write32(ctx, mo, native_to_m68k(ctx, g->NextGadget, SHADOW_BOBJ));
+        m68k_write32(ctx, mo, m68k_read32(ctx, head->addr));
         m68k_write32(ctx, head->addr, mo);
     }
+}
+
+/* GA_UserData is the program's own value. Its gadget structure gets it as it
+   was given, once the class has taken it. A program can also store there by
+   itself, so nothing else writes the field, and a store made by a 68k class
+   during the call stays. */
+struct GadgetUserData
+{
+    BOOL given;
+    ULONG value;
+    APTR native;                  /* what the class was given for it */
+    ULONG before;                 /* the field before the call */
+};
+
+/* mo is 0 when the object is still to be made. */
+static void user_data_in(struct M68KEmuContext *ctx, ULONG p, const struct TagItem *t, ULONG mo,
+                         struct GadgetUserData *user)
+{
+    ULONG guard = 0;
+
+    user->given = FALSE;
+    user->before = 0;
+    for (; t && t->ti_Tag != TAG_DONE && (p = m68k_tag_item(ctx, p, &guard)); t++, p += 8)
+        if (t->ti_Tag == GA_UserData)
+        {
+            user->given = TRUE;
+            user->value = m68k_read32(ctx, p + 4);
+            user->native = (APTR)t->ti_Data;
+        }
+    if (user->given && m68k_gadget_object(ctx, mo))
+        user->before = m68k_read32(ctx, mo + G_USERDATA);
+}
+
+static void user_data_out(struct M68KEmuContext *ctx, const struct GadgetUserData *user, ULONG mo)
+{
+    const struct Gadget *g = user->given ? m68k_gadget_object(ctx, mo) : NULL;
+
+    if (g && g->UserData == user->native && m68k_read32(ctx, mo + G_USERDATA) == user->before)
+        m68k_write32(ctx, mo + G_USERDATA, user->value);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1033,7 +1181,8 @@ static ULONG attr_out(struct M68KEmuContext *ctx, ULONG mo, ULONG attr, IPTR v)
     case WINDOW_Window:
         if (!v) return 0;
         buf = native_to_m68k(ctx, (APTR)v, 1);
-        return buf ? buf : m68k_window_shadow(ctx, (struct Window *)v);
+        /* The class keeps a window that could not be copied. */
+        return buf ? buf : setup_window_shadow(ctx, (struct Window *)v);
     case STRINGA_TextVal:
         if (!v || !b) return 0;
         if ((buf = obj_buffer(ctx, mo, &b->strbuf, &b->strsize, strlen((char *)v) + 1)))
@@ -1279,6 +1428,9 @@ static BOOL window_close_prepare(struct M68KEmuContext *ctx, ULONG mo, Object *o
             return FALSE;
         }
 
+        /* The class takes its gadgets out of the window before it closes it. */
+        if (method != OM_DISPOSE)
+            m68k_string_objects_out(ctx, w);
         if (!m68k_window_detach(ctx, w, window_closes_next(ctx, next, o, method),
                                 &closed->port, &closed->kept))
             return FALSE;
@@ -1431,8 +1583,12 @@ static IPTR do_method(struct M68KEmuContext *ctx, ULONG mo, Object *o, ULONG mms
     case OM_UPDATE:
     {
         struct TagItem *t = object_tags_in(ctx, m68k_read32(ctx, mmsg + 4), mo, OCLASS(o));
+        struct GadgetUserData user;
+        user_data_in(ctx, m68k_read32(ctx, mmsg + 4), t, mo, &user);
         r = win ? SetGadgetAttrsA((struct Gadget *)o, win, req, t) : SetAttrsA(o, t);
         FreeVec(t);
+        user_data_out(ctx, &user, mo);
+        m68k_string_object_out(ctx, bobj_of(ctx, mo));
         break;
     }
     case OM_GET:
@@ -1448,6 +1604,7 @@ static IPTR do_method(struct M68KEmuContext *ctx, ULONG mo, Object *o, ULONG mms
         {
             if (r)
             {
+                m68k_gadget_detach(ctx, mo, o);
                 DisposeObject(o);
                 if (window_close_finish(ctx, &closed))
                     finish_object_dispose(ctx, mo, o);
@@ -1487,7 +1644,7 @@ static IPTR do_method(struct M68KEmuContext *ctx, ULONG mo, Object *o, ULONG mms
                     g->LeftEdge, g->TopEdge, g->Width, g->Height, g->Flags, g->Activation, g->GadgetType, (unsigned long)hit);
             }
         }
-        r = w ? (mw ? mw : m68k_window_shadow(ctx, w)) : 0;
+        r = w ? (mw ? mw : setup_window_shadow(ctx, w)) : 0;
         return r;
     }
     case WM_HANDLEINPUT:
@@ -1497,6 +1654,20 @@ static IPTR do_method(struct M68KEmuContext *ctx, ULONG mo, Object *o, ULONG mms
         r = DoMethod(o, WM_HANDLEINPUT, &code);
         if (mcode)
             m68k_write16(ctx, mcode, (UWORD)code);
+        /* The user may have typed in a string gadget of the window. A hook
+           of the program can have disposed the object meanwhile. The class
+           knows the window, also if the program never asked for it. */
+        if (shadow_lookup(ctx, mo) == o)
+        {
+            Class *cl = OCLASS(o);
+            IPTR value = 0;
+            struct opGet get = { OM_GET, WINDOW_Window, &value };
+
+            while (cl && (!cl->cl_ID || strcmp((const char *)cl->cl_ID, "window.class")))
+                cl = cl->cl_Super;
+            if (cl && CoerceMethodA(cl, o, (Msg)&get))
+                m68k_string_objects_out(ctx, (const struct Window *)value);
+        }
         return (ULONG)r;
     }
     case WM_NEWPREFS:
@@ -1616,8 +1787,10 @@ static IPTR thunk_boopsi_dispatch(struct M68KEmuContext *ctx, void *cpu)
         native_super_list(ctx, super, nmsg);
         r = CoerceMethodA(super, no, nmsg);
         window_super_finish(ctx, mo, no, method, &closed);
+        if (method == OM_SET || method == OM_UPDATE)
+            m68k_string_object_out(ctx, bobj_of(ctx, mo));
         if (method == OM_NEW)
-            return m68k_object_of(ctx, (Object *)r);
+            return m68k_object_new(ctx, (Object *)r, class_rec(ctx, super) ? (Class *)no : NULL);
         return (ULONG)r;
     }
     /* a 68k dispatcher's own method for a superclass of the object's class */
@@ -1642,6 +1815,7 @@ static IPTR thunk_boopsi_dispatch(struct M68KEmuContext *ctx, void *cpu)
                 struct opUpdate m;
                 struct TagItem *t;
                 struct GadgetHead head;
+                struct GadgetUserData user;
                 ULONG mtags = m68k_read32(ctx, mmsg + 4);
 
                 if (!no)
@@ -1652,6 +1826,7 @@ static IPTR thunk_boopsi_dispatch(struct M68KEmuContext *ctx, void *cpu)
                     FreeVec(t);
                     return 0;
                 }
+                user_data_in(ctx, mtags, t, id == OM_NEW ? 0 : mo, &user);
 
                 m.MethodID = id;
                 m.opu_AttrList = t;
@@ -1661,9 +1836,15 @@ static IPTR thunk_boopsi_dispatch(struct M68KEmuContext *ctx, void *cpu)
                 FreeVec(t);
                 if (id == OM_NEW && r)
                 {
-                    mo = m68k_object_of(ctx, (Object *)r);
+                    mo = m68k_object_new(ctx, (Object *)r, class_rec(ctx, super) ? (Class *)no : NULL);
                     previous_out(ctx, &head, mo, (Object *)r);
+                    user_data_out(ctx, &user, mo);
                     return mo;
+                }
+                if (id != OM_NEW && id != OM_NOTIFY)
+                {
+                    user_data_out(ctx, &user, mo);
+                    m68k_string_object_out(ctx, bobj_of(ctx, mo));
                 }
                 return (ULONG)r;
             }
@@ -1695,6 +1876,7 @@ static IPTR thunk_boopsi_dispatch(struct M68KEmuContext *ctx, void *cpu)
                     struct WindowClose closed = {0};
                     if (!window_close_method(ctx, mo, no, id, super, &closed))
                         return 0;
+                    m68k_gadget_detach(ctx, mo, no);
                     CoerceMethod(super, no, OM_DISPOSE);
                     if (window_close_finish(ctx, &closed))
                         finish_object_dispose(ctx, mo, no);
@@ -2002,6 +2184,7 @@ static IPTR thunk_dt_NewDTObjectA(struct M68KEmuContext *ctx, void *cpu)
     ULONG mname = THUNK_D(0), mo;
     struct M68KBoopsiObj *b;
     struct GadgetHead head;
+    struct GadgetUserData user;
     struct TagItem *t;
     ULONG source_type;
     APTR name;
@@ -2031,12 +2214,13 @@ static IPTR thunk_dt_NewDTObjectA(struct M68KEmuContext *ctx, void *cpu)
         FreeVec(t);
         return 0;
     }
+    user_data_in(ctx, THUNK_A(0), t, 0, &user);
     native_bitmap_tags(ctx, t);
     o = (Object *)NewDTObjectA(name, t);
     FreeVec(t);
     if (!o)
         return 0;
-    if (!(mo = m68k_object_of(ctx, o)) || !(b = bobj_of(ctx, mo)))
+    if (!(mo = m68k_object_new(ctx, o, NULL)) || !(b = bobj_of(ctx, mo)))
     {
         DisposeDTObject(o);
         if (mo)
@@ -2049,6 +2233,7 @@ static IPTR thunk_dt_NewDTObjectA(struct M68KEmuContext *ctx, void *cpu)
     b->dt_object = TRUE;
     sync_gadget(ctx, mo, o);
     previous_out(ctx, &head, mo, o);
+    user_data_out(ctx, &user, mo);
     return mo;
 }
 
@@ -2065,6 +2250,7 @@ static IPTR thunk_dt_DisposeDTObject(struct M68KEmuContext *ctx, void *cpu)
             DisposeDTObject(o);
         return 0;
     }
+    m68k_gadget_detach(ctx, mo, b->native);
     DisposeDTObject((Object *)b->native);
     forget_object(ctx, mo);
     M68KEmu_HeapFree(ctx, mo - O_HEADER, 0);
@@ -2102,8 +2288,10 @@ static IPTR thunk_dt_SetDTAttrsA(struct M68KEmuContext *ctx, void *cpu)
     struct TagItem *t = m68k_to_native_taglist(ctx, THUNK_A(3));
     struct Window *win = (struct Window *)m68k_to_host_or_shadow(ctx, THUNK_A(1));
     struct Requester *req = (struct Requester *)m68k_to_host_or_shadow(ctx, THUNK_A(2));
+    struct GadgetUserData user;
     IPTR r = 0;
 
+    user_data_in(ctx, THUNK_A(3), t, mo, &user);
     if (b && t)
     {
         int k = 0;
@@ -2119,6 +2307,7 @@ static IPTR thunk_dt_SetDTAttrsA(struct M68KEmuContext *ctx, void *cpu)
         if (!class_rec(ctx, OCLASS(o)))
             native_bitmap_tags(ctx, t);
         r = SetDTAttrsA(o, win, req, t);
+        user_data_out(ctx, &user, mo);
     }
     FreeVec(t);
     return r;
@@ -2254,6 +2443,7 @@ IPTR m68k_NewObjectA(struct M68KEmuContext *ctx, void *cpu)
     struct M68KClassRec *rec;
     Class *req;
     struct GadgetHead head;
+    struct GadgetUserData user;
 
     boopsi_init(ctx);
     if (THUNK_A(0) && !cl)
@@ -2275,6 +2465,7 @@ IPTR m68k_NewObjectA(struct M68KEmuContext *ctx, void *cpu)
         keep_discard(ctx, stashed);
         return 0;
     }
+    user_data_in(ctx, THUNK_A(2), t, 0, &user);
     if (rec)
     {
         ts->gnewstack[ts->gnew_count].cl = req;
@@ -2314,7 +2505,7 @@ IPTR m68k_NewObjectA(struct M68KEmuContext *ctx, void *cpu)
         }
         return 0;
     }
-    mo = m68k_object_of(ctx, o);
+    mo = m68k_object_new(ctx, o, rec ? req : NULL);
     if (!mo)
     {
         DisposeObject(o);
@@ -2324,6 +2515,7 @@ IPTR m68k_NewObjectA(struct M68KEmuContext *ctx, void *cpu)
     keep_adopt(ctx, stashed, mo);
     sync_gadget(ctx, mo, o);
     previous_out(ctx, &head, mo, o);
+    user_data_out(ctx, &user, mo);
     return mo;
 }
 
@@ -2337,6 +2529,7 @@ IPTR m68k_DisposeObject(struct M68KEmuContext *ctx, void *cpu)
         struct WindowClose closed = {0};
         if (!window_close_method(ctx, mo, o, OM_DISPOSE, OCLASS(o), &closed))
             return 0;
+        m68k_gadget_detach(ctx, mo, o);
         DisposeObject(o);
         if (window_close_finish(ctx, &closed))
             finish_object_dispose(ctx, mo, o);
@@ -2356,15 +2549,18 @@ IPTR m68k_SetAttrsA(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG mo = THUNK_A(0);
     Object *o = shadow_lookup(ctx, mo);
+    struct GadgetUserData user;
     struct TagItem *t;
     IPTR r;
     if (!o)
         return (guest_owned(ctx, mo) || guest_in_new(ctx, mo))
             ? guest_method(ctx, mo, OM_SET, THUNK_A(1), 0) : 0;
     t = object_tags_in(ctx, THUNK_A(1), mo, OCLASS(o));
+    user_data_in(ctx, THUNK_A(1), t, mo, &user);
     r = SetAttrsA(o, t);
     FreeVec(t);
     sync_gadget(ctx, mo, o);
+    user_data_out(ctx, &user, mo);
     return (ULONG)r;
 }
 
@@ -2385,13 +2581,16 @@ IPTR m68k_SetGadgetAttrsA(struct M68KEmuContext *ctx, void *cpu)
     ULONG mo = THUNK_A(0);
     Object *o = shadow_lookup(ctx, mo);
     struct Window *w = THUNK_A(1) ? shadow_lookup(ctx, THUNK_A(1)) : NULL;
+    struct GadgetUserData user;
     struct TagItem *t;
     IPTR r;
     if (!o) return 0;
     t = object_tags_in(ctx, THUNK_A(3), mo, OCLASS(o));
+    user_data_in(ctx, THUNK_A(3), t, mo, &user);
     r = SetGadgetAttrsA((struct Gadget *)o, w, NULL, t);
     FreeVec(t);
     sync_gadget(ctx, mo, o);
+    user_data_out(ctx, &user, mo);
     return (ULONG)r;
 }
 
@@ -2780,7 +2979,7 @@ static BOOL method_ginfo(struct M68KEmuContext *ctx, ULONG field, struct GadgetI
     m68k_write32(ctx, m, native_to_m68k(ctx, gi->gi_Screen, 0));
     m68k_write32(ctx, m + 4, native_to_m68k(ctx, gi->gi_Window, M68K_SHADOW_WINDOW));
     m68k_write32(ctx, m + 8, native_to_m68k(ctx, gi->gi_Requester, 0));
-    m68k_write32(ctx, m + 16, native_to_m68k(ctx, gi->gi_Layer, M68K_SHADOW_LAYER));
+    m68k_write32(ctx, m + 16, m68k_layer_pair(ctx, gi->gi_Layer));
     m68k_write16(ctx, m + 20, gi->gi_Domain.Left);
     m68k_write16(ctx, m + 22, gi->gi_Domain.Top);
     m68k_write16(ctx, m + 24, gi->gi_Domain.Width);
@@ -2889,6 +3088,8 @@ AROS_UFH3(static IPTR, m68k_class_hook,
     ULONG regs[15] = { 0 };
     struct MethodShadows shadows = { 0 };
 
+    if (ts && msg->MethodID == OM_DISPOSE)
+        m68k_gadget_detach(ctx, native_to_m68k(ctx, o, SHADOW_BOBJ), o);
     /* only the program's own tasks run its code; from elsewhere (an input
        handler rendering a gadget) the superclass does the work */
     if (!ts || !entry || ts->msgdepth >= 16 ||
@@ -2980,7 +3181,7 @@ AROS_UFH3(static IPTR, m68k_class_hook,
 /* intuition -678: MakeClass(A0=classID, A1=superClassID, A2=superClassPtr, D0=instSize, D1=flags) */
 IPTR m68k_MakeClass(struct M68KEmuContext *ctx, void *cpu)
 {
-    ULONG mid = THUNK_A(0), msid = THUNK_A(1), size = THUNK_D(0), mc;
+    ULONG mid = THUNK_A(0), msid = THUNK_A(1), size = (UWORD)THUNK_D(0), mc;
     Class *super = THUNK_A(2) ? shadow_lookup(ctx, THUNK_A(2)) : NULL, *cl;
     struct M68KClassRec *rec;
     char *id = NULL;

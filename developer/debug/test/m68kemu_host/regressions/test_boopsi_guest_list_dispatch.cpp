@@ -76,6 +76,7 @@ static TagItem *NextTagItem(TagItem **tp)
 struct Hook { void *h_Entry; void *h_Data; };
 struct IClass { Hook cl_Dispatcher; IClass *cl_Super; const char *cl_ID; ULONG m68k; };
 typedef struct IClass Class;
+struct Gadget { APTR UserData; };
 struct _Object { void *o_Node[2]; Class *o_Class; };
 typedef struct _Object Object;
 typedef struct { ULONG MethodID; } *Msg;
@@ -179,6 +180,7 @@ static M68KClassRec *class_rec(M68KEmuContext *, Class *cl)
 static ULONG m68k_class_of(M68KEmuContext *, Class *cl) { return cl ? cl->m68k : 0; }
 static std::map<void *, ULONG> standins;
 static ULONG m68k_object_of(M68KEmuContext *, Object *o) { auto i = standins.find(o); return i == standins.end() ? 0 : i->second; }
+static ULONG m68k_object_new(M68KEmuContext *c, Object *o, const Class *) { return m68k_object_of(c, o); }
 
 static int do_method_calls = 0;
 static ULONG last_do_method_mo = 0, last_do_method_id = 0;
@@ -192,12 +194,18 @@ static IPTR do_method(M68KEmuContext *c, ULONG mo, Object *, ULONG mmsg, Window 
 }
 
 static IPTR CoerceMethodA(Class *, APTR, Msg) { return 0; }
-static IPTR CoerceMethod(Class *, APTR, ULONG) { return 0; }
+/* the object last taken out of its window, and whether a class had run by then */
+static ULONG detached;
+static unsigned detaches, superclass_runs, runs_at_detach;
+static void m68k_gadget_detach(M68KEmuContext *, ULONG mo, APTR) { detached = mo; detaches++; runs_at_detach = superclass_runs; }
+static IPTR CoerceMethod(Class *, APTR, ULONG) { superclass_runs++; return 0; }
 static IPTR DoSuperMethodA(Class *, Object *, Msg) { return 0; }
 static void DisposeObject(Object *) {}
 static void keep_discard(M68KEmuContext *, UWORD) {}
 static void keep_adopt(M68KEmuContext *, UWORD, ULONG) {}
 static void sync_gadget(M68KEmuContext *, ULONG, Object *) {}
+#define m68k_string_object_out(ctx, b) ((void)0)   /* under test in guest-objects */
+static Gadget *m68k_gadget_object(M68KEmuContext *, ULONG) { return nullptr; }   /* no gadgets here */
 static void forget_object(M68KEmuContext *, ULONG mo) { remove_shadow(mo); }
 /* This fixture supplies no projected bitmaps. */
 static void native_bitmap_tags(M68KEmuContext *, TagItem *) {}
@@ -817,17 +825,20 @@ int main()
     Msg msg = reinterpret_cast<Msg>(&native_dispose);
     dispatchers[0x10100] = [&](const ULONG *r) -> ULONG {
         CHECK(r[10] == owned && r32(r[9]) == OM_DISPOSE);
+        CHECK(detached == owned && !superclass_runs);
         CHECK(call_boopsi_dispatch(0x0d00, dispose_msg, owned) == 0);
         CHECK(shadow_lookup(&ctx, owned));
         return 0;
     };
     dispatchers[0x10000] = [&](const ULONG *r) -> ULONG {
         CHECK(r[10] == owned && r32(r[9]) == OM_DISPOSE);
+        CHECK(detached == owned && !superclass_runs);
         m68k_class_hook(&group_cl->cl_Dispatcher, &disposable, msg);
         CHECK(shadow_lookup(&ctx, owned));
         return 0;
     };
     freed_blocks.clear();
+    superclass_runs = 0;
     m68k_class_hook(&child_cl->cl_Dispatcher, &disposable, msg);
     CHECK(!shadow_lookup(&ctx, owned));
     CHECK(freed_blocks.size() == 3 && freed_blocks.back() == owned - O_HEADER);
@@ -837,7 +848,9 @@ int main()
     /* An explicit superclass method can also enter without a guest frame. */
     add_shadow(owned, &disposable, SHADOW_BOBJ);
     freed_blocks.clear();
+    detached = superclass_runs = 0;
     CHECK(call_boopsi_dispatch(0x0d00, dispose_msg, owned) == 0);
+    CHECK(detached == owned && superclass_runs == 1 && !runs_at_detach);
     CHECK(!shadow_lookup(&ctx, owned));
     CHECK(freed_blocks.size() == 1 && freed_blocks.back() == owned - O_HEADER);
 

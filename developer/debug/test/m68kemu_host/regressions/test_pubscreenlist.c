@@ -20,6 +20,8 @@ typedef const char *CONST_STRPTR;
 #define MEMF_CLEAR (1UL << 16)
 #define PSNF_PRIVATE (1 << 0)
 #define M68K_SHADOW_SCREEN 5
+#define TRUE 1
+#define FALSE 0
 #define COPY_ADDR 0x400
 #define SCREEN_ADDR 0x500
 #define OWN_ADDR 0x580
@@ -58,6 +60,12 @@ static struct Screen screens[NUM_SCREENS];
 static struct PubScreenNode *native_nodes;
 static unsigned num_native_nodes;
 static int visitors[NUM_SCREENS];
+static int bars[NUM_SCREENS];
+static void screen_bar_ref(struct M68KEmuContext *ctx, const struct Screen *scr, BOOL hold)
+{
+    (void)ctx;
+    bars[scr - screens] += hold ? 1 : -1;
+}
 static unsigned locks, unlocks, frees, allocs, bad_free;
 static unsigned screen_locks, screen_unlocks, locked_inside_list, creates;
 static struct Screen *replacement;
@@ -84,7 +92,7 @@ static struct Screen *LockPubScreen(CONST_STRPTR name)
     }
     return NULL;
 }
-static void UnlockPubScreen(CONST_STRPTR name, struct Screen *scr)
+static void UnlockPubScreen(const UBYTE *name, const struct Screen *scr)
 {
     screen_unlocks++;
     if (!name && scr)
@@ -174,7 +182,7 @@ static ULONG copy_node(struct M68KEmuContext *ctx, unsigned i)
 static BOOL no_visitors(void)
 {
     for (unsigned i = 0; i < NUM_SCREENS; i++)
-        if (visitors[i])
+        if (visitors[i] || bars[i])
             return 0;
     return 1;
 }
@@ -283,6 +291,7 @@ int main(void)
 
         /* the program ends while it holds the list */
         CHECK(dispatch(&ctx, 522) == COPY_ADDR && visitors[4] == 1 && visitors[5] == 1);
+        CHECK(bars[4] == 1 && bars[5] == 1);
         CHECK(TEARDOWN_RELEASES);
         m68k_pubscreen_list_release(&ctx);
         CHECK(no_visitors() && !ctx.num_pubscreen_locked);

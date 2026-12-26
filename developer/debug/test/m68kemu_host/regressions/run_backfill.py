@@ -25,7 +25,7 @@ def prepare(root, output):
         (native / 'utility/tagitem.h', r'TAG_(DONE|IGNORE|MORE|SKIP|USER)'),
         (native / 'exec/memory.h', r'MEMF_(ANY|CLEAR)|MEMB_CLEAR'),
         (native / 'exec/nodes.h', r'NT_MSGPORT'),
-        (native / 'intuition/intuition.h', r'WA_\w+|IDCMP_\w+'),
+        (native / 'intuition/intuition.h', r'WA_\w+|IDCMP_\w+|WFLG_GIMMEZEROZERO'),
         (native / 'intuition/screens.h', r'SA_\w+|CUSTOMSCREEN|CUSTOMBITMAP'),
         (native / 'graphics/layers.h', r'LAYERS_(NO)?BACKFILL'),
         (native / 'graphics/gfx.h', r'BMA_DEPTH'),
@@ -61,7 +61,9 @@ def prepare(root, output):
     parts.extend(extract_function(thunks, name) for name in (
         'shadow_register', 'shadow_lookup', 'shadow_remove', 'grow_of',
         'newwindow_tags', 'window_tags_from_m68k', 'window_userport_in',
-        'window_userport_sync', 'setup_window_shadow', 'm68k_window_shadow', 'program_window_shadow',
+        'child_window_copy', 'layer_bounds_out',
+        'window_userport_sync', 'window_box_out', 'setup_window_shadow',
+        'm68k_window_shadow', 'program_window_shadow',
         'newscreen_in', 'open_screen'))
 
     # The library installs this manual table. Dispatch checks it before

@@ -89,12 +89,7 @@ typedef const char *CONST_STRPTR;
 #define AROS_ATOMIC_OR(a, b) ((a) |= (b))
 #define AROS_ATOMIC_AND(a, b) ((a) &= (b))
 #include "constants.inc"
-#ifndef M68K_NS_CUSTOMBITMAP
-#define M68K_NS_CUSTOMBITMAP 28
-#endif
-#ifndef M68K_SHADOW_SCREEN
 #define M68K_SHADOW_SCREEN 5
-#endif
 
 struct TagItem { IPTR ti_Tag; IPTR ti_Data; };
 struct ColorSpec { WORD ColorIndex; UWORD Red, Green, Blue; };
@@ -105,7 +100,8 @@ struct ColorMap;
 struct ViewPort { struct ColorMap *ColorMap; };
 struct RastPort { struct BitMap *BitMap; };
 struct Screen { WORD LeftEdge, TopEdge, Width, Height; UWORD Flags; STRPTR Title;
-                struct ViewPort ViewPort; struct RastPort RastPort; };
+                struct ViewPort ViewPort; struct RastPort RastPort;
+                struct Layer_Info { int unused; } LayerInfo; };
 struct Window { ULONG Flags; };
 struct M68KStructLayout { UWORD shadow_type; };
 struct Cpu { ULONG d[8], a[8]; };
@@ -118,7 +114,7 @@ struct M68KEmuContext {
     ULONG plane_base, plane_size, plane_bpr, plane_rows, plane_depth; APTR plane_screen;
     APTR cbm_screen; ULONG cbm_planes[8]; ULONG cbm_bpr, cbm_depth, cbm_width, cbm_height; ULONG cbm_copy;
     UWORD num_shadows;
-    struct { ULONG m68k_addr; void *native_ptr; UWORD type; } shadow_map[MAX_SHADOWS];
+    struct { ULONG m68k_addr; void *native_ptr; UWORD type; BOOL saved_addr_only; } shadow_map[MAX_SHADOWS];
 };
 
 static int failures;
@@ -278,9 +274,11 @@ static void shadow_destroy(struct M68KEmuContext *ctx, const struct M68KStructLa
             ctx->shadow_map[o++] = ctx->shadow_map[i];
     ctx->num_shadows = o;
 }
+static void m68k_sem_init(const struct M68KEmuContext *c, ULONG ss) {}
 static void m68k_screen_extras(struct M68KEmuContext *ctx, ULONG ms, struct Screen *s) {}
 static void note_screen_in_bases(struct M68KEmuContext *ctx, ULONG ms, BOOL opened) {}
 static void pens_forget(struct M68KEmuContext *ctx, struct ColorMap *cm) {}
+static void m68k_program_layers_dead(const struct M68KEmuContext *ctx, const struct Layer_Info *li) {}
 static void rp_state_out(struct M68KEmuContext *ctx, ULONG mrp, struct RastPort *rp, BOOL font) {}
 static ULONG m68k_next_tag(struct M68KEmuContext *ctx, ULONG *state)
 {

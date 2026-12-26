@@ -1226,6 +1226,15 @@ static void test_forced_servers(AROSMoira &cpu, ULONG low, ULONG high, ULONG own
         exec_irq(cpu, 174, source, low);
         cpu.sr = 0;
     }
+
+    /* the number is a word: the rest of D0 is an old value */
+    constexpr ULONG dirty = 0x12340000 | INTB_AUD0;
+    exec_irq(cpu, 168, dirty, low);
+    expect("AddIntServer reads the low word of D0", cpu.read16(0xDFF01C) & INTF_AUD0, INTF_AUD0);
+    exec_irq(cpu, 174, dirty, low);
+    expect("RemIntServer reads the low word of D0", cpu.read16(0xDFF01C) & INTF_AUD0, 0);
+    exec_irq(cpu, 162, dirty, owner);
+    expect("SetIntVector reads the low word of D0", exec_irq(cpu, 162, INTB_AUD0, 0), owner);
 }
 
 static void test_wait_audio(AROSMoira &cpu, ULONG source, ULONG server)

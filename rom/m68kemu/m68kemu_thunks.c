@@ -35,6 +35,7 @@
 #include <proto/asl.h>
 #include <proto/intuition.h>
 #include <proto/graphics.h>
+#include <proto/layers.h>
 #include <proto/cybergraphics.h>
 #include <proto/diskfont.h>
 #include <proto/keymap.h>
@@ -43,6 +44,7 @@
 #include <diskfont/diskfont.h>
 #include <diskfont/diskfonttag.h>
 #include <graphics/layers.h>
+#include <graphics/layersext.h>
 #include <graphics/scale.h>
 #include <graphics/sprite.h>
 #include <graphics/text.h>
@@ -51,6 +53,9 @@
 #include <intuition/gadgetclass.h>
 #include <intuition/screens.h>
 #include <intuition/imageclass.h>
+#include <datatypes/datatypesclass.h>
+#include <gadgets/clicktab.h>
+#include <gadgets/colorwheel.h>
 #include <intuition/intuitionbase.h>
 #include <libraries/asl.h>
 #include <graphics/displayinfo.h>
@@ -60,9 +65,14 @@
 #include "m68kemu_thunks.h"
 
 static ULONG gadget_m68k(struct M68KEmuContext *ctx, APTR native);
+static ULONG gadget_object_m68k(const struct M68KEmuContext *ctx, const struct Gadget *g);
+static BOOL window_has_gadget(const struct Window *w, const struct Gadget *g);
+static BOOL window_names_gadget(struct M68KEmuContext *ctx, ULONG mw, ULONG mg);
+static void gadget_state_out(struct M68KEmuContext *ctx, ULONG mg, const struct Gadget *g, ULONG class);
 static void gadgets_sync_back(struct M68KEmuContext *ctx);
 static void gt_strinfo_sync_one(struct M68KEmuContext *ctx, ULONG i);
 static struct Gadget *gadgets_from_m68k(struct M68KEmuContext *ctx, ULONG mg, LONG n);
+static ULONG gadget_index(const struct M68KEmuContext *ctx, const struct Gadget *g);
 static struct Image *image_from_m68k(struct M68KEmuContext *ctx, ULONG mi, int depth_left);
 static void image_free(struct Image *im);
 static void requesters_close_window(struct M68KEmuContext *ctx, ULONG mw);
@@ -74,6 +84,8 @@ static void menus_free(struct M68KEmuContext *ctx, struct Menu *m);
 static APTR gt_native_of(struct M68KEmuContext *ctx, ULONG m68k);
 extern const struct M68KThunkEntry m68kemu_thunks_intuition_manual[];
 extern const ULONG m68kemu_thunks_intuition_manual_count;
+extern const struct M68KThunkEntry m68kemu_thunks_layers_manual[];
+extern const ULONG m68kemu_thunks_layers_manual_count;
 extern const struct M68KThunkEntry m68kemu_thunks_graphics_manual[];
 extern const struct M68KThunkEntry m68kemu_thunks_gadtools_manual[];
 extern const ULONG m68kemu_thunks_gadtools_manual_count;
@@ -103,8 +115,11 @@ extern const ULONG m68kemu_thunks_iffparse_manual_count;
 ULONG shadow_register(struct M68KEmuContext *ctx, ULONG m68k_addr, void *native, UWORD type);
 void *shadow_lookup(struct M68KEmuContext *ctx, ULONG m68k_addr);
 void shadow_remove(struct M68KEmuContext *ctx, ULONG m68k_addr);
-static ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w);
-ULONG m68k_window_shadow(struct M68KEmuContext *ctx, struct Window *w);
+ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w);
+static void m68k_layer_refresh(struct M68KEmuContext *ctx, const struct Layer *layer);
+static BOOL m68k_layer_borrowed(const struct M68KEmuContext *ctx, ULONG ml);
+static void screen_bar_ref(struct M68KEmuContext *ctx, struct Screen *scr, BOOL hold);
+static ULONG m68k_window_shadow(struct M68KEmuContext *ctx, struct Window *w);
 static void rp_state_out(struct M68KEmuContext *ctx, ULONG mrp, struct RastPort *rp, BOOL font);
 IPTR m68k_NewObjectA(struct M68KEmuContext *ctx, void *cpu);
 IPTR m68k_MakeClass(struct M68KEmuContext *ctx, void *cpu);
@@ -177,6 +192,9 @@ ULONG M68KEmu_OpenLibrary(struct M68KEmuContext *ctx, const char *name)
             if (strcmp(name, "intuition.library") == 0) {
                 manual = m68kemu_thunks_intuition_manual;
                 manual_count = m68kemu_thunks_intuition_manual_count;
+            } else if (strcmp(name, "layers.library") == 0) {
+                manual = m68kemu_thunks_layers_manual;
+                manual_count = m68kemu_thunks_layers_manual_count;
             } else if (strcmp(name, "graphics.library") == 0) {
                 manual = m68kemu_thunks_graphics_manual;
                 manual_count = m68kemu_thunks_graphics_manual_count;
@@ -289,20 +307,20 @@ static IPTR thunk_exec_OldOpenLibrary(struct M68KEmuContext *ctx, void *cpu)
 /* -162: SetIntVector(D0=intNum, A1=interrupt) -> D0=previous interrupt */
 static IPTR thunk_exec_SetIntVector(struct M68KEmuContext *ctx, void *cpu)
 {
-    return m68k_chipset_set_int_vector(ctx, THUNK_D(0), THUNK_A(1));
+    return m68k_chipset_set_int_vector(ctx, (UWORD)THUNK_D(0), THUNK_A(1));
 }
 
 /* -168: AddIntServer(D0=intNum, A1=interrupt) */
 static IPTR thunk_exec_AddIntServer(struct M68KEmuContext *ctx, void *cpu)
 {
-    m68k_chipset_add_int_server(ctx, THUNK_D(0), THUNK_A(1));
+    m68k_chipset_add_int_server(ctx, (UWORD)THUNK_D(0), THUNK_A(1));
     return 0;
 }
 
 /* -174: RemIntServer(D0=intNum, A1=interrupt) */
 static IPTR thunk_exec_RemIntServer(struct M68KEmuContext *ctx, void *cpu)
 {
-    m68k_chipset_rem_int_server(ctx, THUNK_D(0), THUNK_A(1));
+    m68k_chipset_rem_int_server(ctx, (UWORD)THUNK_D(0), THUNK_A(1));
     return 0;
 }
 
@@ -2231,7 +2249,7 @@ static void grow_forget(struct M68KEmuContext *ctx, struct Window *w)
 }
 
 /* NewWindow fields as tags; title and screen strings point into m68k memory */
-static int newwindow_tags(struct M68KEmuContext *ctx, ULONG nw, struct TagItem *t)
+static int newwindow_tags(struct M68KEmuContext *ctx, ULONG nw, struct TagItem *t, BOOL gadgets)
 {
     ULONG m68k_title  = m68k_read32(ctx, nw + M68K_NW_TITLE);
     ULONG m68k_screen = m68k_read32(ctx, nw + M68K_NW_SCREEN);
@@ -2255,7 +2273,7 @@ static int newwindow_tags(struct M68KEmuContext *ctx, ULONG nw, struct TagItem *
     t[n].ti_Tag = WA_MinHeight; t[n++].ti_Data = (IPTR)(WORD)m68k_read16(ctx, nw + M68K_NW_MINHEIGHT);
     t[n].ti_Tag = WA_MaxWidth;  t[n++].ti_Data = m68k_read16(ctx, nw + M68K_NW_MAXWIDTH);
     t[n].ti_Tag = WA_MaxHeight; t[n++].ti_Data = m68k_read16(ctx, nw + M68K_NW_MAXHEIGHT);
-    if ((m68k_gadgets = m68k_read32(ctx, nw + M68K_NW_FIRSTGADGET)) && (g = gadgets_from_m68k(ctx, m68k_gadgets, -1)))
+    if (gadgets && (m68k_gadgets = m68k_read32(ctx, nw + M68K_NW_FIRSTGADGET)) && (g = gadgets_from_m68k(ctx, m68k_gadgets, -1)))
     {
         t[n].ti_Tag = WA_Gadgets; t[n++].ti_Data = (IPTR)g;
     }
@@ -2267,14 +2285,29 @@ static int newwindow_tags(struct M68KEmuContext *ctx, ULONG nw, struct TagItem *
     return n;
 }
 
+/* The program's address of the first gadget in the tags of a new window */
+static ULONG window_tags_gadget(struct M68KEmuContext *ctx, struct TagItem *tags)
+{
+    struct TagItem *ti = tags ? FindTagItem(WA_Gadgets, tags) : NULL;
+    struct Gadget *g = ti ? (struct Gadget *)ti->ti_Data : NULL;
+    ULONG i;
+
+    if (!g) return 0;
+    i = gadget_index(ctx, g);
+    return i < ctx->num_gadmap ? ctx->gadmap[i].m68k : gadget_object_m68k(ctx, g);
+}
+
 /* Only the program's OpenWindow and OpenWindowTagList vectors come here.
-   BOOPSI also uses m68k_window_shadow. The Window is registered first. */
-static ULONG program_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
+   BOOPSI uses setup_window_shadow. The Window is registered first. The
+   program's first gadget goes in the copy. */
+static ULONG program_window_shadow(struct M68KEmuContext *ctx, struct Window *w, ULONG first)
 {
     UWORD slot = ctx->num_shadows;
     ULONG mw = m68k_window_shadow(ctx, w);
     if (mw && slot < ctx->num_shadows && ctx->shadow_map[slot].m68k_addr == mw)
         ctx->shadow_map[slot].program_window = TRUE;
+    /* The gadgets keep the links the program gave them. */
+    if (mw && first) m68k_write32(ctx, mw + M68K_WIN_FIRSTGADGET, first);
     return mw;
 }
 
@@ -2286,7 +2319,7 @@ static IPTR thunk_intuition_OpenWindow(struct M68KEmuContext *ctx, void *cpu)
     struct Window *w;
 
     if (!nw) return 0;
-    newwindow_tags(ctx, nw, t);
+    newwindow_tags(ctx, nw, t, TRUE);
     classic_grow(ctx, t);
     w = OpenWindowTagList(NULL, t);
     grow_note(ctx, w);
@@ -2300,14 +2333,30 @@ static IPTR thunk_intuition_OpenWindow(struct M68KEmuContext *ctx, void *cpu)
             w->WScreen->WBorLeft, w->WScreen->WBorTop, w->WScreen->WBorRight, w->WScreen->WBorBottom,
             w->WScreen->BarHeight, w->WScreen->Font ? w->WScreen->Font->ta_YSize : -1);
     if (!w) return 0;
-    return (IPTR)program_window_shadow(ctx, w);
+    return (IPTR)program_window_shadow(ctx, w, window_tags_gadget(ctx, t));
 }
 
-/* Shared with native window classes. */
-ULONG m68k_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
+/* Close a window this bridge opened, with the size and image records
+   that the open calls made for it. */
+static void window_close_native(struct M68KEmuContext *ctx, struct Window *w)
+{
+    struct Image *check = w->CheckMark;
+    struct DrawInfo *dri = GetScreenDrawInfo(w->WScreen);
+    if (dri)
+    {
+        if (check == dri->dri_CheckMark) check = NULL;
+        FreeScreenDrawInfo(w->WScreen, dri);
+    }
+    grow_forget(ctx, w);
+    CloseWindow(w);
+    if (check) image_free(check);
+}
+
+/* For the open calls: a window that could not be copied is closed. */
+static ULONG m68k_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
 {
     ULONG mw = setup_window_shadow(ctx, w);
-    if (!mw) CloseWindow(w);
+    if (!mw) window_close_native(ctx, w);
     return mw;
 }
 
@@ -2351,24 +2400,100 @@ static void window_userport_sync(struct M68KEmuContext *ctx, ULONG mw, struct Wi
     }
 }
 
+/* The copy of the layer made for this window. The program can change WLayer
+   in its own copy of the window. */
+static ULONG window_layer_copy(struct M68KEmuContext *ctx, ULONG mw)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == mw)
+        {
+            ULONG ml = ctx->shadow_map[i].window_layer;
+            return ml && m68k_in_mem(ctx, ml, M68K_SIZEOF_LAYER_SHADOW) ? ml : 0;
+        }
+    return 0;
+}
+
+/* A window with a parent, or a layer copy of one. Its layer is placed in its
+   parent's layer, which nothing tells the bridge about later. The layer copy
+   has the bounds from the open, its port and a lock, and no refresh writes it
+   after that: newer values would not match the bounds. */
+static BOOL child_window_copy(const struct M68KEmuContext *ctx, ULONG addr)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == addr)
+            return ctx->shadow_map[i].child_window;
+    return FALSE;
+}
+
+static void layer_bounds_out(struct M68KEmuContext *ctx, ULONG ml, WORD left, WORD top, WORD right, WORD bottom)
+{
+    m68k_write16(ctx, ml + M68K_LAYER_BOUNDS, (UWORD)left);
+    m68k_write16(ctx, ml + M68K_LAYER_BOUNDS + 2, (UWORD)top);
+    m68k_write16(ctx, ml + M68K_LAYER_BOUNDS + 4, (UWORD)right);
+    m68k_write16(ctx, ml + M68K_LAYER_BOUNDS + 6, (UWORD)bottom);
+}
+
+/* The bounds of the window's layer, from the window's own fields: they are
+   in screen coordinates, and only the inner size of a GimmeZeroZero window
+   belongs to it. The layer itself is not read, as a window that the caller
+   may read can be the memory of one that closed. */
+static void window_layer_box_out(struct M68KEmuContext *ctx, ULONG mw, const struct Window *w)
+{
+    WORD left = w->LeftEdge, top = w->TopEdge, width = w->Width, height = w->Height;
+    ULONG ml = 0;
+
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == mw)
+            { ml = ctx->shadow_map[i].window_layer; break; }
+    if (!ml || !m68k_in_mem(ctx, ml, M68K_SIZEOF_LAYER_SHADOW) || child_window_copy(ctx, ml))
+        return;
+    if (w->Flags & WFLG_GIMMEZEROZERO)
+    {
+        left += w->BorderLeft;
+        top += w->BorderTop;
+        width = w->GZZWidth;
+        height = w->GZZHeight;
+    }
+    layer_bounds_out(ctx, ml, left, top, left + width - 1, top + height - 1);
+}
+
+/* Open and subsequent snapshots use the same outer size adjustment.
+   GZZ dimensions already describe the native inner area. */
+static void window_box_out(struct M68KEmuContext *ctx, ULONG mw, struct Window *w)
+{
+    WORD dw, dh;
+    if (!m68k_in_mem(ctx, mw, M68K_SIZEOF_WINDOW_SHADOW) || !m68k_write_allowed(ctx, mw))
+        return;
+    grow_of(ctx, w, &dw, &dh);
+    m68k_write16(ctx, mw + M68K_WIN_LEFTEDGE, (UWORD)w->LeftEdge);
+    m68k_write16(ctx, mw + M68K_WIN_TOPEDGE,  (UWORD)w->TopEdge);
+    m68k_write16(ctx, mw + M68K_WIN_WIDTH,    (UWORD)(w->Width - dw));
+    m68k_write16(ctx, mw + M68K_WIN_HEIGHT,   (UWORD)(w->Height - dh));
+    ctx->mem[mw + M68K_WIN_BORDERLEFT]   = w->BorderLeft;
+    ctx->mem[mw + M68K_WIN_BORDERTOP]    = w->BorderTop;
+    ctx->mem[mw + M68K_WIN_BORDERRIGHT]  = w->BorderRight;
+    ctx->mem[mw + M68K_WIN_BORDERBOTTOM] = w->BorderBottom;
+    m68k_write16(ctx, mw + M68K_WIN_GZZWIDTH,  (UWORD)w->GZZWidth);
+    m68k_write16(ctx, mw + M68K_WIN_GZZHEIGHT, (UWORD)w->GZZHeight);
+}
+
 /* 0 when the program's heap has no room: the window stays open then, for
    the caller to free as it was made */
-static ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
+ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
 {
     /* m68k Window shadow */
     ULONG mw = M68KEmu_HeapAlloc(ctx, M68K_SIZEOF_WINDOW_SHADOW, MEMF_CLEAR);
     if (!mw) return 0;
-    shadow_register(ctx, mw, w, M68K_SHADOW_WINDOW);
+    if (!shadow_register(ctx, mw, w, M68K_SHADOW_WINDOW))
+    {
+        M68KEmu_HeapFree(ctx, mw, M68K_SIZEOF_WINDOW_SHADOW);
+        return 0;
+    }
+    /* Intuition sets the parent at open only. */
+    ctx->shadow_map[ctx->num_shadows - 1].child_window = w->parent != NULL;
 
     /* Sync scalar fields */
-    m68k_write16(ctx, mw + M68K_WIN_LEFTEDGE, (UWORD)w->LeftEdge);
-    m68k_write16(ctx, mw + M68K_WIN_TOPEDGE,  (UWORD)w->TopEdge);
-    {
-        WORD dw, dh;
-        grow_of(ctx, w, &dw, &dh);
-        m68k_write16(ctx, mw + M68K_WIN_WIDTH,  (UWORD)(w->Width - dw));
-        m68k_write16(ctx, mw + M68K_WIN_HEIGHT, (UWORD)(w->Height - dh));
-    }
+    window_box_out(ctx, mw, w);
     m68k_write16(ctx, mw + M68K_WIN_MOUSEY,   (UWORD)w->MouseY);
     m68k_write16(ctx, mw + M68K_WIN_MOUSEX,   (UWORD)w->MouseX);
     m68k_write16(ctx, mw + M68K_WIN_MINWIDTH,  (UWORD)w->MinWidth);
@@ -2379,10 +2504,6 @@ static ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
     m68k_write32(ctx, mw + M68K_WIN_FLAGS_SYNC, w->Flags);
     m68k_write32(ctx, mw + M68K_WIN_IDCMPFLAGS, w->IDCMPFlags);
     m68k_write16(ctx, mw + M68K_WIN_REQCOUNT, (UWORD)w->ReqCount);
-    ctx->mem[mw + M68K_WIN_BORDERLEFT]   = w->BorderLeft;
-    ctx->mem[mw + M68K_WIN_BORDERTOP]    = w->BorderTop;
-    ctx->mem[mw + M68K_WIN_BORDERRIGHT]  = w->BorderRight;
-    ctx->mem[mw + M68K_WIN_BORDERBOTTOM] = w->BorderBottom;
     ctx->mem[mw + M68K_WIN_PTRHEIGHT] = w->PtrHeight;
     ctx->mem[mw + M68K_WIN_PTRWIDTH]  = w->PtrWidth;
     ctx->mem[mw + M68K_WIN_XOFFSET]   = w->XOffset;
@@ -2391,41 +2512,24 @@ static ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
     ctx->mem[mw + M68K_WIN_BLOCKPEN]  = w->BlockPen;
     m68k_write16(ctx, mw + M68K_WIN_GZZMOUSEX, (UWORD)w->GZZMouseX);
     m68k_write16(ctx, mw + M68K_WIN_GZZMOUSEY, (UWORD)w->GZZMouseY);
-    m68k_write16(ctx, mw + M68K_WIN_GZZWIDTH,  (UWORD)w->GZZWidth);
-    m68k_write16(ctx, mw + M68K_WIN_GZZHEIGHT, (UWORD)w->GZZHeight);
     m68k_write32(ctx, mw + M68K_WIN_MOREFLAGS, w->MoreFlags);
 
-    /* RPort — shadow the Window's RastPort */
-    if (w->RPort)
+    /* Intuition sets RPort to WLayer->rp. Keep the two links together. */
+    ULONG ml = m68k_layer_shadow(ctx, w->WLayer, mw);
+    if (w->WLayer && !ml)
     {
-        ULONG mrp = M68KEmu_HeapAlloc(ctx, M68K_SIZEOF_RASTPORT, MEMF_CLEAR);
-        if (mrp)
-        {
-            shadow_register(ctx, mrp, w->RPort, 3);
-            m68k_write32(ctx, mw + M68K_WIN_RPORT, mrp);
-            rp_state_out(ctx, mrp, w->RPort, TRUE);
-        }
+        shadow_remove(ctx, mw);
+        M68KEmu_HeapFree(ctx, mw, M68K_SIZEOF_WINDOW_SHADOW);
+        return 0;
     }
-
-    /* WLayer (and the RastPort's rp_Layer): programs lock it and read its
-       RastPort and bounds; the shadow resolves to the native layer */
-    if (w->WLayer)
-    {
-        ULONG ml = M68KEmu_HeapAlloc(ctx, M68K_SIZEOF_LAYER_SHADOW, 0);
-        if (ml)
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == mw)
         {
-            ULONG mrp = m68k_read32(ctx, mw + M68K_WIN_RPORT);
-            memset(ctx->mem + ml, 0, M68K_SIZEOF_LAYER_SHADOW);
-            m68k_write32(ctx, ml + M68K_LAYER_RP, mrp);
-            m68k_write16(ctx, ml + M68K_LAYER_BOUNDS + 0, (UWORD)w->WLayer->bounds.MinX);
-            m68k_write16(ctx, ml + M68K_LAYER_BOUNDS + 2, (UWORD)w->WLayer->bounds.MinY);
-            m68k_write16(ctx, ml + M68K_LAYER_BOUNDS + 4, (UWORD)w->WLayer->bounds.MaxX);
-            m68k_write16(ctx, ml + M68K_LAYER_BOUNDS + 6, (UWORD)w->WLayer->bounds.MaxY);
-            shadow_register(ctx, ml, w->WLayer, M68K_SHADOW_LAYER);
-            m68k_write32(ctx, mw + M68K_WIN_WLAYER, ml);
-            if (mrp) m68k_write32(ctx, mrp + M68K_RP_LAYER, ml);
+            ctx->shadow_map[i].window_layer = ml;
+            break;
         }
-    }
+    m68k_write32(ctx, mw + M68K_WIN_WLAYER, ml);
+    m68k_write32(ctx, mw + M68K_WIN_RPORT, ml ? m68k_read32(ctx, ml + M68K_LAYER_RP) : 0);
 
     /* UserPort — shadow the MsgPort for WaitPort/GetMsg */
     window_userport_sync(ctx, mw, w);
@@ -2449,6 +2553,11 @@ static ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
                 m68k_write32(ctx, mrp + 4, ms + M68K_SCR_BITMAP);
         }
     }
+
+    m68k_layer_refresh(ctx, w->WLayer);
+    if (ml && child_window_copy(ctx, ml))
+        layer_bounds_out(ctx, ml, w->WLayer->bounds.MinX, w->WLayer->bounds.MinY,
+                         w->WLayer->bounds.MaxX, w->WLayer->bounds.MaxY);
 
     /* Title */
     if (w->Title)
@@ -2505,6 +2614,10 @@ static struct TagItem *window_tags_from_m68k(struct M68KEmuContext *ctx, ULONG m
                backfill, so that the last tag of a list still wins */
             d = (IPTR)(v == 1 ? LAYERS_NOBACKFILL : LAYERS_BACKFILL);
             break;
+        case WA_ShapeHook:
+            /* An explicit NULL opts out of the default window shape. */
+            if (v) { p += 8; continue; }
+            break;
         case WA_SuperBitMap:
             /* a 68k bitmap: not supported yet, open without it */
             p += 8;
@@ -2524,13 +2637,15 @@ static IPTR thunk_intuition_OpenWindowTagList(struct M68KEmuContext *ctx, void *
     struct TagItem *ht = window_tags_from_m68k(ctx, THUNK_A(1));
     struct TagItem t[20];
     struct Window *w;
+    ULONG first;
 
     /* an extended NewWindow: its fields, then the tags, which win */
     if (THUNK_A(0))
     {
-        int n = newwindow_tags(ctx, THUNK_A(0), t);
+        /* A gadget object can be in one list only: leave alone the list that loses. */
+        int n = newwindow_tags(ctx, THUNK_A(0), t, !ht || !FindTagItem(WA_Gadgets, ht));
         for (int i = 0; i < n; i++)
-            if ((t[i].ti_Tag == WA_Gadgets || t[i].ti_Tag == WA_Checkmark) && ht && FindTagItem(t[i].ti_Tag, ht))
+            if (t[i].ti_Tag == WA_Checkmark && ht && FindTagItem(t[i].ti_Tag, ht))
                 t[i].ti_Tag = TAG_IGNORE;
         t[n].ti_Tag = ht ? TAG_MORE : TAG_DONE;
         t[n].ti_Data = (IPTR)ht;
@@ -2543,6 +2658,7 @@ static IPTR thunk_intuition_OpenWindowTagList(struct M68KEmuContext *ctx, void *
         w = OpenWindowTagList(NULL, ht);
     }
     grow_note(ctx, w);
+    first = window_tags_gadget(ctx, THUNK_A(0) ? t : ht);
     if (ht) FreeVec(ht);
     if (ctx->trace_calls)
     {
@@ -2561,7 +2677,7 @@ static IPTR thunk_intuition_OpenWindowTagList(struct M68KEmuContext *ctx, void *
                 w->WScreen->BarHeight, w->WScreen->Font ? w->WScreen->Font->ta_YSize : -1);
     }
     if (!w) return 0;
-    return (IPTR)program_window_shadow(ctx, w);
+    return (IPTR)program_window_shadow(ctx, w, first);
 }
 
 static ULONG idcmp_head(struct M68KEmuContext *ctx, struct MsgPort *port, BOOL take);
@@ -2581,17 +2697,10 @@ static IPTR thunk_intuition_CloseWindow(struct M68KEmuContext *ctx, void *cpu)
         }
         strip_detach_window(ctx, w);
         m68k_write32(ctx, mw + M68K_WIN_MENUSTRIP, 0);
-        struct Image *check = w->CheckMark;
-        struct DrawInfo *dri = GetScreenDrawInfo(w->WScreen);
-        if (dri)
-        {
-            if (check == dri->dri_CheckMark) check = NULL;
-            FreeScreenDrawInfo(w->WScreen, dri);
-        }
-        grow_forget(ctx, w);
-        CloseWindow(w);
+        m68k_string_objects_out(ctx, w);
+        window_close_native(ctx, w);
         requesters_close_window(ctx, mw);
-        if (check) image_free(check);
+        m68k_layer_release(ctx, mw);
         shadow_destroy(ctx, shadow_find_layout("Window"), mw);
     }
     return 0;
@@ -2637,6 +2746,26 @@ static ULONG imsg_to_m68k(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
 static void gadget_strinfo_sync(struct M68KEmuContext *ctx);
 static ULONG notifymsg_to_m68k(struct M68KEmuContext *ctx, struct NotifyMessage *nm);
 
+
+/* Keep unsubmitted changes to REPORTMOUSE and RMBTRAP distinct from
+   the last values written by the bridge. A message of this class sets
+   LAYERREFRESH in the layer copy: the layer had damage when Intuition sent
+   it. The native layer is not read for that, as the entry of a window can
+   outlive the window, so the damage can be repaired by now. BeginRefresh()
+   writes the flags of the layer over it. */
+static void window_refresh_flags(struct M68KEmuContext *ctx, ULONG mw, const struct Window *w, ULONG class)
+{
+    ULONG bit = w->Flags & WFLG_WINDOWREFRESH;
+    ULONG ml = class == IDCMP_REFRESHWINDOW ? window_layer_copy(ctx, mw) : 0;
+    if (ml && !child_window_copy(ctx, ml))
+        m68k_write16(ctx, ml + M68K_LAYER_FLAGS, m68k_read16(ctx, ml + M68K_LAYER_FLAGS) | LAYERREFRESH);
+    if (!m68k_in_mem(ctx, mw, M68K_SIZEOF_WINDOW_SHADOW))
+        return;
+    ULONG flags = m68k_read32(ctx, mw + M68K_WIN_FLAGS);
+    ULONG sync = m68k_read32(ctx, mw + M68K_WIN_FLAGS_SYNC);
+    m68k_write32(ctx, mw + M68K_WIN_FLAGS, (flags & ~WFLG_WINDOWREFRESH) | bit);
+    m68k_write32(ctx, mw + M68K_WIN_FLAGS_SYNC, (sync & ~WFLG_WINDOWREFRESH) | bit);
+}
 
 /* Programs set and clear WFLG_RMBTRAP and WFLG_REPORTMOUSE in Window->Flags
    themselves. Before the program waits, the bits it changed in the shadow
@@ -2725,6 +2854,182 @@ static ULONG imsg_reply_port(struct M68KEmuContext *ctx, struct MsgPort *port)
     return mp;
 }
 
+/* A queued message may describe an earlier resize. Read the current
+   box without waiting for another move. Only the window is read, as for the
+   pointer position, and not its layer. */
+static void imsg_window_out(struct M68KEmuContext *ctx, ULONG mw, const struct IntuiMessage *imsg)
+{
+    struct Window *w = imsg->IDCMPWindow;
+    window_refresh_flags(ctx, mw, w, imsg->Class);
+    m68k_write16(ctx, mw + M68K_WIN_GZZMOUSEX, (UWORD)w->GZZMouseX);
+    m68k_write16(ctx, mw + M68K_WIN_GZZMOUSEY, (UWORD)w->GZZMouseY);
+    if (imsg->Class == IDCMP_NEWSIZE || imsg->Class == IDCMP_CHANGEWINDOW ||
+        imsg->Class == IDCMP_REFRESHWINDOW)
+    {
+        window_box_out(ctx, mw, w);
+        window_layer_box_out(ctx, mw, w);
+    }
+}
+
+/* Attributes that are numbers, whatever their value looks like. */
+static BOOL update_number_tag(ULONG tag)
+{
+    switch (tag)
+    {
+        case GA_Left: case GA_RelRight: case GA_Top: case GA_RelBottom:
+        case GA_Width: case GA_RelWidth: case GA_Height: case GA_RelHeight:
+        case GA_ID: case GA_SysGType:
+        case PGA_HorizPot: case PGA_HorizBody: case PGA_VertPot: case PGA_VertBody:
+        case PGA_Total: case PGA_Visible: case PGA_Top:
+        case STRINGA_MaxChars: case STRINGA_BufferPos: case STRINGA_DispPos:
+        case STRINGA_Pens: case STRINGA_ActivePens: case STRINGA_EditModes:
+        case STRINGA_LongVal:
+        case WHEEL_Hue: case WHEEL_Saturation: case WHEEL_Brightness:
+        case WHEEL_Red: case WHEEL_Green: case WHEEL_Blue:
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
+/* The other attributes that native classes report with a pointer in them.
+   One that the program has no address for is left out of the message. */
+static BOOL update_pointer_tag(ULONG tag)
+{
+    return tag == DTA_Title || tag == DTA_ErrorString || tag == DTA_Data || tag == CLICKTAB_NodeClosed;
+}
+
+/* A tag value of an update message. Numbers keep their low 32 bits. A
+   pointer into the program's memory or to something the program has an
+   address for becomes that address, and any other pointer 0. A text has
+   none: what the program knew at its address is gone. Under a tag that is
+   not known, a value that fits in 32 bits passes as a number. */
+static ULONG update_value_out(struct M68KEmuContext *ctx, ULONG tag, IPTR v)
+{
+    ULONG mg;
+
+    if (update_number_tag(tag))
+        return (ULONG)v;
+    if (v >= (IPTR)ctx->mem && v < (IPTR)ctx->mem + ctx->mem_size)
+        return (ULONG)(v - (IPTR)ctx->mem);
+    if (tag == STRINGA_TextVal || tag == DTA_Title || tag == DTA_ErrorString)
+        return 0;
+    if (v && (mg = gadget_m68k(ctx, (APTR)v)))
+        return mg;
+    for (UWORD i = 0; v && i < ctx->num_shadows; i++)
+        if (!ctx->shadow_map[i].saved_addr_only && ctx->shadow_map[i].native_ptr == (APTR)v)
+            return ctx->shadow_map[i].m68k_addr;
+    if (update_pointer_tag(tag))
+        return 0;
+    return v == (IPTR)(ULONG)v || v == (IPTR)(LONG)v ? (ULONG)v : 0;
+}
+
+/* STRINGA_TextVal names the string gadget's own buffer, and the message
+   does not say which gadget that was. The buffer is there as long as its
+   gadget is: look for that one in the window. A buffer in the program's
+   memory needs no copy. */
+static const struct StringInfo *update_text(const struct M68KEmuContext *ctx, const struct Window *w, IPTR text)
+{
+    if (!w || !text || (text >= (IPTR)ctx->mem && text < (IPTR)ctx->mem + ctx->mem_size))
+        return NULL;
+    for (struct Gadget *g = w->FirstGadget; g; g = g->NextGadget)
+        if ((g->GadgetType & GTYP_GTYPEMASK) == GTYP_CUSTOMGADGET)
+            for (Class *cl = OCLASS(g); cl; cl = cl->cl_Super)
+                if (cl->cl_ID && !strcmp((const char *)cl->cl_ID, "strgclass"))
+                {
+                    const struct StringInfo *si = (const struct StringInfo *)g->SpecialInfo;
+
+                    if (si && (IPTR)si->Buffer == text)
+                        return si;
+                    break;
+                }
+    return NULL;
+}
+
+/* IDCMP_IDCMPUPDATE carries the attributes of an ICTARGET_IDCMP object in
+   IAddress, as tags that Intuition frees after the reply. The first time
+   the message is met, make its copy with room for them behind it, and for
+   the text of a string gadget, so that they end with the copy. w is the
+   message's window if the program knows it. Returns the tags' address, or
+   0. */
+static ULONG update_tags_out(struct M68KEmuContext *ctx, struct IntuiMessage *imsg, const struct Window *w)
+{
+    const struct M68KStructLayout *layout = shadow_find_layout("IntuiMessage");
+    struct TagItem *ti, *state = (struct TagItem *)imsg->IAddress;
+    const struct StringInfo *si = NULL;
+    ULONG n = 0, len = 0, size, mi, mt, mtext = 0;
+
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (!ctx->shadow_map[i].saved_addr_only && ctx->shadow_map[i].native_ptr == imsg &&
+            ctx->shadow_map[i].type == layout->shadow_type)
+            return m68k_read32(ctx, ctx->shadow_map[i].m68k_addr + 28);
+    for (; (ti = NextTagItem(&state)); n++)
+        if (ti->ti_Tag == STRINGA_TextVal && !si)
+            si = update_text(ctx, w, ti->ti_Data);
+    while (si && (LONG)len < si->MaxChars && si->Buffer[len]) len++;
+    size = layout->m68k_size + (n + 1) * 8 + (si ? len + 1 : 0);
+    if (!n || !(mi = M68KEmu_HeapAlloc(ctx, size, MEMF_CLEAR)))
+        return 0;
+    if (!shadow_register(ctx, mi, imsg, layout->shadow_type))
+    {
+        M68KEmu_HeapFree(ctx, mi, size);
+        return 0;
+    }
+    mt = mi + layout->m68k_size;
+    if (si)
+    {
+        mtext = mt + (n + 1) * 8;
+        memcpy(ctx->mem + mtext, si->Buffer, len);
+        ctx->mem[mtext + len] = 0;
+    }
+    state = (struct TagItem *)imsg->IAddress;
+    while ((ti = NextTagItem(&state)))
+    {
+        const ULONG value = si && ti->ti_Tag == STRINGA_TextVal && (APTR)ti->ti_Data == si->Buffer
+                            ? mtext : update_value_out(ctx, ti->ti_Tag, ti->ti_Data);
+
+        m68k_write32(ctx, mt, ti->ti_Data && !value && update_pointer_tag(ti->ti_Tag) ? TAG_IGNORE : ti->ti_Tag);
+        m68k_write32(ctx, mt + 4, value);
+        mt += 8;
+    }
+    m68k_write32(ctx, mt, TAG_DONE);
+    m68k_write32(ctx, mt + 4, 0);
+    return mi + layout->m68k_size;
+}
+
+/* The program's address of the gadget a message names. A gadget object that
+   has left the window since keeps its address until it is disposed. If it
+   is in the window's list, the program's list must name it too: otherwise
+   it can be a gadget of the system's own where an object of the program used
+   to be. The state the message stands for goes into the object's stand-in. */
+static ULONG message_gadget_m68k(struct M68KEmuContext *ctx, const struct IntuiMessage *imsg, ULONG mw)
+{
+    ULONG mg = gadget_m68k(ctx, imsg->IAddress);
+
+    if (!mg && mw && imsg->IAddress && (mg = gadget_object_m68k(ctx, imsg->IAddress)) &&
+        window_has_gadget(imsg->IDCMPWindow, imsg->IAddress))
+    {
+        if (!window_names_gadget(ctx, mw, mg))
+            return 0;
+        gadget_state_out(ctx, mg, imsg->IAddress, imsg->Class);
+    }
+    return mg;
+}
+
+/* The string gadget objects in the window of a message, if the program
+   knows the window. */
+static void window_strings_out(struct M68KEmuContext *ctx, const struct Window *w)
+{
+    if (!ctx->strinfo_top) return;
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (!ctx->shadow_map[i].saved_addr_only && ctx->shadow_map[i].type == M68K_SHADOW_WINDOW &&
+            ctx->shadow_map[i].native_ptr == w)
+        {
+            m68k_string_objects_out(ctx, w);
+            return;
+        }
+}
+
 /* the program's view of a message: IntuiMessage layout, window and gadget
    named by their m68k addresses; ReplyMsg/GT_ReplyIMsg drop it again */
 static ULONG imsg_to_m68k(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
@@ -2734,16 +3039,19 @@ static ULONG imsg_to_m68k(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
     /* Publication leaves the program's gadgets to idcmp_collected(). */
     if (!ctx->publishing) gadget_strinfo_sync(ctx);
 
-    ULONG mi = shadow_create(ctx, shadow_find_layout("IntuiMessage"), imsg);
-    if (!mi) return 0;
-    m68k_write16(ctx, mi + 18, 52);     /* mn_Length: the size of this copy, not the native one */
-    m68k_write32(ctx, mi + 14, imsg_reply_port(ctx, imsg->ExecMessage.mn_ReplyPort));
-
     /* IDCMPWindow — reverse lookup for the window shadow */
     ULONG m68k_win = 0;
     for (UWORD s = 0; s < ctx->num_shadows; s++)
         if (ctx->shadow_map[s].native_ptr == (void *)imsg->IDCMPWindow && ctx->shadow_map[s].type == 1)
             { m68k_win = ctx->shadow_map[s].m68k_addr; break; }
+    if (!ctx->publishing) window_strings_out(ctx, imsg->IDCMPWindow);
+    const BOOL update = imsg->Class == IDCMP_IDCMPUPDATE;
+    const ULONG mtags = update ? update_tags_out(ctx, imsg, m68k_win ? imsg->IDCMPWindow : NULL) : 0;
+    ULONG mi = shadow_create(ctx, shadow_find_layout("IntuiMessage"), imsg);
+    if (!mi) return 0;
+    m68k_write16(ctx, mi + 18, 52);     /* mn_Length: the size of this copy, not the native one */
+    m68k_write32(ctx, mi + 14, imsg_reply_port(ctx, imsg->ExecMessage.mn_ReplyPort));
+
     m68k_write32(ctx, mi + M68K_IMSG_IDCMPWINDOW, m68k_win);
     /* the generated layout leaves out the fields between IAddress and
        IDCMPWindow: programs hit-test with MouseX/MouseY and tell double
@@ -2755,13 +3063,15 @@ static ULONG imsg_to_m68k(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
     /* programs read the pointer position from the window (Blitz WMouseX/Y) */
     if (m68k_win && imsg->IDCMPWindow)
     {
+        imsg_window_out(ctx, m68k_win, imsg);
         m68k_write16(ctx, m68k_win + M68K_WIN_MOUSEY, (UWORD)imsg->IDCMPWindow->MouseY);
         m68k_write16(ctx, m68k_win + M68K_WIN_MOUSEX, (UWORD)imsg->IDCMPWindow->MouseX);
     }
-    /* IAddress (offset 28): a gadget message names the program's own gadget */
+    /* IAddress (offset 28): a gadget message names the program's own
+       gadget, an update message its tags */
     {
-        ULONG mg = gadget_m68k(ctx, imsg->IAddress);
-        if (mg) m68k_write32(ctx, mi + 28, mg);
+        ULONG mg = update ? mtags : message_gadget_m68k(ctx, imsg, m68k_win);
+        if (mg || update) m68k_write32(ctx, mi + 28, mg);
         if (ctx->num_gadmap && !ctx->publishing) gadgets_sync_back(ctx);
         if ((imsg->Class == IDCMP_MENUPICK || imsg->Class == IDCMP_MENUVERIFY) && ctx->num_menumap)
             menus_sync_back(ctx);
@@ -3055,6 +3365,15 @@ static IPTR thunk_exec_AllocSignal(struct M68KEmuContext *ctx, void *cpu)
 
     m68k_signal_allocated(ctx, signal);
     return (IPTR)signal;
+}
+
+/* exec -336: FreeSignal(D0=signalNum): a byte, where the native prototype
+   has a long. -1 is no signal. */
+static IPTR thunk_exec_FreeSignal_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    (void)ctx;
+    FreeSignal((BYTE)THUNK_D(0));
+    return 0;
 }
 
 /* exec -324: Signal(A1=task, D0=signalSet) */
@@ -3355,10 +3674,19 @@ static IPTR thunk_exec_FindName(struct M68KEmuContext *ctx, void *cpu)
     }
     return shadow_create_by_name(ctx, "Node", node);
 }
+/* These calls would switch to a native stack or launch a native task
+   with the program's PCs and TASKTAG_PRELAUNCHHOOK. */
+static IPTR thunk_exec_NewStackSwap_m(struct M68KEmuContext *ctx, void *cpu) { (void)ctx; (void)cpu; return 0; }
+static IPTR thunk_exec_NewCreateTaskA_m(struct M68KEmuContext *ctx, void *cpu) { (void)ctx; (void)cpu; return 0; }
+static IPTR thunk_exec_NewAddTask_m(struct M68KEmuContext *ctx, void *cpu) { (void)ctx; (void)cpu; return 0; }
+
 /* AVL Tree stubs */
 static IPTR thunk_exec_AVL_AddNode(struct M68KEmuContext *ctx, void *cpu) { return 0; }
 static IPTR thunk_exec_AVL_RemNodeByAddress(struct M68KEmuContext *ctx, void *cpu) { return 0; }
+static IPTR thunk_exec_AVL_RemNodeByKey(struct M68KEmuContext *ctx, void *cpu) { (void)ctx; (void)cpu; return 0; }
 static IPTR thunk_exec_AVL_FindNode(struct M68KEmuContext *ctx, void *cpu) { return 0; }
+static IPTR thunk_exec_AVL_FindPrevNodeByKey(struct M68KEmuContext *ctx, void *cpu) { (void)ctx; (void)cpu; return 0; }
+static IPTR thunk_exec_AVL_FindNextNodeByKey(struct M68KEmuContext *ctx, void *cpu) { (void)ctx; (void)cpu; return 0; }
 
 
 /* exec -30: Supervisor(A5=userFunc) -> D0
@@ -3404,9 +3732,15 @@ const struct M68KThunkEntry m68kemu_thunks_exec[] = {
     { 150, thunk_exec_SuperState },
     { 156, thunk_exec_UserState },
     { 30, thunk_exec_Supervisor },
+    { 804, thunk_exec_NewStackSwap_m },
+    { 918, thunk_exec_NewCreateTaskA_m },
+    { 1056, thunk_exec_NewAddTask_m },
     { 852, thunk_exec_AVL_AddNode },
     { 858, thunk_exec_AVL_RemNodeByAddress },
-    { 864, thunk_exec_AVL_FindNode },
+    { 864, thunk_exec_AVL_RemNodeByKey },
+    { 870, thunk_exec_AVL_FindNode },
+    { 882, thunk_exec_AVL_FindPrevNodeByKey },
+    { 894, thunk_exec_AVL_FindNextNodeByKey },
     { 552, thunk_exec_OpenLibrary },
     { 408, thunk_exec_OldOpenLibrary },
     { 498, thunk_exec_OpenResource },
@@ -3452,6 +3786,7 @@ const struct M68KThunkEntry m68kemu_thunks_exec[] = {
     { 312, thunk_exec_SetExcept },
     { 324, thunk_exec_Signal },
     { 330, thunk_exec_AllocSignal },
+    { 336, thunk_exec_FreeSignal_m },
     { 276, thunk_exec_FindName },
     { 522, thunk_exec_RawDoFmt },
     { 558, thunk_exec_InitSemaphore },
@@ -3580,9 +3915,13 @@ static void idcmp_collected(struct M68KEmuContext *ctx, ULONG mi)
     for (UWORD i = 0; i < ctx->num_shadows; i++)
         if (ctx->shadow_map[i].m68k_addr == mi && ctx->shadow_map[i].idcmp_owed)
         {
+            struct IntuiMessage *imsg = ctx->shadow_map[i].native_ptr;
+            const struct Window *w = imsg->IDCMPWindow;
+
             ctx->shadow_map[i].idcmp_owed = FALSE;
-            requester_end_on_gadgetup(ctx, ctx->shadow_map[i].native_ptr);
+            requester_end_on_gadgetup(ctx, imsg);
             gadget_strinfo_sync(ctx);
+            window_strings_out(ctx, w);
             if (ctx->num_gadmap) gadgets_sync_back(ctx);
             return;
         }
@@ -5434,6 +5773,13 @@ static IPTR thunk_dos_SystemTagList(struct M68KEmuContext *ctx, void *cpu)
         if (tag == TAG_MORE) { p = v; continue; }
         if (tag == TAG_SKIP) { p += 8 * (v + 1); continue; }
         if (tag == TAG_IGNORE) { p += 8; continue; }
+        /* The native shell would call this code on exit, possibly
+           after SystemTagList has returned. Keep the rest of the list. */
+        if (tag == NP_ExitCode || tag == NP_ExitData)
+        {
+            tags[items].ti_Tag = TAG_IGNORE;
+            tags[items].ti_Data = 0;
+        }
         if (tag == SYS_CliNumPtr && !cli_seen)
         {
             caller_cli = v;
@@ -6064,7 +6410,27 @@ static IPTR thunk_dos_StrToDate_m(struct M68KEmuContext *ctx, void *cpu)
     return r;
 }
 
+/* No ScanVarsMsg can be delivered. Return the empty scan result. */
+static IPTR thunk_dos_ScanVars_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    (void)ctx;
+    (void)cpu;
+    return 0;
+}
+
+/* -414: SplitName(D1=name, D2=separator, D3=buf, D4=oldpos, D5=size): the
+   separator is a byte and the position a word, where the native prototype
+   has longs. A position of -1 says there is nothing left. */
+static IPTR thunk_dos_SplitName_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    CONST_STRPTR name = (CONST_STRPTR)m68k_to_host(ctx, THUNK_D(1));
+    STRPTR buf = (STRPTR)m68k_to_host(ctx, THUNK_D(3));
+
+    return (IPTR)SplitName(name, (UBYTE)THUNK_D(2), buf, (WORD)THUNK_D(4), THUNK_D(5));
+}
+
 const struct M68KThunkEntry m68kemu_thunks_dos[] = {
+    { 1014, thunk_dos_ScanVars_m },
     { 534, thunk_dos_GetArgStr_m },
     { 540, thunk_dos_SetArgStr_m },
     { 546, thunk_dos_FindCliProc_m },
@@ -6147,6 +6513,7 @@ const struct M68KThunkEntry m68kemu_thunks_dos[] = {
     { 600, thunk_dos_GetProgramDir },
     { 798, thunk_dos_ReadArgs },
     { 858, thunk_dos_FreeArgs },
+    { 414, thunk_dos_SplitName_m },
     { 0, NULL }
 };
 const ULONG m68kemu_thunks_dos_count = sizeof(m68kemu_thunks_dos) / sizeof(m68kemu_thunks_dos[0]);
@@ -6251,7 +6618,12 @@ static void note_screen_in_bases(struct M68KEmuContext *ctx, ULONG ms, BOOL open
         else
         {
             if (m68k_read32(ctx, ib + M68K_IB_ACTIVESCREEN) == ms) m68k_write32(ctx, ib + M68K_IB_ACTIVESCREEN, 0);
-            if (m68k_read32(ctx, ib + M68K_IB_FIRSTSCREEN) == ms)  m68k_write32(ctx, ib + M68K_IB_FIRSTSCREEN, 0);
+            /* NextScreen, the first field, leads to the rest of the list. */
+            if (m68k_read32(ctx, ib + M68K_IB_FIRSTSCREEN) == ms)
+            {
+                ULONG next = m68k_read32(ctx, ms);
+                m68k_write32(ctx, ib + M68K_IB_FIRSTSCREEN, next == ms ? 0 : next);
+            }
         }
     }
     if (gb)
@@ -6693,6 +7065,12 @@ static ULONG open_screen(struct M68KEmuContext *ctx, const struct screen_req *r,
     memset(ctx->mem + ms + M68K_SCR_RASTPORT, 0, M68K_SIZEOF_RASTPORT);
     shadow_register(ctx, ms + M68K_SCR_RASTPORT, &scr->RastPort, 3);
     rp_state_out(ctx, ms + M68K_SCR_RASTPORT, &scr->RastPort, TRUE);
+
+    /* Embedded Layer_Info: m68k_screen_extras() registers it. A library call
+       reaches the native one. Its fields here stay zero, but for a lock that
+       the program's tasks can share. Nothing writes them after this. */
+    memset(ctx->mem + ms + M68K_SCR_LAYERINFO, 0, M68K_SCR_LAYERINFO_SIZE);
+    m68k_sem_init(ctx, ms + M68K_SCR_LAYERINFO_LOCK);
     m68k_screen_extras(ctx, ms, scr);
 
     /* sc_BitMap (offset 184): the program's own BitMap when it gave one,
@@ -6755,6 +7133,37 @@ static void pens_forget(struct M68KEmuContext *ctx, const struct ColorMap *cm)
     }
 }
 
+/* OpenScreen and the layout factory use different tags for the same screen.
+   Removal can move another alias into a slot already visited. */
+static void screen_forget(struct M68KEmuContext *ctx, const struct Screen *scr)
+{
+    const struct M68KStructLayout *layout = shadow_find_layout("Screen");
+    for (UWORD i = 0; i < ctx->num_shadows; )
+    {
+        UWORD type = ctx->shadow_map[i].type;
+        if ((type == M68K_SHADOW_SCREEN || type == layout->shadow_type) &&
+            ctx->shadow_map[i].native_ptr == scr && !ctx->shadow_map[i].saved_addr_only)
+        {
+            ULONG ms = ctx->shadow_map[i].m68k_addr;
+            /* NextScreen is the first field in the published screen list. */
+            ULONG next = m68k_read32(ctx, ms);
+            for (UWORD j = 0; j < ctx->num_shadows; j++)
+            {
+                UWORD tag = ctx->shadow_map[j].type;
+                ULONG other = ctx->shadow_map[j].m68k_addr;
+                if ((tag == M68K_SHADOW_SCREEN || tag == layout->shadow_type) &&
+                    !ctx->shadow_map[j].saved_addr_only && m68k_read32(ctx, other) == ms)
+                    m68k_write32(ctx, other, next == ms ? 0 : next);
+            }
+            note_screen_in_bases(ctx, ms, FALSE);
+            shadow_destroy(ctx, layout, ms);
+            i = 0;
+        }
+        else
+            i++;
+    }
+}
+
 /* intuition -66: CloseScreen(A0=screen) -> BOOL (V36+; 1.x ignores D0) */
 static IPTR thunk_intuition_CloseScreen(struct M68KEmuContext *ctx, void *cpu)
 {
@@ -6763,6 +7172,7 @@ static IPTR thunk_intuition_CloseScreen(struct M68KEmuContext *ctx, void *cpu)
     if (scr)
     {
         struct ColorMap *cm = scr->ViewPort.ColorMap;
+        const struct Layer_Info *li = &scr->LayerInfo;
         BOOL ok = CloseScreen(scr);
         if (ctx->trace_calls)
             bug("[m68kemu] CloseScreen %08lx -> %d\n", (unsigned long)ms, (int)ok);
@@ -6778,23 +7188,67 @@ static IPTR thunk_intuition_CloseScreen(struct M68KEmuContext *ctx, void *cpu)
                 M68KEmu_HeapFree(ctx, ctx->plane_base, ctx->plane_size * ctx->plane_depth);
             ctx->plane_base = 0; ctx->plane_screen = NULL;
         }
-        note_screen_in_bases(ctx, ms, FALSE);
-        shadow_destroy(ctx, shadow_find_layout("Screen"), ms);
+        m68k_program_layers_dead(ctx, li);
+        screen_forget(ctx, scr);
         return (IPTR)ok;
     }
     return FALSE;
 }
 
+/* intuition -282: ShowTitle(A0=screen, D0=showIt). Intuition changes the
+   native flag later, on a task of its own. Nothing else writes the Flags of
+   the copy that OpenScreen() gave the program, so they follow here. */
+static IPTR thunk_intuition_ShowTitle_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Screen *scr = (struct Screen *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
+    UWORD show = (UWORD)THUNK_D(0);     /* a BOOL */
+    BOOL bar = scr && scr->BarLayer;    /* without one the call does nothing */
+
+    ShowTitle(scr, show);
+    for (UWORD i = 0; bar && i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].type == M68K_SHADOW_SCREEN && ctx->shadow_map[i].native_ptr == scr &&
+            !ctx->shadow_map[i].saved_addr_only)
+        {
+            ULONG at = ctx->shadow_map[i].m68k_addr + M68K_SCR_FLAGS;
+            UWORD flags = m68k_read16(ctx, at) & ~SHOWTITLE;
+            m68k_write16(ctx, at, show ? flags | SHOWTITLE : flags);
+        }
+    return 0;
+}
+
+/* OpenWorkBench publishes the screen under the public list lock. Release
+   it before CloseWorkBench asks the desktop to close its windows. */
+static struct Screen *workbench_screen(struct ColorMap **cm)
+{
+    struct List *list = LockPubScreenList();
+    struct PubScreenNode *node = (struct PubScreenNode *)FindName(list, (CONST_STRPTR)"Workbench");
+    struct Screen *scr = node ? node->psn_Screen : NULL;
+    struct Screen wb;
+    if (scr && (!GetScreenData(&wb, sizeof(wb), WBENCHSCREEN, NULL) ||
+                scr->ViewPort.ColorMap != wb.ViewPort.ColorMap || scr->BarLayer != wb.BarLayer))
+        scr = NULL;
+    if (scr)
+        *cm = scr->ViewPort.ColorMap;
+    UnlockPubScreenList();
+    return scr;
+}
+
 /* intuition -78: CloseWorkBench() */
 static IPTR thunk_intuition_CloseWorkBench_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    /* a copy of the Workbench screen, so that one that is not open is not
-       opened (as LockPubScreen() would) just to be closed */
-    struct Screen wb;
-    struct ColorMap *cm = GetScreenData(&wb, sizeof(wb), WBENCHSCREEN, NULL) ? wb.ViewPort.ColorMap : NULL;
+    (void)cpu;
+    struct ColorMap *cm = NULL;
+    struct Screen *scr = workbench_screen(&cm);
+    if (!scr)
+        return FALSE;
+    const struct Layer_Info *li = &scr->LayerInfo;
     LONG closed = CloseWorkBench();
-    if (closed && cm)
+    if (closed)
+    {
         pens_forget(ctx, cm);
+        m68k_program_layers_dead(ctx, li);
+        screen_forget(ctx, scr);
+    }
     return (IPTR)closed;
 }
 
@@ -6893,7 +7347,7 @@ static IPTR thunk_intuition_FreeScreenDrawInfo_m(struct M68KEmuContext *ctx, voi
    The program's buffer is an m68k Screen: copy the screen's shadow into it. */
 static IPTR thunk_intuition_GetScreenData_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    ULONG buf = THUNK_A(0), size = THUNK_D(0), type = THUNK_D(1), ms;
+    ULONG buf = THUNK_A(0), size = (UWORD)THUNK_D(0), type = (UWORD)THUNK_D(1), ms;
     struct Screen *scr, *locked = NULL;
 
     if (!buf || buf >= ctx->mem_size || !size)
@@ -7102,7 +7556,10 @@ static IPTR thunk_intuition_FreeSysRequest_m(struct M68KEmuContext *ctx, void *c
     if (texts)
         free_sysrequest_text(texts);
     if ((IPTR)req > 1)
+    {
+        m68k_layer_release(ctx, mw);
         shadow_destroy(ctx, shadow_find_layout("Window"), mw);
+    }
     return 0;
 }
 
@@ -7168,11 +7625,11 @@ struct BitMap *m68k_bitmap_in(struct M68KEmuContext *ctx, ULONG mb, struct BitMa
    gets a native twin, made once; the program's fields are copied in before
    every call, and rp_state_out() copies pens and text state back after */
 #define SHADOW_OWNRP 14
-#define SHADOW_NATIVE_RP 3  /* Window, Screen or BOOPSI method RastPort */
+#define SHADOW_NATIVE_RP 3  /* Layer, Screen or BOOPSI method RastPort */
 struct M68KOwnRP { struct RastPort rp; struct BitMap bm; UBYTE seen[M68KEMU_RP_SEEN_SIZE]; };
 
 /* Where the bridge keeps what it last saw or wrote in a 68k RastPort:
-   in the twin of the program's own one, else for a window's or screen's
+   in the twin of the program's own one, else for a native RastPort
    in a small table (NULL for any other shadow). A missing entry starts
    from the bytes there now, so nothing is copied in that the program has
    not changed since. */
@@ -7189,10 +7646,16 @@ static UBYTE *rp_seen(struct M68KEmuContext *ctx, ULONG mrp, struct RastPort *rp
                 return NULL;
             break;
         }
+    /* Reuse a released pair's slot before evicting a live port. */
+    UWORD vacant = M68KEMU_RP_SEEN_MAX;
     for (i = 0; i < M68KEMU_RP_SEEN_MAX; i++)
+    {
         if (ctx->rp_seen[i].mrp == mrp && ctx->rp_seen[i].rp == rp)
             return ctx->rp_seen[i].seen;
-    i = ctx->rp_seen_next++ % M68KEMU_RP_SEEN_MAX;
+        if (!ctx->rp_seen[i].mrp && vacant == M68KEMU_RP_SEEN_MAX)
+            vacant = i;
+    }
+    i = vacant < M68KEMU_RP_SEEN_MAX ? vacant : ctx->rp_seen_next++ % M68KEMU_RP_SEEN_MAX;
     ctx->rp_seen[i].mrp = mrp;
     ctx->rp_seen[i].rp = rp;
     memcpy(ctx->rp_seen[i].seen, ctx->mem + mrp + 24, M68KEMU_RP_SEEN_SIZE);
@@ -7251,6 +7714,21 @@ static void rp_fields_in(struct M68KEmuContext *ctx, ULONG mrp, struct RastPort 
 #undef RP_CHANGED
 }
 
+/* A copied RastPort can outlive its Layer and its address can be reused. */
+static struct Layer *own_rp_layer(const struct M68KEmuContext *ctx, ULONG ml)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == ml)
+        {
+            UWORD type = ctx->shadow_map[i].type;
+            if (type == M68K_SHADOW_LAYER || (!ctx->shadow_map[i].saved_addr_only &&
+                                              type == shadow_find_layout("Layer")->shadow_type))
+                return (struct Layer *)ctx->shadow_map[i].native_ptr;
+            break;
+        }
+    return NULL;
+}
+
 static struct RastPort *own_rp_in(struct M68KEmuContext *ctx, ULONG mrp, struct M68KOwnRP *own,
                                   BOOL fresh)
 {
@@ -7259,7 +7737,14 @@ static struct RastPort *own_rp_in(struct M68KEmuContext *ctx, ULONG mrp, struct 
     ULONG ml = m68k_read32(ctx, mrp);
 
     rp->BitMap = m68k_bitmap_in(ctx, m68k_read32(ctx, mrp + 4), &own->bm);
-    rp->Layer = ml ? (struct Layer *)shadow_lookup(ctx, ml) : NULL;
+    if (!rp->BitMap)
+    {
+        /* Native drawing reads the BitMap without a check. An empty one has
+           no rows and no planes to draw into. */
+        memset(&own->bm, 0, sizeof(own->bm));
+        rp->BitMap = &own->bm;
+    }
+    rp->Layer = ml ? own_rp_layer(ctx, ml) : NULL;
     if (tf && rp->Font != tf)
         SetFont(rp, tf);
     rp_fields_in(ctx, mrp, rp, own->seen, fresh);
@@ -7390,11 +7875,12 @@ static void rp_state_out(struct M68KEmuContext *ctx, ULONG mrp, struct RastPort 
    Only the call that registered the port removes it, even across nested draws. */
 ULONG m68k_method_rp(struct M68KEmuContext *ctx, struct RastPort *rp, ULONG *owned)
 {
-    ULONG mrp, layer = 0, bitmap = 0;
+    ULONG mrp, layer, bitmap = 0;
 
     *owned = 0;
     if (!rp)
         return 0;
+    layer = m68k_layer_pair(ctx, rp->Layer);
     for (UWORD i = 0; i < ctx->num_shadows; i++)
     {
         APTR p = ctx->shadow_map[i].native_ptr;
@@ -7403,9 +7889,12 @@ ULONG m68k_method_rp(struct M68KEmuContext *ctx, struct RastPort *rp, ULONG *own
         if (!p || ctx->shadow_map[i].saved_addr_only)
             continue;
         if (p == rp && (type == SHADOW_NATIVE_RP || type == SHADOW_OWNRP))
-            return ctx->shadow_map[i].m68k_addr;
-        if (p == rp->Layer && type == M68K_SHADOW_LAYER)
-            layer = ctx->shadow_map[i].m68k_addr;
+        {
+            /* The port of another layer's pair is a port that is gone. */
+            ULONG ml = ctx->shadow_map[i].m68k_addr - M68K_SIZEOF_LAYER_SHADOW;
+            if (ml == layer || !m68k_layer_borrowed(ctx, ml))
+                return ctx->shadow_map[i].m68k_addr;
+        }
         if (p == rp->BitMap)
             bitmap = ctx->shadow_map[i].m68k_addr;
     }
@@ -7422,6 +7911,397 @@ ULONG m68k_method_rp(struct M68KEmuContext *ctx, struct RastPort *rp, ULONG *own
     m68k_write32(ctx, mrp + 4, bitmap);
     rp_state_out(ctx, mrp, rp, TRUE);
     return mrp;
+}
+
+/* The layer of this pair is gone. The pair keeps its block, and both
+   addresses still resolve, as the program may have them. No native address
+   leads to it any more. */
+static void layer_retire(struct M68KEmuContext *ctx, ULONG ml)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == ml || ctx->shadow_map[i].m68k_addr == ml + M68K_SIZEOF_LAYER_SHADOW)
+            ctx->shadow_map[i].saved_addr_only = TRUE;
+}
+
+/* The pair that answers for this layer, which the caller has from this very
+   call. Its address can be that of a closed window's layer. A layer names
+   its window from the open to the close, so a pair whose owner maps another
+   window, or none, is of a layer that is gone. The pair of a title bar
+   goes with the screen's hold on it. */
+ULONG m68k_layer_pair(struct M68KEmuContext *ctx, const struct Layer *l)
+{
+    for (UWORD i = 0; l && i < ctx->num_shadows; i++)
+    {
+        if (ctx->shadow_map[i].type != M68K_SHADOW_LAYER || ctx->shadow_map[i].saved_addr_only ||
+            ctx->shadow_map[i].native_ptr != l)
+            continue;
+        ULONG ml = ctx->shadow_map[i].m68k_addr;
+        for (UWORD j = 0; j < ctx->num_shadows; j++)
+            if (ctx->shadow_map[j].m68k_addr == ctx->shadow_map[i].layer_owner &&
+                (ctx->shadow_map[j].type != M68K_SHADOW_WINDOW || ctx->shadow_map[j].native_ptr == l->Window))
+                return ml;
+        layer_retire(ctx, ml);
+    }
+    return 0;
+}
+
+/* Only a Layer of a pair has space for a RastPort after it. */
+static BOOL m68k_layer_borrowed(const struct M68KEmuContext *ctx, ULONG ml)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == ml)
+            return ctx->shadow_map[i].type == M68K_SHADOW_LAYER;
+    return FALSE;
+}
+
+/* What stays the same as long as the pair does. */
+static void layer_links_out(struct M68KEmuContext *ctx, ULONG ml)
+{
+    ULONG mrp = ml + M68K_SIZEOF_LAYER_SHADOW;
+    m68k_write32(ctx, ml + M68K_LAYER_RP, mrp);
+    m68k_write32(ctx, mrp + M68K_RP_LAYER, ml);
+}
+
+/* The caller has the layer from this very call. The links to the
+   window, the Layer_Info, a SuperBitMap and the layers in front and behind
+   stay zero: what they name can go while the pair stays. Three exceptions
+   have writers of their own: layer_answer(), m68k_screen_bar() and, for the
+   Layer_Info and SuperBitMap of a program's own layer, layer_finish(). */
+static void layer_fields(struct M68KEmuContext *ctx, ULONG ml, const struct Layer *l)
+{
+    ULONG mrp = ml + M68K_SIZEOF_LAYER_SHADOW;
+    if (!m68k_layer_borrowed(ctx, ml) || shadow_lookup(ctx, ml) != l ||
+        !l->rp || shadow_lookup(ctx, mrp) != l->rp || child_window_copy(ctx, ml))
+        return;
+
+    layer_links_out(ctx, ml);
+    layer_bounds_out(ctx, ml, l->bounds.MinX, l->bounds.MinY, l->bounds.MaxX, l->bounds.MaxY);
+    m68k_write16(ctx, ml + M68K_LAYER_FLAGS, l->Flags);
+    m68k_write16(ctx, ml + M68K_LAYER_SCROLL_X, (UWORD)l->Scroll_X);
+    m68k_write16(ctx, ml + M68K_LAYER_SCROLL_Y, (UWORD)l->Scroll_Y);
+}
+
+static void m68k_layer_refresh(struct M68KEmuContext *ctx, const struct Layer *layer)
+{
+    ULONG ml = m68k_layer_pair(ctx, layer);
+    if (ml)
+        layer_fields(ctx, ml, layer);
+}
+
+/* The pair that this owner already has for the layer. A pair of another
+   owner is of a closed layer whose address is in use again. */
+static ULONG layer_owned(const struct M68KEmuContext *ctx, const struct Layer *layer, ULONG owner)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].type == M68K_SHADOW_LAYER && !ctx->shadow_map[i].saved_addr_only &&
+            ctx->shadow_map[i].native_ptr == layer &&
+            (ctx->shadow_map[i].layer_owner == owner ||
+             m68k_same_screen(ctx, ctx->shadow_map[i].layer_owner, owner)))
+            return ctx->shadow_map[i].m68k_addr;
+    return 0;
+}
+
+/* A new pair answers for this layer from now on. An older one keeps its
+   block and its mapping, as the program may still have its address. */
+static void layer_supersede(struct M68KEmuContext *ctx, const struct Layer *layer, ULONG ml)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+    {
+        ULONG old = ctx->shadow_map[i].m68k_addr;
+        if (ctx->shadow_map[i].type != M68K_SHADOW_LAYER || ctx->shadow_map[i].native_ptr != layer || old == ml)
+            continue;
+        layer_retire(ctx, old);
+    }
+}
+
+/* Only the holder of the layer lock may pass a live list here.
+   The end paths pass NULL after unlocking, without reading ClipRect. */
+static void layer_clips_out(struct M68KEmuContext *ctx, const struct Layer *l,
+                            const struct ClipRect *head)
+{
+    ULONG ml = m68k_layer_pair(ctx, l);
+    if (!ml) return;
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+    {
+        if (ctx->shadow_map[i].m68k_addr != ml)
+            continue;
+        if (ctx->shadow_map[i].child_window || !m68k_in_mem(ctx, ml, M68K_SIZEOF_LAYER_SHADOW))
+            return;
+        m68k_write32(ctx, ml + M68K_LAYER_CLIPRECT, 0);
+        if (!head) return;
+
+        ULONG bytes = 0;
+        for (const struct ClipRect *cr = head; cr; cr = cr->Next)
+        {
+            if (ctx->mem_size - bytes < M68K_SIZEOF_CLIPRECT)
+                return;
+            bytes += M68K_SIZEOF_CLIPRECT;
+        }
+        ULONG block = ctx->shadow_map[i].clip_addr;
+        ULONG capacity = ctx->shadow_map[i].clip_bytes;
+        if (bytes > capacity)
+        {
+            ULONG fresh = M68KEmu_HeapAlloc(ctx, bytes, 0);
+            if (!fresh)
+            {
+                m68k_log(ctx, "no memory for refresh ClipRects");
+                return;
+            }
+            /* Freeing the old block can move shadow entries. */
+            ctx->shadow_map[i].clip_addr = fresh;
+            ctx->shadow_map[i].clip_bytes = bytes;
+            if (block) M68KEmu_HeapFree(ctx, block, capacity);
+            block = fresh;
+        }
+        if (!m68k_in_mem(ctx, block, bytes) || !m68k_write_allowed(ctx, block))
+            return;
+        memset(ctx->mem + block, 0, bytes);
+        ULONG mc = block;
+        for (const struct ClipRect *cr = head; cr; cr = cr->Next)
+        {
+            /* Hyperlayers has a marker, no covering layer identity.
+               A composited surface can draw all its damaged pixels. */
+            BOOL hidden = cr->lobs && !(l->Flags & LAYERCOMPOSITED);
+            m68k_write32(ctx, mc + M68K_CR_NEXT, cr->Next ? mc + M68K_SIZEOF_CLIPRECT : 0);
+            m68k_write32(ctx, mc + M68K_CR_LOBS, hidden ? ml : 0);
+            m68k_write16(ctx, mc + M68K_CR_MINX, (UWORD)cr->bounds.MinX);
+            m68k_write16(ctx, mc + M68K_CR_MINY, (UWORD)cr->bounds.MinY);
+            m68k_write16(ctx, mc + M68K_CR_MAXX, (UWORD)cr->bounds.MaxX);
+            m68k_write16(ctx, mc + M68K_CR_MAXY, (UWORD)cr->bounds.MaxY);
+            mc += M68K_SIZEOF_CLIPRECT;
+        }
+        m68k_write32(ctx, ml + M68K_LAYER_CLIPRECT, block);
+        return;
+    }
+}
+
+/* Both addresses live in one allocation. Only the native layer owns the
+   actual RastPort. Seed the pen state once, preserving later program writes.
+   With no owner the new pair is its own. */
+static ULONG layer_pair_new(struct M68KEmuContext *ctx, struct Layer *layer, ULONG owner)
+{
+    ULONG size = M68K_SIZEOF_LAYER_SHADOW + M68K_SIZEOF_RASTPORT;
+    UWORD type = M68K_SHADOW_LAYER;
+    ULONG ml = M68KEmu_HeapAlloc(ctx, size, MEMF_CLEAR);
+    if (!ml)
+        return 0;
+    /* A draw after close may have made a twin in this free block. */
+    m68k_own_rps_freed(ctx, ml, ml + size);
+    ULONG mrp = ml + M68K_SIZEOF_LAYER_SHADOW;
+    if (!shadow_register(ctx, ml, layer, type) ||
+        !shadow_register(ctx, mrp, layer->rp, SHADOW_NATIVE_RP))
+    {
+        shadow_remove(ctx, ml);
+        M68KEmu_HeapFree(ctx, ml, size);
+        return 0;
+    }
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == ml)
+        {
+            ctx->shadow_map[i].layer_owner = owner ? owner : ml;
+            ctx->shadow_map[i].child_window = child_window_copy(ctx, owner);
+        }
+    layer_supersede(ctx, layer, ml);
+    rp_state_out(ctx, mrp, layer->rp, TRUE);
+    layer_links_out(ctx, ml);
+    /* Private to the program. Only here: a refresh may find it held. */
+    m68k_sem_init(ctx, ml + M68K_LAYER_LOCK);
+    return ml;
+}
+
+ULONG m68k_layer_shadow(struct M68KEmuContext *ctx, struct Layer *layer, ULONG owner)
+{
+    if (!owner || !layer || !layer->rp)
+        return 0;
+    ULONG ml = layer_owned(ctx, layer, owner);
+    if (!ml && !(ml = layer_pair_new(ctx, layer, owner)))
+        return 0;
+    layer_fields(ctx, ml, layer);
+    return ml;
+}
+
+/* The pair of a layer that the program made just now. m68k_layer_release()
+   with the address of the pair ends it. */
+ULONG m68k_program_layer_shadow(struct M68KEmuContext *ctx, struct Layer *layer)
+{
+    ULONG ml = layer_pair_new(ctx, layer, 0);
+    if (ml)
+        layer_fields(ctx, ml, layer);
+    return ml;
+}
+
+/* The Layer_Info goes and leaves these layers of the program behind. They
+   cannot be used any more, but the program can still have their addresses.
+   The copy keeps its block and gives no native layer, the port becomes one
+   of the program's own over an empty BitMap, made of the zeros in the copy.
+   rp goes on naming it, or a program that draws through the layer would
+   write to address zero. Another task can hold or wait for the Lock of the
+   copy: it stays. The record goes, as a new Layer_Info can get the same
+   native address. */
+void m68k_program_layers_dead(struct M68KEmuContext *ctx, const struct Layer_Info *li)
+{
+    struct M68KProgramLayer **link = &ctx->program_layers, *layer;
+
+    while ((layer = *link))
+    {
+        ULONG ml = layer->ml, mrp = ml + M68K_SIZEOF_LAYER_SHADOW;
+
+        if (layer->li != li)
+        {
+            link = &layer->next;
+            continue;
+        }
+        layer_retire(ctx, ml);
+        for (UWORD i = 0; i < ctx->num_shadows; i++)
+            if (ctx->shadow_map[i].m68k_addr == ml)
+                ctx->shadow_map[i].native_ptr = NULL;
+        m68k_rp_remove(ctx, mrp);
+        m68k_write32(ctx, mrp + M68K_RP_LAYER, 0);
+        m68k_write32(ctx, mrp + M68K_RP_BITMAP, ml + M68K_LAYER_WINDOW);
+        memset(ctx->mem + ml, 0, M68K_LAYER_LOCK);
+        m68k_write32(ctx, ml + M68K_LAYER_RP, mrp);
+        *link = layer->next;
+        FreeVec(layer);
+    }
+}
+
+/* Count the visitors of a foreign screen. The last one to go takes the bar
+   along. A screen the program opened keeps its bar until it closes. */
+static void screen_bar_ref(struct M68KEmuContext *ctx, struct Screen *scr, BOOL hold)
+{
+    UWORD type = shadow_find_layout("Screen")->shadow_type;
+    ULONG ms = 0;
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+    {
+        if (ctx->shadow_map[i].saved_addr_only || ctx->shadow_map[i].native_ptr != scr) continue;
+        if (ctx->shadow_map[i].type == M68K_SHADOW_SCREEN) return;
+        if (ctx->shadow_map[i].type == type) ms = ctx->shadow_map[i].m68k_addr;
+    }
+    if (!ms) return;
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+    {
+        if (ctx->shadow_map[i].m68k_addr != ms) continue;
+        if (hold)
+            ctx->shadow_map[i].bar_refs++;
+        else if (ctx->shadow_map[i].bar_refs && !--ctx->shadow_map[i].bar_refs)
+        {
+            m68k_write32(ctx, ms + M68K_SCR_BARLAYER, 0);
+            m68k_layer_release(ctx, ms);
+            return;
+        }
+    }
+    if (hold) m68k_screen_bar(ctx, scr);
+}
+
+void m68k_rp_remove(struct M68KEmuContext *ctx, ULONG mrp)
+{
+    for (UWORD i = 0; i < M68KEMU_RP_SEEN_MAX; i++)
+        if (ctx->rp_seen[i].mrp == mrp)
+            memset(&ctx->rp_seen[i], 0, sizeof(ctx->rp_seen[i]));
+    shadow_remove(ctx, mrp);
+}
+
+/* The copy of a window goes and its pair stays: after a close by the class a
+   dispatcher of the program can still hold the pair's addresses. The
+   address of the copy can be given out again, so what comes there must
+   neither find the pair nor release it. The native layer is gone too. */
+void m68k_layer_disown(struct M68KEmuContext *ctx, ULONG addr)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].type == M68K_SHADOW_LAYER && ctx->shadow_map[i].layer_owner == addr)
+        {
+            ctx->shadow_map[i].layer_owner = 0;
+            layer_retire(ctx, ctx->shadow_map[i].m68k_addr);
+        }
+}
+
+/* This pair is about to go. Nothing may lead to its block afterwards: no
+   copy, also one that was kept after its window closed, and no task. */
+static void layer_links_drop(struct M68KEmuContext *ctx, ULONG ml)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].type == M68K_SHADOW_LAYER &&
+            m68k_read32(ctx, ctx->shadow_map[i].m68k_addr + M68K_LAYER_FRONT) == ml)
+            m68k_write32(ctx, ctx->shadow_map[i].m68k_addr + M68K_LAYER_FRONT, 0);
+    m68k_layer_answer_forget(ctx, ml);
+}
+
+/* Match the recorded owner without reading the closed window or
+   following the program's writable pointers. Of a window only
+   CloseWindow() and FreeSysRequest() end the pair. */
+void m68k_layer_release(struct M68KEmuContext *ctx, ULONG addr)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; )
+    {
+        UWORD slot = i++;
+        if (ctx->shadow_map[slot].type != M68K_SHADOW_LAYER ||
+            (ctx->shadow_map[slot].layer_owner != addr &&
+             !m68k_same_screen(ctx, ctx->shadow_map[slot].layer_owner, addr)))
+            continue;
+        ULONG ml = ctx->shadow_map[slot].m68k_addr;
+        ULONG clips = ctx->shadow_map[slot].clip_addr;
+        ULONG bytes = ctx->shadow_map[slot].clip_bytes;
+        layer_links_drop(ctx, ml);
+        m68k_rp_remove(ctx, ml + M68K_SIZEOF_LAYER_SHADOW);
+        shadow_remove(ctx, ml);
+        if (clips) M68KEmu_HeapFree(ctx, clips, bytes);
+        M68KEmu_HeapFree(ctx, ml, M68K_SIZEOF_LAYER_SHADOW + M68K_SIZEOF_RASTPORT);
+        i = 0;
+    }
+}
+
+/* Programs wait for a depth call by reading WLayer->front until it changes.
+   Intuition does not move a backdrop window, so on a screen the program
+   opened the call answers instead: front is the title bar if the title is
+   shown, else zero. That is not the order of the layers. The answer lasts
+   until the next library call of this task, m68k_layer_answer_call(). The
+   flags are the native ones as the bridge last wrote them, as programs edit
+   WFLG_BACKDROP in their copy. Nothing native is read. */
+static void layer_answer(struct M68KEmuContext *ctx, ULONG mw)
+{
+    struct M68KTaskState *ts = m68k_ts(ctx);
+    ULONG ml = 0, ms = 0, bar = 0;
+
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == mw && ctx->shadow_map[i].program_window &&
+            !ctx->shadow_map[i].saved_addr_only && !ctx->shadow_map[i].child_window)
+            ml = ctx->shadow_map[i].window_layer;
+    if (!ml || ts == &ctx->orphan || !(m68k_read32(ctx, mw + M68K_WIN_FLAGS_SYNC) & WFLG_BACKDROP))
+        return;
+    const void *scr = shadow_lookup(ctx, m68k_read32(ctx, mw + M68K_WIN_WSCREEN));
+    for (UWORD i = 0; scr && i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].type == M68K_SHADOW_SCREEN && ctx->shadow_map[i].native_ptr == scr &&
+            !ctx->shadow_map[i].saved_addr_only)
+            ms = ctx->shadow_map[i].m68k_addr;
+    if (!ms)
+        return;
+    BOOL title = (m68k_read16(ctx, ms + M68K_SCR_FLAGS) & SHOWTITLE) != 0;
+    for (UWORD i = 0; title && i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].type == M68K_SHADOW_LAYER && !ctx->shadow_map[i].saved_addr_only &&
+            m68k_same_screen(ctx, ctx->shadow_map[i].layer_owner, ms))
+            bar = ctx->shadow_map[i].m68k_addr;
+    /* A call from an interrupt finds the task's last answer still there. */
+    m68k_layer_answer_end(ctx, ts);
+    /* Zero is an answer too: another task can still have one here. */
+    m68k_layer_answer_forget(ctx, ml);
+    m68k_write32(ctx, ml + M68K_LAYER_FRONT, bar);
+    ts->layer_answer = bar ? ml + M68K_LAYER_FRONT : 0;
+}
+
+/* intuition -306: WindowToBack(A0=window) */
+static IPTR thunk_intuition_WindowToBack_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    WindowToBack((struct Window *)m68k_to_host_or_shadow(ctx, THUNK_A(0)));
+    layer_answer(ctx, THUNK_A(0));
+    return 0;
+}
+
+/* intuition -312: WindowToFront(A0=window) */
+static IPTR thunk_intuition_WindowToFront_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    WindowToFront((struct Window *)m68k_to_host_or_shadow(ctx, THUNK_A(0)));
+    layer_answer(ctx, THUNK_A(0));
+    return 0;
 }
 
 /* graphics -240: Move(A1=rp, D0=x, D1=y) */
@@ -7977,6 +8857,28 @@ static ULONG gadget_m68k(struct M68KEmuContext *ctx, APTR native)
     return 0;
 }
 
+#define GAD_SHADOW_BOBJ 31   /* SHADOW_BOBJ in m68kemu_boopsi.c: the shadow of a BOOPSI object */
+
+/* the native object behind a BOOPSI gadget's stand-in; the type keeps any
+   other shadow at the same address from being taken for a gadget */
+static struct Gadget *gadget_boopsi_native(struct M68KEmuContext *ctx, ULONG mg)
+{
+    for (UWORD i = 0; mg && i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == mg && ctx->shadow_map[i].type == GAD_SHADOW_BOBJ)
+            return (struct Gadget *)ctx->shadow_map[i].native_ptr;
+    return NULL;
+}
+
+/* The program's address of an object, by its native address. The object can
+   have died without the bridge. */
+static ULONG gadget_object_m68k(const struct M68KEmuContext *ctx, const struct Gadget *g)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].native_ptr == g && ctx->shadow_map[i].type == GAD_SHADOW_BOBJ)
+            return ctx->shadow_map[i].m68k_addr;
+    return 0;
+}
+
 static APTR gadget_render_from_m68k(struct M68KEmuContext *ctx, ULONG mr, BOOL image)
 {
     if (!mr) return NULL;
@@ -7996,7 +8898,7 @@ static void gadget_free_one(struct Gadget *g)
         if ((g->GadgetType & GTYP_GTYPEMASK) == GTYP_STRGADGET && g->SpecialInfo)
             FreeMem(g->SpecialInfo, sizeof(struct StringInfo));
         if (g->GadgetRender) { if (img) image_free(g->GadgetRender); else border_free(g->GadgetRender); }
-        if (g->SelectRender) { if (g->Flags & GFLG_GADGHIMAGE) image_free(g->SelectRender); else border_free(g->SelectRender); }
+        if (g->SelectRender) { if (img) image_free(g->SelectRender); else border_free(g->SelectRender); }
     }
     if (g->GadgetText) { free_intuitext_chain(g->GadgetText); FreeMem(g->GadgetText, sizeof(struct IntuiText)); }
     FreeMem(g, sizeof(struct Gadget));
@@ -8015,112 +8917,270 @@ static void gadget_unmap(struct M68KEmuContext *ctx, APTR native)
         }
 }
 
-/* Translate up to n gadgets of an m68k list (n < 0: all), linked natively */
-static struct Gadget *gadgets_from_m68k(struct M68KEmuContext *ctx, ULONG mg, LONG n)
+/* A group starts at its first native child and ends at the gadget with
+   the mirror. Only the two ends are used as list arguments. Keep address
+   translation (in particular IAddress) separate from list translation. */
+static ULONG gadget_index(const struct M68KEmuContext *ctx, const struct Gadget *g)
+{
+    ULONG i;
+    for (i = 0; i < ctx->num_gadmap; i++)
+        if (ctx->gadmap[i].native == g || ctx->gadmap[i].first == g)
+            break;
+    return i;
+}
+
+static struct Gadget *gadget_first(const struct M68KEmuContext *ctx, const struct Gadget *g)
+{
+    ULONG i = gadget_index(ctx, g);
+    if (i == ctx->num_gadmap) return (struct Gadget *)g;    /* an object */
+    return ctx->gadmap[i].first ? ctx->gadmap[i].first : (struct Gadget *)ctx->gadmap[i].native;
+}
+
+/* Convert a count or a position in either direction. A system gadget
+   still takes one position. Leave negative counts and append alone. */
+static LONG gadget_units(const struct M68KEmuContext *ctx, const struct Gadget *g, LONG n, BOOL to_native)
+{
+    LONG result = n;
+    if (n == (UWORD)-1) return n;
+    for (ULONG guard = 0; g && n > 0 && guard < M68KEMU_MAX_GADGETS; guard++)
+    {
+        ULONG i = gadget_index(ctx, g);
+        if (i < ctx->num_gadmap && ctx->gadmap[i].first == g)
+        {
+            LONG extra = ctx->gadmap[i].children;
+            result += to_native ? extra : -extra;
+            if (!to_native) n -= extra;
+            g = (const struct Gadget *)ctx->gadmap[i].native;
+        }
+        n--;
+        g = g->NextGadget;
+    }
+    /* Positive counts are WORDs. An oversized request already covers the
+       entire list and must not wrap into a negative count. */
+    return to_native && result > 0x7fff ? 0x7fff : result;
+}
+
+/* The native window of a call that adds gadgets, or NULL when the address
+   is no window's. */
+static struct Window *gadget_window(struct M68KEmuContext *ctx, ULONG mw)
+{
+    return mw == 0xffffffff ? NULL : m68k_windowptr_in(ctx, mw);
+}
+
+static BOOL window_has_gadget(const struct Window *w, const struct Gadget *g)
+{
+    for (const struct Gadget *i = w->FirstGadget; i; i = i->NextGadget)
+        if (i == g) return TRUE;
+    return FALSE;
+}
+
+/* Whether an object is in the list of a window that the program opened */
+static BOOL gadget_attached(const struct M68KEmuContext *ctx, const struct Gadget *g)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].program_window && !ctx->shadow_map[i].saved_addr_only &&
+            window_has_gadget((const struct Window *)ctx->shadow_map[i].native_ptr, g))
+            return TRUE;
+    return FALSE;
+}
+
+/* Bound for a walk over the links in the program's memory, or over those of
+   a window's native list that can hold a gadget that is gone */
+#define M68K_GADGET_WALK (M68KEMU_MAX_GADGETS + M68KEMU_MAX_BOBJS)
+
+static BOOL window_names_gadget(struct M68KEmuContext *ctx, ULONG mw, ULONG mg)
+{
+    ULONG m = m68k_read32(ctx, mw + M68K_WIN_FIRSTGADGET);
+
+    for (ULONG guard = 0; m && m != mg && guard < M68K_GADGET_WALK && m68k_in_mem(ctx, m, 4); guard++)
+        m = m68k_read32(ctx, m + M68K_GAD_NEXT);
+    return mg && m == mg;
+}
+
+/* Collect the gadget objects among up to n gadgets of a program's list. */
+static ULONG gadget_objects_named(struct M68KEmuContext *ctx, ULONG mg, LONG n, ULONG *names, ULONG count)
+{
+    for (ULONG guard = 0; mg && n && guard < M68K_GADGET_WALK && m68k_in_mem(ctx, mg, 4); guard++)
+    {
+        if (count < M68KEMU_MAX_BOBJS && gadget_boopsi_native(ctx, mg))
+            names[count++] = mg;
+        if (n > 0) n--;
+        mg = m68k_read32(ctx, mg + M68K_GAD_NEXT);
+    }
+    return count;
+}
+
+/* Link the mapped gadgets and the named objects, in native order, from the
+   program's Window.FirstGadget or Requester.ReqGadget field. */
+static void gadget_links_sync(struct M68KEmuContext *ctx, ULONG link, const struct Gadget *g,
+                              const ULONG *names, ULONG count)
+{
+    /* A window's list, with its system gadgets, has no fixed length. */
+    for (; g; g = g->NextGadget)
+    {
+        ULONG i = gadget_index(ctx, g);
+        if (i < ctx->num_gadmap)
+        {
+            ULONG mg = ctx->gadmap[i].m68k;
+            m68k_write32(ctx, link, mg);
+            link = mg + M68K_GAD_NEXT;
+            g = (const struct Gadget *)ctx->gadmap[i].native;
+        }
+        else if (count)
+        {
+            ULONG mg = gadget_object_m68k(ctx, g);
+            for (i = 0; mg && i < count && names[i] != mg; i++) ;
+            if (mg && i < count)
+            {
+                m68k_write32(ctx, link, mg);
+                link = mg + M68K_GAD_NEXT;
+            }
+        }
+    }
+    m68k_write32(ctx, link, 0);
+}
+
+/* The native copy of a program's gadget, not linked, with its map entry */
+static struct Gadget *gadget_copy(struct M68KEmuContext *ctx, ULONG mg)
+{
+    struct Gadget *g;
+    UWORD type;
+
+    if (ctx->num_gadmap >= M68KEMU_MAX_GADGETS) return NULL;
+    g = AllocMem(sizeof(struct Gadget), MEMF_CLEAR);
+    if (!g) return NULL;
+    g->LeftEdge   = (WORD)m68k_read16(ctx, mg + M68K_GAD_LEFT);
+    g->TopEdge    = (WORD)m68k_read16(ctx, mg + M68K_GAD_TOP);
+    g->Width      = (WORD)m68k_read16(ctx, mg + M68K_GAD_WIDTH);
+    g->Height     = (WORD)m68k_read16(ctx, mg + M68K_GAD_HEIGHT);
+    g->Flags      = m68k_read16(ctx, mg + M68K_GAD_FLAGS);
+    g->Activation = m68k_read16(ctx, mg + M68K_GAD_ACTIV);
+    g->GadgetType = type = m68k_read16(ctx, mg + M68K_GAD_TYPE);
+    g->GadgetID   = m68k_read16(ctx, mg + M68K_GAD_ID);
+    g->UserData   = (APTR)(IPTR)m68k_read32(ctx, mg + M68K_GAD_USERDATA);
+    if ((type & GTYP_GTYPEMASK) == GTYP_PROPGADGET)
+    {
+        ULONG mp = m68k_read32(ctx, mg + M68K_GAD_SPECIAL);
+        struct PropInfo *pi = AllocMem(sizeof(struct PropInfo), MEMF_CLEAR);
+        struct Image *knob = AllocMem(sizeof(struct Image), MEMF_CLEAR);
+        if (pi && mp)
+        {
+            pi->Flags = m68k_read16(ctx, mp + 0);
+            pi->HorizPot = m68k_read16(ctx, mp + 2);  pi->VertPot = m68k_read16(ctx, mp + 4);
+            pi->HorizBody = m68k_read16(ctx, mp + 6); pi->VertBody = m68k_read16(ctx, mp + 8);
+        }
+        if (pi) pi->Flags |= AUTOKNOB;               /* the program's knob image is m68k data */
+        g->SpecialInfo = pi;
+        g->GadgetRender = knob;
+        g->Flags &= ~GFLG_GADGIMAGE;
+        g->Flags |= GFLG_GADGIMAGE;                  /* AUTOKNOB wants an Image buffer */
+    }
+    else
+    {
+        g->GadgetRender = gadget_render_from_m68k(ctx, m68k_read32(ctx, mg + M68K_GAD_RENDER), (g->Flags & GFLG_GADGIMAGE) != 0);
+        if ((g->Flags & GFLG_GADGHIGHBITS) == GFLG_GADGHIMAGE)
+            g->SelectRender = gadget_render_from_m68k(ctx, m68k_read32(ctx, mg + M68K_GAD_SELRENDER), (g->Flags & GFLG_GADGIMAGE) != 0);
+        if ((type & GTYP_GTYPEMASK) == GTYP_STRGADGET)
+        {
+            ULONG msi = m68k_read32(ctx, mg + M68K_GAD_SPECIAL);
+            struct StringInfo *si = AllocMem(sizeof(struct StringInfo), MEMF_CLEAR);
+            if (si && msi)
+            {
+                ULONG mbuf = m68k_read32(ctx, msi + M68K_SI_BUFFER);
+                ULONG mundo = m68k_read32(ctx, msi + M68K_SI_UNDOBUFFER);
+                si->MaxChars   = (WORD)m68k_read16(ctx, msi + M68K_SI_MAXCHARS);
+                if (si->MaxChars > 0 && m68k_in_mem(ctx, mbuf, si->MaxChars))
+                    si->Buffer = ctx->mem + mbuf;
+                if (si->Buffer && m68k_in_mem(ctx, mundo, si->MaxChars))
+                    si->UndoBuffer = ctx->mem + mundo;
+                si->BufferPos  = (WORD)m68k_read16(ctx, msi + M68K_SI_BUFFERPOS);
+                si->DispPos    = (WORD)m68k_read16(ctx, msi + M68K_SI_DISPPOS);
+                si->UndoPos    = (WORD)m68k_read16(ctx, msi + M68K_SI_UNDOPOS);
+                si->NumChars   = (WORD)m68k_read16(ctx, msi + M68K_SI_NUMCHARS);
+                si->DispCount  = (WORD)m68k_read16(ctx, msi + M68K_SI_DISPCOUNT);
+                si->CLeft      = (WORD)m68k_read16(ctx, msi + M68K_SI_CLEFT);
+                si->CTop       = (WORD)m68k_read16(ctx, msi + M68K_SI_CTOP);
+                si->LongInt    = (LONG)m68k_read32(ctx, msi + M68K_SI_LONGINT);
+            }
+            if (si && !si->Buffer)
+            {
+                FreeMem(si, sizeof(struct StringInfo));
+                si = NULL;
+            }
+            g->SpecialInfo = si;
+            /* a 68k StringExtend is not translated: clear both bits that announce one */
+            g->Flags &= ~GFLG_STRINGEXTEND;
+            g->Activation &= ~GACT_STRINGEXTEND;
+            if (!si)
+                g->GadgetType = (g->GadgetType & ~GTYP_GTYPEMASK) | GTYP_BOOLGADGET;
+        }
+    }
+    {
+        ULONG mt = m68k_read32(ctx, mg + M68K_GAD_TEXT);
+        if (mt)
+        {
+            struct IntuiText *it = AllocMem(sizeof(struct IntuiText), MEMF_CLEAR);
+            if (it) translate_intuitext(ctx, mt, it, 16);
+            g->GadgetText = it;
+        }
+    }
+    ctx->gadmap[ctx->num_gadmap].m68k = mg;
+    ctx->gadmap[ctx->num_gadmap].native = g;
+    ctx->gadmap[ctx->num_gadmap].first = NULL;
+    ctx->gadmap[ctx->num_gadmap].children = 0;
+    ctx->gadmap[ctx->num_gadmap].gt = 0;
+    ctx->gadmap[ctx->num_gadmap].msi = 0;
+    ctx->gadmap[ctx->num_gadmap].msi_maxc = 0;
+    ctx->gadmap[ctx->num_gadmap].msi_buffer = NULL;
+    ctx->gadmap[ctx->num_gadmap].msi_undo = NULL;
+    ctx->num_gadmap++;
+    if (ctx->trace_calls)
+        bug("[m68kemu] Gadget %08lx id %u type %04x act %04x flags %04x at %d,%d %dx%d render %p text %p\n",
+            (unsigned long)mg, g->GadgetID, g->GadgetType, g->Activation, g->Flags,
+            g->LeftEdge, g->TopEdge, g->Width, g->Height, g->GadgetRender, g->GadgetText);
+    return g;
+}
+
+/* Translate up to n gadgets of an m68k list (n < 0: all), linked natively.
+   In a window's list a gadget object stands for itself. It ends the list if
+   it is there already or still in a window: AmigaOS clears the last link of
+   the gadgets it removes, so that they no longer lead back to it. */
+static struct Gadget *gadget_list_in(struct M68KEmuContext *ctx, ULONG mg, LONG n, BOOL objects)
 {
     struct Gadget *first = NULL, *prev = NULL;
-    while (mg && n-- != 0 && ctx->num_gadmap < M68KEMU_MAX_GADGETS)
+    UBYTE seen[M68KEMU_MAX_GADGETS] = { 0 };
+
+    for (ULONG guard = 0; mg && n != 0 && guard < M68K_GADGET_WALK; guard++)
     {
-        struct Gadget *g = gadget_native(ctx, mg);
-        if (!g)
+        struct Gadget *g = objects ? m68k_gadget_object(ctx, mg) : NULL, *head = g;
+        if (g)
         {
-            UWORD type;
-            g = AllocMem(sizeof(struct Gadget), MEMF_CLEAR);
-            if (!g) break;
-            g->LeftEdge   = (WORD)m68k_read16(ctx, mg + M68K_GAD_LEFT);
-            g->TopEdge    = (WORD)m68k_read16(ctx, mg + M68K_GAD_TOP);
-            g->Width      = (WORD)m68k_read16(ctx, mg + M68K_GAD_WIDTH);
-            g->Height     = (WORD)m68k_read16(ctx, mg + M68K_GAD_HEIGHT);
-            g->Flags      = m68k_read16(ctx, mg + M68K_GAD_FLAGS);
-            g->Activation = m68k_read16(ctx, mg + M68K_GAD_ACTIV);
-            g->GadgetType = type = m68k_read16(ctx, mg + M68K_GAD_TYPE);
-            g->GadgetID   = m68k_read16(ctx, mg + M68K_GAD_ID);
-            g->UserData   = (APTR)(IPTR)m68k_read32(ctx, mg + M68K_GAD_USERDATA);
-            if ((type & GTYP_GTYPEMASK) == GTYP_PROPGADGET)
-            {
-                ULONG mp = m68k_read32(ctx, mg + M68K_GAD_SPECIAL);
-                struct PropInfo *pi = AllocMem(sizeof(struct PropInfo), MEMF_CLEAR);
-                struct Image *knob = AllocMem(sizeof(struct Image), MEMF_CLEAR);
-                if (pi && mp)
-                {
-                    pi->Flags = m68k_read16(ctx, mp + 0);
-                    pi->HorizPot = m68k_read16(ctx, mp + 2);  pi->VertPot = m68k_read16(ctx, mp + 4);
-                    pi->HorizBody = m68k_read16(ctx, mp + 6); pi->VertBody = m68k_read16(ctx, mp + 8);
-                }
-                if (pi) pi->Flags |= AUTOKNOB;               /* the program's knob image is m68k data */
-                g->SpecialInfo = pi;
-                g->GadgetRender = knob;
-                g->Flags &= ~GFLG_GADGIMAGE;
-                g->Flags |= GFLG_GADGIMAGE;                  /* AUTOKNOB wants an Image buffer */
-            }
-            else
-            {
-                g->GadgetRender = gadget_render_from_m68k(ctx, m68k_read32(ctx, mg + M68K_GAD_RENDER), (g->Flags & GFLG_GADGIMAGE) != 0);
-                if ((g->Flags & GFLG_GADGHIGHBITS) == GFLG_GADGHIMAGE)
-                    g->SelectRender = gadget_render_from_m68k(ctx, m68k_read32(ctx, mg + M68K_GAD_SELRENDER), (g->Flags & GFLG_GADGIMAGE) != 0);
-                if ((type & GTYP_GTYPEMASK) == GTYP_STRGADGET)
-                {
-                    ULONG msi = m68k_read32(ctx, mg + M68K_GAD_SPECIAL);
-                    struct StringInfo *si = AllocMem(sizeof(struct StringInfo), MEMF_CLEAR);
-                    if (si && msi)
-                    {
-                        ULONG mbuf = m68k_read32(ctx, msi + M68K_SI_BUFFER);
-                        ULONG mundo = m68k_read32(ctx, msi + M68K_SI_UNDOBUFFER);
-                        si->MaxChars   = (WORD)m68k_read16(ctx, msi + M68K_SI_MAXCHARS);
-                        if (si->MaxChars > 0 && m68k_in_mem(ctx, mbuf, si->MaxChars))
-                            si->Buffer = ctx->mem + mbuf;
-                        if (si->Buffer && m68k_in_mem(ctx, mundo, si->MaxChars))
-                            si->UndoBuffer = ctx->mem + mundo;
-                        si->BufferPos  = (WORD)m68k_read16(ctx, msi + M68K_SI_BUFFERPOS);
-                        si->DispPos    = (WORD)m68k_read16(ctx, msi + M68K_SI_DISPPOS);
-                        si->UndoPos    = (WORD)m68k_read16(ctx, msi + M68K_SI_UNDOPOS);
-                        si->NumChars   = (WORD)m68k_read16(ctx, msi + M68K_SI_NUMCHARS);
-                        si->DispCount  = (WORD)m68k_read16(ctx, msi + M68K_SI_DISPCOUNT);
-                        si->CLeft      = (WORD)m68k_read16(ctx, msi + M68K_SI_CLEFT);
-                        si->CTop       = (WORD)m68k_read16(ctx, msi + M68K_SI_CTOP);
-                        si->LongInt    = (LONG)m68k_read32(ctx, msi + M68K_SI_LONGINT);
-                    }
-                    if (si && !si->Buffer)
-                    {
-                        FreeMem(si, sizeof(struct StringInfo));
-                        si = NULL;
-                    }
-                    g->SpecialInfo = si;
-                    /* a 68k StringExtend is not translated: clear both bits that announce one */
-                    g->Flags &= ~GFLG_STRINGEXTEND;
-                    g->Activation &= ~GACT_STRINGEXTEND;
-                    if (!si)
-                        g->GadgetType = (g->GadgetType & ~GTYP_GTYPEMASK) | GTYP_BOOLGADGET;
-                }
-            }
-            {
-                ULONG mt = m68k_read32(ctx, mg + M68K_GAD_TEXT);
-                if (mt)
-                {
-                    struct IntuiText *it = AllocMem(sizeof(struct IntuiText), MEMF_CLEAR);
-                    if (it) translate_intuitext(ctx, mt, it, 16);
-                    g->GadgetText = it;
-                }
-            }
-            ctx->gadmap[ctx->num_gadmap].m68k = mg;
-            ctx->gadmap[ctx->num_gadmap].native = g;
-            ctx->gadmap[ctx->num_gadmap].gt = 0;
-            ctx->gadmap[ctx->num_gadmap].msi = 0;
-            ctx->gadmap[ctx->num_gadmap].msi_maxc = 0;
-            ctx->gadmap[ctx->num_gadmap].msi_buffer = NULL;
-            ctx->gadmap[ctx->num_gadmap].msi_undo = NULL;
-            ctx->num_gadmap++;
-            if (ctx->trace_calls)
-                bug("[m68kemu] Gadget %08lx id %u type %04x act %04x flags %04x at %d,%d %dx%d render %p text %p\n",
-                    (unsigned long)mg, g->GadgetID, g->GadgetType, g->Activation, g->Flags,
-                    g->LeftEdge, g->TopEdge, g->Width, g->Height, g->GadgetRender, g->GadgetText);
+            struct Gadget *linked = first;
+            while (linked && linked != g) linked = linked->NextGadget;
+            if (linked || gadget_attached(ctx, g)) break;
+        }
+        else
+        {
+            ULONG i;
+            if (!(g = gadget_native(ctx, mg)) && !(g = gadget_copy(ctx, mg))) break;
+            i = gadget_index(ctx, g);
+            if (i == ctx->num_gadmap || seen[i]) break;
+            seen[i] = 1;
+            head = ctx->gadmap[i].first ? ctx->gadmap[i].first : g;
         }
         g->NextGadget = NULL;
-        if (prev) prev->NextGadget = g; else first = g;
+        if (prev) prev->NextGadget = head;
+        else first = head;
         prev = g;
+        if (n > 0) n--;
         mg = m68k_read32(ctx, mg + M68K_GAD_NEXT);
     }
     return first;
+}
+
+static struct Gadget *gadgets_from_m68k(struct M68KEmuContext *ctx, ULONG mg, LONG n)
+{
+    return gadget_list_in(ctx, mg, n, TRUE);
 }
 
 /* Classic m68k Requester: 112 bytes, with two-byte alignment. */
@@ -8477,6 +9537,20 @@ static void requester_end_on_gadgetup(struct M68KEmuContext *ctx, struct IntuiMe
     }
 }
 
+/* Whether the program's gadget list is still the twin's one, built from
+   the same sources. */
+static BOOL requester_list_matches(struct M68KEmuContext *ctx, ULONG m,
+                                   const struct M68KClassicRequester *twin)
+{
+    const struct Gadget *g = twin->native.ReqGadget;
+    ULONG mg = m68k_read32(ctx, m + M68K_REQ_GADGET);
+
+    for (; g && mg; g = g->NextGadget, mg = m68k_read32(ctx, mg + M68K_GAD_NEXT))
+        if (gadget_native(ctx, mg) != g)
+            return FALSE;
+    return !g && !mg && requester_sources(ctx, m, twin->sources, twin->num_gadgets, FALSE);
+}
+
 /* Request() or SetDMRequest() of a requester whose ended twin is kept for
    queued messages shows that twin again: its gadgets stay mapped, so the
    queued messages still name them. What a program changes between two
@@ -8491,16 +9565,13 @@ static struct Requester *requester_show_again(struct M68KEmuContext *ctx, ULONG 
                                               struct Window *w, struct M68KClassicRequester *twin)
 {
     struct Requester *r = &twin->native;
-    struct Gadget *g = r->ReqGadget;
-    ULONG mg = m68k_read32(ctx, m + M68K_REQ_GADGET);
+    struct Gadget *g;
+    ULONG mg;
     UWORD flags = m68k_read16(ctx, m + M68K_REQ_FLAGS);
 
     if (twin->owner != w || twin->guest_window != mw || (flags & (PREDRAWN | USEREQIMAGE)))
         return NULL;
-    for (; g && mg; g = g->NextGadget, mg = m68k_read32(ctx, mg + M68K_GAD_NEXT))
-        if (gadget_native(ctx, mg) != g)
-            return NULL;
-    if (g || mg || !requester_sources(ctx, m, twin->sources, twin->num_gadgets, FALSE))
+    if (!requester_list_matches(ctx, m, twin))
         return NULL;
     r->LeftEdge = (WORD)m68k_read16(ctx, m + M68K_REQ_LEFT);
     r->TopEdge  = (WORD)m68k_read16(ctx, m + M68K_REQ_TOP);
@@ -8557,12 +9628,31 @@ static void requesters_close_window(struct M68KEmuContext *ctx, ULONG mw)
     }
 }
 
+/* The length of up to n gadgets of a list (n < 0: all) a requester can
+   take, or -1. The window converter relinks existing gadgets. A requester
+   must own its copies, and Intuition must link them to the requester. */
+static LONG requester_gadget_count(struct M68KEmuContext *ctx, ULONG mg, LONG n)
+{
+    ULONG count = 0;
+
+    for (; mg && n; mg = m68k_read32(ctx, mg + M68K_GAD_NEXT))
+    {
+        if (++count > M68KEMU_MAX_GADGETS - ctx->num_gadmap ||
+            !m68k_in_mem(ctx, mg, M68K_GAD_USERDATA + 4) || gadget_native(ctx, mg) ||
+            (m68k_read16(ctx, mg + M68K_GAD_TYPE) & GTYP_GTYPEMASK) == GTYP_CUSTOMGADGET)
+            return -1;
+        if (n > 0) n--;
+    }
+    return (LONG)count;
+}
+
 static struct Requester *requester_create(struct M68KEmuContext *ctx, ULONG m, ULONG mw,
                                           struct Window *w)
 {
     struct M68KClassicRequester *twin;
     struct Requester *r;
-    ULONG mg, mb, mt, count = 0, mapped = ctx->num_gadmap;
+    ULONG mg, mb, mt, mapped = ctx->num_gadmap;
+    LONG count;
     UWORD flags;
 
     if (!requester_in_mem(ctx, m) || shadow_lookup(ctx, m))
@@ -8577,15 +9667,8 @@ static struct Requester *requester_create(struct M68KEmuContext *ctx, ULONG m, U
     if ((mb && !m68k_in_mem(ctx, mb, 16)) ||
         (mt && !m68k_in_mem(ctx, mt, M68K_SIZEOF_INTUITEXT)))
         return NULL;
-    /* The window converter relinks existing gadgets. A requester must own
-       its copies, and Intuition must link them to the requester. */
-    for (ULONG a = mg; a; a = m68k_read32(ctx, a + M68K_GAD_NEXT))
-    {
-        if (++count > M68KEMU_MAX_GADGETS - mapped ||
-            !m68k_in_mem(ctx, a, M68K_GAD_USERDATA + 4) || gadget_native(ctx, a) ||
-            (m68k_read16(ctx, a + M68K_GAD_TYPE) & GTYP_GTYPEMASK) == GTYP_CUSTOMGADGET)
-            return NULL;
-    }
+    count = requester_gadget_count(ctx, mg, -1);
+    if (count < 0) return NULL;
 
     twin = AllocMem(sizeof(*twin), MEMF_CLEAR);
     if (!twin) return NULL;
@@ -8607,8 +9690,8 @@ static struct Requester *requester_create(struct M68KEmuContext *ctx, ULONG m, U
     r->RelTop   = (WORD)m68k_read16(ctx, m + M68K_REQ_RELTOP);
     r->Flags    = flags & ~REQACTIVE;
     r->BackFill = ctx->mem[m + M68K_REQ_BACKFILL];
-    r->ReqGadget = gadgets_from_m68k(ctx, mg, (LONG)count);
-    if (ctx->num_gadmap - mapped != count)
+    r->ReqGadget = gadget_list_in(ctx, mg, count, FALSE);
+    if (ctx->num_gadmap - mapped != (ULONG)count)
         goto failed;
     for (struct Gadget *g = r->ReqGadget; g; g = g->NextGadget)
         g->GadgetType |= GTYP_REQGADGET;
@@ -8759,6 +9842,26 @@ static void gadgets_sync_back(struct M68KEmuContext *ctx)
     requesters_drop_ended(ctx);
 }
 
+/* What a message tells about the state of the gadget object it names. A
+   toggle-select gadget is in its new state on both gadget messages. Any other
+   is selected only while it is held. It has been released when it sends
+   IDCMP_GADGETUP, although the user may hold it again by now. A class of the
+   program can have written the flags of its objects itself. It does not run
+   for input, so only the native toggle is newer than what it wrote. */
+static void gadget_state_out(struct M68KEmuContext *ctx, ULONG mg, const struct Gadget *g, ULONG class)
+{
+    const BOOL toggle = (g->Activation & GACT_TOGGLESELECT) && (class & (IDCMP_GADGETDOWN | IDCMP_GADGETUP));
+    UWORD copied = toggle ? GFLG_SELECTED : 0, cleared = 0;
+
+    if (!m68k_object_of_program(ctx, g))
+    {
+        copied |= GFLG_DISABLED;
+        if (class == IDCMP_GADGETUP) cleared = GFLG_SELECTED;
+    }
+    cleared |= copied;
+    m68k_write16(ctx, mg + M68K_GAD_FLAGS, (UWORD)((m68k_read16(ctx, mg + M68K_GAD_FLAGS) & ~cleared) | (g->Flags & copied)));
+}
+
 /* Programs walk Window->FirstGadget themselves: link the mirrors of the
    window's gadgets in native order (system gadgets have none, left out) */
 static void gadget_strinfo_sync(struct M68KEmuContext *ctx)
@@ -8789,106 +9892,216 @@ static void gadget_strinfo_sync(struct M68KEmuContext *ctx)
     }
 }
 
-static void window_gadgets_sync(struct M68KEmuContext *ctx, ULONG mw, struct Window *w)
+/* AddGList() on a requester with a twin: the new copies belong to the twin
+   like those it was made with, and its sources grow by theirs. An ended
+   twin is only kept for queued messages, and the program may have freed
+   its gadgets. */
+static IPTR requester_add_glist(struct M68KEmuContext *ctx, struct Window *w,
+                                struct Requester *r, ULONG m, ULONG mg, LONG pos, LONG n)
 {
-    ULONG link = mw + M68K_WIN_FIRSTGADGET, mg;
+    struct M68KClassicRequester *twin = (struct M68KClassicRequester *)r;
+    ULONG mapped = ctx->num_gadmap, total, *sources;
     struct Gadget *g;
+    LONG count, result;
 
-    for (g = w->FirstGadget; g; g = g->NextGadget)
-        if ((mg = gadget_m68k(ctx, g)))
+    if (twin->ended || twin->owner != w || !requester_list_matches(ctx, m, twin))
+        return (IPTR)-1;
+    count = requester_gadget_count(ctx, mg, n);
+    if (count <= 0) return (IPTR)-1;
+    total = twin->num_gadgets + (ULONG)count;
+    if (!(sources = AllocMem(REQ_SOURCES(total) * sizeof(ULONG), MEMF_ANY)))
+        return (IPTR)-1;
+
+    g = gadget_list_in(ctx, mg, count, FALSE);
+    if (ctx->num_gadmap - mapped != (ULONG)count ||
+        (result = AddGList(w, g, pos, count, r)) == (UWORD)-1)
+    {
+        while (ctx->num_gadmap > mapped)
+            gadget_unmap(ctx, ctx->gadmap[ctx->num_gadmap - 1].native);
+        FreeMem(sources, REQ_SOURCES(total) * sizeof(ULONG));
+        return (IPTR)-1;
+    }
+
+    gadget_links_sync(ctx, m + M68K_REQ_GADGET, r->ReqGadget, NULL, 0);
+    requester_sources(ctx, m, sources, total, TRUE);
+    FreeMem(twin->sources, REQ_SOURCES(twin->num_gadgets) * sizeof(ULONG));
+    twin->sources = sources;
+    twin->num_gadgets = total;
+    return (IPTR)result;
+}
+
+/* Write the program's list of a window after a change, which can have added
+   the n gadgets from mg. An object is linked only if the program's old list
+   or the new gadgets name it: its native address alone does not tell
+   whether it is still the one the program made. */
+static void window_gadgets_sync(struct M68KEmuContext *ctx, ULONG mw, const struct Window *w,
+                                ULONG mg, LONG n)
+{
+    ULONG names[M68KEMU_MAX_BOBJS], count;
+
+    count = gadget_objects_named(ctx, m68k_read32(ctx, mw + M68K_WIN_FIRSTGADGET), -1, names, 0);
+    count = gadget_objects_named(ctx, mg, n, names, count);
+    gadget_links_sync(ctx, mw + M68K_WIN_FIRSTGADGET, w->FirstGadget, names, count);
+}
+
+/* The native object for a program's address, if it is in the window's list */
+static struct Gadget *window_object(struct M68KEmuContext *ctx, const struct Window *w, ULONG mg)
+{
+    struct Gadget *g = gadget_boopsi_native(ctx, mg);
+    return g && w && window_has_gadget(w, g) ? g : NULL;
+}
+
+/* The program is about to dispose an object. One that is still in a window
+   leaves it first, or the window's list would lead into freed memory.
+   Intuition ends its input as in any removal. */
+void m68k_gadget_detach(struct M68KEmuContext *ctx, ULONG mo, APTR object)
+{
+    if (!mo || m68k_gadget_object(ctx, mo) != object) return;
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+    {
+        ULONG mw = ctx->shadow_map[i].m68k_addr;
+        struct Window *w = ctx->shadow_map[i].native_ptr;
+
+        if (ctx->shadow_map[i].program_window && !ctx->shadow_map[i].saved_addr_only &&
+            window_names_gadget(ctx, mw, mo) && window_object(ctx, w, mo))
         {
-            m68k_write32(ctx, link, mg);
-            link = mg + M68K_GAD_NEXT;
+            RemoveGadget(w, object);
+            window_gadgets_sync(ctx, mw, w, 0, 0);
+            return;
         }
-    m68k_write32(ctx, link, 0);
+    }
 }
 
 /* -438: AddGList(A0=window, A1=gadget, D0=position, D1=numGad, A2=requester) */
 static IPTR thunk_intuition_AddGList_t(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct Window *w = (struct Window *)shadow_lookup(ctx, THUNK_A(0));
-    LONG n = (LONG)THUNK_D(1), r;
-    struct Gadget *g = gt_gadget_native(ctx, THUNK_A(1));
-    /* a GadTools list is already linked natively, with gadgets the m68k mirror skips */
-    if (g)
+    struct Window *w = gadget_window(ctx, THUNK_A(0));
+    struct Requester *req = requester_of_call(ctx, THUNK_A(2));
+    LONG n = (WORD)THUNK_D(1), pos = (WORD)THUNK_D(0), r;
+    struct Gadget *g;
+    if (!w) return (IPTR)-1;
+    /* As native AddGList(), which takes the requester only for a first
+       gadget marked as a requester's. */
+    if (req && THUNK_A(1) && (m68k_read16(ctx, THUNK_A(1) + M68K_GAD_TYPE) & GTYP_REQGADGET))
+        return requester_add_glist(ctx, w, req, THUNK_A(2), THUNK_A(1), pos, n);
+    if (gt_gadget_native(ctx, THUNK_A(1)))
         gt_generic_in(ctx, THUNK_A(1));
-    else
-        g = w ? gadgets_from_m68k(ctx, THUNK_A(1), n) : NULL;
+    g = gadgets_from_m68k(ctx, THUNK_A(1), n);
     if (ctx->trace_calls)
         bug("[m68kemu] AddGList window %08lx (%p) first %08lx n %ld -> native %p\n",
             (unsigned long)THUNK_A(0), w, (unsigned long)THUNK_A(1), (long)n, g);
     if (!g) return (IPTR)-1;
-    r = AddGList(w, g, (LONG)(WORD)THUNK_D(0), n, NULL);
-    window_gadgets_sync(ctx, THUNK_A(0), w);
-    return (IPTR)r;
+    pos = gadget_units(ctx, w->FirstGadget, pos, TRUE);
+    r = AddGList(w, g, pos, gadget_units(ctx, g, n, TRUE), NULL);
+    window_gadgets_sync(ctx, THUNK_A(0), w, THUNK_A(1), n);
+    return (IPTR)gadget_units(ctx, w->FirstGadget, r, FALSE);
 }
 
 /* -42: AddGadget(A0=window, A1=gadget, D0=position) */
 static IPTR thunk_intuition_AddGadget_t(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct Window *w = (struct Window *)shadow_lookup(ctx, THUNK_A(0));
+    struct Window *w = gadget_window(ctx, THUNK_A(0));
     struct Gadget *g = w ? gadgets_from_m68k(ctx, THUNK_A(1), 1) : NULL;
-    LONG r;
+    LONG n, pos, r;
     if (!g) return (IPTR)-1;
-    r = AddGadget(w, g, (LONG)(WORD)THUNK_D(0));
-    window_gadgets_sync(ctx, THUNK_A(0), w);
-    return (IPTR)r;
+    pos = gadget_units(ctx, w->FirstGadget, (WORD)THUNK_D(0), TRUE);
+    n = gadget_units(ctx, g, 1, TRUE);
+    r = n == 1 ? AddGadget(w, g, pos) : AddGList(w, g, pos, n, NULL);
+    window_gadgets_sync(ctx, THUNK_A(0), w, THUNK_A(1), 1);
+    return (IPTR)gadget_units(ctx, w->FirstGadget, r, FALSE);
 }
 
-/* -432: RefreshGList(A0=gadgets, A1=window, A2=requester, D0=numGad) */
+/* -432: RefreshGList and the calls after it work on gadgets in place.
+   The gadget such a call names: an object of the window, or else the copy,
+   which can also be a requester's. */
+static struct Gadget *called_gadget(struct M68KEmuContext *ctx, const struct Window *w, ULONG mg)
+{
+    struct Gadget *g = window_object(ctx, w, mg);
+    return g ? g : gadget_native(ctx, mg);
+}
+
+/* RefreshGList(A0=gadgets, A1=window, A2=requester, D0=numGad) */
 static IPTR thunk_intuition_RefreshGList_t(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct Gadget *g = gadget_native(ctx, THUNK_A(0));
     struct Window *w = (struct Window *)shadow_lookup(ctx, THUNK_A(1));
+    struct Gadget *g = called_gadget(ctx, w, THUNK_A(0));
     struct Requester *r = requester_of_call(ctx, THUNK_A(2));
-    LONG n = (LONG)THUNK_D(0);
+    LONG n = (WORD)THUNK_D(0);
     /* -2 on a requester gadget refreshes the requester's list: Intuition
        reads it from the requester, which needs a twin */
     if (!g || !w || (n == -2 && (g->GadgetType & GTYP_REQGADGET) && !r)) return 0;
-    RefreshGList(g, w, r, n);
+    g = gadget_first(ctx, g);
+    RefreshGList(g, w, r, gadget_units(ctx, g, n, TRUE));
     return 0;
 }
 
 /* -222: RefreshGadgets(A0=gadgets, A1=window, A2=requester) */
 static IPTR thunk_intuition_RefreshGadgets_t(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct Gadget *g = gadget_native(ctx, THUNK_A(0));
     struct Window *w = (struct Window *)shadow_lookup(ctx, THUNK_A(1));
-    if (g && w) RefreshGList(g, w, requester_of_call(ctx, THUNK_A(2)), -1);
+    struct Gadget *g = called_gadget(ctx, w, THUNK_A(0));
+    if (g && w) RefreshGList(gadget_first(ctx, g), w, requester_of_call(ctx, THUNK_A(2)), -1);
     return 0;
+}
+
+/* The native gadget in the window's list for a program's address. Nothing is
+   read from the gadget before it is found there. */
+static struct Gadget *window_gadget(struct M68KEmuContext *ctx, const struct Window *w, ULONG mg)
+{
+    struct Gadget *g = window_object(ctx, w, mg);
+
+    if (g) return g;
+    g = gadget_native(ctx, mg);
+    return g && window_has_gadget(w, g) ? g : NULL;
+}
+
+static IPTR remove_gadgets(struct M68KEmuContext *ctx, ULONG mw, ULONG mg, LONG n, BOOL single)
+{
+    struct Window *w = (struct Window *)shadow_lookup(ctx, mw);
+    struct Gadget *g = w ? window_gadget(ctx, w, mg) : NULL, *prev = NULL;
+    LONG count, r;
+    if (!g) return (IPTR)-1;
+    g = gadget_first(ctx, g);
+    count = gadget_units(ctx, g, n, TRUE);
+    r = single && count == 1 ? RemoveGadget(w, g) : RemoveGList(w, g, count);
+    if (r == (UWORD)-1) return (IPTR)r;
+
+    /* Intuition leaves the last removed link intact. Keep the removed
+       GadTools groups together for FreeGadgets, skipping classic copies
+       as we release them and stopping before the remaining window list.
+       An object must not lead to a copy that is released here. */
+    for (ULONG guard = 0; g && n && guard < M68KEMU_MAX_GADGETS; guard++)
+    {
+        ULONG i = gadget_index(ctx, g);
+        struct Gadget *last = i < ctx->num_gadmap ? (struct Gadget *)ctx->gadmap[i].native : g;
+        struct Gadget *next = last->NextGadget;
+        if (i < ctx->num_gadmap && ctx->gadmap[i].gt)
+        {
+            if (prev) prev->NextGadget = g;
+            prev = last;
+            prev->NextGadget = NULL;
+        }
+        else if (gadget_object_m68k(ctx, last))
+            last->NextGadget = NULL;
+        else
+            gadget_unmap(ctx, last);
+        g = next;
+        if (n > 0) n--;
+    }
+    window_gadgets_sync(ctx, mw, w, 0, 0);
+    return (IPTR)gadget_units(ctx, w->FirstGadget, r, FALSE);
 }
 
 /* -444: RemoveGList(A0=window, A1=gadget, D0=numGad) */
 static IPTR thunk_intuition_RemoveGList_t(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct Window *w = (struct Window *)shadow_lookup(ctx, THUNK_A(0));
-    struct Gadget *g = gadget_native(ctx, THUNK_A(1)), *n;
-    ULONG mg = THUNK_A(1), next, guard = 0;
-    LONG cnt = (LONG)THUNK_D(0), r;
-    if (!w || !g) return (IPTR)-1;
-    r = RemoveGList(w, g, cnt);
-    /* the removed gadgets by the program's own list: the native sublist is not terminated */
-    for (; mg && cnt-- != 0 && guard++ < M68KEMU_MAX_GADGETS; mg = next)
-    {
-        next = m68k_read32(ctx, mg + M68K_GAD_NEXT);
-        if ((n = gadget_native(ctx, mg)))
-            gadget_unmap(ctx, n);
-    }
-    window_gadgets_sync(ctx, THUNK_A(0), w);
-    return (IPTR)r;
+    return remove_gadgets(ctx, THUNK_A(0), THUNK_A(1), (WORD)THUNK_D(0), FALSE);
 }
 
 /* -228: RemoveGadget(A0=window, A1=gadget) */
 static IPTR thunk_intuition_RemoveGadget_t(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct Window *w = (struct Window *)shadow_lookup(ctx, THUNK_A(0));
-    struct Gadget *g = gadget_native(ctx, THUNK_A(1));
-    LONG r;
-    if (!w || !g) return (IPTR)-1;
-    r = RemoveGadget(w, g);
-    gadget_unmap(ctx, g);
-    window_gadgets_sync(ctx, THUNK_A(0), w);
-    return (IPTR)r;
+    return remove_gadgets(ctx, THUNK_A(0), THUNK_A(1), 1, TRUE);
 }
 
 /* -156: ModifyProp(A0=gadget, A1=window, A2=req, D0=flags, D1-D4=pots/bodies) */
@@ -8908,37 +10121,35 @@ static IPTR thunk_intuition_NewModifyProp_t(struct M68KEmuContext *ctx, void *cp
     struct Gadget *g = gadget_native(ctx, THUNK_A(0));
     struct Window *w = (struct Window *)shadow_lookup(ctx, THUNK_A(1));
     if (!g) return 0;
-    NewModifyProp(g, w, requester_of_call(ctx, THUNK_A(2)), THUNK_D(0) | AUTOKNOB, THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), (LONG)THUNK_D(5));
+    NewModifyProp(g, w, requester_of_call(ctx, THUNK_A(2)), THUNK_D(0) | AUTOKNOB, THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4),
+                  gadget_units(ctx, g, (WORD)THUNK_D(5), TRUE));
     gadgets_sync_back(ctx);
     return 0;
+}
+
+/* An object's stand-in shows the new state like a classic gadget. */
+static void gadget_disabled_out(struct M68KEmuContext *ctx, ULONG mg, const struct Gadget *g)
+{
+    if (gadget_index(ctx, g) == ctx->num_gadmap)
+        m68k_write16(ctx, mg + M68K_GAD_FLAGS, (UWORD)((m68k_read16(ctx, mg + M68K_GAD_FLAGS) & ~GFLG_DISABLED) |
+                                                      (g->Flags & GFLG_DISABLED)));
+    gadgets_sync_back(ctx);
 }
 
 /* -186 OnGadget / -174 OffGadget (A0=gadget, A1=window, A2=req) */
 static IPTR thunk_intuition_OnGadget_t(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct Gadget *g = gadget_native(ctx, THUNK_A(0));
     struct Window *w = (struct Window *)shadow_lookup(ctx, THUNK_A(1));
-    if (g) { OnGadget(g, w, requester_of_call(ctx, THUNK_A(2))); gadgets_sync_back(ctx); }
+    struct Gadget *g = called_gadget(ctx, w, THUNK_A(0));
+    if (g) { OnGadget(g, w, requester_of_call(ctx, THUNK_A(2))); gadget_disabled_out(ctx, THUNK_A(0), g); }
     return 0;
 }
 static IPTR thunk_intuition_OffGadget_t(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct Gadget *g = gadget_native(ctx, THUNK_A(0));
     struct Window *w = (struct Window *)shadow_lookup(ctx, THUNK_A(1));
-    if (g) { OffGadget(g, w, requester_of_call(ctx, THUNK_A(2))); gadgets_sync_back(ctx); }
+    struct Gadget *g = called_gadget(ctx, w, THUNK_A(0));
+    if (g) { OffGadget(g, w, requester_of_call(ctx, THUNK_A(2))); gadget_disabled_out(ctx, THUNK_A(0), g); }
     return 0;
-}
-
-#define GAD_SHADOW_BOBJ 31   /* SHADOW_BOBJ in m68kemu_boopsi.c: the shadow of a BOOPSI object */
-
-/* the native object behind a BOOPSI gadget's stand-in; the type keeps any
-   other shadow at the same address from being taken for a gadget */
-static struct Gadget *gadget_boopsi_native(struct M68KEmuContext *ctx, ULONG mg)
-{
-    for (UWORD i = 0; mg && i < ctx->num_shadows; i++)
-        if (ctx->shadow_map[i].m68k_addr == mg && ctx->shadow_map[i].type == GAD_SHADOW_BOBJ)
-            return (struct Gadget *)ctx->shadow_map[i].native_ptr;
-    return NULL;
 }
 
 /* -462: ActivateGadget(A0=gadget, A1=window, A2=requester) */
@@ -9782,17 +10993,53 @@ static IPTR thunk_gadtools_FreeMenus_t(struct M68KEmuContext *ctx, void *cpu)
     return 0;
 }
 
+/* A copy in the gadget map lives, and so do the children GadTools made
+   before it. */
+static BOOL gadget_mapped(const struct M68KEmuContext *ctx, const struct Gadget *g)
+{
+    for (ULONG i = 0; i < ctx->num_gadmap; i++)
+        for (const struct Gadget *item = ctx->gadmap[i].first ? ctx->gadmap[i].first :
+                 (const struct Gadget *)ctx->gadmap[i].native; item; item = item->NextGadget)
+        {
+            if (item == g) return TRUE;
+            if (item == ctx->gadmap[i].native) break;
+        }
+    return FALSE;
+}
+
+/* GT_FilterIMsg() reads the gadget of an IDCMP_GADGETDOWN message. The
+   program can have removed it, and freed it, since the message was sent.
+   GadTools has nothing to do for a gadget of no kind, so show it one. */
+static struct IntuiMessage *gt_filter(struct M68KEmuContext *ctx, struct IntuiMessage *imsg)
+{
+    static struct Gadget gone;
+    APTR gadget = imsg->IAddress;
+    struct IntuiMessage *r;
+
+    if (imsg->Class != IDCMP_GADGETDOWN || gadget_mapped(ctx, gadget) ||
+        window_has_gadget(imsg->IDCMPWindow, gadget))
+        return GT_FilterIMsg(imsg);
+    imsg->IAddress = &gone;
+    r = GT_FilterIMsg(imsg);
+    imsg->IAddress = gadget;
+    if (r) r->IAddress = gadget;
+    return r;
+}
+
 /* -72: GT_GetIMsg(A0=port) / -78: GT_ReplyIMsg(A1=imsg): GadTools filters
    its own gadget traffic, then the message reaches the program like GetMsg */
 static IPTR thunk_gadtools_GT_GetIMsg_t(struct M68KEmuContext *ctx, void *cpu)
 {
     struct MsgPort *port = (struct MsgPort *)shadow_lookup(ctx, THUNK_A(0));
-    struct IntuiMessage *imsg;
+    struct IntuiMessage *imsg, *mod = NULL;
     if (!port) return 0;
     idcmp_retire(ctx, port, TRUE);
-    imsg = GT_GetIMsg(port);
-    ULONG mi = imsg ? imsg_to_m68k(ctx, imsg) : 0;
-    if (imsg && !mi) GT_ReplyIMsg(imsg);
+    /* As native GT_GetIMsg(), with a look at each gadget first. */
+    while (!mod && (imsg = (struct IntuiMessage *)GetMsg(port)))
+        if (!(mod = gt_filter(ctx, imsg)))
+            ReplyMsg(&imsg->ExecMessage);
+    ULONG mi = mod ? imsg_to_m68k(ctx, mod) : 0;
+    if (mod && !mi) GT_ReplyIMsg(mod);
     return mi;
 }
 
@@ -9831,9 +11078,31 @@ static IPTR thunk_gadtools_GT_ReplyIMsg_t(struct M68KEmuContext *ctx, void *cpu)
    TABCYCLE as "free GadgetRender/SelectRender" and loses its stack on NULL. */
 #define GT_MIRROR_FLAGS(f) ((UWORD)((f) & ~(GFLG_EXTENDED | GFLG_STRINGEXTEND | GFLG_TABCYCLE)))
 
-static ULONG gt_strinfo_stride(ULONG maxc)
+ULONG gt_strinfo_stride(ULONG maxc)
 {
     return (maxc + 1) & ~1UL;
+}
+
+/* The numbers of a native StringInfo. The caller writes MaxChars. */
+static void strinfo_numbers_out(struct M68KEmuContext *ctx, ULONG msi, const struct StringInfo *si)
+{
+    m68k_write16(ctx, msi + M68K_SI_BUFFERPOS,  (UWORD)si->BufferPos);
+    m68k_write16(ctx, msi + M68K_SI_DISPPOS,    (UWORD)si->DispPos);
+    m68k_write16(ctx, msi + M68K_SI_UNDOPOS,    (UWORD)si->UndoPos);
+    m68k_write16(ctx, msi + M68K_SI_NUMCHARS,   (UWORD)si->NumChars);
+    m68k_write16(ctx, msi + M68K_SI_DISPCOUNT,  (UWORD)si->DispCount);
+    m68k_write16(ctx, msi + M68K_SI_CLEFT,      (UWORD)si->CLeft);
+    m68k_write16(ctx, msi + M68K_SI_CTOP,       (UWORD)si->CTop);
+    m68k_write32(ctx, msi + M68K_SI_LONGINT,    (ULONG)si->LongInt);
+}
+
+/* Copy at most size - 1 characters and end them. No text is an empty one. */
+static void strinfo_text_out(struct M68KEmuContext *ctx, ULONG mtext, const UBYTE *text, ULONG size)
+{
+    size_t len = text ? strnlen((const char *)text, size - 1) : 0;
+
+    if (len) memcpy(ctx->mem + mtext, text, len);
+    ctx->mem[mtext + len] = '\0';
 }
 
 /* Copy a GadTools STRING_KIND or INTEGER_KIND gadget's native StringInfo
@@ -9862,34 +11131,68 @@ static void gt_strinfo_sync_one(struct M68KEmuContext *ctx, ULONG i)
 
     m68k_write32(ctx, msi + M68K_SI_BUFFER,     mbuf);
     m68k_write32(ctx, msi + M68K_SI_UNDOBUFFER, mundo);
-    m68k_write16(ctx, msi + M68K_SI_BUFFERPOS,  (UWORD)si->BufferPos);
     /* Report MaxChars as it was at creation. */
     m68k_write16(ctx, msi + M68K_SI_MAXCHARS,   (UWORD)maxc);
-    m68k_write16(ctx, msi + M68K_SI_DISPPOS,    (UWORD)si->DispPos);
-    m68k_write16(ctx, msi + M68K_SI_UNDOPOS,    (UWORD)si->UndoPos);
-    m68k_write16(ctx, msi + M68K_SI_NUMCHARS,   (UWORD)si->NumChars);
-    m68k_write16(ctx, msi + M68K_SI_DISPCOUNT,  (UWORD)si->DispCount);
-    m68k_write16(ctx, msi + M68K_SI_CLEFT,      (UWORD)si->CLeft);
-    m68k_write16(ctx, msi + M68K_SI_CTOP,       (UWORD)si->CTop);
-    m68k_write32(ctx, msi + M68K_SI_LONGINT,    (ULONG)si->LongInt);
+    strinfo_numbers_out(ctx, msi, si);
+    strinfo_text_out(ctx, mbuf, buffer, maxc);
+    strinfo_text_out(ctx, mundo, undo, maxc);
+}
 
-    if (buffer)
-    {
-        size_t len = strnlen((const char *)buffer, maxc - 1);
-        memcpy(ctx->mem + mbuf, buffer, len);
-        ctx->mem[mbuf + len] = '\0';
-    }
-    else
-        ctx->mem[mbuf] = '\0';
+/* Bring the StringInfo behind a string gadget object's stand-in up to date.
+   The object can be freed already if it was found in a window's list. So
+   compare what was recorded at creation in this order, and take no pointer
+   from an object that differs. A buffer of the program is named, not copied. */
+void m68k_string_object_out(struct M68KEmuContext *ctx, const struct M68KBoopsiObj *b)
+{
+    const struct StringInfo *si;
+    ULONG own[2], chars;
 
-    if (undo)
+    if (!b || !b->strinfo || (APTR)OCLASS(b->native) != b->str_class ||
+        ((const struct Gadget *)b->native)->SpecialInfo != b->str_info)
+        return;
+    si = (const struct StringInfo *)b->str_info;
+    const STRPTR text[2] = { si->Buffer, si->UndoBuffer }, known[2] = { b->str_buffer, b->str_undo };
+    for (int i = 0; i < 2; i++)
     {
-        size_t len = strnlen((const char *)undo, maxc - 1);
-        memcpy(ctx->mem + mundo, undo, len);
-        ctx->mem[mundo + len] = '\0';
+        const IPTR offset = (IPTR)text[i] - (IPTR)ctx->mem;
+
+        own[i] = text[i] && offset < ctx->mem_size ? (ULONG)offset : 0;
+        if (text[i] && !own[i] && text[i] != known[i])
+            return;
     }
-    else
-        ctx->mem[mundo] = '\0';
+    const WORD maxc = si->MaxChars;
+    strinfo_numbers_out(ctx, b->strinfo, si);
+    chars = maxc > 0 ? maxc : 1;
+    if (chars > b->strinfo_chars) chars = b->strinfo_chars;
+    for (int i = 0; i < 2; i++)
+    {
+        const ULONG copy = b->strinfo + M68K_SIZEOF_STRINGINFO + i * gt_strinfo_stride(b->strinfo_chars);
+
+        m68k_write32(ctx, b->strinfo + (i ? M68K_SI_UNDOBUFFER : M68K_SI_BUFFER), own[i] ? own[i] : copy);
+        if (!own[i]) strinfo_text_out(ctx, copy, text[i], chars);
+    }
+    m68k_write16(ctx, b->strinfo + M68K_SI_MAXCHARS, own[0] ? (UWORD)maxc : b->strinfo_chars);
+}
+
+/* The same for the objects in a window's native list. A freed gadget can
+   still be linked there, and the list can be a ring. So walk it once, with a
+   bound, and look each address up among the recorded ones before reading
+   more than its link. An entry that is not what was recorded says nothing
+   about those behind it. */
+void m68k_string_objects_out(struct M68KEmuContext *ctx, const struct Window *w)
+{
+    const struct Gadget *g;
+
+    if (!w || !ctx->strinfo_top)
+        return;
+    g = w->FirstGadget;
+    for (ULONG guard = 0; g && guard < M68K_GADGET_WALK; guard++, g = g->NextGadget)
+        for (UWORD i = 0; i < ctx->strinfo_top; i++)
+            if (ctx->bobjs[i].strinfo && ctx->bobjs[i].native == g)
+            {
+                m68k_string_object_out(ctx, &ctx->bobjs[i]);
+                break;
+            }
 }
 
 static void gt_strinfo_sync_gadget(struct M68KEmuContext *ctx, ULONG mg)
@@ -9910,10 +11213,13 @@ static ULONG gt_strinfo_buf(struct M68KEmuContext *ctx, ULONG mg)
     return 0;
 }
 
-static ULONG gt_mirror(struct M68KEmuContext *ctx, struct Gadget *g, ULONG mprev, ULONG kind)
+/* A slider display function may already have seen mg during construction. */
+static ULONG gt_mirror(struct M68KEmuContext *ctx, struct Gadget *g, ULONG mprev, ULONG kind, ULONG mg)
 {
-    ULONG mg, idx;
-    if (ctx->num_gadmap >= M68KEMU_MAX_GADGETS || !(mg = M68KEmu_HeapAlloc(ctx, M68K_SIZEOF_GADGET, 0)))
+    ULONG idx;
+    if (ctx->num_gadmap >= M68KEMU_MAX_GADGETS)
+        return 0;
+    if (!mg && !(mg = M68KEmu_HeapAlloc(ctx, M68K_SIZEOF_GADGET, 0)))
         return 0;
     memset(ctx->mem + mg, 0, M68K_SIZEOF_GADGET);
     m68k_write16(ctx, mg + M68K_GAD_LEFT,   (UWORD)g->LeftEdge);
@@ -9929,6 +11235,29 @@ static ULONG gt_mirror(struct M68KEmuContext *ctx, struct Gadget *g, ULONG mprev
     ctx->gadmap[idx].m68k = mg;
     ctx->gadmap[idx].native = g;
     ctx->gadmap[idx].gt = (UWORD)kind + 1;
+    ctx->gadmap[idx].first = NULL;
+    ctx->gadmap[idx].children = 0;
+    /* CreateGadgetA has just replaced previous->NextGadget and returned
+       the last object. Save the prefix now, while previous is still known. */
+    if (mprev)
+    {
+        const struct Gadget *object = gadget_boopsi_native(ctx, mprev);
+        const struct Gadget *prev = object ? object : gadget_native(ctx, mprev);
+        struct Gadget *first = prev ? prev->NextGadget : NULL;
+        struct Gadget *item = first;
+        UWORD children = 0;
+
+        while (item && item != g && children < M68KEMU_MAX_GADGETS && !gadget_m68k(ctx, item))
+        {
+            children++;
+            item = item->NextGadget;
+        }
+        if (item == g && children)
+        {
+            ctx->gadmap[idx].first = first;
+            ctx->gadmap[idx].children = children;
+        }
+    }
     ctx->gadmap[idx].msi = 0;
     ctx->gadmap[idx].msi_maxc = 0;
     if ((kind == STRING_KIND || kind == INTEGER_KIND) && g->SpecialInfo)
@@ -9961,6 +11290,7 @@ static BOOL gt_numeric_tag(ULONG tag)
         case GTIN_Number: case GTIN_MaxChars: case GTST_MaxChars:
         case GTNM_Number:
         case GTSL_Min: case GTSL_Max: case GTSL_Level: case GTSL_MaxPixelLen:
+        case GTSL_DispFunc:
         case GTSC_Top: case GTSC_Total: case GTSC_Visible:
         case GTLV_Top: case GTLV_Selected: case GTLV_MakeVisible:
         case GTLV_Labels: case GTLV_ShowSelected: case GTLV_CallBack:
@@ -10099,12 +11429,204 @@ static IPTR gt_show_selected(struct M68KEmuContext *ctx, ULONG mg)
     return 0;
 }
 
+/* The display function gets the slider but no user data. During OM_NEW
+   only the creating task knows which call is in progress. */
+struct GTDisplay
+{
+    struct GTDisplay *next;
+    struct M68KEmuContext *ctx;
+    struct Task *creator;
+    const struct Gadget *gadget;
+    ULONG entry, mirror;
+};
+
+static struct GTDisplay *gt_displays;
+static ULONG gt_display_guard;
+
+static void gt_disp_lock(void)
+{
+    Forbid();
+    while (__atomic_exchange_n(&gt_display_guard, 1, __ATOMIC_ACQUIRE))
+        ;
+}
+
+static void gt_disp_unlock(void)
+{
+    __atomic_store_n(&gt_display_guard, 0, __ATOMIC_RELEASE);
+    Permit();
+}
+
+static IPTR gt_display(struct Gadget *g, WORD level)
+{
+    struct Task *me = FindTask(NULL);
+    struct GTDisplay *d, *pending = NULL;
+    struct M68KEmuContext *ctx;
+    struct M68KInputOwner owner;
+    ULONG result;
+    BOOL held;
+    LONG value = level;
+
+    /* Pin the record with the program lock before dropping the list guard.
+       Never wait for a task that may itself be waiting on input.device. */
+    gt_disp_lock();
+    for (d = gt_displays; d; d = d->next)
+    {
+        if (d->gadget == g && g) break;
+        if (!pending && d->creator == me) pending = d;
+    }
+    if (!d) d = pending;
+    if (!d)
+    {
+        gt_disp_unlock();
+        return (IPTR)value;
+    }
+    ctx = d->ctx;
+    held = __atomic_load_n(&ctx->gil.owner, __ATOMIC_RELAXED) == me;
+    if (!held && !m68k_gil_try_hold(ctx, &owner))
+    {
+        gt_disp_unlock();
+        return (IPTR)value;
+    }
+    gt_disp_unlock();
+
+    if (ctx->running && !ctx->faulted && (!held || m68k_ts_find(ctx, me)) &&
+        M68KEmu_CallSlider(ctx, d->entry, d->mirror, level, &result) && !ctx->faulted)
+        value = (LONG)result;
+    if (!held) m68k_gil_unhold(ctx);
+    return (IPTR)value;
+}
+
+static struct GTDisplay *gt_disp_begin(struct M68KEmuContext *ctx, const struct NewGadget *ng,
+                                      ULONG entry, struct TagItem *ti)
+{
+    struct GTDisplay *d;
+    ULONG mg;
+
+    if ((entry & 1) || !m68k_in_mem(ctx, entry, 4) ||
+        ctx->num_gadmap >= M68KEMU_MAX_GADGETS || !M68KEmu_PrepareInputCallback(ctx))
+        return NULL;
+    d = AllocVec(sizeof(*d), MEMF_CLEAR);
+    if (!d) return NULL;
+    mg = M68KEmu_HeapAlloc(ctx, M68K_SIZEOF_GADGET, MEMF_CLEAR);
+    if (!mg)
+    {
+        FreeVec(d);
+        return NULL;
+    }
+    /* The level text can call the program before CreateGadgetA returns. */
+    m68k_write16(ctx, mg + M68K_GAD_LEFT,   (UWORD)ng->ng_LeftEdge);
+    m68k_write16(ctx, mg + M68K_GAD_TOP,    (UWORD)ng->ng_TopEdge);
+    m68k_write16(ctx, mg + M68K_GAD_WIDTH,  (UWORD)ng->ng_Width);
+    m68k_write16(ctx, mg + M68K_GAD_HEIGHT, (UWORD)ng->ng_Height);
+    m68k_write16(ctx, mg + M68K_GAD_ID,     ng->ng_GadgetID);
+    m68k_write32(ctx, mg + M68K_GAD_USERDATA, (ULONG)(IPTR)ng->ng_UserData);
+    d->ctx = ctx;
+    d->creator = FindTask(NULL);
+    d->entry = entry;
+    d->mirror = mg;
+    gt_disp_lock();
+    d->next = gt_displays;
+    gt_displays = d;
+    gt_disp_unlock();
+    ti->ti_Tag = GTSL_DispFunc;
+    ti->ti_Data = (IPTR)gt_display;
+    return d;
+}
+
+/* The caller holds the program lock. Unlink under the guard, free outside it. */
+static void gt_disp_drop(struct M68KEmuContext *ctx, const struct Gadget *g)
+{
+    struct GTDisplay **slot, *d, *removed = NULL;
+
+    gt_disp_lock();
+    slot = &gt_displays;
+    while ((d = *slot))
+    {
+        if (d->ctx == ctx && (!g || d->gadget == g))
+        {
+            *slot = d->next;
+            d->next = removed;
+            removed = d;
+        }
+        else
+            slot = &d->next;
+    }
+    gt_disp_unlock();
+    while ((d = removed))
+    {
+        removed = d->next;
+        FreeVec(d);
+    }
+}
+
+/* On success the gadget map owns the mirror. Otherwise undo the reservation. */
+static void gt_disp_finish(struct GTDisplay *d, const struct Gadget *g)
+{
+    gt_disp_lock();
+    d->creator = NULL;
+    d->gadget = g;
+    if (!g)
+    {
+        struct GTDisplay **slot = &gt_displays;
+        while (*slot != d) slot = &(*slot)->next;
+        *slot = d->next;
+    }
+    gt_disp_unlock();
+    if (!g)
+    {
+        M68KEmu_HeapFree(d->ctx, d->mirror, M68K_SIZEOF_GADGET);
+        FreeVec(d);
+    }
+}
+
+void m68k_gt_disp_cleanup(struct M68KEmuContext *ctx)
+{
+    m68k_gil_hold(ctx);
+    gt_disp_drop(ctx, NULL);
+    m68k_gil_unhold(ctx);
+}
+
+/* RawDoFmt fetches a pointer for both C and BCPL strings. The level text
+   supplies only a ULONG. Treat an unreadable format as unsafe too. */
+static BOOL gt_level_needs_string(const struct M68KEmuContext *ctx, IPTR format)
+{
+    IPTR offset = format - (IPTR)ctx->mem;
+    const char *p = (const char *)format;
+
+    if (!format) return FALSE;
+    if (offset >= ctx->mem_size || !memchr(p, 0, ctx->mem_size - offset))
+        return TRUE;
+    while (*p)
+    {
+        if (*p++ != '%') continue;
+        if (*p == '%')
+        {
+            p++;
+            continue;
+        }
+        if (*p == '-') p++;
+        /* The width includes an optional zero padding flag. */
+        while (*p >= '0' && *p <= '9') p++;
+        if (*p == '.')
+        {
+            p++;
+            while (*p >= '0' && *p <= '9') p++;
+        }
+        if (*p == 'l' || *p == 'i') p++;
+        if (*p == 's' || *p == 'b') return TRUE;
+        if (*p) p++;
+    }
+    return FALSE;
+}
+
 /* GadTools tags: the generic copy, with the label string arrays rebuilt
    natively (they stay with the gadget, so gfx_own keeps them) */
-static struct TagItem *gt_tags_in(struct M68KEmuContext *ctx, ULONG mtags)
+static struct TagItem *gt_tags_in(struct M68KEmuContext *ctx, ULONG mtags,
+                                  const struct NewGadget *ng, struct GTDisplay **display)
 {
     struct TagItem *tags = m68k_to_native_taglist_typed(ctx, mtags, gt_numeric_tag);
-    struct TagItem *ti, *tstate = tags;
+    struct TagItem *ti, *tstate = tags, *disp = NULL, *format = NULL;
+    ULONG entry = 0;
 
     while (tags && (ti = NextTagItem(&tstate)))
     {
@@ -10114,6 +11636,16 @@ static struct TagItem *gt_tags_in(struct M68KEmuContext *ctx, ULONG mtags)
             ti->ti_Data = gt_show_selected(ctx, (ULONG)ti->ti_Data);
         else if (ti->ti_Tag == GTLV_CallBack)
             ti->ti_Tag = TAG_IGNORE; /* A 68k Hook cannot render native nodes. */
+        else if (display && ti->ti_Tag == GTSL_LevelFormat)
+            format = ti;
+        else if (ti->ti_Tag == GTSL_DispFunc)
+        {
+            /* makeslider uses the last occurrence, only at creation. */
+            disp = ti;
+            entry = (ULONG)ti->ti_Data;
+            ti->ti_Tag = TAG_IGNORE;
+            ti->ti_Data = 0;
+        }
         else if ((ti->ti_Tag == GTCY_Labels || ti->ti_Tag == GTMX_Labels) && ti->ti_Data)
         {
             ULONG ma = host_to_m68k(ctx, (APTR)ti->ti_Data), n = 0, i;
@@ -10132,6 +11664,16 @@ static struct TagItem *gt_tags_in(struct M68KEmuContext *ctx, ULONG mtags)
             ti->ti_Tag = TAG_IGNORE;
             ti->ti_Data = 0;
         }
+    }
+    if (display && disp && entry)
+    {
+        if (format && gt_level_needs_string(ctx, format->ti_Data))
+        {
+            static const char numeric[] = "%ld";
+            format->ti_Data = (IPTR)numeric;
+        }
+        else
+            *display = gt_disp_begin(ctx, ng, entry, disp);
     }
     return tags;
 }
@@ -10176,7 +11718,7 @@ static void gt_generic_free(struct Gadget *g)
 static IPTR thunk_gadtools_GT_FilterIMsg_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct IntuiMessage *imsg = (struct IntuiMessage *)shadow_lookup(ctx, THUNK_A(1));
-    struct IntuiMessage *r = imsg ? GT_FilterIMsg(imsg) : NULL;
+    struct IntuiMessage *r = imsg ? gt_filter(ctx, imsg) : NULL;
 
     if (!r) return 0;
     return r == imsg ? THUNK_A(1) : imsg_to_m68k(ctx, r);
@@ -10209,7 +11751,7 @@ static IPTR thunk_gadtools_CreateContext_g(struct M68KEmuContext *ctx, void *cpu
     ULONG mlist = THUNK_A(0), mg;
     struct Gadget *nlist = NULL, *g = CreateContext(&nlist);
 
-    mg = g ? gt_mirror(ctx, g, 0, GENERIC_KIND) : 0;
+    mg = g ? gt_mirror(ctx, g, 0, GENERIC_KIND, 0) : 0;
     if (m68k_in_mem(ctx, mlist, 4)) m68k_write32(ctx, mlist, mg);
     return mg;
 }
@@ -10219,8 +11761,10 @@ static IPTR thunk_gadtools_CreateContext_g(struct M68KEmuContext *ctx, void *cpu
    TextAttr 12, GadgetID 16, Flags 18, VisualInfo 22, UserData 26 */
 static IPTR thunk_gadtools_CreateGadgetA_g(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct Gadget *prev = gadget_native(ctx, THUNK_A(0)), *g;
-    ULONG mng = THUNK_A(1);
+    struct Gadget *object = m68k_gadget_object(ctx, THUNK_A(0)), *g;
+    struct Gadget *prev = object ? object : gadget_native(ctx, THUNK_A(0));
+    struct GTDisplay *display = NULL;
+    ULONG mng = THUNK_A(1), mg;
     struct NewGadget ng;
     struct TextAttr ta;
     struct TextFont *font = NULL;
@@ -10247,7 +11791,7 @@ static IPTR thunk_gadtools_CreateGadgetA_g(struct M68KEmuContext *ctx, void *cpu
                  ctx->program_name[0] ? ctx->program_name : "68k program", ta.ta_Name, ta.ta_YSize);
         ng.ng_TextAttr = NULL;
     }
-    tags = gt_tags_in(ctx, THUNK_A(2));
+    tags = gt_tags_in(ctx, THUNK_A(2), &ng, THUNK_D(0) == SLIDER_KIND ? &display : NULL);
     g = CreateGadgetA(THUNK_D(0), prev, &ng, tags);
     if (font) CloseFont(font);
     if (ctx->trace_calls)
@@ -10261,33 +11805,54 @@ static IPTR thunk_gadtools_CreateGadgetA_g(struct M68KEmuContext *ctx, void *cpu
             bug("[m68kemu]   tag %08lx = %p\n", (unsigned long)t->ti_Tag, (APTR)t->ti_Data);
     }
     gt_tags_done(ctx, g, tags);
-    return g ? gt_mirror(ctx, g, THUNK_A(0), THUNK_D(0)) : 0;
+    mg = g ? gt_mirror(ctx, g, THUNK_A(0), THUNK_D(0), display ? display->mirror : 0) : 0;
+    if (display) gt_disp_finish(display, mg ? g : NULL);
+    return mg;
 }
 
-/* -36: FreeGadgets(A0=glist) */
+/* -36: FreeGadgets(A0=glist)
+   The program's links tell which gadgets are freed. A native link can lead
+   to an object that the program has disposed since, after the window closed.
+   Only GadTools gadgets belong to GadTools: others are stepped over. A
+   gadget taken out of a window has no native successor, while its program
+   link still names the gadget behind it. */
 static IPTR thunk_gadtools_FreeGadgets_g(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct Gadget *g = gt_gadget_native(ctx, THUNK_A(0));
+    ULONG mg = THUNK_A(0);
+    struct Gadget *first = NULL, *last = NULL;
 
-    if (!g) return 0;
-    /* Drop the mirrors for the list that native FreeGadgets will walk. */
-    for (struct Gadget *item = g; item; item = item->NextGadget)
+    if (!gt_gadget_native(ctx, mg)) return 0;
+    for (ULONG guard = 0; mg && guard < M68K_GADGET_WALK && m68k_in_mem(ctx, mg, 4); guard++)
     {
-        gt_labels_drop(ctx, item);
-        for (ULONG i = 0; i < ctx->num_gadmap; i++)
-            if (ctx->gadmap[i].native == item && ctx->gadmap[i].gt)
+        ULONG next = m68k_read32(ctx, mg + M68K_GAD_NEXT), i;
+        for (i = 0; i < ctx->num_gadmap; i++)
+            if (ctx->gadmap[i].m68k == mg && ctx->gadmap[i].gt) break;
+        if (i < ctx->num_gadmap)
+        {
+            struct Gadget *g = (struct Gadget *)ctx->gadmap[i].native;
+            struct Gadget *item = gadget_first(ctx, g);
+
+            if (last) last->NextGadget = item;
+            else first = item;
+            last = g;
+            for (; item; item = item == g ? NULL : item->NextGadget)
             {
-                if (ctx->gadmap[i].gt == GENERIC_KIND + 1)
-                    gt_generic_free(item);
-                if (ctx->gadmap[i].msi)
-                    M68KEmu_HeapFree(ctx, ctx->gadmap[i].msi,
-                                     M68K_SIZEOF_STRINGINFO + gt_strinfo_stride(ctx->gadmap[i].msi_maxc) * 2);
-                M68KEmu_HeapFree(ctx, ctx->gadmap[i].m68k, M68K_SIZEOF_GADGET);
-                ctx->gadmap[i] = ctx->gadmap[--ctx->num_gadmap];
-                break;
+                gt_labels_drop(ctx, item);
+                gt_disp_drop(ctx, item);
             }
+            if (ctx->gadmap[i].gt == GENERIC_KIND + 1)
+                gt_generic_free(g);
+            if (ctx->gadmap[i].msi)
+                M68KEmu_HeapFree(ctx, ctx->gadmap[i].msi,
+                                 M68K_SIZEOF_STRINGINFO + gt_strinfo_stride(ctx->gadmap[i].msi_maxc) * 2);
+            M68KEmu_HeapFree(ctx, mg, M68K_SIZEOF_GADGET);
+            ctx->gadmap[i] = ctx->gadmap[--ctx->num_gadmap];
+            if (!g->NextGadget) break;
+        }
+        mg = next;
     }
-    FreeGadgets(g);
+    last->NextGadget = NULL;
+    FreeGadgets(first);
     return 0;
 }
 
@@ -10300,7 +11865,7 @@ static IPTR thunk_gadtools_GT_SetGadgetAttrsA_g(struct M68KEmuContext *ctx, void
     struct TagItem *tags;
 
     if (!g) return 0;
-    tags = gt_tags_in(ctx, THUNK_A(3));
+    tags = gt_tags_in(ctx, THUNK_A(3), NULL, NULL);
     GT_SetGadgetAttrsA(g, w, NULL, tags);
     gt_tags_done(ctx, g, tags);
     m68k_write16(ctx, mg + M68K_GAD_FLAGS, GT_MIRROR_FLAGS(g->Flags));
@@ -10379,7 +11944,59 @@ static IPTR thunk_gadtools_FreeVisualInfo_h(struct M68KEmuContext *ctx, void *cp
     return 0;
 }
 
+/* Both libraries use A0 for the window and D0 for complete. Native
+   BeginRefresh keeps the lock even if BeginUpdate failed. Only a
+   successful begin sets WINDOWREFRESH and installs a damage list. */
+static IPTR window_refresh(struct M68KEmuContext *ctx, void *cpu, BOOL begin, BOOL gt)
+{
+    struct Window *w = THUNK_PTR(0);
+    if (!w) return 0;
+    if (begin)
+    {
+        if (gt) GT_BeginRefresh(w);
+        else BeginRefresh(w);
+    }
+    else
+    {
+        if (gt) GT_EndRefresh(w, THUNK_D(0));
+        else EndRefresh(w, THUNK_D(0));
+    }
+
+    struct Layer *l = w->WLayer;
+    layer_clips_out(ctx, l, begin && (w->Flags & WFLG_WINDOWREFRESH) && l ? l->ClipRect : NULL);
+    ULONG ml = m68k_layer_pair(ctx, l);
+    if (ml && !child_window_copy(ctx, ml))
+        m68k_write16(ctx, ml + M68K_LAYER_FLAGS, l->Flags);
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].type == M68K_SHADOW_WINDOW &&
+            !ctx->shadow_map[i].saved_addr_only && ctx->shadow_map[i].native_ptr == w)
+            window_refresh_flags(ctx, ctx->shadow_map[i].m68k_addr, w, 0);
+    return 0;
+}
+
+static IPTR thunk_intuition_BeginRefresh_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    return window_refresh(ctx, cpu, TRUE, FALSE);
+}
+
+static IPTR thunk_intuition_EndRefresh_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    return window_refresh(ctx, cpu, FALSE, FALSE);
+}
+
+static IPTR thunk_gadtools_GT_BeginRefresh_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    return window_refresh(ctx, cpu, TRUE, TRUE);
+}
+
+static IPTR thunk_gadtools_GT_EndRefresh_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    return window_refresh(ctx, cpu, FALSE, TRUE);
+}
+
 const struct M68KThunkEntry m68kemu_thunks_gadtools_manual[] = {
+    { 90, thunk_gadtools_GT_BeginRefresh_m },
+    { 96, thunk_gadtools_GT_EndRefresh_m },
     { 102, thunk_gadtools_GT_FilterIMsg_m },
     { 108, thunk_gadtools_GT_PostFilterIMsg_m },
     { 114, thunk_gadtools_CreateContext_g },
@@ -10435,6 +12052,7 @@ static void sync_window_box(struct M68KEmuContext *ctx, ULONG mw, struct Window 
     grow_of(ctx, w, &width, &height);
     m68k_write16(ctx, mw + M68K_WIN_WIDTH,    (UWORD)(w->Width - width));
     m68k_write16(ctx, mw + M68K_WIN_HEIGHT,   (UWORD)(w->Height - height));
+    window_layer_box_out(ctx, mw, w);
 }
 
 /* intuition -168: MoveWindow(A0=window, D0=dx, D1=dy) - Intuition only uses the low words */
@@ -10640,6 +12258,44 @@ static IPTR thunk_intuition_SetPrefs_m(struct M68KEmuContext *ctx, void *cpu)
 
 #undef M68K_PREFS_SIZE
 
+static IPTR thunk_intuition_LockPubScreen_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Screen *scr = LockPubScreen((CONST_STRPTR)m68k_to_host(ctx, THUNK_A(0)));
+    if (!scr) return 0;
+    ULONG ms = shadow_create_by_name(ctx, "Screen", scr);
+    if (ms)
+        screen_bar_ref(ctx, scr, TRUE);
+    else
+        UnlockPubScreen(NULL, scr);
+    return ms;
+}
+
+static IPTR thunk_intuition_UnlockPubScreen_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    UBYTE *name = (UBYTE *)m68k_to_host(ctx, THUNK_A(0));
+    struct Screen *scr = NULL;
+    if (name)
+    {
+        /* Native UnlockPubScreen ignores A1 for a named unlock. The
+           visitor still protects the screen after releasing the list. */
+        struct List *list = LockPubScreenList();
+        struct Node *node;
+        ForeachNode(list, node)
+            if (node->ln_Name && !strcasecmp((const char *)node->ln_Name, (const char *)name))
+            {
+                scr = ((struct PubScreenNode *)node)->psn_Screen;
+                break;
+            }
+        UnlockPubScreenList();
+    }
+    else
+        scr = shadow_lookup(ctx, THUNK_A(1));
+    if (!name && !scr) return 0;
+    if (scr) screen_bar_ref(ctx, scr, FALSE);
+    UnlockPubScreen(name, scr);
+    return 0;
+}
+
 /* intuition -522: LockPubScreenList() -> D0=list. A program walks the list
    and reads the names, so it gets a copy in its own memory: a 68k List,
    for each screen a 68k PubScreenNode of 30 bytes, then the names. The
@@ -10748,6 +12404,7 @@ static IPTR thunk_intuition_LockPubScreenList_m(struct M68KEmuContext *ctx, void
             UnlockPubScreen(NULL, scr);
             continue;
         }
+        screen_bar_ref(ctx, scr, TRUE);
         ctx->pubscreen_locked[ctx->num_pubscreen_locked++] = scr;
         m68k_write32(ctx, wanted[w].node + 14, ms);
     }
@@ -10760,7 +12417,11 @@ static IPTR thunk_intuition_LockPubScreenList_m(struct M68KEmuContext *ctx, void
 void m68k_pubscreen_list_release(struct M68KEmuContext *ctx)
 {
     while (ctx->num_pubscreen_locked)
-        UnlockPubScreen(NULL, (struct Screen *)ctx->pubscreen_locked[--ctx->num_pubscreen_locked]);
+    {
+        struct Screen *scr = ctx->pubscreen_locked[--ctx->num_pubscreen_locked];
+        screen_bar_ref(ctx, scr, FALSE);
+        UnlockPubScreen(NULL, scr);
+    }
 }
 
 /* intuition -528: UnlockPubScreenList(): the last unlock frees the copy */
@@ -10787,7 +12448,53 @@ static IPTR thunk_intuition_SetEditHook_m(struct M68KEmuContext *ctx, void *cpu)
     return 0;
 }
 
+/* A callback can supply a different region. Do not apply newshape in
+   its place when the program asked for a callback. */
+static IPTR thunk_intuition_ChangeWindowShape_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    if (THUNK_A(2))
+        return 0;
+    return m68k_native_out(ctx, ChangeWindowShape(THUNK_PTR(0), THUNK_PTR(1), NULL));
+}
+
+/* Intuition writes into the decorator and keeps its native classes. */
+static IPTR thunk_intuition_ChangeDecoration_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    (void)ctx;
+    (void)cpu;
+    return 0;
+}
+
+static IPTR thunk_intuition_StartScreenNotifyTagList_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct TagItem *tags = m68k_to_native_taglist(ctx, THUNK_A(0));
+    APTR notify = NULL;
+
+    if (!tags)
+        return 0;
+    /* A port or signal task takes precedence over the hook. Do not
+       register a hook-only request without a way to deliver it. */
+    if (!GetTagData(SNA_Hook, 0, tags) || GetTagData(SNA_MsgPort, 0, tags) ||
+        GetTagData(SNA_SigTask, 0, tags))
+    {
+        for (struct TagItem *t = tags; t->ti_Tag != TAG_DONE; t++)
+            if (t->ti_Tag == SNA_Hook && t->ti_Data)
+            {
+                t->ti_Tag = TAG_IGNORE;
+                t->ti_Data = 0;
+            }
+        notify = StartScreenNotifyTagList(tags);
+    }
+    FreeVec(tags);
+    return m68k_native_out(ctx, notify);
+}
+
 const struct M68KThunkEntry m68kemu_thunks_intuition_manual[] = {
+    { 354, thunk_intuition_BeginRefresh_m },
+    { 366, thunk_intuition_EndRefresh_m },
+    { 858, thunk_intuition_ChangeWindowShape_m },
+    { 912, thunk_intuition_ChangeDecoration_m },
+    { 924, thunk_intuition_StartScreenNotifyTagList_m },
     { 84,  thunk_intuition_CurrentTime_m },
     { 126, thunk_intuition_GetDefPrefs_m },
     { 132, thunk_intuition_GetPrefs_m },
@@ -10850,6 +12557,9 @@ const struct M68KThunkEntry m68kemu_thunks_intuition_manual[] = {
     { 606, thunk_intuition_OpenWindowTagList },
     { 72, thunk_intuition_CloseWindow },
     { 198, thunk_intuition_OpenScreen },
+    { 282, thunk_intuition_ShowTitle_m },
+    { 306, thunk_intuition_WindowToBack_m },
+    { 312, thunk_intuition_WindowToFront_m },
     { 612, thunk_intuition_OpenScreenTagList },
     { 66, thunk_intuition_CloseScreen },
     { 78, thunk_intuition_CloseWorkBench_m },
@@ -10858,6 +12568,8 @@ const struct M68KThunkEntry m68kemu_thunks_intuition_manual[] = {
     { 270, thunk_intuition_SetPointer_m },
     { 276, thunk_intuition_SetWindowTitles_m },
     { 288, thunk_intuition_SizeWindow_w },
+    { 510, thunk_intuition_LockPubScreen_m },
+    { 516, thunk_intuition_UnlockPubScreen_m },
     { 522, thunk_intuition_LockPubScreenList_m },
     { 528, thunk_intuition_UnlockPubScreenList_m },
     { 0, NULL }
@@ -11139,13 +12851,15 @@ static IPTR thunk_gfx_InitRastPort_m(struct M68KEmuContext *ctx, void *cpu)
     return 0;
 }
 
+/* -390: InitBitMap(A0=bm, D0=depth, D1=width, D2=height): a byte and two
+   words. The rest of each register is whatever the program left there. */
 static IPTR thunk_gfx_InitBitMap_m(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG mb = THUNK_A(0);
 
     if (!m68k_in_mem(ctx, mb, 40) || shadow_lookup(ctx, mb))
         return 0;
-    m68k_write16(ctx, mb, (UWORD)(((THUNK_D(1) + 15) >> 4) << 1));   /* BytesPerRow */
+    m68k_write16(ctx, mb, (UWORD)((((UWORD)THUNK_D(1) + 15) >> 4) << 1)); /* BytesPerRow */
     m68k_write16(ctx, mb + 2, (UWORD)THUNK_D(2));                     /* Rows */
     ctx->mem[mb + 4] = 0;                                             /* Flags */
     ctx->mem[mb + 5] = (UBYTE)THUNK_D(0);                             /* Depth */
@@ -11464,10 +13178,14 @@ static IPTR thunk_gfx_AllocSpriteDataA_m(struct M68KEmuContext *ctx, void *cpu)
 /* -492: AllocRaster(D0=width, D1=height) -> D0=plane. The program writes
    the plane itself and names it in a BitMap, so it is chip memory of its
    own, of the size native AllocRaster() asks AllocMem() for. Like there,
-   the plane is not cleared. */
+   the plane is not cleared. Both sizes are read as words. The SFD file of
+   the NDK has words, and so has the GCC inline header: a program compiled
+   with that one may leave the upper half of each register as it was. The
+   autodoc and the headers of the NDK have longs. A size above 65535 is cut.
+   FreeRaster() takes words in the SFD file and in the autodoc. */
 static IPTR thunk_gfx_AllocRaster_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    ULONG size = RASSIZE(THUNK_D(0), THUNK_D(1));
+    ULONG size = RASSIZE((UWORD)THUNK_D(0), (UWORD)THUNK_D(1));
 
     return size ? M68KEmu_HeapAlloc(ctx, size, MEMF_CHIP) : 0;
 }
@@ -11479,7 +13197,7 @@ static IPTR thunk_gfx_FreeRaster_m(struct M68KEmuContext *ctx, void *cpu)
     ULONG plane = THUNK_A(0);
 
     if (plane)
-        M68KEmu_HeapFree(ctx, plane, RASSIZE(THUNK_D(0), THUNK_D(1)));
+        M68KEmu_HeapFree(ctx, plane, RASSIZE((UWORD)THUNK_D(0), (UWORD)THUNK_D(1)));
     return 0;
 }
 
@@ -11736,6 +13454,19 @@ IPTR thunk_icon_FindToolType_m(struct M68KEmuContext *ctx, void *cpu)
     return 0;
 }
 
+/* -174: ToUpper(D0=character), -180: ToLower(D0=character): a byte, where
+   the native prototypes have a long */
+static IPTR thunk_utility_ToUpper_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    (void)ctx;
+    return (IPTR)ToUpper((UBYTE)THUNK_D(0));
+}
+
+static IPTR thunk_utility_ToLower_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    (void)ctx;
+    return (IPTR)ToLower((UBYTE)THUNK_D(0));
+}
 
 const struct M68KThunkEntry m68kemu_thunks_utility_manual[] = {
     { 30, m68k_utility_FindTagItem },
@@ -11758,6 +13489,8 @@ const struct M68KThunkEntry m68kemu_thunks_utility_manual[] = {
     { 120, thunk_utility_Amiga2Date_m },
     { 126, thunk_utility_Date2Amiga_m },
     { 132, thunk_utility_CheckDate_m },
+    { 174, thunk_utility_ToUpper_m },
+    { 180, thunk_utility_ToLower_m },
 };
 const ULONG m68kemu_thunks_utility_manual_count = sizeof(m68kemu_thunks_utility_manual) / sizeof(m68kemu_thunks_utility_manual[0]);
 
@@ -12558,13 +14291,22 @@ static IPTR thunk_locale_GetLocaleStr_m(struct M68KEmuContext *ctx, void *cpu)
     return native_str_out(ctx, GetLocaleStr(THUNK_A(0) ? THUNK_PTR(0) : NULL, THUNK_D(0)));
 }
 
+/* ParseDate needs a character back from the hook on every call. */
+static IPTR thunk_locale_ParseDate_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    (void)ctx;
+    (void)cpu;
+    return FALSE;
+}
+
 const struct M68KThunkEntry m68kemu_thunks_locale_manual[] = {
     { 60, thunk_locale_FormatDate_m },
     { 66, thunk_locale_FormatString_m },
     { 72, thunk_locale_GetCatalogStr_m },
     { 78, thunk_locale_GetLocaleStr_m },
+    { 162, thunk_locale_ParseDate_m },
 };
-const ULONG m68kemu_thunks_locale_manual_count = 4;
+const ULONG m68kemu_thunks_locale_manual_count = 5;
 
 /* Write the AvailFonts() result in the 68k layout: the count word, the
    records of 10 bytes (14 with a tag pointer), the tag lists on word
@@ -12789,7 +14531,7 @@ const ULONG m68kemu_thunks_diskfont_manual_count = 4;
 static IPTR thunk_keymap_MapRawKey_m(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG mevent = THUNK_A(0), mbuffer = THUNK_A(1), mkeymap = THUNK_A(2);
-    LONG length = (LONG)THUNK_D(1);
+    WORD length = (WORD)THUNK_D(1);
     struct InputEvent event = { 0 };
     struct KeyMap *keymap;
     UWORD classes;
@@ -12826,6 +14568,822 @@ const struct M68KThunkEntry m68kemu_thunks_keymap_manual[] = {
     { 42, thunk_keymap_MapRawKey_m },
 };
 const ULONG m68kemu_thunks_keymap_manual_count = 1;
+
+/* layers.library. Zero and one are backfill controls in both directions.
+   A program hook gets the same default as WA_BackFill, but on a
+   Layer_Info from NewLayerInfo() (own) no backfill: a program that has its
+   own hook there keeps the picture under its layers. A native hook
+   that an installer returned comes back as a handle and stays native.
+   Below the handles every other value is the program's, also where an
+   old shadow entry gives that address to a native object. */
+static BOOL layer_program_hook(ULONG value)
+{
+    return value > 1 && value < M68KEMU_HANDLE_BASE;
+}
+
+static struct Hook *layer_backfill(struct M68KEmuContext *ctx, ULONG value, BOOL own)
+{
+    if (value == 1)
+        return LAYERS_NOBACKFILL;
+    if (layer_program_hook(value))
+        return own ? LAYERS_NOBACKFILL : LAYERS_BACKFILL;
+    return (struct Hook *)m68k_to_host_or_shadow(ctx, value);
+}
+
+/* A Layer_Info that the program allocated keeps its backfill hook in
+   program memory, and layers gives it to the hidden layer behind the
+   others. Whatever is stored there, only the two controls stay. */
+static struct Layer_Info *layer_info(struct M68KEmuContext *ctx, ULONG addr)
+{
+    struct Layer_Info *li = (struct Layer_Info *)m68k_to_host_or_shadow(ctx, addr);
+    const UBYTE *p = (const UBYTE *)li;
+
+    if (p >= ctx->mem && p < ctx->mem + ctx->mem_size
+        && InstallLayerInfoHook(li, LAYERS_BACKFILL) == LAYERS_NOBACKFILL)
+        InstallLayerInfoHook(li, LAYERS_NOBACKFILL);
+    return li;
+}
+
+/* A BitMap for a new layer: a record or a handle gives the native one.
+   Any other address is the program's memory, whose fields and planes
+   native code cannot read. */
+static struct BitMap *layer_native_bitmap(struct M68KEmuContext *ctx, ULONG addr)
+{
+    const UBYTE *p = (const UBYTE *)m68k_to_host_or_shadow(ctx, addr);
+
+    return (p >= ctx->mem && p < ctx->mem + ctx->mem_size) ? NULL : (struct BitMap *)p;
+}
+
+/* The screen that has its sc_BitMap at this address of the program. Only
+   records say which one it is. */
+static struct Screen *layer_bitmap_screen(const struct M68KEmuContext *ctx, ULONG bm)
+{
+    const struct M68KStructLayout *layout = shadow_find_layout("Screen");
+
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+    {
+        UWORD type = ctx->shadow_map[i].type;
+
+        if (ctx->shadow_map[i].m68k_addr + M68K_SCR_BITMAP == bm &&
+            !ctx->shadow_map[i].saved_addr_only &&
+            (type == M68K_SHADOW_SCREEN || (layout && type == layout->shadow_type)))
+            return (struct Screen *)ctx->shadow_map[i].native_ptr;
+    }
+    return NULL;
+}
+
+/* The sc_BitMap of a Screen copy gives the native one to a layer on the
+   Layer_Info of that same screen, as in a native program. On another
+   Layer_Info nothing would end the layer when the screen frees its BitMap. */
+static struct BitMap *layer_screen_bitmap(struct M68KEmuContext *ctx, ULONG info, ULONG bm)
+{
+    const struct Screen *scr = layer_bitmap_screen(ctx, bm);
+
+    return scr && shadow_lookup(ctx, info) == &scr->LayerInfo ? scr->RastPort.BitMap : NULL;
+}
+
+struct M68KLayerBitMaps { struct BitMap *bm, *super; };
+
+/* A0 = Layer_Info, A1 = BitMap, D4 = flags in all six calls. Runs before
+   anything native, also before layer_info(). FALSE: the call returns zero,
+   as when layers cannot make the layer. A layer with LAYERSUPER is filled
+   from its second BitMap whatever its hook, and ScrollLayer() goes on
+   using both without a look at the Layer_Info, so it needs two native
+   ones. For any other layer, no backfill means that making it draws
+   nothing, and the program's own BitMap passes on. */
+static BOOL layer_bitmaps(struct M68KEmuContext *ctx, void *cpu,
+    struct M68KLayerBitMaps *maps, ULONG super, ULONG hook)
+{
+    maps->bm = layer_native_bitmap(ctx, THUNK_A(1));
+    maps->super = layer_native_bitmap(ctx, super);
+    if (THUNK_D(4) & LAYERSUPER)
+        return maps->bm && maps->super;
+    if (!maps->bm)
+        maps->bm = layer_screen_bitmap(ctx, THUNK_A(0), THUNK_A(1));
+    if (!maps->bm && hook == 1)
+        maps->bm = (struct BitMap *)m68k_to_host_or_shadow(ctx, THUNK_A(1));
+    return maps->bm != NULL;
+}
+
+static BOOL layer_program_bytes(const struct M68KEmuContext *ctx, const void *native)
+{
+    const UBYTE *p = (const UBYTE *)native;
+
+    return p >= ctx->mem && p < ctx->mem + ctx->mem_size;
+}
+
+/* A Layer_Info from NewLayerInfo(). The program holds a handle. */
+static BOOL layer_own_list(ULONG info)
+{
+    return info >= M68KEMU_HANDLE_BASE;
+}
+
+/* The Layer_Info of a Screen copy: its address has a record. */
+static BOOL layer_screen_list(const struct M68KEmuContext *ctx, ULONG info)
+{
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == info)
+            return !ctx->shadow_map[i].saved_addr_only &&
+                ctx->shadow_map[i].type == shadow_find_layout("Layer_Info")->shadow_type;
+    return FALSE;
+}
+
+/* A creator's call. On a Layer_Info of native code the new layer gets a
+   pair: a copy with the RastPort to draw through. Two kinds of layers keep
+   the plain copy without a port. On a Layer_Info that the program set up
+   with InitLayers() nothing tells the bridge when the layers end. And where
+   layer_bitmaps() passed the program's own bytes on, native code cannot
+   draw with them. */
+struct M68KNewLayer
+{
+    struct M68KLayerBitMaps maps;
+    struct M68KProgramLayer *record;
+    struct Layer_Info *own;     /* the list, if it is from NewLayerInfo() */
+    struct BitMap header;       /* over the program's planes, when maps.bm is this */
+    ULONG super;        /* address of the second BitMap */
+    ULONG hook;         /* the backfill hook as the program gave it */
+    BOOL pair;
+};
+
+static struct M68KProgramList *layer_list(const struct M68KEmuContext *ctx, const struct Layer_Info *li)
+{
+    struct M68KProgramList *list = ctx->program_lists;
+
+    while (list && list->li != li)
+        list = list->next;
+    return list;
+}
+
+static struct M68KProgramList *layer_list_make(struct M68KEmuContext *ctx, const struct Layer_Info *li)
+{
+    struct M68KProgramList *list = layer_list(ctx, li);
+
+    if (!list && (list = (struct M68KProgramList *)AllocVec(sizeof(*list), MEMF_CLEAR)))
+    {
+        list->li = li;
+        list->next = ctx->program_lists;
+        ctx->program_lists = list;
+    }
+    return list;
+}
+
+static BOOL layer_list_used(const struct M68KEmuContext *ctx, const struct Layer_Info *li)
+{
+    for (const struct M68KProgramLayer *layer = ctx->program_layers; layer; layer = layer->next)
+        if (layer->li == li)
+            return TRUE;
+    return FALSE;
+}
+
+/* A native header over a BitMap that the program built. A plane that is not
+   wholly in program memory becomes NULL, which native code skips: a program
+   can leave the planes unset for a layer that only clips. */
+static BOOL layer_header(struct M68KEmuContext *ctx, ULONG bm, struct BitMap *header, BOOL *planes)
+{
+    struct M68KBitMapView v;
+
+    /* bitmap_view() limits the depth, so read the program's value */
+    if ((bm & 1) || layer_bitmap_screen(ctx, bm) || !bitmap_view(ctx, bm, &v) ||
+        !v.bpr || (v.bpr & 1) || v.bpr > 4094 || !v.rows || v.rows > 32767 ||
+        !v.depth || ctx->mem[bm + 5] > 8 || (ctx->mem[bm + 4] & (BMF_INTERLEAVED | BMF_SPECIALFMT)))
+        return FALSE;
+    bitmap_native(ctx, &v, header);
+    *planes = FALSE;
+    for (ULONG i = 0; i < v.depth; i++)
+    {
+        if (v.planes[i] == 0xFFFFFFFF)
+            continue;
+        if (v.planes[i] && m68k_in_mem(ctx, v.planes[i], v.bpr * v.rows))
+            *planes = TRUE;
+        else
+            header->Planes[i] = NULL;
+    }
+    return TRUE;
+}
+
+/* The BitMaps for a layer on a Layer_Info from NewLayerInfo(). The hidden
+   layer behind the others keeps the BitMap and the size of the first
+   creation, and native code cuts every later layer to that size. So all
+   layers of the list share one header, which changes only when none is
+   left, and a BitMap with planes may then not be smaller than any before
+   it, or a layer could reach past its planes. Nothing says when a native
+   BitMap is freed, so the two kinds do not meet on one list. */
+static BOOL layer_own_bitmaps(struct M68KEmuContext *ctx, void *cpu, struct M68KNewLayer *n)
+{
+    const struct M68KProgramList *list = layer_list(ctx, n->own);
+    BOOL planes;
+
+    n->maps.bm = layer_native_bitmap(ctx, THUNK_A(1));
+    n->maps.super = layer_native_bitmap(ctx, n->super);
+    if (n->maps.bm)
+        return (!(THUNK_D(4) & LAYERSUPER) || n->maps.super) && !(list && list->header);
+    if ((THUNK_D(4) & LAYERSUPER) || (list && list->native_bm) ||
+        !layer_header(ctx, THUNK_A(1), &n->header, &planes))
+        return FALSE;
+    n->maps.bm = &n->header;
+    if (!list || !list->header)
+        return TRUE;
+    if (layer_list_used(ctx, n->own))
+        return !memcmp(&n->header, list->header, sizeof(n->header));
+    return !planes || (n->header.BytesPerRow >= list->max_bpr && n->header.Rows >= list->max_rows);
+}
+
+/* Decides without writing anything. FALSE: the call returns zero. */
+static BOOL layer_begin(struct M68KEmuContext *ctx, void *cpu,
+    struct M68KNewLayer *n, ULONG super, ULONG hook)
+{
+    ULONG info = THUNK_A(0), bm = THUNK_A(1);
+
+    memset(n, 0, sizeof(*n));
+    n->super = super;
+    n->hook = hook;
+    if (!m68k_to_host_or_shadow(ctx, info))
+        return FALSE;
+    if (layer_own_list(info))
+        n->own = (struct Layer_Info *)m68k_to_host_or_shadow(ctx, info);
+    if (!(n->own ? layer_own_bitmaps(ctx, cpu, n) : layer_bitmaps(ctx, cpu, &n->maps, super, hook)))
+    {
+        if (n->own && m68k_in_mem(ctx, bm, 40))
+            m68k_log(ctx, "layer with flags %08lx refused on list %08lx: second BitMap %08lx, "
+                "BitMap %08lx has BytesPerRow %u, Rows %u, "
+                "Flags %02x, Depth %u, planes %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx",
+                (unsigned long)THUNK_D(4), (unsigned long)info, (unsigned long)super, (unsigned long)bm,
+                (unsigned)m68k_read16(ctx, bm), (unsigned)m68k_read16(ctx, bm + 2),
+                (unsigned)ctx->mem[bm + 4], (unsigned)ctx->mem[bm + 5],
+                (unsigned long)m68k_read32(ctx, bm + 8), (unsigned long)m68k_read32(ctx, bm + 12),
+                (unsigned long)m68k_read32(ctx, bm + 16), (unsigned long)m68k_read32(ctx, bm + 20),
+                (unsigned long)m68k_read32(ctx, bm + 24), (unsigned long)m68k_read32(ctx, bm + 28),
+                (unsigned long)m68k_read32(ctx, bm + 32), (unsigned long)m68k_read32(ctx, bm + 36));
+        return FALSE;
+    }
+    n->pair = n->own || (layer_screen_list(ctx, info) && !layer_program_bytes(ctx, n->maps.bm));
+    return TRUE;
+}
+
+/* The last step before the native call. FALSE: do not make it. The hidden
+   layer can stay when the call fails, so the list counts it at once. */
+static BOOL layer_start(struct M68KEmuContext *ctx, struct M68KNewLayer *n)
+{
+    struct M68KProgramList *list;
+
+    if (!n->pair)
+        return TRUE;
+    if (!(n->record = (struct M68KProgramLayer *)AllocVec(sizeof(*n->record), MEMF_CLEAR)))
+        return FALSE;
+    if (!n->own)
+        return TRUE;
+    n->record->hook = layer_program_hook(n->hook) ? n->hook : 0;
+    list = layer_list_make(ctx, n->own);
+    if (list && n->maps.bm == &n->header && !list->header)
+        list->header = (struct BitMap *)AllocVec(sizeof(*list->header), MEMF_CLEAR);
+    if (!list || (n->maps.bm == &n->header && !list->header))
+    {
+        FreeVec(n->record);
+        n->record = NULL;
+        return FALSE;
+    }
+    if (n->maps.bm != &n->header)
+    {
+        list->native_bm = TRUE;
+        return TRUE;
+    }
+    memcpy(list->header, &n->header, sizeof(n->header));
+    if (n->header.BytesPerRow > list->max_bpr)
+        list->max_bpr = n->header.BytesPerRow;
+    if (n->header.Rows > list->max_rows)
+        list->max_rows = n->header.Rows;
+    n->maps.bm = list->header;
+    return TRUE;
+}
+
+/* The program's address for the layer that the native call made. Without
+   space for a pair the layer goes again, and nothing may be filled on the
+   way: the program sees a call that failed. */
+static IPTR layer_finish(struct M68KEmuContext *ctx, void *cpu,
+    struct M68KNewLayer *n, struct Layer *l)
+{
+    struct M68KProgramLayer *record = n->record;
+    ULONG info = THUNK_A(0);
+    struct Layer_Info *li = (struct Layer_Info *)m68k_to_host_or_shadow(ctx, info);
+
+    if (!l)
+    {
+        FreeVec(record);
+        return 0;
+    }
+    record->li = li;
+    record->native = l;
+    record->ml = m68k_program_layer_shadow(ctx, l);
+    if (!record->ml)
+    {
+        BOOL own = layer_own_list(info);
+        struct Hook *hook = own ? InstallLayerInfoHook(li, LAYERS_NOBACKFILL) : NULL;
+
+        InstallLayerHook(l, LAYERS_NOBACKFILL);
+        DeleteLayer(0, l);
+        if (own)
+            InstallLayerInfoHook(li, hook);
+        FreeVec(record);
+        return 0;
+    }
+    m68k_write32(ctx, record->ml + M68K_SIZEOF_LAYER_SHADOW + M68K_RP_BITMAP, THUNK_A(1));
+    m68k_write32(ctx, record->ml + M68K_LAYER_INFO, info);
+    m68k_write32(ctx, record->ml + M68K_LAYER_SUPERBITMAP, n->maps.super ? n->super : 0);
+    record->next = ctx->program_layers;
+    ctx->program_layers = record;
+    return record->ml;
+}
+
+static IPTR layer_previous(struct M68KEmuContext *ctx, const struct Hook *hook)
+{
+    if (hook == LAYERS_NOBACKFILL)
+        return 1;
+    return m68k_native_out(ctx, (APTR)hook);
+}
+
+static IPTR thunk_layers_InstallLayerHook_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *layer = (struct Layer *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
+    struct M68KProgramLayer *record = ctx->program_layers;
+    ULONG hook = THUNK_A(1), old = 0;
+
+    while (record && record->ml != THUNK_A(0))
+        record = record->next;
+    BOOL own = record && layer_list(ctx, record->li);
+    if (own)
+    {
+        old = record->hook;
+        record->hook = layer_program_hook(hook) ? hook : 0;
+    }
+    IPTR previous = layer_previous(ctx, InstallLayerHook(layer, layer_backfill(ctx, hook, own)));
+    return old ? old : previous;
+}
+
+static IPTR thunk_layers_InstallLayerInfoHook_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer_Info *li = layer_info(ctx, THUNK_A(0));
+
+    BOOL own = layer_own_list(THUNK_A(0));
+    ULONG hook = THUNK_A(1), old = 0;
+
+    if (!li)
+        return 0;
+    struct M68KProgramList *list = own ? layer_list_make(ctx, li) : NULL;
+    if (list)
+    {
+        old = list->hook;
+        list->hook = layer_program_hook(hook) ? hook : 0;
+    }
+    IPTR previous = layer_previous(ctx, InstallLayerInfoHook(li, layer_backfill(ctx, hook, own)));
+    return old ? old : previous;
+}
+
+static IPTR thunk_layers_DoHookClipRects_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    ULONG hook = THUNK_A(0);
+
+    if (!layer_program_hook(hook))
+        DoHookClipRects(layer_backfill(ctx, hook, FALSE), resolve_rp(ctx, THUNK_A(1)), THUNK_PTR(2));
+    return 0;
+}
+
+static IPTR thunk_layers_CreateUpfrontLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct M68KNewLayer n;
+    struct Layer *l;
+
+    if (!layer_begin(ctx, cpu, &n, THUNK_A(2), 0) || !layer_start(ctx, &n))
+        return 0;
+    l = CreateUpfrontLayer(layer_info(ctx, THUNK_A(0)), n.maps.bm,
+        THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), n.maps.super);
+    if (n.pair)
+        return layer_finish(ctx, cpu, &n, l);
+    return l ? shadow_create_by_name(ctx, "Layer", l) : 0;
+}
+
+static IPTR thunk_layers_CreateBehindLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct M68KNewLayer n;
+    struct Layer *l;
+
+    if (!layer_begin(ctx, cpu, &n, THUNK_A(2), 0) || !layer_start(ctx, &n))
+        return 0;
+    l = CreateBehindLayer(layer_info(ctx, THUNK_A(0)), n.maps.bm,
+        THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), n.maps.super);
+    if (n.pair)
+        return layer_finish(ctx, cpu, &n, l);
+    return l ? shadow_create_by_name(ctx, "Layer", l) : 0;
+}
+
+static IPTR thunk_layers_CreateUpfrontHookLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct M68KNewLayer n;
+    struct Layer *l;
+
+    if (!layer_begin(ctx, cpu, &n, THUNK_A(2), THUNK_A(3)) || !layer_start(ctx, &n))
+        return 0;
+    l = CreateUpfrontHookLayer(layer_info(ctx, THUNK_A(0)), n.maps.bm,
+        THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4),
+        layer_backfill(ctx, THUNK_A(3), n.own != NULL), n.maps.super);
+    if (n.pair)
+        return layer_finish(ctx, cpu, &n, l);
+    return l ? shadow_create_by_name(ctx, "Layer", l) : 0;
+}
+
+static IPTR thunk_layers_CreateBehindHookLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct M68KNewLayer n;
+    struct Layer *l;
+
+    if (!layer_begin(ctx, cpu, &n, THUNK_A(2), THUNK_A(3)) || !layer_start(ctx, &n))
+        return 0;
+    l = CreateBehindHookLayer(layer_info(ctx, THUNK_A(0)), n.maps.bm,
+        THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4),
+        layer_backfill(ctx, THUNK_A(3), n.own != NULL), n.maps.super);
+    if (n.pair)
+        return layer_finish(ctx, cpu, &n, l);
+    return l ? shadow_create_by_name(ctx, "Layer", l) : 0;
+}
+
+/* The list conversion leaves these values as the program gave them. */
+static BOOL layer_hook_tag(ULONG tag)
+{
+    return tag == LA_BackfillHook || tag == LA_SuperBitMap;
+}
+
+/* The same decision for a tag call. As in layers the last item of a kind
+   counts, among the 256 that the list conversion takes. */
+static BOOL layer_tag_begin(struct M68KEmuContext *ctx, void *cpu, struct M68KNewLayer *n)
+{
+    ULONG list = THUNK_A(2), super = 0, hook = 0, ti;
+
+    for (int i = 0; i < 256 && (ti = m68k_next_tag(ctx, &list)); i++)
+    {
+        ULONG tag = m68k_read32(ctx, ti);
+
+        if (tag == LA_BackfillHook)
+            hook = m68k_read32(ctx, ti + 4);
+        else if (tag == LA_SuperBitMap)
+            super = m68k_read32(ctx, ti + 4);
+    }
+    return layer_begin(ctx, cpu, n, super, hook);
+}
+
+static struct TagItem *layer_tags(struct M68KEmuContext *ctx, ULONG addr, const struct M68KNewLayer *n)
+{
+    struct TagItem *tags = m68k_to_native_taglist_typed(ctx, addr, layer_hook_tag);
+
+    for (struct TagItem *t = tags; t && t->ti_Tag != TAG_DONE; t++)
+    {
+        if (t->ti_Tag == LA_ShapeHook && t->ti_Data)
+        {
+            t->ti_Tag = TAG_IGNORE;
+            t->ti_Data = 0;
+        }
+        if (t->ti_Tag == LA_BackfillHook)
+            t->ti_Data = (IPTR)layer_backfill(ctx, t->ti_Data, n->own != NULL);
+        if (t->ti_Tag == LA_SuperBitMap)
+            t->ti_Data = (IPTR)n->maps.super;
+    }
+    return tags;
+}
+
+static IPTR thunk_layers_CreateUpfrontLayerTagList_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct M68KNewLayer n;
+    struct TagItem *tags;
+    struct Layer *l;
+
+    if (!layer_tag_begin(ctx, cpu, &n))
+        return 0;
+    /* without its list the call would lose the hook that was checked */
+    tags = layer_tags(ctx, THUNK_A(2), &n);
+    if (THUNK_A(2) && !tags)
+        return 0;
+    l = !layer_start(ctx, &n) ? NULL : CreateUpfrontLayerTagList(layer_info(ctx, THUNK_A(0)), n.maps.bm,
+        THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), tags);
+
+    if (tags) FreeVec(tags);
+    if (n.pair)
+        return layer_finish(ctx, cpu, &n, l);
+    return m68k_native_out(ctx, l);
+}
+
+static IPTR thunk_layers_CreateBehindLayerTagList_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct M68KNewLayer n;
+    struct TagItem *tags;
+    struct Layer *l;
+
+    if (!layer_tag_begin(ctx, cpu, &n))
+        return 0;
+    /* without its list the call would lose the hook that was checked */
+    tags = layer_tags(ctx, THUNK_A(2), &n);
+    if (THUNK_A(2) && !tags)
+        return 0;
+    l = !layer_start(ctx, &n) ? NULL : CreateBehindLayerTagList(layer_info(ctx, THUNK_A(0)), n.maps.bm,
+        THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3), THUNK_D(4), tags);
+
+    if (tags) FreeVec(tags);
+    if (n.pair)
+        return layer_finish(ctx, cpu, &n, l);
+    return m68k_native_out(ctx, l);
+}
+
+static IPTR thunk_layers_ChangeLayerShape_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    if (THUNK_A(2))
+        return 0;
+    struct Layer *l = THUNK_PTR(0);
+    if (!l)
+        return 0;
+    APTR previous = ChangeLayerShape(l, THUNK_PTR(1), NULL);
+    m68k_layer_refresh(ctx, l);
+    return m68k_native_out(ctx, previous);
+}
+
+static IPTR thunk_layers_CollectPixelsLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    (void)ctx;
+    (void)cpu;
+    return 0;
+}
+
+static IPTR thunk_layers_UpfrontLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(1);
+    if (!l)
+        return 0;
+    IPTR result = UpfrontLayer(THUNK_A(0), l);
+    m68k_layer_refresh(ctx, l);
+    return result;
+}
+
+static IPTR thunk_layers_BehindLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(1);
+    if (!l)
+        return 0;
+    IPTR result = BehindLayer(THUNK_A(0), l);
+    m68k_layer_refresh(ctx, l);
+    return result;
+}
+
+static IPTR thunk_layers_MoveLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(1);
+    if (!l)
+        return 0;
+    IPTR result = MoveLayer(THUNK_A(0), l, THUNK_D(0), THUNK_D(1));
+    m68k_layer_refresh(ctx, l);
+    return result;
+}
+
+static IPTR thunk_layers_SizeLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(1);
+    if (!l)
+        return 0;
+    IPTR result = SizeLayer(THUNK_A(0), l, THUNK_D(0), THUNK_D(1));
+    m68k_layer_refresh(ctx, l);
+    return result;
+}
+
+static IPTR thunk_layers_ScrollLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(1);
+    if (!l)
+        return 0;
+    ScrollLayer(THUNK_A(0), l, THUNK_D(0), THUNK_D(1));
+    m68k_layer_refresh(ctx, l);
+    return 0;
+}
+
+static IPTR thunk_layers_BeginUpdate_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(0);
+    if (!l)
+        return 0;
+    IPTR result = BeginUpdate(l);
+    layer_clips_out(ctx, l, result ? l->ClipRect : NULL);
+    m68k_layer_refresh(ctx, l);
+    return result;
+}
+
+static IPTR thunk_layers_EndUpdate_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(0);
+    if (!l)
+        return 0;
+    /* A failed BeginUpdate, or a failed restart in InstallClipRegion, has
+       already unlocked the layer and dropped the saved ClipRects. Ending
+       that update would drop the layer's regular ClipRects as well. */
+    if (l->Flags & LAYERUPDATING)
+        EndUpdate(l, THUNK_D(0));
+    layer_clips_out(ctx, l, NULL);
+    m68k_layer_refresh(ctx, l);
+    return 0;
+}
+
+static IPTR thunk_layers_DeleteLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    ULONG ml = THUNK_A(1);
+    struct Layer *l = THUNK_PTR(1);
+
+    for (struct M68KProgramLayer **link = &ctx->program_layers; *link; link = &(*link)->next)
+    {
+        struct M68KProgramLayer *layer = *link;
+
+        if (layer->ml != ml)
+            continue;
+        /* A newer layer at the native address has retired this pair: the
+           older layer went away unseen. */
+        if (m68k_layer_pair(ctx, layer->native) != ml)
+        {
+            *link = layer->next;
+            FreeVec(layer);
+            return FALSE;
+        }
+        /* a layer that others are children of stays */
+        if (!DeleteLayer(THUNK_A(0), layer->native))
+            return FALSE;
+        *link = layer->next;
+        FreeVec(layer);
+        m68k_layer_release(ctx, ml);
+        return TRUE;
+    }
+    if (!l || layer_program_bytes(ctx, l) || m68k_layer_borrowed(ctx, ml))
+        return FALSE;
+    return (IPTR)DeleteLayer(THUNK_A(0), l);
+}
+
+/* layers -150: DisposeLayerInfo(A0=li). The handle goes too, so a later
+   call with it finds no Layer_Info. The header of a BitMap stays for layers
+   that are left, which name it. */
+static IPTR thunk_layers_DisposeLayerInfo_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer_Info *li = THUNK_PTR(0);
+    struct M68KProgramList **link = &ctx->program_lists, *list;
+
+    if (!li)
+        return 0;
+    BOOL used = layer_list_used(ctx, li);
+    m68k_program_layers_dead(ctx, li);
+    DisposeLayerInfo(li);
+    while (*link && (*link)->li != li)
+        link = &(*link)->next;
+    if ((list = *link))
+    {
+        *link = list->next;
+        if (!used)
+            FreeVec(list->header);
+        FreeVec(list);
+    }
+    m68k_bptr_drop(ctx, THUNK_A(0));
+    return 0;
+}
+
+/* layers -132: WhichLayer(A0=li, D0=x, D1=y): words, where the native
+   prototype has longs */
+static IPTR thunk_layers_WhichLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer_Info *li = THUNK_PTR(0);
+    if (!li)
+        return 0;
+    struct Layer *l = WhichLayer(li, (WORD)THUNK_D(0), (WORD)THUNK_D(1));
+    ULONG ml = m68k_layer_pair(ctx, l);
+    /* A GimmeZeroZero border or a requester names its window. That one can
+       have closed unseen, so its address is only compared. They get the plain
+       copy, which has no port, and a program's layer without a pair keeps the
+       plain copy its creator made. */
+    if (l && !ml)
+    {
+        UWORD type = shadow_find_layout("Layer")->shadow_type;
+        for (UWORD i = 0; i < ctx->num_shadows; i++)
+            if (ctx->shadow_map[i].type == M68K_SHADOW_WINDOW
+                    ? l->Window && ctx->shadow_map[i].native_ptr == l->Window
+                    : ctx->shadow_map[i].type == type && !ctx->shadow_map[i].saved_addr_only &&
+                      ctx->shadow_map[i].native_ptr == l)
+                return shadow_create_by_name(ctx, "Layer", l);
+    }
+    /* Nothing tells the bridge when a layer it cannot place goes away,
+       such as a menu's or an unmapped title bar. Give it no address. */
+    if (!ml)
+        return 0;
+    layer_fields(ctx, ml, l);
+    return ml;
+}
+
+/* layers -210: SortLayerCR(A0=layer, D0=dx, D1=dy): words, as above. Only
+   their signs matter. */
+static IPTR thunk_layers_SortLayerCR_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(0);
+    if (!l)
+        return 0;
+    SortLayerCR(l, (WORD)THUNK_D(0), (WORD)THUNK_D(1));
+    return 0;
+}
+
+static IPTR thunk_layers_MoveLayerInFrontOf_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(0);
+    struct Layer *other = THUNK_PTR(1);
+    if (!l || !other)
+        return 0;
+    IPTR result = MoveLayerInFrontOf(l, other);
+    m68k_layer_refresh(ctx, l);
+    m68k_layer_refresh(ctx, other);
+    return result;
+}
+
+/* layers -126: SwapBitsRastPortClipRect(A0=rp, A1=cr). A program can only
+   name a ClipRect in its own memory, such as a published refresh rectangle.
+   Its BitMap and its layout mean nothing to the native call. */
+static IPTR thunk_layers_SwapBitsRastPortClipRect_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    m68k_log(ctx, "SwapBitsRastPortClipRect of ClipRect %08lx ignored", (unsigned long)THUNK_A(1));
+    return 0;
+}
+
+static IPTR thunk_layers_InstallClipRegion_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(0);
+    if (!l)
+        return 0;
+    /* InstallClipRegion can end and restart an update. Hold a lock
+       across the call and snapshot, even if the restart fails. */
+    LockLayer(0, l);
+    struct Region *previous = InstallClipRegion(l, THUNK_PTR(1));
+    layer_clips_out(ctx, l, (l->Flags & LAYERUPDATING) ? l->ClipRect : NULL);
+    UnlockLayer(l);
+    m68k_layer_refresh(ctx, l);
+    return previous ? shadow_create_by_name(ctx, "Region", previous) : 0;
+}
+
+static IPTR thunk_layers_MoveSizeLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(0);
+    if (!l)
+        return 0;
+    IPTR result = MoveSizeLayer(l, THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3));
+    m68k_layer_refresh(ctx, l);
+    return result;
+}
+
+static IPTR thunk_layers_ScaleLayer_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(0);
+    if (!l)
+        return 0;
+    struct TagItem *tags = m68k_to_native_taglist(ctx, THUNK_A(1));
+    IPTR result = ScaleLayer(l, tags);
+    if (tags) FreeVec(tags);
+    m68k_layer_refresh(ctx, l);
+    return result;
+}
+
+static IPTR thunk_layers_ChangeLayerVisibility_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct Layer *l = THUNK_PTR(0);
+    if (!l)
+        return 0;
+    IPTR result = ChangeLayerVisibility(l, THUNK_D(0));
+    m68k_layer_refresh(ctx, l);
+    return result;
+}
+
+const struct M68KThunkEntry m68kemu_thunks_layers_manual[] = {
+    { 36, thunk_layers_CreateUpfrontLayer_m },
+    { 42, thunk_layers_CreateBehindLayer_m },
+    { 48, thunk_layers_UpfrontLayer_m },
+    { 54, thunk_layers_BehindLayer_m },
+    { 60, thunk_layers_MoveLayer_m },
+    { 66, thunk_layers_SizeLayer_m },
+    { 72, thunk_layers_ScrollLayer_m },
+    { 78, thunk_layers_BeginUpdate_m },
+    { 84, thunk_layers_EndUpdate_m },
+    { 90, thunk_layers_DeleteLayer_m },
+    { 126, thunk_layers_SwapBitsRastPortClipRect_m },
+    { 132, thunk_layers_WhichLayer_m },
+    { 150, thunk_layers_DisposeLayerInfo_m },
+    { 168, thunk_layers_MoveLayerInFrontOf_m },
+    { 174, thunk_layers_InstallClipRegion_m },
+    { 180, thunk_layers_MoveSizeLayer_m },
+    { 186, thunk_layers_CreateUpfrontHookLayer_m },
+    { 192, thunk_layers_CreateBehindHookLayer_m },
+    { 198, thunk_layers_InstallLayerHook_m },
+    { 204, thunk_layers_InstallLayerInfoHook_m },
+    { 210, thunk_layers_SortLayerCR_m },
+    { 216, thunk_layers_DoHookClipRects_m },
+    { 222, thunk_layers_ChangeLayerShape_m },
+    { 228, thunk_layers_ScaleLayer_m },
+    { 234, thunk_layers_CreateUpfrontLayerTagList_m },
+    { 240, thunk_layers_CreateBehindLayerTagList_m },
+    { 246, thunk_layers_ChangeLayerVisibility_m },
+    { 270, thunk_layers_CollectPixelsLayer_m },
+};
+const ULONG m68kemu_thunks_layers_manual_count = sizeof(m68kemu_thunks_layers_manual) / sizeof(m68kemu_thunks_layers_manual[0]);
 
 /* ── Graphics manual thunks (shadow RastPort) ── */
 static ULONG video_viewport(struct M68KEmuContext *ctx, struct ViewPort *vp)
@@ -12895,7 +15453,20 @@ static IPTR thunk_gfx_VideoControl_m(struct M68KEmuContext *ctx, void *cpu)
     struct ColorMap *cm = THUNK_PTR(0);
     ULONG state = THUNK_A(1);
     struct TagItem *tags = m68k_to_native_taglist(ctx, state);
-    ULONG result = VideoControl(cm, tags);
+    ULONG result;
+
+    for (struct TagItem *t = tags; t && t->ti_Tag != TAG_DONE; t++)
+    {
+        if (t->ti_Tag == VTAG_ALPHAHOOK_SET && t->ti_Data)
+        {
+            t->ti_Tag = TAG_IGNORE;
+            t->ti_Data = 0;
+        }
+        /* Native traversal must not continue in an unconverted list. */
+        if (t->ti_Tag == VTAG_NEXTBUF_CM)
+            t->ti_Data = 0;
+    }
+    result = VideoControl(cm, tags);
 
     if (!tags)
         return result;
@@ -12907,7 +15478,7 @@ static IPTR thunk_gfx_VideoControl_m(struct M68KEmuContext *ctx, void *cpu)
         if (!item)
             break;
         /* Every in-place answer changes ti_Tag. Leave translated inputs alone. */
-        if (m68k_read32(ctx, item) == t->ti_Tag)
+        if (t->ti_Tag == TAG_IGNORE || m68k_read32(ctx, item) == t->ti_Tag)
             continue;
         data = video_data(ctx, t);
         m68k_write32(ctx, item + 4, data);
@@ -13778,7 +16349,34 @@ static IPTR thunk_gfx_GelsNoOp(struct M68KEmuContext *ctx, void *cpu)
     return FALSE; /* GetGBuffers result. */
 }
 
+/* The registration is one global slot that Intuition uses. A program
+   can neither install its own function there nor clear it. */
+static IPTR thunk_gfx_SetDisplayDriverCallback_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    (void)ctx;
+    (void)cpu;
+    return 0;
+}
+
+/* The private rendering functions pass native bitmap and GC objects. */
+static IPTR thunk_gfx_DoRenderFunc_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    (void)ctx;
+    (void)cpu;
+    return 0;
+}
+
+static IPTR thunk_gfx_DoPixelFunc_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    (void)ctx;
+    (void)cpu;
+    return (IPTR)-1;
+}
+
 const struct M68KThunkEntry m68kemu_thunks_graphics_manual[] = {
+    { 648, thunk_gfx_SetDisplayDriverCallback_m },
+    { 1194, thunk_gfx_DoRenderFunc_m },
+    { 1200, thunk_gfx_DoPixelFunc_m },
     { 228, thunk_gfx_WaitBlit },
     { 276, thunk_gfx_QBlit },
     { 294, thunk_gfx_QBSBlit },
@@ -14168,6 +16766,13 @@ done:
     return result;
 }
 
+static IPTR thunk_cybergraphics_DoCDrawMethodTagList_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    (void)ctx;
+    (void)cpu;
+    return 0;
+}
+
 const struct M68KThunkEntry m68kemu_thunks_cybergraphics_manual[] = {
     { 90,  thunk_cybergraphics_ScalePixelArray_m },
     { 96,  thunk_cybergraphics_GetCyberMapAttr_m },
@@ -14178,6 +16783,7 @@ const struct M68KThunkEntry m68kemu_thunks_cybergraphics_manual[] = {
     { 132, thunk_cybergraphics_MovePixelArray_m },
     { 144, thunk_cybergraphics_InvertPixelArray_m },
     { 150, thunk_cybergraphics_FillPixelArray_m },
+    { 156, thunk_cybergraphics_DoCDrawMethodTagList_m },
     { 168, thunk_cybergraphics_LockBitMapTagList_m },
     { 186, thunk_cybergraphics_ExtractColor_m },
     { 198, thunk_cybergraphics_WriteLUTPixelArray_m },

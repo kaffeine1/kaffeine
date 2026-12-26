@@ -77,11 +77,12 @@ def run(args, output):
         need_define(offsets_src, 'M68K_TA_STYLE'),
         need_define(offsets_src, 'M68K_TA_FLAGS'),
         need_define(offsets_src, 'M68K_SCR_LAYERINFO'),   # shadow_destroy() removes a Screen's Layer_Info entry
+        need_define(offsets_src, 'M68K_SCR_RASTPORT'),
+        need_define(offsets_src, 'M68K_SCR_VIEWPORT'),
         need_define(shadow_src, 'SHADOW_GLYPHS'),
         need_define(thunks_src, 'SHADOW_OWNRP'),
+        need_define(shadow_src, 'SHADOW_FONTNAME'),
     ]
-    if re.search(r'^\s*#define\s+SHADOW_FONTNAME\b', shadow_src, re.M):
-        consts.append(need_define(shadow_src, 'SHADOW_FONTNAME'))
     for macro in ('M68K_TC_TRAPCODE', 'M68K_TC_TRAPALLOC', 'M68K_DEFAULT_TRAPALLOC'):
         consts.append(need_define(offsets_src, macro))
     consts.append(need_define(intern_src, 'M68KEMU_FAULT_STUB'))
@@ -123,19 +124,13 @@ def run(args, output):
         extract_function(thunks_src, 'shadow_remove', 'm68kemu_thunks.c'),
         extract_function(shadow_src, 'sync_fields', 'm68kemu_shadow.c'),
         extract_function(shadow_src, 'shadow_find_layout', 'm68kemu_shadow.c'),
-    ]
-    if re.search(r'^ULONG m68k_font_name\s*\(', shadow_src, re.M):
-        extracted.append(extract_function(shadow_src, 'm68k_font_name', 'm68kemu_shadow.c'))
-    extracted += [
+        extract_function(shadow_src, 'm68k_font_name', 'm68kemu_shadow.c'),
         extract_function(shadow_src, 'm68k_textfont_extras', 'm68kemu_shadow.c'),
         extract_function(shadow_src, 'shadow_create', 'm68kemu_shadow.c'),
         extract_function(shadow_src, 'shadow_destroy', 'm68kemu_shadow.c'),
         extract_function(shadow_src, 'shadow_create_by_name', 'm68kemu_shadow.c'),
         extract_function(thunks_src, 'textattr_in', 'm68kemu_thunks.c'),
-    ]
-    if re.search(r'^static BOOL ttextattr_in\s*\(', thunks_src, re.M):
-        extracted.append(extract_function(thunks_src, 'ttextattr_in', 'm68kemu_thunks.c'))
-    extracted += [
+        extract_function(thunks_src, 'ttextattr_in', 'm68kemu_thunks.c'),
         extract_function(thunks_src, 'thunk_gfx_AskFont', 'm68kemu_thunks.c'),
         extract_function(thunks_src, 'thunk_gfx_OpenFont', 'm68kemu_thunks.c'),
         extract_function(thunks_src, 'thunk_diskfont_OpenDiskFont_m', 'm68kemu_thunks.c'),

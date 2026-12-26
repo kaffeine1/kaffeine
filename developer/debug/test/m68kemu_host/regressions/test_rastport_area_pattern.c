@@ -165,6 +165,14 @@ static BOOL Flood(struct RastPort *rp, ULONG mode, WORD x, WORD y)
     return TRUE;
 }
 
+/* This fixture registers no layers. */
+static struct Layer *own_rp_layer(const struct M68KEmuContext *ctx, ULONG ml)
+{
+    (void)ctx;
+    (void)ml;
+    return NULL;
+}
+
 #include "thunks.inc"
 
 static unsigned checks, failures;

@@ -246,16 +246,16 @@ calls working through the same dispatcher.
 Thunks bridge the gap between the m68k calling convention (registers D0-D7/A0-A6)
 and native AROS C functions. There are two kinds:
 
-- **Auto-generated thunks** (808 across 17 libraries): Created by
+- **Auto-generated thunks** (764 across 17 libraries): Created by
   `m68kemu_thunkgen.py` from Amiga FD files and NDK clib prototype headers.
   The generator parses C prototypes for full type information, automatically
   emitting correct pointer translation code: `m68k_to_host_or_shadow` for
-  struct pointers (256 uses), `m68k_to_host` for string pointers (133 uses),
-  `m68k_to_native_taglist` for TagItem arrays (73 uses), `resolve_rp` for
-  RastPort resolution (63 uses), and `shadow_create_by_name` for return values
-  that need shadow wrapping (34 uses).
+  struct pointers (231 uses), `m68k_to_host` for string pointers (132 uses),
+  `m68k_to_native_taglist` for TagItem arrays (66 uses), `resolve_rp` for
+  RastPort resolution (61 uses), and `shadow_create_by_name` for return values
+  that need shadow wrapping (28 uses).
 
-- **Manual thunks** (~104) for functions needing special handling:
+- **Manual thunks** (~160) for functions needing special handling:
   - **exec**: `OpenLibrary` (fake base creation + m68k library fallback),
     `AllocMem`/`FreeMem`/`AllocVec`/`FreeVec` (containment heap),
     `CreatePool`/`AllocPooled`/`FreePooled` (fake pool handle),
@@ -399,9 +399,51 @@ queue. A verify request or an earlier device reply must be collected
 before later input can appear. A loop without `WaitTOF` or `Delay` sees
 no new copies. See [IDCMP Message Flow](INTERNALS.md#idcmp-message-flow).
 
+A program can draw through `Window.WLayer->rp` or `Window.RPort`. Both
+name the same RastPort. The Layer and RastPort go together when
+`CloseWindow` or `FreeSysRequest` closes the window. When window.class
+closes it, both stay until the program ends. The Window and LayerInfo
+fields of this Layer read zero. So do `front` and `back`, but for one case:
+after `WindowToBack` or `WindowToFront` on a backdrop window of the
+program, on its own screen, `front` names the title bar if the title is
+shown, until the next library call of that task. It is not the order of
+the layers. A program must keep the pointer it read, and some waits for a
+change of `front` do not end: `INTERNALS.md` lists them. `DeleteLayer`
+refuses to delete such a layer. The Lock of the Layer starts free and
+works among the program's own tasks. It does not exclude Intuition or a
+task that uses `LockLayer`.
+
+`Screen.BarLayer` supplies the title bar's drawing port through its
+`rp` field. On the program's own screen it also names the Layer_Info of
+that screen, for library calls: its fields are zero there, and its lock is
+private to the program. On another program's screen the pair lasts while
+the program has the screen locked, and BarLayer is zero otherwise.
+Successful `CloseScreen` and `CloseWorkBench` retire the identified
+screen's copies.
+
+`WhichLayer` reuses these layers. The border of a mapped GimmeZeroZero
+window and a requester in a mapped window give a separate copy whose
+`rp` is zero. It returns zero for an untracked window, a bar with no
+live pair or any other layer without a known owner. Layer updates
+refresh borrowed copies. The layer copy of a child window stays as at
+the open.
+
+A layer that the program makes on a Layer_Info from `NewLayerInfo`, or
+on that of a screen, has a drawing port of its own in `rp` too. Its
+bounds, LayerInfo and SuperBitMap can be read, `front` and `back` read
+zero, and `WhichLayer` gives the address that the creator gave.
+`DeleteLayer` ends the layer and its port. On a Layer_Info from
+`NewLayerInfo` the BitMap can be a planar one that the program built
+itself, with limits that `INTERNALS.md` lists. If the program disposes
+of the Layer_Info or closes the screen first, the layers left there stay
+allocated and cannot be used any more: calls on them do nothing and
+return zero, and drawing through their `rp` draws nothing. On a
+Layer_Info that the program set up with `InitLayers` a layer has no
+port.
+
 The shadow registry is a flat array (max 64 entries) with linear scan lookup.
 Type tags distinguish shadow kinds: 1=Window, 3=RastPort, 4=MsgPort, 5=Screen,
-6=ViewPort, 17=List, 20+=auto-generated layouts.
+6=ViewPort, 17=List, 20+=auto-generated layouts, 401=Layer pair.
 
 ### m68k Library Loading
 
@@ -469,24 +511,24 @@ The following 17 libraries are natively thunked (m68k calls → native AROS):
 
 | Library | Auto | Manual | Total | Key Coverage |
 |---------|------|--------|-------|-------------|
-| exec.library | 75 | 39 | 114 | Memory, tasks, signals, semaphores, messages, devices, libraries |
-| dos.library | 111 | 50 | 159 | File I/O, locks, CLI, pattern matching, ReadArgs, packets |
-| intuition.library | 130 | 8 | 138 | Windows, screens, gadgets, menus, IDCMP, requesters |
-| graphics.library | 172 | 12 | 184 | Rendering, text, blitting, layers, fonts, colors |
-| layers.library | 40 | — | 40 | Layer management |
+| exec.library | 70 | 46 | 115 | Memory, tasks, signals, semaphores, messages, devices, libraries |
+| dos.library | 110 | 52 | 159 | File I/O, locks, CLI, pattern matching, ReadArgs, packets |
+| intuition.library | 125 | 18 | 138 | Windows, screens, gadgets, menus, IDCMP, requesters |
+| graphics.library | 169 | 15 | 184 | Rendering, text, blitting, layers, fonts, colors |
+| layers.library | 14 | 28 | 40 | Layer management |
 | utility.library | 42 | — | 42 | TagItem processing, hooks, date functions |
-| gadtools.library | 18 | — | 18 | GadTools gadget toolkit |
+| gadtools.library | 16 | 2 | 18 | GadTools gadget toolkit |
 | asl.library | 8 | 8 | 8 | File/font/screenmode requesters (the manual thunks take over all eight calls) |
 | commodities.library | 29 | — | 29 | Input event handling |
-| cybergraphics.library | 23 | 15 | 24 | RTG (retargetable graphics) |
+| cybergraphics.library | 22 | 16 | 24 | RTG (retargetable graphics) |
 | datatypes.library | 30 | — | 30 | Multimedia data type system |
 | diskfont.library | 3 | — | 3 | Disk-based font loading |
 | expansion.library | 22 | — | 22 | Expansion board management |
 | icon.library | 21 | — | 21 | Workbench icon handling |
 | iffparse.library | 40 | — | 40 | IFF file parsing |
 | keymap.library | 4 | — | 4 | Keyboard mapping |
-| locale.library | 34 | — | 34 | Localization |
-| **Total** | **808** | **~104** | **~910** | |
+| locale.library | 33 | 1 | 34 | Localization |
+| **Total** | **764** | **~160** | **~911** | |
 
 Libraries not in this list are loaded as m68k code and executed
 within the emulator.
@@ -656,8 +698,8 @@ within the emulator.
 | File | Description |
 |------|-------------|
 | `m68kemu_thunks.h` | THUNK_D/A/PTR/DPTR/SET_D/SET_A macros, thunk entry/table structs |
-| `m68kemu_thunks.c` | ~104 manual thunks, shadow registration, OpenLibrary with auto-registration |
-| `m68kemu_thunks_gen.c` | 808 auto-generated type-aware thunks across 17 libraries |
+| `m68kemu_thunks.c` | ~160 manual thunks, shadow registration, OpenLibrary with auto-registration |
+| `m68kemu_thunks_gen.c` | 764 auto-generated type-aware thunks across 17 libraries |
 | `m68kemu_thunkgen.py` | Generator: reads FD files + NDK clib protos → emits C thunks with correct pointer translation |
 
 ### Shadow Struct System
