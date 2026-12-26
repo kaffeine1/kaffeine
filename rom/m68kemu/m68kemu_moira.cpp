@@ -204,6 +204,7 @@ public:
     bool input_failure_logged = false;
     bool linea_borrowed = false;
     int  linea_nzvc = -1;
+    int  linea_sr = -1;             /* SetSR(): what the caller asked its SR to be; didExecute() takes M68KEMU_SETSR_BITS of it */
     u32  linea_target = M68KEMU_RTE_ADDR;
     u32  linea_saved_at = 0;
     u32  linea_saved_val = 0;
@@ -311,6 +312,19 @@ public:
         setIRD(m68k_read16(ctx, entry));
         setIRC(m68k_read16(ctx, entry + 2));
         nested = true;
+    }
+
+    /* exec's SetSR(). The caller's SR is the one Moira stacks for the call,
+       so the new value goes into that frame (didExecute()) and RTE loads it.
+       Only the interrupt mask and the condition codes are the caller's to
+       set: m68kemu runs the program in supervisor state, untraced, and
+       leaves it there. */
+    u32 execSetSR(u32 value, u32 mask)
+    {
+        const u16 old = getSR();
+
+        linea_sr = ((old & ~mask) | (value & mask)) & 0xFFFF;
+        return old;
     }
 
     void setThunkResult(u32 d0)
@@ -1532,7 +1546,15 @@ public:
         trap_frame_blocked = false;
         /* Moira captured SR before willExecute(). Change only NZVC in the frame
            RTE will pop, keeping the caller's X, trace bits and supervisor state. */
-        if (exc == M68kException::LINEA && linea_nzvc >= 0)
+        if (exc == M68kException::LINEA && linea_sr >= 0)
+        {
+            /* SetSR() returns with the SR it made, and not with the condition
+               codes of its result. */
+            const u32 sp = getA(7);
+            if (trapRAM(sp, 2))
+                write16(sp, (m68k_read16(ctx, sp) & ~M68KEMU_SETSR_BITS) | (linea_sr & M68KEMU_SETSR_BITS));
+        }
+        else if (exc == M68kException::LINEA && linea_nzvc >= 0)
         {
             const u32 sp = getA(7);
             if (trapRAM(sp, 2))
@@ -1716,6 +1738,7 @@ public:
      */
     void willExecute(M68kException exc, u16 vector) override
     {
+        linea_sr = -1;      /* only the thunk this exception runs may set it */
         cancelMmuMovec();
         div_word.active = false;
         /* Moira's LC040 uses format 2 for these traps and format 0 otherwise. */
@@ -2568,6 +2591,7 @@ void  M68KEmu_SetA(void *cpu, int n, ULONG val) { static_cast<AROSMoira *>(cpu)-
 ULONG M68KEmu_GetVBR(void *cpu) { return cpu ? static_cast<AROSMoira *>(cpu)->getVBR() : 0; }
 UWORD M68KEmu_GetSR(void *cpu) { return cpu ? static_cast<AROSMoira *>(cpu)->getSR() : 0; }
 void  M68KEmu_SetSR(void *cpu, UWORD val) { static_cast<AROSMoira *>(cpu)->setSR((u16)val); }
+ULONG M68KEmu_ExecSetSR(void *cpu, ULONG value, ULONG mask) { return static_cast<AROSMoira *>(cpu)->execSetSR(value, mask); }
 void  M68KEmu_SetPC(void *cpu, ULONG val) { static_cast<AROSMoira *>(cpu)->setPC((u32)val); }
 
 static void install_chipset_irq(struct M68KEmuContext *ctx)

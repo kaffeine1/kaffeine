@@ -636,6 +636,15 @@ After the thunk returns, `willExecute` calls `dispatchSupervisor(ret_addr)`:
 `SuperState()` answers with the current stack pointer and `UserState()` does
 nothing, for the same reason. `StackSwap()` exchanges SP with `stk_Pointer`.
 
+`SetSR()` answers the caller's SR and returns with the interrupt mask and the
+condition codes changed as its mask says. The caller's SR is the one Moira
+stacks for the library call, so the thunk hands the new value to the CPU
+(`M68KEmu_ExecSetSR()`), which writes it into that frame once it is on the
+stack (`didExecute()`); the frame then keeps the caller's condition codes
+where the mask leaves them, and not those of the call's result. The
+supervisor and trace bits are not taken: the program stays in supervisor
+state and is not traced.
+
 ### Exec Interrupts
 
 `SetIntVector()` records one handler per Paula source and `AddIntServer()`
@@ -1403,7 +1412,7 @@ The manual DOS entry at -204 takes precedence over the generated
   exec's locks; `IntrList`, `TaskReady` and `TaskWait` are empty lists)
 - Tasks: `FindTask`, `Forbid`/`Permit`/`Disable`/`Enable`, `Wait`, `SetSignal`,
   `SetExcept`, `AllocSignal`, `FreeSignal`, `Signal`, `SetTaskPri`, `StackSwap`, `SuperState`/`UserState`,
-  `Supervisor`,
+  `Supervisor`, `SetSR` (interrupt mask and condition codes),
   `AllocTrap`/`FreeTrap` (on the task's own mask, see Missing Structs);
   `AddTask` validates the 68k `Task` and stack in program memory (defaulting a
   cleared `ln_Type` to `NT_TASK`), sets up its trap defaults, and runs it in
@@ -4123,6 +4132,7 @@ wait and task-exit definitions from the selected source tree.
 | t_exec_loop | test_moira_exec.cpp | loop summing 1..10 → 55 |
 | t_exec_memory_access | test_moira_exec.cpp | `MOVE.L` store/load round trip |
 | t_linea | test_moira_exec.cpp | Vector 10, moved VBR, thunk returns and bounded fault paths |
+| t_exec_setsr | test_moira_exec.cpp | `SetSR()` answers the caller's SR, takes the interrupt mask and condition codes its mask names and keeps the rest, never the supervisor or trace bits, and the next call returns with the flags of its own result |
 | t_fline_after_040 | test_moira_exec.cpp | an unhandled F-line after `CINVA`, with or without a `NOP`, reaches the fault stub with the correct PC in the report and frame and the correct frame vector word. A program's vector 11 handler runs and stays installed |
 | t_exec_task_final | test_moira_exec.cpp | an `AddTask()` entry on the stack the program supplied, and its `finalPC` routine with the entry's D0 |
 | t_cache_supervisor | test_moira_exec.cpp | supervisor CINV and CPUSH with a Line-F handler of the program take no exception, keep registers, CCR and the vector, take the time of a NOP and drop the engine's translations; a cache word without a scope and a user-mode `CINVA` reach the handler |

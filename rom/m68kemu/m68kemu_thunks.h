@@ -25,6 +25,11 @@ void  M68KEmu_SetD(void *cpu, int n, ULONG val);
 void  M68KEmu_SetA(void *cpu, int n, ULONG val);
 UWORD M68KEmu_GetSR(void *cpu);
 void  M68KEmu_SetSR(void *cpu, UWORD val);
+/* exec's SetSR() for the caller of the thunk that runs: the bits of
+   M68KEMU_SETSR_BITS that `mask` has are taken from `value` when the call
+   returns. Answers the SR the caller had. */
+#define M68KEMU_SETSR_BITS 0x071F   /* interrupt mask, X N Z V C */
+ULONG M68KEmu_ExecSetSR(void *cpu, ULONG value, ULONG mask);
 void  M68KEmu_SetPC(void *cpu, ULONG val);
 
 struct M68KThunkEntry
