@@ -4013,6 +4013,15 @@ steps an unclaimed A-line word between library calls with a counting
 handler at the original or relocated vector. It checks the stacked PC,
 the return after the word and bounded fault delivery without a handler.
 
+The same binary calls `SetSR()` three times through
+`M68KEmu_ExecSetSR()`, the function the thunk calls, and reads SR after
+each return: everything asked for (the mask and the condition codes are
+taken, the supervisor bit stays and trace stays off), the mask alone (the
+caller's condition codes stay, also where the result would set others),
+and nothing (SR as it was). A fourth call, of another function, returns
+with the flags of its result. Not covered: the one-line thunk and its
+table entry, which the host build does not compile, and the engine.
+
 A handler that uses stack and chains without restoring SP can still push
 the stub's Line-A frame below the floor.
 

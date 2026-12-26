@@ -3315,6 +3315,14 @@ static IPTR thunk_exec_UserState(struct M68KEmuContext *ctx, void *cpu)
     return 0;
 }
 
+/* exec -144: SetSR(D0=newSR, D1=mask) -> D0=oldSR. The interrupt mask and
+   the condition codes change; the program stays in supervisor state, where
+   it runs from the start, and is not traced. */
+static IPTR thunk_exec_SetSR(struct M68KEmuContext *ctx, void *cpu)
+{
+    return M68KEmu_ExecSetSR(cpu, THUNK_D(0), THUNK_D(1));
+}
+
 /* exec -306: SetSignal(D0=newSignals, D1=signalSet) -> D0=oldSignals */
 static IPTR thunk_exec_SetSignal(struct M68KEmuContext *ctx, void *cpu)
 {
@@ -3729,6 +3737,7 @@ const struct M68KThunkEntry m68kemu_thunks_exec[] = {
     { 474, m68k_WaitIO },
     { 480, m68k_AbortIO },
     { 732, thunk_exec_StackSwap },
+    { 144, thunk_exec_SetSR },
     { 150, thunk_exec_SuperState },
     { 156, thunk_exec_UserState },
     { 30, thunk_exec_Supervisor },

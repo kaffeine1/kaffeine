@@ -1408,6 +1408,79 @@ static void t_linea(const char *name, bool moved, bool install)
     M68KEmu_DestroyContext(ctx);
 }
 
+static IPTR setsr_thunk(M68KEmuContext *, void *cpu)
+{
+    return M68KEmu_ExecSetSR(cpu, M68KEmu_GetD(cpu, 0), M68KEmu_GetD(cpu, 1));
+}
+
+/* exec's SetSR(): the caller returns with the interrupt mask and condition
+   codes it asked for, and stays in supervisor state without trace. */
+static void t_exec_setsr()
+{
+    TEST("SetSR() changes the caller's interrupt mask and condition codes");
+    static const M68KThunkEntry exec_thunks[] = {
+        {144, setsr_thunk},
+        {60, vbr_const_thunk}
+    };
+    M68KEmuLibBase base = {};
+    M68KEmuContext *ctx = M68KEmu_CreateContext(&base);
+    CHK(ctx, "ctx null");
+    ctx->m68k_sysbase = M68KEmu_SetupLibBase(ctx, 0, "exec.library", 64, exec_thunks, 2, nullptr, 0);
+    ULONG code = M68KEmu_HeapAlloc(ctx, 0x100, 0);
+    ULONG out = M68KEmu_HeapAlloc(ctx, 32, 0);
+    if (!ctx->m68k_sysbase || !code || !out)
+    {
+        M68KEmu_DestroyContext(ctx);
+        NG("setup failed");
+    }
+    ULONG p = code;
+    auto emit16 = [&](UWORD w) { m68k_write16(ctx, p, w); p += 2; };
+    auto emit32 = [&](ULONG v) { emit16(UWORD(v >> 16)); emit16(UWORD(v)); };
+    auto setsr = [&]() { emit16(0x4EAE); emit16(0xFF70); };     /* JSR -144(A6) */
+    auto keep = [&](unsigned reg, unsigned at) {                /* MOVE.L Dn,at(A2) */
+        emit16(0x2540 | reg); emit16(UWORD(at));
+    };
+    emit16(0x247C); emit32(out);                /* MOVEA.L #out,A2 */
+    /* 1: everything asked for, trace on and supervisor off */
+    emit16(0x203C); emit32(0xC711);             /* MOVE.L #$C711,D0 */
+    emit16(0x223C); emit32(0xFFFF);             /* MOVE.L #$FFFF,D1 */
+    setsr();
+    emit16(0x40C3);                             /* MOVE SR,D3 */
+    keep(0, 0); keep(3, 4);
+    /* 2: the mask alone, with Z set by the caller and a result that is not zero */
+    emit16(0x223C); emit32(0x0700);             /* MOVE.L #$0700,D1 */
+    emit16(0x7000);                             /* MOVEQ #0,D0 */
+    setsr();
+    emit16(0x40C3);                             /* MOVE SR,D3 */
+    keep(0, 8); keep(3, 12);
+    /* 3: nothing asked for; and another call returns as it always did */
+    emit16(0x7200); emit16(0x70FF);             /* MOVEQ #0,D1; MOVEQ #-1,D0 */
+    setsr();
+    emit16(0x40C3);                             /* MOVE SR,D3 */
+    keep(0, 16); keep(3, 20);
+    emit16(0x4EAE); emit16(0xFFC4);             /* JSR -60(A6): answers $1234 */
+    emit16(0x40C3);                             /* MOVE SR,D3 */
+    keep(3, 24);
+    emit16(0x7000); emit16(0x4E75);             /* MOVEQ #0,D0; RTS */
+    ctx->entry_point = code;
+    LONG r = M68KEmu_Execute(ctx);
+    const ULONG old1 = m68k_read32(ctx, out), sr1 = m68k_read32(ctx, out + 4) & 0xFFFF;
+    const ULONG old2 = m68k_read32(ctx, out + 8), sr2 = m68k_read32(ctx, out + 12) & 0xFFFF;
+    const ULONG old3 = m68k_read32(ctx, out + 16), sr3 = m68k_read32(ctx, out + 20) & 0xFFFF;
+    const ULONG sr4 = m68k_read32(ctx, out + 24) & 0xFFFF;
+    M68KEmu_DestroyContext(ctx);
+    CHK(r == 0, "the program did not return");
+    CHK((old1 & 0xA700) == 0x2000, "the first call did not answer the SR of a program: supervisor, mask 0");
+    CHK(sr1 == ((old1 & 0xF8E0) | 0x0711), "mask and condition codes were not taken, or other bits were");
+    CHK((sr1 & 0xE000) == 0x2000, "the program left supervisor state or is traced");
+    CHK((old2 & 0x0700) == 0x0700 && (old2 & 0x04), "the second call did not answer the SR its caller had");
+    CHK(sr2 == (old2 & ~0x0700U), "only the interrupt mask was asked for: the caller's condition codes stay");
+    CHK(old3 == sr2 + 0U - 0x04 + 0x08, "the third call did not answer the SR its caller had");
+    CHK(sr3 == old3, "nothing was asked for and the SR changed");
+    CHK((sr4 & 0x0F) == 0 && (sr4 & 0x0700) == 0, "another call does not return with the flags of its result");
+    OK();
+}
+
 static void t_linea_vbr_supervisor()
 {
     TEST("Line-A thunks and Supervisor() borrow and restore masked VBR slot");
@@ -1872,6 +1945,7 @@ int main()
     t_linea("Line-A with the startup vector stops", false, false);
     t_linea("Line-A with an empty relocated vector stops", true, false);
     t_linea_vbr_supervisor();
+    t_exec_setsr();
     t_low_vbr_vectors();
     t_stubs_in_rom();
     t_exec_task_final();
