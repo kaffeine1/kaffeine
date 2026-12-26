@@ -490,6 +490,9 @@ struct M68KEmuContext
 
     struct M68KChipset chipset;
     const struct M68KChipsetBus *chipset_bus;   /* NULL: m68kemu's own set */
+    struct M68KChips *chips;    /* the chips of a library (m68kemu_chips.c), or NULL */
+    ULONG   chipset_ram;        /* where their Chip RAM ends */
+    BOOL    chipset_behind;     /* they are behind the program's time: catch up before its memory is written */
     ULONG   irq_stack_top;      /* containment stack for the interrupt frame in user mode */
 
     /* Native BPTRs (file handles, locks, seglists) the m68k side holds, by

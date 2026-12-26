@@ -299,7 +299,7 @@ void m68k_chipset_add_int_server(struct M68KEmuContext *ctx, ULONG source, ULONG
     server->next = *at;
     *at = server;
     ctx->chipset.intena_os &= ~(1U << source);
-    ctx->chipset.intena |= 1U << source;
+    m68k_chipset_bus(ctx)->enable(ctx, 1U << source, TRUE);
     m68k_chipset_wake_waiters(ctx);
 }
 
@@ -331,7 +331,7 @@ void m68k_chipset_rem_int_server(struct M68KEmuContext *ctx, ULONG source, ULONG
         /* The system's own servers keep such a chain enabled on an Amiga.
            An enable the program left set reads back, no longer live. */
         chip->intena_os |= chip->intena & bit & INTENA_OS_START;
-        chip->intena &= ~bit;
+        m68k_chipset_bus(ctx)->enable(ctx, bit, FALSE);
     }
 }
 
@@ -790,7 +790,8 @@ ULONG m68k_chipset_irq_vector(struct M68KEmuContext *ctx, int vector, ULONG addr
     empty = pending & (IRQ_SERVER_SOURCES | INTF_SOFTINT | irq_level_mask[PAULA_IRQ_LEVEL]);
     if (!empty)
         return M68KEMU_FAULT_STUB;
-    ctx->chipset.intena &= ~(empty & irq_level_mask[PAULA_IRQ_LEVEL]);
+    if (empty & irq_level_mask[PAULA_IRQ_LEVEL])
+        m68k_chipset_bus(ctx)->enable(ctx, empty & irq_level_mask[PAULA_IRQ_LEVEL], FALSE);
     irq_ack(ctx, empty);
     return M68KEMU_RTE_ADDR;
 }
@@ -817,8 +818,21 @@ void m68k_chipset_irq_start(struct M68KEmuContext *ctx, unsigned level)
     irq_start(ctx, level, irq_eligible(ctx) & irq_level_mask[level]);
 }
 
-/* The Paula request latch and the CIA IRQ line are separate. */
 static void irq_ack(struct M68KEmuContext *ctx, UWORD bit)
+{
+    m68k_chipset_bus(ctx)->ack(ctx, bit);
+}
+
+static void internal_enable(struct M68KEmuContext *ctx, UWORD bits, BOOL on)
+{
+    if (on)
+        ctx->chipset.intena |= bits;
+    else
+        ctx->chipset.intena &= ~bits;
+}
+
+/* The Paula request latch and the CIA IRQ line are separate. */
+static void internal_ack(struct M68KEmuContext *ctx, UWORD bit)
 {
     struct M68KChipset *chip = &ctx->chipset;
 
@@ -2648,6 +2662,8 @@ unsigned m68k_chipset_wait_irq(struct M68KEmuContext *ctx, ULONG vbr, unsigned i
 
 unsigned m68k_chipset_wait_irq_next(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
 {
+    if (!m68k_chipset_bus(ctx)->parked)
+        return 0;
     cia_sync(ctx);
     if (vbl_wait_owns(ctx, vbr, ipl))
         poll_vblank(ctx);
@@ -2691,7 +2707,7 @@ BOOL m68k_chipset_wait_source(struct M68KEmuContext *ctx, ULONG vbr, unsigned ip
     const struct M68KChipset *chip = &ctx->chipset;
     const struct M68KPaula *p = chip->paula;
 
-    if (ctx->disable || !(chip->intena & INTF_INTEN))
+    if (ctx->disable || !(chip->intena & INTF_INTEN) || !m68k_chipset_bus(ctx)->parked)
         return FALSE;
     if (vbl_wait_owns(ctx, vbr, ipl) || blit_wait_pending(ctx, vbr, ipl) ||
         paula_wait_pending(ctx, vbr, ipl))
@@ -2738,6 +2754,10 @@ BOOL m68k_chipset_wait_source(struct M68KEmuContext *ctx, ULONG vbr, unsigned ip
 
 ULONG m68k_chipset_wait_us(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
 {
+    /* Chips that keep the program's time stand still while it waits. */
+    if (!m68k_chipset_bus(ctx)->parked)
+        return 0xFFFFFFFFu;
+
     const struct M68KPaula *p = ctx->chipset.paula;
     UWORD pending = blit_wait_pending(ctx, vbr, ipl);
     ULONG us = cia_next_us(ctx, vbr, ipl, &pending);
@@ -3430,5 +3450,9 @@ const struct M68KChipsetBus m68k_chipset_internal =
     .read16 = m68k_chipset_read16,
     .write16 = m68k_chipset_write16,
     .clock = internal_clock,
-    .close = NULL
+    .close = NULL,
+    .ack = internal_ack,
+    .enable = internal_enable,
+    .cycles = NULL,
+    .parked = TRUE
 };

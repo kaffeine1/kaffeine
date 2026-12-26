@@ -235,7 +235,9 @@ static LONG eng_select(struct M68KEmuContext *ctx)
         return -1;
     }
 
-    why = eng_open(ctx);
+    /* The engine counts no CPU cycles: chips that keep the program's
+       time (m68kemu_chips.c) are an engine that is not there. */
+    why = m68k_chipset_bus(ctx)->cycles ? "the program's chips need the interpreter" : eng_open(ctx);
     if (!why)
     {
         ctx->eng_run = TRUE;

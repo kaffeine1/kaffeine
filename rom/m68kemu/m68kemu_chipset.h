@@ -144,10 +144,11 @@ struct M68KChipset
 };
 
 /* The custom chips and CIAs of one program, chosen by M68KEMU_CHIPSET before
-   the program is loaded and kept for its life. m68kemu's own set, which
-   forwards to the native devices and runs on the host's clock, is the only
-   one today. Interrupt delivery is no part of a set: the dispatcher reads
-   INTENA and INTREQ of struct M68KChipset, whoever keeps them. */
+   the program is loaded and kept for its life: m68kemu's own set, which
+   forwards to the native devices and runs on the host's clock, or the
+   chips of a library (m68kemu_chips.c). Interrupt delivery is no part of
+   a set: the dispatcher reads INTENA and INTREQ of struct M68KChipset,
+   whoever keeps them, and tells the set what Exec does to them. */
 struct M68KChipsetBus
 {
     const char *name;
@@ -162,6 +163,15 @@ struct M68KChipsetBus
     void  (*clock)(struct M68KEmuContext *ctx);
     /* What the set holds for the program, before its memory goes. May be NULL. */
     void  (*close)(struct M68KEmuContext *ctx);
+    /* Exec's side of the two registers: requests it has served, and
+       sources it turns on or off for a server or a vector. */
+    void  (*ack)(struct M68KEmuContext *ctx, UWORD bits);
+    void  (*enable)(struct M68KEmuContext *ctx, UWORD bits, BOOL on);
+    /* CPU cycles the program has run, for a set that keeps the program's
+       time. NULL for a set on the host's clock. */
+    void  (*cycles)(struct M68KEmuContext *ctx, UQUAD cycles);
+    /* Its requests are served while the program waits in a native call. */
+    BOOL  parked;
 };
 
 /* TRUE when task is servicing a reply interrupt or a chipset IRQ level (or an unowned
@@ -197,6 +207,11 @@ extern "C" {
 extern const struct M68KChipsetBus m68k_chipset_internal;
 /* M68KEMU_CHIPSET, in m68kemu_run.c; -1: the program is not run */
 LONG  m68k_chipset_select(struct M68KEmuContext *ctx);
+/* m68kemu_chips.c: the chips a library has under a name, for this program;
+   -1 when it is not to run. The second is the library's table, or NULL. */
+struct M68KChipsOps;
+LONG  m68k_chips_select(struct M68KEmuContext *ctx, const char *name);
+const struct M68KChipsOps *m68k_chips_table(struct Library *base);
 
 /* Read DOS settings before queueing a Workbench startup message. */
 void  m68k_chipset_settings(struct M68KEmuContext *ctx);
