@@ -3412,6 +3412,20 @@ RAM must stay with m68kemu, the clock step of the interrupt poll must call
 it only when the poll asks for the clock, a request it latches must reach
 the dispatcher, and the end of the context must close it once.
 
+## Whose View a program loads
+
+Run `make -C developer/debug/test/m68kemu_host test-program-view` or
+`test-program-view-sanitize` from the repository root. The runner extracts
+the note of a screen in the library bases and the `LoadView()`,
+`RemakeDisplay()` and `RethinkDisplay()` thunks, and reads the two manual
+tables for their entries. Native calls are counted. The fixture checks that
+a program on m68kemu's own chips reaches the native calls and keeps its
+`ActiView`, and that one with a library's chips changes only its own
+`ActiView`: NULL, a saved View, a View of its own, a View outside its
+memory, the View of the screens after the two display calls and after a
+failed one, and screens opened and closed while another View is loaded. It
+does not run a 68k program or a display.
+
 ## Chips of a library
 
 ```sh

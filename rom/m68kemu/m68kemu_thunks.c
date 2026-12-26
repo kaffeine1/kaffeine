@@ -6632,7 +6632,9 @@ static void note_screen_in_bases(struct M68KEmuContext *ctx, ULONG ms, BOOL open
     }
     if (gb)
     {
-        ULONG view = m68k_read32(ctx, gb + M68K_GB_ACTIVIEW);
+        /* The View that shows the program's screens is its ActiView, until a
+           program with a display of its own loads another (program_view()). */
+        ULONG view = (ctx->chips) ? ctx->screen_view : m68k_read32(ctx, gb + M68K_GB_ACTIVIEW);
         if (opened)
         {
             if (!view)
@@ -6641,6 +6643,7 @@ static void note_screen_in_bases(struct M68KEmuContext *ctx, ULONG ms, BOOL open
             {
                 m68k_write32(ctx, view, ms + M68K_SCR_VIEWPORT);     /* v_ViewPort */
                 m68k_write32(ctx, gb + M68K_GB_ACTIVIEW, view);
+                ctx->screen_view = view;
             }
         }
         else if (view && m68k_read32(ctx, view) == ms + M68K_SCR_VIEWPORT)
@@ -6648,6 +6651,53 @@ static void note_screen_in_bases(struct M68KEmuContext *ctx, ULONG ms, BOOL open
             m68k_write32(ctx, view, 0);
         }
     }
+}
+
+/* A program whose chips are a library's (m68kemu_chips.c) has a display of
+   its own: what it writes to those chips is what is shown, and the screens
+   of AROS are not on it. Its View is its own too, 68k memory with no native
+   twin, and loading one changes its ActiView and nothing of AROS. */
+static void program_view(struct M68KEmuContext *ctx, ULONG view)
+{
+    ULONG gb = M68KEmu_FindLibBase(ctx, "graphics.library");
+
+    if (gb)
+        m68k_write32(ctx, gb + M68K_GB_ACTIVIEW, view);
+}
+
+/* graphics -222: LoadView(A1=view). Any other program reaches the native
+   call, as before. */
+static IPTR thunk_gfx_LoadView_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    ULONG view = THUNK_A(1);
+
+    if (!ctx->chips)
+        LoadView(THUNK_PTR(1));
+    else if (view && !m68k_in_mem(ctx, view, M68K_SIZEOF_VIEW))
+        m68k_log(ctx, "LoadView: %08lx is no View of the program", (unsigned long)view);
+    else
+        program_view(ctx, view);
+    return 0;
+}
+
+/* intuition -384 and -390: RemakeDisplay() and RethinkDisplay() end by
+   loading the View of Intuition's screens. For a program with a display of
+   its own that is the View its screens were noted in. */
+static IPTR screens_view_loaded(struct M68KEmuContext *ctx, LONG failure)
+{
+    if (ctx->chips && !failure && ctx->screen_view)
+        program_view(ctx, ctx->screen_view);
+    return (IPTR)failure;
+}
+
+static IPTR thunk_intuition_RemakeDisplay_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    return screens_view_loaded(ctx, RemakeDisplay());
+}
+
+static IPTR thunk_intuition_RethinkDisplay_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    return screens_view_loaded(ctx, RethinkDisplay());
 }
 
 struct screen_req
@@ -12494,6 +12544,8 @@ static IPTR thunk_intuition_StartScreenNotifyTagList_m(struct M68KEmuContext *ct
 }
 
 const struct M68KThunkEntry m68kemu_thunks_intuition_manual[] = {
+    { 384, thunk_intuition_RemakeDisplay_m },
+    { 390, thunk_intuition_RethinkDisplay_m },
     { 354, thunk_intuition_BeginRefresh_m },
     { 366, thunk_intuition_EndRefresh_m },
     { 858, thunk_intuition_ChangeWindowShape_m },
@@ -16378,6 +16430,7 @@ static IPTR thunk_gfx_DoPixelFunc_m(struct M68KEmuContext *ctx, void *cpu)
 }
 
 const struct M68KThunkEntry m68kemu_thunks_graphics_manual[] = {
+    { 222, thunk_gfx_LoadView_m },
     { 648, thunk_gfx_SetDisplayDriverCallback_m },
     { 1194, thunk_gfx_DoRenderFunc_m },
     { 1200, thunk_gfx_DoPixelFunc_m },

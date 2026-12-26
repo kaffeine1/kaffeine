@@ -1335,8 +1335,8 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 |-------|---------|---------|------|
 | `m68kemu_thunks_exec` | exec.library | 99 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_dos` | dos.library | 84 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_intuition_manual` | intuition.library | 59 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_graphics_manual` | graphics.library | 47 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_intuition_manual` | intuition.library | 61 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_graphics_manual` | graphics.library | 48 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_gadtools_manual` | gadtools.library | 17 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_utility_manual` | utility.library | 22 | `m68kemu_thunks.c`, `m68kemu_tags.c` |
 | `m68kemu_thunks_locale_manual` | locale.library | 5 | `m68kemu_thunks.c` |
@@ -1593,7 +1593,11 @@ The manual DOS entry at -204 takes precedence over the generated
   and RastPort, an `sc_BitMap` with up to eight real planes sized from the
   program request (writes are mirrored onto the native screen by
   `m68k_planar_touch()`), and is noted in
-  `IntuitionBase->ActiveScreen/FirstScreen` and `GfxBase->ActiView`. When the
+  `IntuitionBase->ActiveScreen/FirstScreen` and `GfxBase->ActiView`.
+  `LoadView()` is the native call, except for a program with the chips of a
+  library, where it sets the program's `ActiView` and nothing of AROS, and
+  where `RemakeDisplay()` and `RethinkDisplay()` bring back the View of its
+  screens (`CHIPSET.md`, section 9). When the
   program supplies a classic planar BitMap in program memory (`SA_BitMap` or
   `CUSTOMBITMAP` with `ns_CustomBitMap`), the bridge uses the opened native
   screen's size for each omitted or non-positive axis. The BitMap must have

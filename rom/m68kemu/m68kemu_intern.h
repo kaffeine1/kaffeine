@@ -490,6 +490,7 @@ struct M68KEmuContext
 
     struct M68KChipset chipset;
     const struct M68KChipsetBus *chipset_bus;   /* NULL: m68kemu's own set */
+    ULONG   screen_view;        /* the 68k View of the program's screens (note_screen_in_bases()) */
     struct M68KChips *chips;    /* the chips of a library (m68kemu_chips.c), or NULL */
     ULONG   chipset_ram;        /* where their Chip RAM ends */
     BOOL    chipset_behind;     /* they are behind the program's time: catch up before its memory is written */

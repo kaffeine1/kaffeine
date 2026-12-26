@@ -187,6 +187,14 @@ not know what a frame is. The bridges of m68kemu's own chips to
 see a library's chips: a program that uses both is in two machines at once,
 and m68kemu's own set is the right one for it.
 
+A program with a library's chips has a display of its own, and so its Views
+are its own. `LoadView()` sets the `ActiView` of the program's GfxBase and
+does not reach AROS, whose display stays as it was; a View outside the
+program's memory is refused with a line in the log. `RemakeDisplay()` and
+`RethinkDisplay()` make the native call and then bring back the View of the
+program's screens. No Copper list is built from a View: the chips show what
+the program writes to them.
+
 ## 10. Scope
 
 Version 1 is the interpreter, with the limits above. Not in it, and the
