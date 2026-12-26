@@ -2,7 +2,8 @@
     Copyright (C) 2026, The AROS Development Team. All rights reserved.
 
     M68KEMU_CHIPSET and the table of a program's custom chips: what the
-    variable selects or refuses, and which calls go through the table.
+    variable selects, refuses or passes on to a library of chips, and
+    which calls go through the table.
 */
 #include <aros/debug.h>
 #include <proto/dos.h>
@@ -107,6 +108,18 @@ struct AROSMoira : MemoryCallbacks
 
 #include "select_engine.inc"
 
+/* The library's side (m68kemu_chips.c), which test_chips_library.cpp checks. */
+static std::string library_name;
+static LONG library_answer;
+static unsigned library_calls;
+
+extern "C" LONG m68k_chips_select(struct M68KEmuContext *, const char *name)
+{
+    ++library_calls;
+    library_name = name;
+    return library_answer;
+}
+
 extern "C" {
 #include "select_launch.inc"
 }
@@ -144,6 +157,8 @@ static Recorder recorder;
 static void rec_start(M68KEmuContext *) { ++recorder.starts; }
 static void rec_clock(M68KEmuContext *) { ++recorder.clocks; }
 static void rec_close(M68KEmuContext *) { ++recorder.closes; }
+static void rec_ack(M68KEmuContext *, UWORD) { std::abort(); }
+static void rec_enable(M68KEmuContext *, UWORD, BOOL) { std::abort(); }
 
 static BOOL rec_read8(M68KEmuContext *, ULONG addr, ULONG pc, UBYTE *value)
 {
@@ -186,7 +201,11 @@ static const M68KChipsetBus recording_bus =
     .read16 = rec_read16,
     .write16 = rec_write16,
     .clock = rec_clock,
-    .close = rec_close
+    .close = rec_close,
+    .ack = rec_ack,
+    .enable = rec_enable,
+    .cycles = nullptr,
+    .parked = TRUE
 };
 
 static void test_accepted(const char *setting)
@@ -195,13 +214,33 @@ static void test_accepted(const char *setting)
 
     chipset_setting = setting;
     setting_reads = 0;
+    library_calls = 0;
     dos_error = 42;
     check("the request is accepted", m68k_chipset_select(ctx.get()) == 0);
     check("the variable is read once", setting_reads == 1);
     check("an accepted request preserves IoErr", dos_error == 42);
     check("the program has m68kemu's own chips",
           !ctx->chipset_bus && m68k_chipset_bus(ctx.get()) == &m68k_chipset_internal);
+    check("no library is asked", library_calls == 0);
     expect_log("an accepted request is silent", "");
+}
+
+/* Any other name is one a library of chips may know. */
+static void test_named(const char *setting, const char *name, LONG answer)
+{
+    auto ctx = std::make_unique<M68KEmuContext>();
+
+    chipset_setting = setting;
+    library_calls = 0;
+    library_name.clear();
+    library_answer = answer;
+    dos_error = 42;
+    check("the library's answer is the request's", m68k_chipset_select(ctx.get()) == answer);
+    check("the library is asked once, for the name without its line end",
+          library_calls == 1 && library_name == name);
+    check("IoErr is preserved when the library has the chips, and only then",
+          answer == 0 ? dos_error == 42 : dos_error == 123);
+    expect_log("the library's side writes the lines", "");
 }
 
 static void test_refused(const char *setting, const char *message)
@@ -209,8 +248,10 @@ static void test_refused(const char *setting, const char *message)
     auto ctx = std::make_unique<M68KEmuContext>();
 
     chipset_setting = setting;
+    library_calls = 0;
     check("the request is refused", m68k_chipset_select(ctx.get()) == -1);
     check("a refused program gets no other chips", !ctx->chipset_bus);
+    check("no library is asked", library_calls == 0);
     expect_log("the refusal names the value", message);
 }
 
@@ -225,7 +266,9 @@ static void test_internal_default()
           !std::strcmp(m68k_chipset_internal.name, "internal") && m68k_chipset_internal.start &&
           m68k_chipset_internal.read8 && m68k_chipset_internal.write8 &&
           m68k_chipset_internal.read16 && m68k_chipset_internal.write16 &&
-          m68k_chipset_internal.clock && !m68k_chipset_internal.close);
+          m68k_chipset_internal.clock && !m68k_chipset_internal.close &&
+          m68k_chipset_internal.ack && m68k_chipset_internal.enable &&
+          !m68k_chipset_internal.cycles && m68k_chipset_internal.parked);
     m68k_chipset_bus(ctx.get())->start(ctx.get());
     const UWORD dmacon = ctx->chipset.dmacon;
     check("start is that of m68kemu's own chips", dmacon == 0x03F0);
@@ -314,13 +357,12 @@ int main()
     test_accepted("internal\n");
     test_accepted("internal \r\n");
     test_accepted(" \n");
-    test_refused("rigel",
-                 "M68KEMU_CHIPSET is \"rigel\": it can be internal; the program is not run\n");
-    test_refused("Internal",
-                 "M68KEMU_CHIPSET is \"Internal\": it can be internal; the program is not run\n");
+    test_named("rigel", "rigel", 0);
+    test_named("rigel \r\n", "rigel", 0);
+    test_named("Internal", "Internal", -1);
     test_refused("internal-and-then-far-too-many-letters",
-                 "M68KEMU_CHIPSET starts \"internal-and-then-far-too-many-\" and is too long: "
-                 "it can be internal; the program is not run\n");
+                 "M68KEMU_CHIPSET starts \"internal-and-then-far-too-many-\" and is too long; "
+                 "the program is not run\n");
     test_internal_default();
     test_other_set();
     std::printf("%u/%u chipset selection checks passed\n", checks - failures, checks);

@@ -3665,25 +3665,44 @@ narrowing input without losing its port or signal bit if both masks are nonzero.
 
 A program reaches its custom chips and CIAs through a table of functions,
 `struct M68KChipsetBus` in `m68kemu_chipset.h`: `start`, the four register
-accesses, `clock` and an optional `close`. The interpreter's memory callbacks
-and the optional engine's host accesses call the table of the program's
-context, as does the clock step of `m68k_chipset_poll_irq()`. The only table
-today is `m68k_chipset_internal`, the set this section describes, which
-forwards to the native devices and runs on the host's clock; a context with
-no table of its own has that one. Interrupt delivery is no part of a table:
-the dispatcher reads `INTENA` and `INTREQ` of `struct M68KChipset`, and the
-interrupt vectors, the server chains and the `Wait` paths
-(`m68k_chipset_wait_us()` and the functions near it) belong to m68kemu's own
-set and are called directly.
+accesses, `clock`, an optional `close`, Exec's side of the interrupt
+registers (`ack` and `enable`), an optional `cycles` and the flag `parked`.
+The interpreter's memory callbacks and the optional engine's host accesses
+call the table of the program's context, as does the clock step of
+`m68k_chipset_poll_irq()`. Interrupt delivery is no part of a table: the
+dispatcher reads `INTENA` and `INTREQ` of `struct M68KChipset`, whoever
+keeps them, and the interrupt vectors and the server chains are m68kemu's
+for every set. Where the dispatcher acknowledges a request or turns a
+source on or off for a server (`AddIntServer`, `RemIntServer`, an audio
+request nobody takes), it does so through `ack` and `enable`.
+
+There are two tables. `m68k_chipset_internal` is the set this section
+describes, which forwards to the native devices and runs on the host's
+clock; a context with no table of its own has that one. Its `cycles` is
+NULL and its `parked` is TRUE: its requests are served while the program
+waits in a native call, through `m68k_chipset_wait_us()` and the functions
+near it. The other table is that of a library's chips (`m68kemu_chips.c`,
+specified in `CHIPSET.md`): m68kemu opens `chipset.library`, lends it the
+low part of the program's memory as Chip RAM, and passes it every register
+access. Such chips keep the program's time. The interpreter tells them the
+CPU cycles of each instruction through `cycles` (`AROSMoira::execute()` and
+`chipsTime()`), and brings them to the program's time before a byte of
+their Chip RAM is written (`chipsBeforeWrite()`) and before an exception or
+a library call. Their `parked` is FALSE: the three wait functions answer
+that nothing is armed, and the chips stand still while the program waits.
 
 `M68KEMU_CHIPSET` chooses the set for one program, as `M68KEMU_CPU` chooses
 the engine: it is read once by `RunHunk` and `RunFile`, before the engine is
 selected and the hunks are loaded, and the choice holds for the life of the
-context. Unset, empty or `internal` is m68kemu's own set. Any other value,
-or one of 31 characters or more, is refused as an engine that cannot be had
-is: the call returns -1 with `ERROR_INVALID_RESIDENT_LIBRARY` and a line,
-before any 68k instruction. A program that asked for other chips never runs
-on these in their place. A request that is met leaves `IoErr()` as it was.
+context. Unset, empty or `internal` is m68kemu's own set. Any other value is
+the name of chips `chipset.library` is asked for. A request that cannot be
+met, or a value of 31 characters or more, is refused as an engine that
+cannot be had is: the call returns -1 with `ERROR_INVALID_RESIDENT_LIBRARY`
+and a line, before any 68k instruction. A program that asked for other
+chips never runs on these in their place. A request that is met leaves
+`IoErr()` as it was. A library's chips need the interpreter, which alone
+counts CPU cycles: with them `M68KEMU_CPU=auto` chooses it and says why in
+its line, and `M68KEMU_CPU=jit` is refused.
 
 Accesses to `$DFF000-$DFFFFF` (`(addr & CUSTOM_MASK) == CUSTOM_BASE`, with
 `CUSTOM_MASK = 0xFFFFF000`) are intercepted in `read8/read16/write8/write16` and

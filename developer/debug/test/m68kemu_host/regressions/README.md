@@ -3401,14 +3401,54 @@ callbacks with a small stand-in for the CPU state, controls the DOS
 
 The checks cover the values that select m68kemu's own chips (unset, empty,
 `internal`, with trailing blanks and line ends) with `IoErr()` preserved,
-and the refusal of an unknown, a differently cased and an overlong value
-with the line each writes. A second table that only records its calls then
+any other name passed on once to the library's side without its line end,
+with that side's answer returned, and the refusal of an overlong value with
+the line it writes. A second table that only records its calls then
 stands in for a program's chips: custom and CIA byte and word accesses from
 the interpreter callbacks and from the engine's host accesses must reach it
 with their address and PC and leave m68kemu's own registers alone, ordinary
 RAM must stay with m68kemu, the clock step of the interrupt poll must call
 it only when the poll asks for the clock, a request it latches must reach
 the dispatcher, and the end of the context must close it once.
+
+## Chips of a library
+
+```sh
+make -C developer/debug/test/m68kemu_host test-chips-library
+make -C developer/debug/test/m68kemu_host test-chips-library-sanitize
+```
+
+The host `test` target runs the ordinary fixture. It uses the selected
+tree's `m68kemu_chips.c` without its one call into the library, the chipset
+module, the interpreter's memory callbacks with the methods that tell the
+chips the time, `m68k_chipset_select()` and the engine's `eng_select()`. The
+fixture is `chipset.library`: it can be absent, answer with any table, and
+its chips record every call with its time and answer the state a check set.
+A stand-in for the interpreter's core runs instructions a check writes, with
+the cycles it gives them. It needs Python 3.9+ and a C++20 compiler, and no
+Moira checkout.
+
+The checks cover every refusal of `CHIPSET.md` section 2 with its line, the
+library and the chips closed again and the program's memory left whole; what
+an accepted library is lent, where Chip RAM then ends for three sizes, and
+the first `INTENA` and `INTREQ` reaching the dispatcher; `MaxLocMem` and
+the registers written at the start; CPU cycles becoming the chips' time two for one, with
+the odd cycle kept, the chips left behind until their deadline and advanced
+after every instruction when they say `follow`; register accesses in the
+middle of an instruction carrying the time of the access; Exec's
+acknowledge and enables arriving as writes to `INTREQ` and `INTENA`, from
+the table and from `AddIntServer`, `RemIntServer` and an unowned audio
+vector; the three wait functions answering that nothing is armed, against
+the same state on m68kemu's own chips; a write into Chip RAM first bringing
+the chips to the program's time, at the last byte of it and not past it; a
+failed call stopping the program as a fault with one line and no further
+call, chips that answer another time than the one asked stopping it the
+same way, a requested stop ending it without either; and `M68KEMU_CPU` with
+such chips: `jit` refused, `auto` and the rest on the interpreter, the
+engine's library opened only for m68kemu's own chips.
+
+Not covered here: the catch-up before an exception or a library call
+(`prepareException()`).
 
 ## Chipset blitter
 

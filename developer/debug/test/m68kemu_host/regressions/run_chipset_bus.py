@@ -25,10 +25,26 @@ def sections(path, names):
     return ''.join(extract_function(path, name) for name in names.split())
 
 
-def device_methods(path, names):
+# What the bus methods do for chips that keep the program's time
+# (m68kemu_chips.c); run_chips_library.py checks it.
+CHIPS_TIME = (
+    '        if (m68k_chipset_mapped(addr))\n            chipsTime();\n',
+    '        chipsTime();\n',
+    '        chipsBeforeWrite(addr);\n',
+)
+
+
+def device_methods(path, names, chips_time=False):
     # These fixtures call the bus methods directly and never stack CPU frames.
-    return sections(path, names).replace(
+    methods = sections(path, names).replace(
         '        if (trap_frame_blocked)\n            return;\n', '\n\n')
+    if not chips_time:
+        # Their program has m68kemu's own chips, on the host's clock.
+        for line in CHIPS_TIME:
+            if line not in methods and ('read8' in names or 'write8' in names):
+                raise ValueError(f'{path}: the bus methods no longer tell the chips the time: {line!r}')
+            methods = methods.replace(line, '')
+    return methods
 
 
 def between(path, start, end):

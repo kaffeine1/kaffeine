@@ -1,0 +1,293 @@
+/*
+    Copyright (C) 2026, The AROS Development Team. All rights reserved.
+
+    The custom chips of a library, for one program: m68kemu's side of the
+    interface of m68kemu_chips.h, which CHIPSET.md specifies. The library
+    is opened for the program that asked for it by name in M68KEMU_CHIPSET,
+    is lent the low part of the program's memory as Chip RAM, and is told
+    the program's time. Interrupt delivery stays with m68kemu, which reads
+    the chips' INTENA and INTREQ after every call.
+*/
+#include <aros/libcall.h>
+#include <exec/memory.h>
+#include <proto/exec.h>
+#include <string.h>
+
+#include "m68kemu_intern.h"
+#include "m68kemu_offsets.h"
+#include "m68kemu_chips.h"
+
+const struct M68KChipsOps *m68k_chips_table(struct Library *base)
+{
+    return (const struct M68KChipsOps *)AROS_LC2(APTR, M68KChips_GetInterface,
+        AROS_LCA(ULONG, M68KCHIPS_INTERFACE, D0),
+        AROS_LCA(ULONG, sizeof(struct M68KChipsOps), D1),
+        struct Library *, base, 5, M68KChips);
+}
+
+/* CPU cycles in one of the chips' clocks: a 68000 on a colour clock twice
+   as slow as its own. Moira counts the cycles of the CPU it plays, so this
+   is the rate at which the program's time passes and no claim about the
+   time one instruction takes. */
+#define CHIPS_CYCLES_PER_CLOCK 2
+
+/* Where the least Chip RAM a program can be given ends */
+#define CHIPS_RAM_MIN 0x080000
+
+#define CHIPS_INTENA 0x09A
+#define CHIPS_INTREQ 0x09C
+#define CHIPS_DMACON 0x096
+
+struct M68KChips
+{
+    struct Library *base;
+    const struct M68KChipsOps *ops;
+    APTR    chips;
+    struct M68KChipsHost host;
+    struct M68KChipsState state;        /* after the last call */
+    UQUAD   cpu_time;                   /* the program's time: state.time may be behind it */
+    UBYTE   cycles;                     /* CPU cycles that are not a whole clock yet */
+    BOOL    failed;
+    char    name[32];
+};
+
+static const char *chips_error(LONG status)
+{
+    switch (status)
+    {
+    case M68KCHIPS_ERR_NAME:   return "the library has no chips of that name";
+    case M68KCHIPS_ERR_NOMEM:  return "the chips have no memory";
+    case M68KCHIPS_ERR_RAM:    return "the chips cannot use the program's memory";
+    case M68KCHIPS_ERR_TIME:   return "the chips refused the program's time";
+    case M68KCHIPS_ERR_ACCESS: return "the program used a register the chips do not have";
+    case M68KCHIPS_ERR_FAULT:  return "the chips reached outside their memory";
+    }
+    return "the chips failed";
+}
+
+/* The chips can no longer be the program's: it ends as after a fault. */
+static void chips_failed(struct M68KEmuContext *ctx, const char *why)
+{
+    struct M68KChips *c = ctx->chips;
+
+    m68k_log(ctx, "M68KEMU_CHIPSET is \"%s\" and %s; the program is stopped", c->name, why);
+    c->failed = TRUE;
+    ctx->chipset_behind = FALSE;
+    m68k_program_stop(ctx, TRUE);
+}
+
+/* After every call, which was made for the program's time: the chips are
+   there now, and the dispatcher of m68kemu_chipset.c reads their INTENA and
+   INTREQ. */
+static void chips_taken(struct M68KEmuContext *ctx, LONG status)
+{
+    struct M68KChips *c = ctx->chips;
+    const char *why = NULL;
+
+    if (status != M68KCHIPS_OK)
+        why = chips_error(status);
+    else if (c->state.time != c->cpu_time)
+        why = "the chips are not at the program's time";
+    if (why)
+    {
+        chips_failed(ctx, why);
+        return;
+    }
+    ctx->chipset.intena = c->state.intena;
+    ctx->chipset.intreq = c->state.intreq;
+    ctx->chipset_behind = FALSE;
+    if (c->state.stop && ctx->running)
+        m68k_program_stop(ctx, FALSE);
+}
+
+/* The chips lag behind the program for as long as it cannot notice. Bring
+   them to its time: before its memory is written behind their back, and
+   before their requests are looked at. */
+static void chips_reach(struct M68KEmuContext *ctx)
+{
+    struct M68KChips *c = ctx->chips;
+
+    if (c->failed || c->state.time >= c->cpu_time)
+        return;
+    chips_taken(ctx, c->ops->advance(c->chips, c->cpu_time, &c->state));
+}
+
+static void chips_cycles(struct M68KEmuContext *ctx, UQUAD cycles)
+{
+    struct M68KChips *c = ctx->chips;
+
+    if (c->failed)
+        return;
+    cycles += c->cycles;
+    c->cycles = cycles % CHIPS_CYCLES_PER_CLOCK;
+    c->cpu_time += cycles / CHIPS_CYCLES_PER_CLOCK;
+    if (c->state.follow || c->cpu_time >= c->state.deadline)
+        chips_reach(ctx);
+    else
+        ctx->chipset_behind = c->state.time < c->cpu_time;
+}
+
+static ULONG chips_get(struct M68KEmuContext *ctx, ULONG addr, ULONG size)
+{
+    struct M68KChips *c = ctx->chips;
+    ULONG value = 0;
+
+    if (c->failed)
+        return 0;
+    chips_taken(ctx, c->ops->read(c->chips, c->cpu_time, addr, size, &value, &c->state));
+    return c->failed ? 0 : value;
+}
+
+static void chips_put(struct M68KEmuContext *ctx, ULONG addr, ULONG size, ULONG value)
+{
+    struct M68KChips *c = ctx->chips;
+
+    if (!c->failed)
+        chips_taken(ctx, c->ops->write(c->chips, c->cpu_time, addr, size, value, &c->state));
+}
+
+static BOOL chips_read8(struct M68KEmuContext *ctx, ULONG addr, ULONG pc, UBYTE *value)
+{
+    *value = (UBYTE)chips_get(ctx, addr, 1);
+    return TRUE;
+}
+
+static BOOL chips_write8(struct M68KEmuContext *ctx, ULONG addr, UBYTE value, ULONG pc)
+{
+    chips_put(ctx, addr, 1, value);
+    return TRUE;
+}
+
+static UWORD chips_read16(struct M68KEmuContext *ctx, UWORD reg)
+{
+    return (UWORD)chips_get(ctx, M68KEMU_CUSTOM_BASE + reg, 2);
+}
+
+static void chips_write16(struct M68KEmuContext *ctx, UWORD reg, UWORD value)
+{
+    chips_put(ctx, M68KEMU_CUSTOM_BASE + reg, 2, value);
+}
+
+/* Exec's own writes: a request it has served, a source it turns on or off. */
+static void chips_ack(struct M68KEmuContext *ctx, UWORD bits)
+{
+    chips_write16(ctx, CHIPS_INTREQ, bits & 0x7FFF);
+}
+
+static void chips_enable(struct M68KEmuContext *ctx, UWORD bits, BOOL on)
+{
+    chips_write16(ctx, CHIPS_INTENA, (bits & 0x7FFF) | (on ? 0x8000 : 0));
+}
+
+/* What Exec has set up before a program starts: the end of Chip RAM in its
+   base, where the chips' memory ends; the master and blitter DMA enables,
+   the master interrupt enable with the two CIA lines, and the power light
+   on, which is also the audio filter. */
+static void chips_start(struct M68KEmuContext *ctx)
+{
+    m68k_write32(ctx, ctx->m68k_sysbase + M68K_EXECBASE_MAXLOCMEM, ctx->chipset_ram);
+    chips_write16(ctx, CHIPS_DMACON, 0x8240);
+    chips_write16(ctx, CHIPS_INTENA, 0xE008);
+    chips_put(ctx, 0xBFE201, 1, 0x03);
+    chips_put(ctx, 0xBFE001, 1, 0x00);
+}
+
+static void chips_close(struct M68KEmuContext *ctx)
+{
+    struct M68KChips *c = ctx->chips;
+
+    if (!c)
+        return;
+    if (c->chips)
+        c->ops->close(c->chips);
+    if (c->base)
+        CloseLibrary(c->base);
+    ctx->chips = NULL;
+    ctx->chipset_behind = FALSE;
+    FreeVec(c);
+}
+
+/* The chips wrote the program's memory: no translation of it may run again. */
+static void chips_ram_written(APTR host, ULONG addr, ULONG size)
+{
+    m68k_engine_invalidate_range((struct M68KEmuContext *)host, addr, size);
+}
+
+static const struct M68KChipsetBus chips_bus =
+{
+    .name = "library",
+    .start = chips_start,
+    .read8 = chips_read8,
+    .write8 = chips_write8,
+    .read16 = chips_read16,
+    .write16 = chips_write16,
+    .clock = chips_reach,
+    .close = chips_close,
+    .ack = chips_ack,
+    .enable = chips_enable,
+    .cycles = chips_cycles,
+    .parked = FALSE
+};
+
+/* Open the library and its chips: NULL, or why the program cannot have them */
+static const char *chips_open(struct M68KEmuContext *ctx, struct M68KChips *c)
+{
+    struct M68KHeapRegion *ram = &ctx->rgn[RGN_CHIP];
+    struct M68KChipsOpened opened = { NULL, 0, 0 };
+    LONG status;
+
+    c->base = OpenLibrary((CONST_STRPTR)M68KCHIPS_LIBRARY, 0);
+    if (!c->base)
+        return M68KCHIPS_LIBRARY " is not there";
+    c->ops = m68k_chips_table(c->base);
+    if (!c->ops)
+        return M68KCHIPS_LIBRARY " has no chips for interface 1";
+    if (c->ops->size_of < sizeof(*c->ops) || c->ops->interface != M68KCHIPS_INTERFACE ||
+        !c->ops->open || !c->ops->close || !c->ops->advance || !c->ops->read || !c->ops->write)
+        return "the library's table is not one of interface 1";
+    /* The program's memory must still be as its context was made: nothing
+       allocated, so that Chip RAM can end where the chips' window does. */
+    if (ram->free != ctx->heap_start || ram->avail != ram->end - ram->start)
+        return "the program's memory is already in use";
+
+    c->host.size_of = sizeof(c->host);
+    c->host.host = ctx;
+    c->host.ram = ctx->mem;
+    c->host.ram_size = ram->end;
+    c->host.ram_written = chips_ram_written;
+    status = c->ops->open(&c->host, (CONST_STRPTR)c->name, &opened, &c->state);
+    if (status != M68KCHIPS_OK)
+        return chips_error(status);
+    c->chips = opened.chips;
+    if (!c->chips || !opened.clock_hz || c->state.time ||
+        opened.ram_size < CHIPS_RAM_MIN || opened.ram_size > ram->end)
+        return "the chips' answer is not one of interface 1";
+
+    ram->end = opened.ram_size;
+    ram->avail = ram->end - ram->start;
+    m68k_write32(ctx, ram->free + FB_SIZE, ram->avail);
+    ctx->chipset_ram = opened.ram_size;
+    return NULL;
+}
+
+LONG m68k_chips_select(struct M68KEmuContext *ctx, const char *name)
+{
+    struct M68KChips *c = AllocVec(sizeof(*c), MEMF_CLEAR);
+    const char *why = "there is no memory for them";
+
+    if (c)
+    {
+        strncpy(c->name, name, sizeof(c->name) - 1);
+        ctx->chips = c;
+        why = chips_open(ctx, c);
+        if (!why)
+        {
+            ctx->chipset_bus = &chips_bus;
+            chips_taken(ctx, M68KCHIPS_OK);
+            return 0;
+        }
+        chips_close(ctx);
+    }
+    m68k_log(ctx, "M68KEMU_CHIPSET is \"%s\" and %s; the program is not run", name, why);
+    return -1;
+}

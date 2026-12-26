@@ -49,6 +49,9 @@ def run(args, output):
     if re.search(r'^\s*bool inputBlocksPlaneWrite\s*\(', cpu_source, re.M):
         callback_names.append('inputBlocksPlaneWrite')
     callbacks = '\n'.join(extract_function(cpu, name) for name in callback_names)
+    # The fixture's program has m68kemu's own chips, which are never behind
+    # its time (run_chips_library.py checks the others).
+    callbacks = callbacks.replace('        chipsBeforeWrite(addr);\n', '')
     (output / 'accessors.inc').write_text(accessors)
     (output / 'callbacks.inc').write_text(callbacks)
     text = cpu_source + '\n' + (bridge / 'm68kemu_offsets.h').read_text()

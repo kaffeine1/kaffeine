@@ -163,10 +163,11 @@ static LONG setup_and_execute(struct M68KEmuContext *ctx, ULONG entry,
 }
 
 /* M68KEMU_CHIPSET, read once before the program is loaded: unset, empty or
-   "internal" is m68kemu's own set of custom chips (m68kemu_chipset.c). No
-   other set exists yet, and a program that asked for one is not run with
-   another in its place. Without the variable the caller sees nothing of
-   this, its IoErr() included. -1 when the program is not to run. */
+   "internal" is m68kemu's own set of custom chips (m68kemu_chipset.c). Any
+   other value names the chips of a library (m68kemu_chips.c), and a program
+   that cannot have them is not run with others in their place. Without the
+   variable the caller sees nothing of this, its IoErr() included. -1 when
+   the program is not to run. */
 LONG m68k_chipset_select(struct M68KEmuContext *ctx)
 {
     char v[32];
@@ -179,18 +180,15 @@ LONG m68k_chipset_select(struct M68KEmuContext *ctx)
         /* a value that fills the buffer may have been cut */
         if (n >= (LONG)sizeof(v) - 1)
         {
-            m68k_log(ctx, "M68KEMU_CHIPSET starts \"%s\" and is too long: it can be internal; the program is not run", v);
+            m68k_log(ctx, "M68KEMU_CHIPSET starts \"%s\" and is too long; the program is not run", v);
             return -1;
         }
         for (n = 0; v[n]; n++)
             ;
         while (n > 0 && (v[n - 1] == '\n' || v[n - 1] == '\r' || v[n - 1] == ' '))
             v[--n] = 0;
-        if (n && strcmp(v, m68k_chipset_internal.name))
-        {
-            m68k_log(ctx, "M68KEMU_CHIPSET is \"%s\": it can be internal; the program is not run", v);
+        if (n && strcmp(v, m68k_chipset_internal.name) && m68k_chips_select(ctx, v) < 0)
             return -1;
-        }
     }
     SetIoErr(err);
     return 0;

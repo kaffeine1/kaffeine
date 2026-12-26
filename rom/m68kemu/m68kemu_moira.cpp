@@ -208,6 +208,40 @@ public:
     u32  linea_saved_at = 0;
     u32  linea_saved_val = 0;
 
+    /* Chips that keep the program's time (m68kemu_chips.c) are told the
+       cycles Moira has counted: after each instruction, and before the
+       program reaches one of their registers in the middle of one. */
+    mutable i64 chips_clock = 0;
+
+    void chipsTime() const
+    {
+        if (!ctx->chips || !ts)
+            return;
+        i64 now = getClock();
+        if (now > chips_clock)
+            m68k_chipset_bus(ctx)->cycles(ctx, static_cast<UQUAD>(now - chips_clock));
+        chips_clock = now;
+    }
+
+    /* The chips' DMA must read what was in memory until now. */
+    void chipsBeforeWrite(u32 addr) const
+    {
+        if (ctx->chipset_behind && ts && addr < ctx->chipset_ram)
+            m68k_chipset_bus(ctx)->clock(ctx);
+    }
+
+    void execute()
+    {
+        if (!ctx->chips)
+        {
+            Moira::execute();
+            return;
+        }
+        chips_clock = getClock();
+        Moira::execute();
+        chipsTime();
+    }
+
     explicit AROSMoira(struct M68KEmuContext *c, bool input_callback = false)
         : ctx(c), ts(input_callback ? nullptr : m68k_ts(c)) {}
 
@@ -1126,6 +1160,7 @@ public:
             failInput("custom register read");
             return 0;
         }
+        chipsTime();
         return m68k_chipset_bus(ctx)->read16(ctx, reg);
     }
 
@@ -1136,6 +1171,7 @@ public:
             failInput("custom register write");
             return;
         }
+        chipsTime();
         m68k_chipset_bus(ctx)->write16(ctx, reg, val);
     }
 
@@ -1261,6 +1297,8 @@ public:
         u8 value;
         if (inputBlocksChipset(addr, false))
             return 0;
+        if (m68k_chipset_mapped(addr))
+            chipsTime();
         if (m68k_chipset_mapped(addr) && m68k_chipset_bus(ctx)->read8(ctx, addr, getPC0(), &value))
             return value;
         if (addr >= ctx->mem_size) return 0;
@@ -1306,6 +1344,8 @@ public:
     {
         if (inputBlocksChipset(addr, true))
             return;
+        if (m68k_chipset_mapped(addr))
+            chipsTime();
         if (m68k_chipset_mapped(addr) && m68k_chipset_bus(ctx)->write8(ctx, addr, val, getPC0()))
             return;
         if (addr >= ctx->mem_size) return;
@@ -1317,6 +1357,7 @@ public:
             return;
         }
         if (inputBlocksPlaneWrite(addr)) return;
+        chipsBeforeWrite(addr);
         ctx->mem[addr] = val;
         if (ctx->plane_base) m68k_planar_touch(ctx, addr, 1);
     }
@@ -1339,6 +1380,7 @@ public:
             return;
         }
         if (inputBlocksPlaneWrite(addr)) return;
+        chipsBeforeWrite(addr);
         ctx->mem[addr]     = (u8)(val >> 8);
         ctx->mem[addr + 1] = (u8)(val);
         if (ctx->plane_base) m68k_planar_touch(ctx, addr, 2);
@@ -1675,6 +1717,9 @@ public:
     void prepareException(M68kException exc, u16 vector, u32 format, bool engine)
     {
         trap_frame_blocked = false;
+        /* a library call or a trap may write the program's memory natively */
+        if (ctx->chipset_behind && ts)
+            m68k_chipset_bus(ctx)->clock(ctx);
         if (!ts && exc != M68kException::LINEA)
         {
             failInput("CPU exception");

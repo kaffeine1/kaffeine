@@ -1398,6 +1398,17 @@ test-chipset-select-sanitize:
 
 .PHONY: test-chipset-select test-chipset-select-sanitize
 
+# The chips of a library: opened, lent memory, told the time, closed.
+CHIPS_LIBRARY_ARGS ?=
+test: test-chips-library
+test-chips-library:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_chips_library.py" --cxx "$(CXX)" $(CHIPS_LIBRARY_ARGS)
+
+test-chips-library-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_chips_library.py" --cxx "$(CXX)" --sanitize $(CHIPS_LIBRARY_ARGS)
+
+.PHONY: test-chips-library test-chips-library-sanitize
+
 # Blitter DMA and guest graphics queues.
 CHIPSET_BLITTER_ARGS ?=
 test: test-chipset-blitter
