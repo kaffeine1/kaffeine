@@ -524,7 +524,11 @@ clear, base 0 on a 68000 (programs may install their own table).
   illegal instruction handler. A skipped read returns 0.
 - **PFLUSH and PTEST** do nothing in supervisor mode. PTEST preserves MMUSR.
   In user mode, both raise a privilege violation.
-- **LINEF**: `emulate040()` executes CINV and CPUSH as no-ops and MOVE16 as a
+- **CINV and CPUSH** of a line, a page or all take no exception in supervisor
+  mode, whatever the program has in its Line-F vector: they drop an engine's
+  translations and take the time of a NOP. In user mode, or without a scope,
+  they take the Line-F entry below.
+- **LINEF**: `emulate040()` executes the CINV and CPUSH that reach it as no-ops and MOVE16 as a
   16-byte copy (both the `(Ax)+,(Ay)+` and the absolute forms); other F-line
   instructions go to the program's handler, or to the fault stub. The fault
   stub is used even if an earlier emulated instruction left vector 11 pointing
@@ -4102,6 +4106,7 @@ wait and task-exit definitions from the selected source tree.
 | t_linea | test_moira_exec.cpp | Vector 10, moved VBR, thunk returns and bounded fault paths |
 | t_fline_after_040 | test_moira_exec.cpp | an unhandled F-line after `CINVA`, with or without a `NOP`, reaches the fault stub with the correct PC in the report and frame and the correct frame vector word. A program's vector 11 handler runs and stays installed |
 | t_exec_task_final | test_moira_exec.cpp | an `AddTask()` entry on the stack the program supplied, and its `finalPC` routine with the entry's D0 |
+| t_cache_supervisor | test_moira_exec.cpp | supervisor CINV and CPUSH with a Line-F handler of the program take no exception, keep registers, CCR and the vector, take the time of a NOP and drop the engine's translations; a cache word without a scope and a user-mode `CINVA` reach the handler |
 | t_mmu_off, t_mmu_user_privilege | test_moira_exec.cpp | PFLUSH and PTEST preserve registers and CCR, PTEST preserves reset and written MMUSR, and user mode takes vector 8 with the correct stacked PC and SR |
 | t_mmu_movec_* | test_moira_exec.cpp | MMU MOVEC masks, per-CPU reset, PC and CCR, custom vector 4, vector 8, and preservation of USP and MMUSR across preemption |
 | (integration) | test_hello_thunks.cpp | A-line trap → `OpenLibrary` and `PutStr` thunks → return |

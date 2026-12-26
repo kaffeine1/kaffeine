@@ -581,6 +581,99 @@ static void t_mmu_user_privilege()
     OK();
 }
 
+/* A program that takes the machine over has a Line-F handler of its own and
+   flushes the caches from supervisor mode. */
+static void t_cache_supervisor()
+{
+    TEST("Supervisor CINV and CPUSH with the program's Line-F handler");
+    M68KEmuLibBase base = {};
+    auto *ctx = M68KEmu_CreateContext(&base);
+    CHK(ctx, "CreateContext failed");
+
+    /* CINVA BC; CPUSHA BC; CINVL DC,(A0); CPUSHP IC,(A1); CINVA NC; then a
+       cache word of no scope, which is no instruction; NOPs */
+    const UWORD prog[] = { 0xF4D8, 0xF4F8, 0xF448, 0xF4B1, 0xF418, 0xF4C0, 0x4E71, 0x4E71, 0x4E71 };
+    /* handler: MOVEQ #-1,D7; ADDQ.L #2,2(SP); RTE */
+    const UWORD hwords[] = { 0x7EFF, 0x54AF, 0x0002, 0x4E73, 0x4E71 };
+    constexpr unsigned cache_words = 5;
+    const ULONG code = M68KEmu_HeapAlloc(ctx, sizeof(prog), 0);
+    const ULONG handler = M68KEmu_HeapAlloc(ctx, sizeof(hwords), 0);
+    CHK(code && handler, "HeapAlloc failed");
+    for (unsigned i = 0; i < sizeof(prog) / sizeof(prog[0]); ++i)
+        m68k_write16(ctx, code + i * 2, prog[i]);
+    for (unsigned i = 0; i < sizeof(hwords) / sizeof(hwords[0]); ++i)
+        m68k_write16(ctx, handler + i * 2, hwords[i]);
+
+    ctx->low_guard = FALSE;
+    m68k_write32(ctx, 11 * 4, handler);
+    ctx->running = TRUE;
+    AROSMoira cpu(ctx);
+    cpu.setModel(Model::M68LC040);
+    cpu.reset();
+    cpu.setSR(0x2000);
+    for (int r = 0; r < 8; ++r)
+    {
+        cpu.setD(r, 0x12345670u + r);
+        cpu.setA(r, code + 0x40 * r);
+    }
+    const u32 sp = ctx->stack_top - 16;
+    cpu.setA(7, sp);
+    cpu.engSetPC(code);
+
+    i64 cache_clock = 0;
+    for (unsigned i = 0; i < cache_words; ++i)
+    {
+        std::array<u32, 8> d, a;
+        const i64 clock = cpu.getClock();
+        for (int r = 0; r < 8; ++r)
+        {
+            d[r] = cpu.getD(r);
+            a[r] = cpu.getA(r);
+        }
+        cpu.setCCR(0x1B);
+        /* as while an engine runs, which is when a translation can be stale */
+        ctx->eng_active = TRUE;
+        ctx->eng_invalidate_pending = FALSE;
+        const bool retired = cpu.engFallback();
+        ctx->eng_active = FALSE;
+        CHK(retired && !ctx->faulted, "cache instruction did not retire");
+        CHK(i == 0 || cpu.getClock() - clock == cache_clock, "cache instructions took different times");
+        cache_clock = cpu.getClock() - clock;
+        CHK(ctx->eng_invalidate_pending, "cache instruction left the engine's translations");
+        CHK(cpu.getPC0() == code + 2 * (i + 1) && cpu.getPC() == cpu.getPC0(), "cache instruction PC");
+        CHK(cpu.getCCR() == 0x1B && (cpu.getSR() & 0x2000), "cache instruction changed SR");
+        for (int r = 0; r < 8; ++r)
+            CHK(cpu.getD(r) == d[r] && cpu.getA(r) == a[r], "cache instruction changed registers");
+        CHK(m68k_read32(ctx, 11 * 4) == handler, "cache instruction changed the program's Line-F vector");
+    }
+
+    /* the word of no scope is the program's to handle, as before */
+    ctx->eng_invalidate_pending = FALSE;
+    CHK(cpu.engFallback() && cpu.getPC0() == handler && cpu.getA(7) == sp - 8 &&
+        m68k_read32(ctx, sp - 8 + 2) == code + 2 * cache_words && !ctx->eng_invalidate_pending,
+        "a cache word of no scope did not reach the program's Line-F handler");
+    CHK(cpu.engFallback() && cpu.engFallback() && cpu.engFallback() &&
+        cpu.getPC0() == code + 2 * (cache_words + 1) && cpu.getD(7) == 0xFFFFFFFF && cpu.getA(7) == sp &&
+        !ctx->faulted, "the program's Line-F handler did not return");
+    {
+        const i64 clock = cpu.getClock();
+        CHK(cpu.engFallback() && cpu.getPC0() == code + 2 * (cache_words + 2) &&
+            cpu.getClock() - clock == cache_clock, "a cache instruction did not take the time of a NOP");
+    }
+
+    /* in user mode the instruction is the Line-F handler's, as before */
+    cpu.setD(7, 0);
+    cpu.setUSP(ctx->stack_top - 256);
+    cpu.setSR(0x0000);
+    cpu.engSetPC(code);
+    CHK(cpu.engFallback() && cpu.getPC0() == handler && (cpu.getSR() & 0x2000) &&
+        m68k_read32(ctx, 11 * 4) == handler,
+        "user-mode CINVA did not reach the program's Line-F handler");
+
+    M68KEmu_DestroyContext(ctx);
+    OK();
+}
+
 static constexpr struct
 {
     u16 selector;
@@ -1610,6 +1703,7 @@ int main()
     t_input_callback();
     t_mmu_off();
     t_mmu_user_privilege();
+    t_cache_supervisor();
     t_mmu_movec_bank();
     t_mmu_movec_user();
     t_mmu_movec_preempted(false);
