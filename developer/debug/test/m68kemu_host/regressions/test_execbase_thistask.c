@@ -46,6 +46,7 @@ struct M68KEmuContext
     BOOL main_task_reused;
     struct M68KEngWaiter *eng_waiters;
     struct M68KGil gil;
+    void *chips;
     struct M68KTaskState tasks[M68KEMU_MAX_TASKS];
     char program_name[32];
     UWORD num_shadows;
@@ -61,6 +62,10 @@ static struct Process main_process, worker;
 static struct Task *current;
 static const struct M68KStructLayout task_layout = { 12 }, port_layout = { 4 };
 static unsigned checks, failures, this_task_writes, syncs, allocations;
+/* What the lock tells the chips of a library: the order of the calls, and
+   who held the lock at each. */
+static char chips_told[16];
+static unsigned chips_calls;
 static ULONG heap_next = HEAP;
 static BOOL heap_refused;
 
@@ -86,6 +91,14 @@ static void record_write32(struct M68KEmuContext *ctx, ULONG addr, ULONG value)
 }
 
 static struct Task *FindTask(CONST_STRPTR name) { assert(!name); return current; }
+
+static void chips_tell(struct M68KEmuContext *ctx, char what)
+{
+    assert(ctx->chips && ctx->gil.owner == current && chips_calls < sizeof(chips_told) - 1);
+    chips_told[chips_calls++] = what;
+}
+static void m68k_chips_asleep(struct M68KEmuContext *ctx) { chips_tell(ctx, 's'); }
+static void m68k_chips_awake(struct M68KEmuContext *ctx) { chips_tell(ctx, 'w'); }
 #define THUNK_PTR(n) (cpu)
 /* This fixture switches native tasks after release. The contended path is
    exercised by test_execbase_private. */
@@ -306,6 +319,20 @@ int main(void)
     m68k_gil_release(ctx);
     m68k_gil_obtain(ctx);
     check(this_task_writes == writes, "uncontended reacquire does not rewrite ThisTask");
+    check(chips_calls == 0, "without a library's chips the lock tells nobody");
+
+    /* a program with a library's chips: they are told when its last task
+       lets go of the lock and when a task has it again, each time by the
+       task that holds it, and not when a nested hold changes */
+    ctx->chips = &chips_told;
+    m68k_gil_obtain(ctx);
+    m68k_gil_release(ctx);
+    check(chips_calls == 0, "a nested take and release tell the chips nothing");
+    m68k_gil_release(ctx);
+    check(strcmp(chips_told, "s") == 0, "the task that lets go of the lock tells the chips first");
+    m68k_gil_obtain(ctx);
+    check(strcmp(chips_told, "sw") == 0, "the task that takes it tells them it is awake");
+    ctx->chips = NULL;
 
     ctx->forbid = 2;
     ctx->disable = 1;

@@ -205,6 +205,8 @@ static const M68KChipsetBus recording_bus =
     .ack = rec_ack,
     .enable = rec_enable,
     .cycles = nullptr,
+    .idle = nullptr,
+    .sleep_us = nullptr,
     .parked = TRUE
 };
 

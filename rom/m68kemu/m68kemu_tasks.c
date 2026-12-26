@@ -957,6 +957,8 @@ void m68k_gil_obtain(struct M68KEmuContext *ctx)
 
     if (!gil_take(&ctx->gil, me))
         return;
+    if (ctx->chips)
+        m68k_chips_awake(ctx);
     ts = m68k_ts(ctx);
     if ((ts->forbid || ts->disable) && ctx->eng_active && ctx->eng_caller != me)
         gil_wait_engine_raw(ctx, me);
@@ -986,6 +988,8 @@ static void gil_release(struct M68KEmuContext *ctx, BOOL bridge_wait)
         ts->disable = ctx->disable;
     }
     ctx->forbid = ctx->disable = 0;
+    if (ctx->chips)
+        m68k_chips_asleep(ctx);
     gil_give(gil);
 }
 
