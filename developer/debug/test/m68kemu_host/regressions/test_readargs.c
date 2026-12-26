@@ -141,6 +141,13 @@ static const char line[] = "x song 42 one two\n";
 static const char pattern[] = "FILE,COUNT/N,FILES/M";
 static const char help[] = "Choose a module";
 
+/* A template of more entries than any fixed table of the bridge had: every
+   entry a keyword, a number among the first, and the last two a number and a
+   switch, so that an entry copied as another kind shows. */
+/* Both above every block the fixture's allocator hands out. */
+enum { WIDE = 130, WIDE_NUMBER = 3, WIDE_TEMPLATE = 0xC000, WIDE_ARRAY = 0xE000 };
+static char wide[WIDE * 8];
+
 static void inspect_source(struct RDArgs *rd)
 {
     struct CSource *src = &rd->RDA_Source;
@@ -162,6 +169,23 @@ static struct RDArgs *ReadArgs(CONST_STRPTR tmpl, SIPTR *array, struct RDArgs *r
     static LONG number = 42;
     static const char *const items[] = { "one", "two", NULL };
 
+    if (tmpl == (CONST_STRPTR)(arena + WIDE_TEMPLATE))
+    {
+        static LONG third = 3, late = 128;
+
+        assert(!strcmp((const char *)tmpl, wide) && !rd);
+        for (int i = 0; i < WIDE; i++)
+            assert(!array[i]);
+        parses++;
+        implicit.RDA_DAList = (IPTR)&implicit;
+        array[0] = (SIPTR)"first";
+        array[WIDE_NUMBER] = (SIPTR)&third;
+        array[63] = (SIPTR)"sixty-fourth";
+        array[64] = (SIPTR)"sixty-fifth";
+        array[WIDE - 2] = (SIPTR)&late;
+        array[WIDE - 1] = -1;
+        return &implicit;
+    }
     assert(!strcmp((const char *)tmpl, pattern));
     parses++;
     if (!rd)
@@ -337,6 +361,43 @@ static void command_line(struct M68KEmuContext *ctx)
     CHECK(!vectors);
 }
 
+static BOOL wide_string(struct M68KEmuContext *ctx, int entry, const char *text)
+{
+    ULONG s = m68k_read32(ctx, WIDE_ARRAY + entry * 4);
+
+    return s && s < sizeof(arena) && !strcmp((char *)arena + s, text);
+}
+
+/* The template decides how many entries there are, as for the native call. */
+static void many_entries(struct M68KEmuContext *ctx)
+{
+    struct Cpu cpu = { { 0, WIDE_TEMPLATE, WIDE_ARRAY, 0 } };
+    ULONG before = releases, empty = 0, handle;
+    char *p = wide;
+
+    for (int i = 0; i < WIDE; i++)
+        p += snprintf(p, sizeof(wide) - (size_t)(p - wide), "%sK%d%s", (i) ? "," : "", i,
+                      (i == WIDE_NUMBER || i == WIDE - 2) ? "/N" : (i == WIDE - 1) ? "/S" : "");
+    memcpy(arena + WIDE_TEMPLATE, wide, strlen(wide) + 1);
+    memset(arena + WIDE_ARRAY, 0, WIDE * 4 + 4);
+    m68k_write32(ctx, WIDE_ARRAY + WIDE * 4, 0x12345678);
+    handle = (ULONG)thunk_dos_ReadArgs(ctx, &cpu);
+    CHECK(handle >= M68KEMU_HANDLE_BASE && blocks == 1);
+    CHECK(wide_string(ctx, 0, "first") && wide_string(ctx, 63, "sixty-fourth"));
+    CHECK(wide_string(ctx, 64, "sixty-fifth"));
+    CHECK(m68k_read32(ctx, m68k_read32(ctx, WIDE_ARRAY + WIDE_NUMBER * 4)) == 3);
+    CHECK(m68k_read32(ctx, m68k_read32(ctx, WIDE_ARRAY + (WIDE - 2) * 4)) == 128);
+    CHECK(m68k_read32(ctx, WIDE_ARRAY + (WIDE - 1) * 4) == 0xFFFFFFFF);
+    for (int i = 0; i < WIDE; i++)
+        empty += !m68k_read32(ctx, WIDE_ARRAY + i * 4);
+    CHECK(empty == WIDE - 6 && m68k_read32(ctx, WIDE_ARRAY + WIDE * 4) == 0x12345678);
+    free_args(ctx, handle);
+    CHECK(releases == before + 1 && !blocks && next_block <= WIDE_TEMPLATE);
+    FreeVec(ctx->handles);
+    ctx->handles = NULL;
+    CHECK(!vectors);
+}
+
 int main(void)
 {
     static struct M68KEmuContext ctx;
@@ -350,6 +411,7 @@ int main(void)
     program_source(&ctx);
     failures(&ctx);
     command_line(&ctx);
+    many_entries(&ctx);
     printf("readargs: %u checks, %u failures\n", checks, failed);
     return failed != 0;
 }

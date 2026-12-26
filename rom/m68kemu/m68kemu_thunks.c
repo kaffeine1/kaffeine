@@ -4995,15 +4995,14 @@ static IPTR thunk_dos_ReadArgs(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG name = THUNK_D(1), array = THUNK_D(2), m = THUNK_D(3);
     const char *tmpl = m68k_to_host(ctx, name);
-    UBYTE kind[64];
+    UBYTE *kind;
     struct M68KReadArgs *slot = rda_find(ctx, 0);
     struct M68KReadArgs call = {0};
     SIPTR *values;
     int nargs;
     LONG error;
 
-    if (!tmpl || !m68k_argument_string(ctx, name) ||
-        (nargs = rda_kinds(tmpl, kind, sizeof(kind))) > (int)sizeof(kind))
+    if (!tmpl || !m68k_argument_string(ctx, name))
     {
         SetIoErr(ERROR_BAD_TEMPLATE);
         return 0;
@@ -5013,11 +5012,16 @@ static IPTR thunk_dos_ReadArgs(struct M68KEmuContext *ctx, void *cpu)
         SetIoErr(ERROR_OBJECT_IN_USE);
         return 0;
     }
-    if (!slot || !(values = AllocMem(2 * nargs * sizeof(SIPTR), MEMF_CLEAR)))
+    /* As many entries as the template has, like the native call: the kinds
+       follow the two arrays of values in one block. */
+    nargs = rda_kinds(tmpl, NULL, 0);
+    if (!slot || !(values = AllocMem(nargs * (2 * sizeof(SIPTR) + 1), MEMF_CLEAR)))
     {
         SetIoErr(ERROR_NO_FREE_STORE);
         return 0;
     }
+    kind = (UBYTE *)(values + 2 * nargs);
+    rda_kinds(tmpl, kind, nargs);
 
     error = rda_defaults(ctx, array, values, kind, nargs);
     if (!error)
@@ -5035,7 +5039,7 @@ static IPTR thunk_dos_ReadArgs(struct M68KEmuContext *ctx, void *cpu)
     for (int i = 0; i < nargs; i++)
         if (values[nargs + i])
             FreeMem((APTR)values[nargs + i], sizeof(LONG));
-    FreeMem(values, 2 * nargs * sizeof(SIPTR));
+    FreeMem(values, nargs * (2 * sizeof(SIPTR) + 1));
     if (!call.rd)
         SetIoErr(error);
     return call.key;
