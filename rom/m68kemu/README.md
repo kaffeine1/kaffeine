@@ -104,7 +104,10 @@ with the default stack; nonzero sizes retain the native-process launch path.
 Programs that touch Amiga custom chip registers (`$DFF000-$DFFFFF`) and the two
 CIAs (canonical `$BFEx01` CIA-A odd bytes and `$BFDx00` CIA-B even bytes; bits
 1-7 ignored, wrong-lane bytes and word accesses fall through to guest memory)
-are served by `m68kemu_chipset.c`:
+are served by `m68kemu_chipset.c`. `M68KEMU_CHIPSET` names the set of chips a
+program gets: unset, empty or `internal` is this one, the only set today, and
+with any other value the program is not run
+([INTERNALS.md](INTERNALS.md#custom-chip-and-cia-emulation)). This set covers:
 
 - **Beam position**: **VPOSR/VHPOSR** (`$DFF004`/`$DFF006`) and
   **VPOSW/VHPOSW** (`$DFF02A`/`$DFF02C`), PAL 313 lines x 227 color clocks with

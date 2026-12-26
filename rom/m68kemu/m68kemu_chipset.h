@@ -143,6 +143,27 @@ struct M68KChipset
     struct M68KChipsetTrace *regtrace; /* allocated only when tracing */
 };
 
+/* The custom chips and CIAs of one program, chosen by M68KEMU_CHIPSET before
+   the program is loaded and kept for its life. m68kemu's own set, which
+   forwards to the native devices and runs on the host's clock, is the only
+   one today. Interrupt delivery is no part of a set: the dispatcher reads
+   INTENA and INTREQ of struct M68KChipset, whoever keeps them. */
+struct M68KChipsetBus
+{
+    const char *name;
+    /* The registers of a running machine, before the program's first instruction. */
+    void  (*start)(struct M68KEmuContext *ctx);
+    /* As m68k_chipset_read8() and the three after it. */
+    BOOL  (*read8)(struct M68KEmuContext *ctx, ULONG addr, ULONG pc, UBYTE *value);
+    BOOL  (*write8)(struct M68KEmuContext *ctx, ULONG addr, UBYTE value, ULONG pc);
+    UWORD (*read16)(struct M68KEmuContext *ctx, UWORD reg);
+    void  (*write16)(struct M68KEmuContext *ctx, UWORD reg, UWORD value);
+    /* Bring the chips to the present and latch their interrupt requests. */
+    void  (*clock)(struct M68KEmuContext *ctx);
+    /* What the set holds for the program, before its memory goes. May be NULL. */
+    void  (*close)(struct M68KEmuContext *ctx);
+};
+
 /* TRUE when task is servicing a reply interrupt or a chipset IRQ level (or an unowned
    synthetic level bit is set). Distinct from global chip->irq_active, which
    also keeps other tasks from entering an in-service or lower level while
@@ -172,6 +193,10 @@ static inline BOOL m68k_chipset_mapped(ULONG addr)
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+extern const struct M68KChipsetBus m68k_chipset_internal;
+/* M68KEMU_CHIPSET, in m68kemu_run.c; -1: the program is not run */
+LONG  m68k_chipset_select(struct M68KEmuContext *ctx);
 
 /* Read DOS settings before queueing a Workbench startup message. */
 void  m68k_chipset_settings(struct M68KEmuContext *ctx);

@@ -1387,6 +1387,17 @@ test-chipset-regtrace-sanitize:
 
 .PHONY: test-chipset-regtrace test-chipset-regtrace-sanitize
 
+# M68KEMU_CHIPSET and the table of a program's custom chips.
+CHIPSET_SELECT_ARGS ?=
+test: test-chipset-select
+test-chipset-select:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_chipset_select.py" --cxx "$(CXX)" $(CHIPSET_SELECT_ARGS)
+
+test-chipset-select-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_chipset_select.py" --cxx "$(CXX)" --sanitize $(CHIPSET_SELECT_ARGS)
+
+.PHONY: test-chipset-select test-chipset-select-sanitize
+
 # Blitter DMA and guest graphics queues.
 CHIPSET_BLITTER_ARGS ?=
 test: test-chipset-blitter

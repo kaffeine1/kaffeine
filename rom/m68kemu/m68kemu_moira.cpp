@@ -1126,7 +1126,7 @@ public:
             failInput("custom register read");
             return 0;
         }
-        return m68k_chipset_read16(ctx, reg);
+        return m68k_chipset_bus(ctx)->read16(ctx, reg);
     }
 
     void customWrite16(u16 reg, u16 val) const
@@ -1136,7 +1136,7 @@ public:
             failInput("custom register write");
             return;
         }
-        m68k_chipset_write16(ctx, reg, val);
+        m68k_chipset_bus(ctx)->write16(ctx, reg, val);
     }
 
     /*
@@ -1261,7 +1261,7 @@ public:
         u8 value;
         if (inputBlocksChipset(addr, false))
             return 0;
-        if (m68k_chipset_mapped(addr) && m68k_chipset_read8(ctx, addr, getPC0(), &value))
+        if (m68k_chipset_mapped(addr) && m68k_chipset_bus(ctx)->read8(ctx, addr, getPC0(), &value))
             return value;
         if (addr >= ctx->mem_size) return 0;
         return ctx->mem[addr];
@@ -1306,7 +1306,7 @@ public:
     {
         if (inputBlocksChipset(addr, true))
             return;
-        if (m68k_chipset_mapped(addr) && m68k_chipset_write8(ctx, addr, val, getPC0()))
+        if (m68k_chipset_mapped(addr) && m68k_chipset_bus(ctx)->write8(ctx, addr, val, getPC0()))
             return;
         if (addr >= ctx->mem_size) return;
         if (ctx->low_guard && (addr < 8 || (addr >= 0x100 && addr < 0x1C0)))
@@ -2548,7 +2548,7 @@ LONG M68KEmu_Execute(struct M68KEmuContext *ctx)
 
     /* Start at the virtual Exec's interrupt settings, after hardware reset. */
     cpu.setSR(cpu.getSR() & ~0x0700);
-    m68k_chipset_start(ctx);
+    m68k_chipset_bus(ctx)->start(ctx);
 
     /* A user stack, should anything drop the CPU to user mode: reset leaves
        the user stack pointer at 0 */
