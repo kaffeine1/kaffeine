@@ -24,7 +24,9 @@ BOOL  m68k_task_removed(struct M68KEmuContext *) { return FALSE; }
 ULONG m68k_refuse_packet_call(struct M68KEmuContext *, ULONG) { std::abort(); }
 BOOL  m68k_service_softints(struct M68KEmuContext *, void *) { return FALSE; }
 BOOL  m68k_soft_reply_expected(const struct M68KEmuContext *) { return FALSE; }
+#ifndef M68KEMU_HOST_CUSTOM_LOG
 void  m68k_log(struct M68KEmuContext *, const char *, ...) {}
+#endif
 ULONG m68k_bptr_out(struct M68KEmuContext *, BPTR b) { return (ULONG)(IPTR)b; }
 #ifndef M68KEMU_HOST_CUSTOM_GIL
 void  m68k_gil_init(struct M68KEmuContext *) {}

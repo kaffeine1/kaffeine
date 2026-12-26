@@ -162,6 +162,40 @@ static LONG setup_and_execute(struct M68KEmuContext *ctx, ULONG entry,
     return result;
 }
 
+/* M68KEMU_CHIPSET, read once before the program is loaded: unset, empty or
+   "internal" is m68kemu's own set of custom chips (m68kemu_chipset.c). No
+   other set exists yet, and a program that asked for one is not run with
+   another in its place. Without the variable the caller sees nothing of
+   this, its IoErr() included. -1 when the program is not to run. */
+LONG m68k_chipset_select(struct M68KEmuContext *ctx)
+{
+    char v[32];
+    LONG err = IoErr();
+    LONG n = GetVar((CONST_STRPTR)"M68KEMU_CHIPSET", (STRPTR)v, sizeof(v), 0);
+
+    if (n > 0)
+    {
+        v[sizeof(v) - 1] = 0;
+        /* a value that fills the buffer may have been cut */
+        if (n >= (LONG)sizeof(v) - 1)
+        {
+            m68k_log(ctx, "M68KEMU_CHIPSET starts \"%s\" and is too long: it can be internal; the program is not run", v);
+            return -1;
+        }
+        for (n = 0; v[n]; n++)
+            ;
+        while (n > 0 && (v[n - 1] == '\n' || v[n - 1] == '\r' || v[n - 1] == ' '))
+            v[--n] = 0;
+        if (n && strcmp(v, m68k_chipset_internal.name))
+        {
+            m68k_log(ctx, "M68KEMU_CHIPSET is \"%s\": it can be internal; the program is not run", v);
+            return -1;
+        }
+    }
+    SetIoErr(err);
+    return 0;
+}
+
 /*****************************************************************************
 
     NAME */
@@ -229,8 +263,9 @@ static LONG setup_and_execute(struct M68KEmuContext *ctx, ULONG entry,
         }
     }
 
-    /* M68KEMU_CPU: the interpreter, or an engine under it (m68kemu_engine.c) */
-    refused = m68k_engine_select(ctx) < 0;
+    /* M68KEMU_CHIPSET: the program's custom chips (m68kemu_chipset.c), then
+       M68KEMU_CPU: the interpreter, or an engine under it (m68kemu_engine.c) */
+    refused = m68k_chipset_select(ctx) < 0 || m68k_engine_select(ctx) < 0;
     entry = refused ? 0 : M68KEmu_LoadHunks(ctx, segList);
     if (ctx->trace_calls) bug("[m68kemu] TRACE build " __DATE__ " " __TIME__ " RunHunk seglist %p stack %u args %u -> entry %08x\n",
         BADDR(segList), (unsigned)stackSize, (unsigned)argSize, (unsigned)entry);
@@ -296,7 +331,7 @@ static LONG setup_and_execute(struct M68KEmuContext *ctx, ULONG entry,
     ctx = M68KEmu_CreateContextWithStack(M68KEmuBase, stackSize);
     if (!ctx) { FreeMem(fileData, fileSize); return -1; }
 
-    refused = m68k_engine_select(ctx) < 0;
+    refused = m68k_chipset_select(ctx) < 0 || m68k_engine_select(ctx) < 0;
     entry = refused ? 0 : M68KEmu_LoadHunksFromMemory(ctx, fileData, fileSize);
     FreeMem(fileData, fileSize);
 

@@ -489,6 +489,7 @@ struct M68KEmuContext
     BOOL    windowptr_set;
 
     struct M68KChipset chipset;
+    const struct M68KChipsetBus *chipset_bus;   /* NULL: m68kemu's own set */
     ULONG   irq_stack_top;      /* containment stack for the interrupt frame in user mode */
 
     /* Native BPTRs (file handles, locks, seglists) the m68k side holds, by
@@ -796,6 +797,12 @@ void  M68KEmu_FreeNestCpus(struct M68KEmuContext *ctx, struct M68KTaskState *ts)
 void  M68KEmu_StopCpu(struct M68KEmuContext *ctx, void *cpu);
 void  m68k_restore_windowptr(struct M68KEmuContext *ctx);
 void  m68k_dump_callring(struct M68KEmuContext *ctx);
+/* The program's custom chips and CIAs. A context made without a choice,
+   as the host tests make theirs, has m68kemu's own. */
+static inline const struct M68KChipsetBus *m68k_chipset_bus(const struct M68KEmuContext *ctx)
+{
+    return ctx->chipset_bus ? ctx->chipset_bus : &m68k_chipset_internal;
+}
 /* m68kemu_engine.c: the optional engine */
 LONG  m68k_engine_select(struct M68KEmuContext *ctx);      /* M68KEMU_CPU; -1: the program is not run */
 void  m68k_engine_close(struct M68KEmuContext *ctx);

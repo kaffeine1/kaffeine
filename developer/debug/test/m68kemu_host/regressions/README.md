@@ -3386,6 +3386,30 @@ still resets DMACON and preserves the trace choice. The runner accepts
 `--prepare-only --build-dir /tmp/chipset-regtrace` for extraction without
 compiling. The fixture needs no Moira checkout.
 
+## Chipset selection
+
+```sh
+make -C developer/debug/test/m68kemu_host test-chipset-select
+make -C developer/debug/test/m68kemu_host test-chipset-select-sanitize
+```
+
+The host `test` target runs the ordinary fixture. It uses the selected
+tree's chipset module, interpreter memory callbacks and optional engine
+callbacks with a small stand-in for the CPU state, controls the DOS
+`M68KEMU_CHIPSET` setting and captures the program's log. It needs Python
+3.9+ and a C++20 compiler, and no Moira checkout.
+
+The checks cover the values that select m68kemu's own chips (unset, empty,
+`internal`, with trailing blanks and line ends) with `IoErr()` preserved,
+and the refusal of an unknown, a differently cased and an overlong value
+with the line each writes. A second table that only records its calls then
+stands in for a program's chips: custom and CIA byte and word accesses from
+the interpreter callbacks and from the engine's host accesses must reach it
+with their address and PC and leave m68kemu's own registers alone, ordinary
+RAM must stay with m68kemu, the clock step of the interrupt poll must call
+it only when the poll asks for the clock, a request it latches must reach
+the dispatcher, and the end of the context must close it once.
+
 ## Chipset blitter
 
 ```sh

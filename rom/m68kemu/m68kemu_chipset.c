@@ -455,6 +455,11 @@ void m68k_blitter_free_nodes(struct M68KBlitNode *node)
 
 void m68k_chipset_close(struct M68KEmuContext *ctx)
 {
+    const struct M68KChipsetBus *bus = m68k_chipset_bus(ctx);
+
+    if (bus->close)
+        bus->close(ctx);
+    ctx->chipset_bus = NULL;
     chipset_trace_report(ctx);
     for (unsigned queue = 0; queue < 2; queue++)
     {
@@ -719,6 +724,15 @@ static BOOL irq_deferred(struct M68KEmuContext *ctx)
     return TRUE;
 }
 
+/* m68kemu's own set runs on the host's clock: the frame, the CIA timers
+   and the words Paula has played since the last look. */
+static void internal_clock(struct M68KEmuContext *ctx)
+{
+    poll_vblank(ctx);
+    cia_sync(ctx);
+    paula_poll(ctx);
+}
+
 UBYTE m68k_chipset_poll_irq(struct M68KEmuContext *ctx, BOOL poll_clock, UWORD sr)
 {
     UBYTE level;
@@ -726,9 +740,7 @@ UBYTE m68k_chipset_poll_irq(struct M68KEmuContext *ctx, BOOL poll_clock, UWORD s
     if (poll_clock)
     {
         irq_retry_pending(&ctx->chipset);
-        poll_vblank(ctx);
-        cia_sync(ctx);
-        paula_poll(ctx);
+        m68k_chipset_bus(ctx)->clock(ctx);
     }
 
     /* A level in service owns its own dispatch state: neither it nor a
@@ -3408,3 +3420,15 @@ BOOL m68k_chipset_write8(struct M68KEmuContext *ctx, ULONG addr, UBYTE value, UL
     }
     return FALSE;
 }
+
+const struct M68KChipsetBus m68k_chipset_internal =
+{
+    .name = "internal",
+    .start = m68k_chipset_start,
+    .read8 = m68k_chipset_read8,
+    .write8 = m68k_chipset_write8,
+    .read16 = m68k_chipset_read16,
+    .write16 = m68k_chipset_write16,
+    .clock = internal_clock,
+    .close = NULL
+};

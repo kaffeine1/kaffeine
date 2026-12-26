@@ -3663,6 +3663,28 @@ narrowing input without losing its port or signal bit if both masks are nonzero.
 
 ## Custom Chip and CIA Emulation
 
+A program reaches its custom chips and CIAs through a table of functions,
+`struct M68KChipsetBus` in `m68kemu_chipset.h`: `start`, the four register
+accesses, `clock` and an optional `close`. The interpreter's memory callbacks
+and the optional engine's host accesses call the table of the program's
+context, as does the clock step of `m68k_chipset_poll_irq()`. The only table
+today is `m68k_chipset_internal`, the set this section describes, which
+forwards to the native devices and runs on the host's clock; a context with
+no table of its own has that one. Interrupt delivery is no part of a table:
+the dispatcher reads `INTENA` and `INTREQ` of `struct M68KChipset`, and the
+interrupt vectors, the server chains and the `Wait` paths
+(`m68k_chipset_wait_us()` and the functions near it) belong to m68kemu's own
+set and are called directly.
+
+`M68KEMU_CHIPSET` chooses the set for one program, as `M68KEMU_CPU` chooses
+the engine: it is read once by `RunHunk` and `RunFile`, before the engine is
+selected and the hunks are loaded, and the choice holds for the life of the
+context. Unset, empty or `internal` is m68kemu's own set. Any other value,
+or one of 31 characters or more, is refused as an engine that cannot be had
+is: the call returns -1 with `ERROR_INVALID_RESIDENT_LIBRARY` and a line,
+before any 68k instruction. A program that asked for other chips never runs
+on these in their place. A request that is met leaves `IoErr()` as it was.
+
 Accesses to `$DFF000-$DFFFFF` (`(addr & CUSTOM_MASK) == CUSTOM_BASE`, with
 `CUSTOM_MASK = 0xFFFFF000`) are intercepted in `read8/read16/write8/write16` and
 dispatched to `m68kemu_chipset.c` with word offset `reg = addr & 0xFFE` (offsets
