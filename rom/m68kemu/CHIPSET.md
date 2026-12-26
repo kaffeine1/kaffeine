@@ -6,7 +6,8 @@
 
 This is the contract between `m68kemu.library` and a library that emulates
 the Amiga's custom chips and CIAs for one 68k program, in place of the set
-m68kemu has of its own. `m68kemu_chips.h` is the interface in C,
+m68kemu has of its own. `m68kemu_chips.h` is the interface in C, installed
+with the system's includes as `<libraries/m68kemu_chips.h>`;
 `m68kemu_chips.c` is m68kemu's side of it. A program gets such chips only
 when it asks for them by name; nothing here runs otherwise.
 

@@ -34,6 +34,11 @@ include $(SRCDIR)/config/aros.cfg
 #MM     workbench-libs-locale-includes \
 #MM     workbench-libs-workbench-includes
 
+# The interface of an optional library of custom chips (CHIPSET.md) is public:
+# such a library is built against <libraries/m68kemu_chips.h>.
+INCLUDE_FILES := m68kemu_chips.h
+%copy_includes path=libraries
+
 USER_CPPFLAGS := -DNO_INLINE_STDARG -I$(SRCDIR)/$(CURDIR)/Moira
 # Moira uses if constexpr (<integer>) - narrowing the condition to bool is only
 # well formed since P1401R5, which clang implements from 12 on (clang 11 errors).
