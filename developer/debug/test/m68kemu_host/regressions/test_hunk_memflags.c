@@ -35,7 +35,7 @@ static struct M68KEmuContext
     ULONG mem_size, heap_start, heap_end;
     ULONG entry_point, seg_start;
     struct M68KHeapRegion rgn[2];
-    BOOL low_guard, trace_calls;
+    BOOL low_guard, stubs_in_rom, trace_calls;
     unsigned num_gobjs;
     unsigned num_own_rps, num_port_twins;
 } ctx;

@@ -30,7 +30,7 @@ struct M68KEmuContext
 {
     UBYTE *mem;
     ULONG mem_size;
-    BOOL low_guard;
+    BOOL low_guard, stubs_in_rom;
     ULONG num_handles;
     BPTR *handles;
     UWORD num_shadows;

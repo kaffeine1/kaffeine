@@ -43,7 +43,7 @@ struct PubScreenNode {
 struct M68KEmuContext {
     UBYTE *mem;
     ULONG mem_size, pubscreen_list;
-    BOOL low_guard;
+    BOOL low_guard, stubs_in_rom;
     UWORD num_shadows, pubscreen_locks;
     struct { ULONG m68k_addr; void *native_ptr; UWORD type; } shadow_map[32];
     APTR pubscreen_locked[16];

@@ -902,7 +902,7 @@ static IPTR thunk_exec_CopyMem(struct M68KEmuContext *ctx, void *cpu)
     if (m68k_guest_write_guarded(ctx, to, size))
     {
         /* the first byte of the span that is not the program's to write */
-        m68k_low_write_trap(ctx, (to >= 8 && to < 0x100) ? 0x100 : to, "CopyMem");
+        m68k_low_write_trap(ctx, (to >= 8 && to < M68KEMU_STUBS) ? M68KEMU_STUBS : to, "CopyMem");
         return 0;
     }
     memmove(ctx->mem + to, ctx->mem + from, size);

@@ -32,6 +32,7 @@ struct TagItem { int dummy; };
 
 struct M68KEmuContext {
     UBYTE *mem;
+    BOOL stubs_in_rom;
     UWORD num_libs, num_shadows;
     struct { ULONG m68k_addr; } libs[1];
     struct {

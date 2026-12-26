@@ -11,6 +11,8 @@ import shlex
 import subprocess  # nosec B404 - invokes the developer-selected compiler and test
 import tempfile
 
+from stub_addresses import stub_addresses
+
 
 def function(path, name):
     """Extract one top-level C function definition, preserving line numbers."""
@@ -67,7 +69,8 @@ def prepare(root, output):
             'M68K_PR_EXITCODE', 'M68K_PR_EXITDATA',
             'M68K_CLI_DEFAULTSTACK', 'M68K_CLI_MODULE', 'M68K_CLI_COMMANDNAME',
             'M68K_TC_TRAPCODE', 'M68K_TC_TRAPALLOC', 'M68K_DEFAULT_TRAPALLOC',
-        ))
+        )) +
+        '\n'.join(stub_addresses((bridge / 'm68kemu_chipset.h').read_text())) + '\n'
     )
     (output / 'constants.inc').write_text(constants)
 

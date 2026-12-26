@@ -101,7 +101,7 @@ struct ShadowEntry {
     ULONG m68k_addr; void *native_ptr; UWORD type; UBYTE saved_addr_only;
 };
 struct M68KEmuContext {
-    UBYTE *mem; ULONG mem_size; BOOL low_guard;
+    UBYTE *mem; ULONG mem_size; BOOL low_guard, stubs_in_rom;
     struct ShadowEntry shadow_map[64]; UWORD num_shadows;
     APTR *handles; ULONG num_handles;
     ULONG boopsi_base, boopsi_logged;

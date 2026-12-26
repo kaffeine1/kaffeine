@@ -25,7 +25,7 @@ struct M68KEngineCPURef
 
 #define SENTINEL_ADDR 0xFFDEAD00u /* return address of the program itself, outside memory */
 #define NEST_SENTINEL 0xFFDEAE00u /* return address of a call from native code, outside memory */
-#define SV_TRAMP_ADDR 0x000108u   /* supervisor trampoline: skip frame + JMP (A5) */
+#define SV_TRAMP_ADDR (M68KEMU_STUBS + 8)   /* supervisor trampoline: skip frame + JMP (A5) */
 
 #define ENG_SLICE     1024        /* instructions an engine run may retire before the loop looks around */
 #define ENG_LOW       0x1000u     /* below: vectors and the host's stubs, the interpreter's */
@@ -249,7 +249,7 @@ public:
        the masked VBR, saving whatever sits there so didJumpToVector() can put
        it back at the exact address it was borrowed from. Uses raw memory
        access so a VBR below 0x400 works under low_guard without changing
-       program writes. A slot on the library's stubs at 0x100-0x1BF is not
+       program writes. A slot on the library's stubs (M68KEMU_STUBS) is not
        borrowed: the core would fetch the borrowed bytes as code before they
        are put back. A slot inside the supervisor stack is not supported
        either, as the frame the core pushes lands on it. */
@@ -259,7 +259,7 @@ public:
         u32 slot = vectorSlot(10);
         if (ctx->mem_size < 4 || slot > ctx->mem_size - 4)
             return;
-        if (slot < 0x1C0 && slot + 4 > 0x100)
+        if (slot < M68KEMU_STUBS + M68KEMU_STUBS_SIZE && slot + 4 > M68KEMU_STUBS)
             return;
         u32 cur = m68k_read32(ctx, slot);
         if (cur == target)
@@ -737,11 +737,11 @@ public:
 
     /* The library's own write of a stub into a vector slot. The low memory
        guard is for the program's writes: a program's table below 0x400 gets
-       the stub too. The cells at 0-7 and the stubs at 0x100-0x1BF are never
+       the stub too. The cells at 0-7 and the stubs at M68KEMU_STUBS are never
        written; that refusal is reported like the guard's. */
     void pokeVectorSlot(u32 slot, u32 value)
     {
-        if (slot < 8 || (slot < 0x1C0 && slot + 4 > 0x100))
+        if (slot < 8 || (slot < M68KEMU_STUBS + M68KEMU_STUBS_SIZE && slot + 4 > M68KEMU_STUBS))
             m68k_low_write_trap(ctx, slot, "exception hook");
         else
             m68k_write32_raw(ctx, slot, value);
@@ -1359,7 +1359,7 @@ public:
         if (m68k_chipset_mapped(addr) && m68k_chipset_bus(ctx)->write8(ctx, addr, val, getPC0()))
             return;
         if (addr >= ctx->mem_size) return;
-        if (ctx->low_guard && (addr < 8 || (addr >= 0x100 && addr < 0x1C0)))
+        if (ctx->low_guard && (addr < 8 || addr - M68KEMU_STUBS < M68KEMU_STUBS_SIZE))
         {
             if (ts && ctx->low_trap_count++ < 8 && ctx->trace_calls)
                 bug("[m68kemu] CPU wrote into the vector table at %08x from PC %08x (dropped)\n",
@@ -1382,7 +1382,7 @@ public:
             return;
         }
         if (addr >= ctx->mem_size || ctx->mem_size - addr < 2) return;
-        if (ctx->low_guard && (addr < 8 || (addr >= 0x100 && addr < 0x1C0)))
+        if (ctx->low_guard && (addr < 8 || addr - M68KEMU_STUBS < M68KEMU_STUBS_SIZE))
         {
             if (ts && ctx->low_trap_count++ < 8 && ctx->trace_calls)
                 bug("[m68kemu] CPU wrote into the vector table at %08x from PC %08x (dropped)\n",

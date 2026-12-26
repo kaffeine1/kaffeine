@@ -299,8 +299,9 @@ struct M68KEmuContext
     /* Default exception handling: a MOVEC the core does not implement is
        skipped (addq.l #4,2(sp); rte), any other exception a program did not
        install a handler for stops the emulation with a message */
-    #define M68KEMU_SKIP4_STUB   0x180
-    #define M68KEMU_FAULT_STUB   0x188
+    #define M68KEMU_SKIP4_STUB   (M68KEMU_STUBS + 0x80)
+    #define M68KEMU_FAULT_STUB   (M68KEMU_STUBS + 0x88)
+    BOOL    stubs_in_rom;       /* the library's 68k code is at M68KEMU_ROM_STUBS, not in low memory */
     ULONG   last_exc;
     ULONG   last_exc_pc;
     BOOL    pc_exit_dumped;
@@ -962,20 +963,24 @@ static inline ULONG m68k_read32(struct M68KEmuContext *ctx, ULONG addr)
 static inline BOOL m68k_write_allowed(struct M68KEmuContext *ctx, ULONG addr)
 {
     return !ctx->low_guard || addr >= 0x400 || addr == 0x28 || addr == 0x2C ||
-        addr == 0x6C || addr == 0x10 || (addr >= 0x140 && addr < 0x190);
+        addr == 0x6C || addr == 0x10 || (!ctx->stubs_in_rom && addr >= 0x140 && addr < 0x190);
 }
 
 /* The program's own writes while low_guard is active: the reset vectors
-   (0-7) and the emulator's stubs and cells (0x100-0x1BF) are not its to
+   (0-7) and the emulator's stubs and cells (M68KEMU_STUBS_SIZE bytes at
+   M68KEMU_STUBS, 0x100-0x1BF unless they are in the ROM area) are not its to
    change; the rest of the vector table is. TRUE when a write of size bytes
    at addr touches one of the two. These are the two ranges that the CPU's
    write8 and write16 drop (m68kemu_moira.cpp); CopyMem asks about its span.
    (m68k_write_allowed() above is the rule for the thunks' own writes, and its
-   0x140-0x18F is where the emulator writes those stubs.) */
+   0x140-0x18F is where the emulator writes those stubs when they are in low
+   memory.) */
 static inline BOOL m68k_guest_write_guarded(struct M68KEmuContext *ctx, ULONG addr, ULONG size)
 {
+    const ULONG stubs = M68KEMU_STUBS;
+
     return ctx->low_guard && size &&
-        (addr < 8 || (addr < 0x1C0 && (addr >= 0x100 || size > 0x100 - addr)));
+        (addr < 8 || (addr < stubs + M68KEMU_STUBS_SIZE && (addr >= stubs || size > stubs - addr)));
 }
 
 static inline void m68k_write16(struct M68KEmuContext *ctx, ULONG addr, UWORD val)

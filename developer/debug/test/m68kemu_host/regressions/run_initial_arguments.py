@@ -16,6 +16,7 @@ import tempfile
 from run_lock_boundary import file_record
 
 from run_process_streams import task_trap_constants
+from stub_addresses import stub_addresses
 
 
 def extract_function(path, name):
@@ -47,6 +48,7 @@ def prepare(source, output):
         return source / 'rom/m68kemu' / name
     header = path('m68kemu_intern.h')
     offsets = path('m68kemu_offsets.h')
+    chipset = path('m68kemu_chipset.h')
     shadow = path('m68kemu_shadow.c')
     launch = path('m68kemu_run.c')
     thunks = path('m68kemu_thunks.c')
@@ -89,6 +91,7 @@ def prepare(source, output):
         'M68K_TC_USERDATA', 'M68K_DEFAULT_TRAPALLOC',
         'M68K_TC_SIGEXCEPT',
     )))
+    constants += stub_addresses(chipset.read_text())
     (output / 'constants.inc').write_text('\n'.join(constants) + '\n')
     (output / 'file-record.inc').write_text(file_record(header))
     has_helper = bool(re.search(r'^void m68k_process_streams\(', shadow.read_text(), re.M))
@@ -112,7 +115,7 @@ def prepare(source, output):
     def sha(p):
         return hashlib.sha256(p.read_bytes()).hexdigest()
     record = dict(
-        source_inputs={str(p): sha(p) for p in (header, offsets, shadow, launch, thunks,
+        source_inputs={str(p): sha(p) for p in (header, offsets, chipset, shadow, launch, thunks,
                                                  runtime, layouts, *native)},
         has_stream_helper=has_helper,
         actual_functions=handles + ['setup_and_execute', 'm68k_process_of'] +

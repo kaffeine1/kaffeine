@@ -29,7 +29,7 @@ struct M68KEmuContext
 {
     UBYTE *mem;
     ULONG mem_size;
-    BOOL low_guard, trace_calls;
+    BOOL low_guard, stubs_in_rom, trace_calls;
     ULONG num_gadmap;
     struct
     {

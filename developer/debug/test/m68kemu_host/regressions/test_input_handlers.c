@@ -122,7 +122,7 @@ struct M68KEmuContext
     struct { ULONG m68k_addr; void *native_ptr; UWORD type; UBYTE saved_addr_only, exec_task; } shadow_map[6];
     struct MsgPort *owned_ports[1];
     UWORD num_owned_ports;
-    BOOL running, faulted, low_guard, trace_calls, trace_end, eng_yield_needed;
+    BOOL running, faulted, low_guard, stubs_in_rom, trace_calls, trace_end, eng_yield_needed;
     BOOL packet_held;
 };
 

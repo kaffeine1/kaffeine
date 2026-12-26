@@ -12,13 +12,15 @@ import subprocess  # nosec B404 - the developer selects a compiler
 import tempfile
 
 from run_exec_ports import function
+from stub_addresses import stub_addresses
 
 
 def prepare(root, output):
     bridge = root / 'rom/m68kemu'
     intern = bridge / 'm68kemu_intern.h'
     library = bridge / 'm68kemu_m68klib.c'
-    source = [function(intern, name) for name in (
+    source = ['\n'.join(stub_addresses((bridge / 'm68kemu_chipset.h').read_text())) + '\n']
+    source += [function(intern, name) for name in (
         'm68k_in_mem', 'm68k_read16', 'm68k_read32', 'm68k_write_allowed',
         'm68k_guest_write_guarded', 'm68k_write16', 'm68k_write32')]
     source.append(function(library, 'm68k_init_struct'))

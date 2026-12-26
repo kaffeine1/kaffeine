@@ -46,12 +46,13 @@ struct M68KEmuContext
     IPTR *handles;
     ULONG num_handles;
     ULONG pubsems[16];
+    BOOL stubs_in_rom;
 };
 struct M68KTaskState { WORD semsig; };
 
 static UBYTE arena[0x10000];
 static IPTR handle_table[4];
-static M68KEmuContext ctx = { arena, sizeof(arena), 0, {}, 0, handle_table, 4, {} };
+static M68KEmuContext ctx = { arena, sizeof(arena), 0, {}, 0, handle_table, 4, {}, 0 };
 static M68KTaskState ts_main = { -1 };
 static Task me_task, peer_task;
 static Task *current_task = &me_task;

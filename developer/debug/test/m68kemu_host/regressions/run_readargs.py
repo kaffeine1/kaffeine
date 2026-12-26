@@ -11,6 +11,7 @@ import tempfile
 
 from run_bitmap_result import extract_function
 from run_lock_boundary import extract_define, extract_struct
+from stub_addresses import stub_addresses
 
 
 def rdargs_layout(bridge):
@@ -56,6 +57,7 @@ def prepare(output):
     for path, name in ((args, 'CSource'), (args, 'RDArgs'), (header, 'M68KReadArgs')):
         declarations.append(extract_struct(path.read_text(encoding='latin1'), name, path.name))
     declarations.extend(rdargs_layout(bridge))
+    declarations.extend(stub_addresses((bridge / 'm68kemu_chipset.h').read_text()))
     offsets = (bridge / 'm68k_offsets.txt').read_text()
     for field in ('CS_Buffer', 'CS_Length', 'CS_CurChr', 'RDA_DAList', 'RDA_Buffer',
                   'RDA_BufSiz', 'RDA_ExtHelp', 'RDA_Flags'):

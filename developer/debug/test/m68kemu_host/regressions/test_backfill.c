@@ -68,7 +68,7 @@ struct Window {
 struct M68KEmuContext {
     UBYTE *mem;
     ULONG mem_size;
-    BOOL low_guard, trace_calls;
+    BOOL low_guard, stubs_in_rom, trace_calls;
     APTR *handles;
     ULONG num_handles;
     UWORD num_shadows;

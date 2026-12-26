@@ -49,12 +49,13 @@ Guest addresses are 32-bit and arrive from program data, so every accessor in
 |----------|-----------|
 | `m68k_in_mem(ctx, addr, len)` | TRUE only if `addr != 0`, `addr < mem_size` and `len <= mem_size - addr`; used by the thunks before reading a structure of `len` bytes |
 | `m68k_read16/32` | 0 when the 2 or 4 bytes do not fit inside `mem_size` |
-| `m68k_write16/32` | dropped when they do not fit; while `ctx->low_guard` is set, writes below 0x400 are dropped and reported by `m68k_low_write_trap()`, except to 0x10, 0x28, 0x2C, 0x6C and 0x140–0x18F (the emulator's own cells) |
+| `m68k_write16/32` | dropped when they do not fit; while `ctx->low_guard` is set, writes below 0x400 are dropped and reported by `m68k_low_write_trap()`, except to 0x10, 0x28, 0x2C, 0x6C and, while the library's stubs are in low memory, 0x140–0x18F (the emulator's own cells) |
 | `m68k_write32_raw` | the unguarded form, for the emulator's own writes to low memory |
 
 The CPU side (`AROSMoira::read8/read16/write8/write16` in `m68kemu_moira.cpp`)
 checks the same way and, under `low_guard`, drops program writes to addresses
-below 8 and to 0x100–0x17F. The regression `test_memory_bounds` compiles these
+below 8 and to the library's stubs (0x100–0x1BF, or the same 0xC0 bytes in the
+ROM area: see the memory map). The regression `test_memory_bounds` compiles these
 functions verbatim (see [Test Infrastructure](#test-infrastructure)).
 
 ### Native BPTR Handles
@@ -99,11 +100,17 @@ stack lowers `stack_bottom` and the Fast region's end together.
   0x00014A                movem.l (sp)+,d0-d7/a0-a6; rte (M68KEMU_IRQ_EXIT)
   0x000180              addq.l #4,2(sp); rte (M68KEMU_SKIP4_STUB)
   0x000188              A-line $A0FF, the "unhandled exception" marker (M68KEMU_FAULT_STUB)
+                        For a program with a library's chips (CHIPSET.md) the eight
+                        lines from 0x000100 on are at 0xF81000 instead, same
+                        offsets (M68KEMU_STUBS, ctx->stubs_in_rom), and
+                        0x000100 - 0x0001BF is the program's like the vectors
+                        around it
 0x000400 - 0x0103FF   Library base region (M68KEMU_LIBBASE_REGION, M68KEMU_LIBBASE_SIZE 64 KB)
                         Each library: num_vectors × 6 bytes (A-line + 2×NOP) below its base
 0x010400 - 0x1FFFFF   Heap, "chip memory" region (M68KEMU_HEAP_BASE .. M68KEMU_CHIP_END)
 0x200000 - 0x1FEFFFF  Heap, "expansion fast memory" region (M68KEMU_CHIP_END .. stack_bottom)
   0xF80000 - 0xFFFFFF   Kickstart ROM area, left out of the Fast region (M68KEMU_ROM_BASE/SIZE)
+    0xF81000 - 0xF810BF   The library's stubs for a program with a library's chips (M68KEMU_ROM_STUBS)
 0x01FF0000 - 0x01FFFFFF Supervisor stack of the program (M68KEMU_STACK_SIZE 64 KB minimum, grows downward)
 0x7F000000 + 4n       Native BPTR handles (M68KEMU_HANDLE_BASE)
 0xFFDEAD00            Return address of the program (SENTINEL_ADDR), outside memory
@@ -241,6 +248,7 @@ M68KEmu_Execute(ctx):
   4. Restore AbsExecBase at address 4; clear the interrupt mask in SR
   5. Allocate a 16 KB user stack and set USP
   6. Plant RTE at 0x100, the Supervisor trampoline at 0x108, LINEA vector → 0x100
+     (at M68KEMU_STUBS: 0xF81000 and 0xF81008 with a library's chips)
   7. Push SENTINEL_ADDR as the program's return address
   8. A0 = argptr, D0 = argsize, A6 = m68k SysBase
   9. Plant the SKIP4 (0x180) and FAULT (0x188) stubs, point vectors 2–47
@@ -465,7 +473,7 @@ containing `auto` alongside `m68kjit.library`. Setting `M68KEMU_CPU` to
    done it is borrowed for `RTE_ADDR`, or `SV_TRAMP_ADDR` after `Supervisor()`:
    the value there is saved and put back as soon as the core has jumped through
    the vector (`didJumpToVector()`). Nothing is written when the slot already
-   holds that address. A slot on the stubs at 0x100–0x1BF is not borrowed, and
+   holds that address. A slot on the stubs (0x100–0x1BF in low memory) is not borrowed, and
    a slot inside the supervisor stack is not supported
 2. If PC0 is `M68KEMU_FAULT_STUB`: log "unhandled exception N at PC", dump
    registers and the last instructions when tracing, stop the program
@@ -539,8 +547,8 @@ clear, base 0 on a 68000 (programs may install their own table).
 
 These stub writes (`pokeVectorSlot()`) are the emulator's own: they reach a
 program's table below 0x400 while `ctx->low_guard` is set. They never touch 0–7
-or the stubs at 0x100–0x1BF; such a write is dropped and reported by
-`m68k_low_write_trap()`.
+or the stubs (`M68KEMU_STUBS`, 0x100–0x1BF unless they are in the ROM area);
+such a write is dropped and reported by `m68k_low_write_trap()`.
 
 ### The Task's Trap Code (tc_TrapCode)
 
@@ -650,7 +658,7 @@ one already in service (`irq_active`). A poll that reports no level also clears 
 sample. When the CPU takes the autovector, `didJumpToVector()` asks
 `m68k_chipset_irq_vector()` where to go: a guest vector stays in control; at
 the stub, a level already in service or with nothing pending returns through
-the RTE at 0x100, and
+the RTE at `M68KEMU_RTE_ADDR`, and
 a pending PORTS, COPER, VERTB or EXTER request with no handler is an empty
 server chain, acknowledged before the same RTE. An unhandled SOFTINT also
 gets acknowledged there. An audio request with no vector is acknowledged and
@@ -1372,7 +1380,8 @@ The manual DOS entry at -204 takes precedence over the generated
   destination follows the rule of the program's own writes
   (`m68k_guest_write_guarded()`, the two ranges the CPU's `write8`/`write16`
   drop): a span that touches the reset vectors (0-7) or the emulator's stubs
-  and cells (0x100-0x1BF) is refused whole, any other is copied to, so a vector
+  and cells (0x100-0x1BF, or 0xF81000-0xF810BF for a program with a library's
+  chips) is refused whole, any other is copied to, so a vector
   the program may write with `MOVE.L` it may also copy to;
   `CacheClearU` no-op;
   `CacheControl` keeps the bits in `ctx->cacr`;
@@ -4111,6 +4120,7 @@ wait and task-exit definitions from the selected source tree.
 | t_fline_after_040 | test_moira_exec.cpp | an unhandled F-line after `CINVA`, with or without a `NOP`, reaches the fault stub with the correct PC in the report and frame and the correct frame vector word. A program's vector 11 handler runs and stays installed |
 | t_exec_task_final | test_moira_exec.cpp | an `AddTask()` entry on the stack the program supplied, and its `finalPC` routine with the entry's D0 |
 | t_cache_supervisor | test_moira_exec.cpp | supervisor CINV and CPUSH with a Line-F handler of the program take no exception, keep registers, CCR and the vector, take the time of a NOP and drop the engine's translations; a cache word without a scope and a user-mode `CINVA` reach the handler |
+| t_stubs_in_rom | test_moira_exec.cpp | with `ctx->stubs_in_rom` the program writes 0x100-0x1BF and m68kemu writes nothing there, writes to the stubs at 0xF81000 are dropped and those next to them are made, and a library call (also with the Line-A vector at 0x100), `Supervisor()`, an unknown MOVEC, a vertical blank with a handler and a TRAP through an empty vector at 0x158 all pass through the stubs there; the guards of `CopyMem` and of the thunks follow |
 | t_mmu_off, t_mmu_user_privilege | test_moira_exec.cpp | PFLUSH and PTEST preserve registers and CCR, PTEST preserves reset and written MMUSR, and user mode takes vector 8 with the correct stacked PC and SR |
 | t_mmu_movec_* | test_moira_exec.cpp | MMU MOVEC masks, per-CPU reset, PC and CCR, custom vector 4, vector 8, and preservation of USP and MMUSR across preemption |
 | (integration) | test_hello_thunks.cpp | A-line trap → `OpenLibrary` and `PutStr` thunks → return |

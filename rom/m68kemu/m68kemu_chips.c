@@ -270,6 +270,21 @@ static const char *chips_open(struct M68KEmuContext *ctx, struct M68KChips *c)
     return NULL;
 }
 
+/* The program owns all of low memory: m68kemu's own 68k code is in the ROM
+   area for it. None of it is written yet, and the creation of the context
+   has put the address of one stub in two places. */
+static void chips_stubs(struct M68KEmuContext *ctx)
+{
+    const ULONG low = M68KEMU_FAULT_STUB;
+    ULONG at[2] = { ctx->m68k_sysbase + M68K_EXECBASE_TASKTRAPCODE, ctx->m68k_proc + M68K_TC_TRAPCODE };
+    int i;
+
+    ctx->stubs_in_rom = TRUE;
+    for (i = 0; i < 2; i++)
+        if (at[i] >= 0x400 && m68k_read32(ctx, at[i]) == low)
+            m68k_write32(ctx, at[i], M68KEMU_FAULT_STUB);
+}
+
 LONG m68k_chips_select(struct M68KEmuContext *ctx, const char *name)
 {
     struct M68KChips *c = AllocVec(sizeof(*c), MEMF_CLEAR);
@@ -283,6 +298,7 @@ LONG m68k_chips_select(struct M68KEmuContext *ctx, const char *name)
         if (!why)
         {
             ctx->chipset_bus = &chips_bus;
+            chips_stubs(ctx);
             chips_taken(ctx, M68KCHIPS_OK);
             return 0;
         }

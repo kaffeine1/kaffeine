@@ -38,7 +38,7 @@ struct M68KEmuContext {
     struct M68KHeapRegion rgn[2];
     unsigned more_tasks,gfx_owned;
     struct M68KTaskState orphan;
-    BOOL classic_borders,low_guard,trace_calls;
+    BOOL classic_borders,low_guard,stubs_in_rom,trace_calls;
     UWORD num_gobjs;
     UWORD num_own_rps;
     UWORD num_port_twins;

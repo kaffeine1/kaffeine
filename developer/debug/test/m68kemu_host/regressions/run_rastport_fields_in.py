@@ -13,6 +13,7 @@ import tempfile
 
 from run_callbacks import installed
 from run_rastport_area_pattern import extract_function, graphics_table
+from stub_addresses import stub_addresses
 
 
 def prepare(source, output):
@@ -36,6 +37,7 @@ def prepare(source, output):
                  'M68K_TC_TRAPCODE', 'M68K_TC_TRAPALLOC', 'SIGB_M68KEMU', 'SIGF_M68KEMU'):
         constants.append(re.search(r'(?m)^[ \t]*#define[ \t]+' + name + r'\b[^\n]*',
                                    defines)[0].lstrip())
+    constants += stub_addresses((m68k / 'm68kemu_chipset.h').read_text())
     # What open_screen() needs, as backfill's fixture takes them
     native = source / 'compiler/include'
     bptr = (native / 'dos/bptr.h').read_text(encoding='latin-1')

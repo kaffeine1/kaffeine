@@ -29,7 +29,7 @@ struct M68KEmuContext
     UBYTE *mem;
     ULONG mem_size, num_handles;
     BPTR *handles;
-    BOOL low_guard;
+    BOOL low_guard, stubs_in_rom;
     UWORD num_shadows;
     struct { ULONG m68k_addr; void *native_ptr; } shadow_map[1];
 };

@@ -39,7 +39,7 @@ struct M68KEmuContext
 {
     UBYTE *mem;
     ULONG mem_size, m68k_sysbase, m68k_proc, m68k_argptr, seg_start;
-    BOOL low_guard, shadow_full_logged;
+    BOOL low_guard, stubs_in_rom, shadow_full_logged;
     BOOL eng_active, eng_yield_needed, faulted;
     LONG forbid, disable;
     struct Task *emu_task, *this_task, *eng_caller;

@@ -11,6 +11,8 @@ import shlex
 import subprocess  # nosec B404 - this developer test runs a selected compiler
 import tempfile
 
+from stub_addresses import stub_addresses
+
 
 def extract_function(source, name):
     return re.search(rf'(?ms)^[^\n;{{}}]+\b{name}\([^;{{}}]*\)\n\{{.*?^\}}', source)[0]
@@ -26,6 +28,7 @@ def prepare(read):
     declarations = [re.search(r'(?ms)^struct ColorMap\n\{.*?^\};', view)[0],
                     re.search(r'(?m)^#define THUNK_D\b.*$', thunks_h)[0],
                     re.search(r'(?m)^[ \t]*#define M68KEMU_FAULT_STUB\b.*$', intern_h)[0].strip(),
+                    *stub_addresses(read(bridge + 'm68kemu_chipset.h')),
                     shadow_h.split('/* Field types */', 1)[1].split('struct M68KEmuContext;', 1)[0]]
     for macro in ('M68K_TC_TRAPCODE', 'M68K_TC_TRAPALLOC', 'M68K_DEFAULT_TRAPALLOC'):
         declarations.append(re.search(rf'(?m)^#define {macro}\b.*$', offsets_h)[0])

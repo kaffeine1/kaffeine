@@ -13,6 +13,7 @@ import tempfile
 
 from run_lock_boundary import extract_define, extract_function, extract_struct
 from run_thunk_tables import tables
+from stub_addresses import stub_addresses
 
 VECTORS = (126, 132, 324)
 
@@ -58,6 +59,7 @@ def prepare(root):
     code.extend(extract_function(generated, name, gen_path.name) for _, name in gen_entries)
 
     if manual_entries:
+        code.append('\n'.join(stub_addresses((emu / 'm68kemu_chipset.h').read_text())) + '\n')
         code.extend(extract_function(intern, name, 'm68kemu_intern.h')
                     for name in ('m68k_in_mem', 'm68k_guest_write_guarded'))
         start = manual.index('#define M68K_PREFS_SIZE ')

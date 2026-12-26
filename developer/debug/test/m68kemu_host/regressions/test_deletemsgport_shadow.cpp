@@ -118,6 +118,7 @@ struct M68KFakeLibBase {
 };
 struct M68KEmuContext {
     UBYTE *mem;
+    BOOL stubs_in_rom;
     ULONG  mem_size;
     ULONG  m68k_proc;
     char   program_name[64];

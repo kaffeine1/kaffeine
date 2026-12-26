@@ -17,6 +17,7 @@ from run_seglist_copy import hunk_memory_record
 from run_lock_boundary import file_record
 
 from run_process_streams import task_trap_constants
+from stub_addresses import stub_addresses
 
 
 def extract_function(path, name):
@@ -59,6 +60,7 @@ def prepare(source, output):
         return source / 'rom/m68kemu' / name
     header = path('m68kemu_intern.h')
     offsets = path('m68kemu_offsets.h')
+    chipset = path('m68kemu_chipset.h')
     abi = path('m68k_offsets.txt')
     devices = path('m68kemu_devices.c')
     thunks = path('m68kemu_thunks.c')
@@ -118,6 +120,7 @@ def prepare(source, output):
     if 'BPTR m68k_fh_in(' in runtime.read_text():
         bptr_body += '\n' + extract_function(runtime, 'fh_refused_line') + '\n' + extract_function(runtime, 'm68k_fh_in')
     (output / 'bptr-in.inc').write_text(bptr_body)
+    constants += stub_addresses(chipset.read_text())
     (output / 'constants.inc').write_text('\n'.join(constants) + '\n')
     htext = header.read_text()
     iomap = re.search(r'struct M68KHoldWaiter\s*\{[^}]*\}', htext, re.S).group() + ';\n'
@@ -207,7 +210,7 @@ def prepare(source, output):
     def sha(p):
         return hashlib.sha256(p.read_bytes()).hexdigest()
     record = dict(
-        source_inputs={str(p): sha(p) for p in (header, offsets, abi, devices, thunks, shadow,
+        source_inputs={str(p): sha(p) for p in (header, offsets, chipset, abi, devices, thunks, shadow,
                                                 tasks, tags, memory, runtime, *native,
                                                 doshunks, bptr)},
         actual_functions=(children + ['m68k_devices_take_hold', 'm68k_process_of',

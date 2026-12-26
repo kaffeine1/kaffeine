@@ -14,6 +14,7 @@ import subprocess  # nosec B404 - this developer test runs a selected compiler
 import tempfile
 
 from run_process_streams import task_trap_constants
+from stub_addresses import stub_addresses
 
 
 def extract_function(path, name):
@@ -56,6 +57,7 @@ def prepare(source, output):
         return source / 'rom/m68kemu' / name
     header = path('m68kemu_intern.h')
     offsets = path('m68kemu_offsets.h')
+    chipset = path('m68kemu_chipset.h')
     shadow = path('m68kemu_shadow.c')
     thunks = path('m68kemu_thunks.c')
     tasks = path('m68kemu_tasks.c')
@@ -93,6 +95,7 @@ def prepare(source, output):
     # earlier tree has none and leaves those bytes as they are.
     has_port = bool(re.search(r'^void m68k_process_port\(', shadow_text, re.M))
     constants.append('#define HAVE_PROCESS_PORT ' + ('1' if has_port else '0'))
+    constants += stub_addresses(chipset.read_text())
     (output / 'constants.inc').write_text('\n'.join(constants) + '\n')
     (output / 'port.inc').write_text(
         extract_function(shadow, 'm68k_process_port') if has_port else '')
@@ -123,7 +126,7 @@ def prepare(source, output):
     def sha(p):
         return hashlib.sha256(p.read_bytes()).hexdigest()
     record = dict(
-        source_inputs={str(p): sha(p) for p in (header, offsets, shadow, thunks, tasks, moira, *native)},
+        source_inputs={str(p): sha(p) for p in (header, offsets, chipset, shadow, thunks, tasks, moira, *native)},
         has_process_port=has_port,
         actual_functions=['m68k_process_of', 'm68k_in_mem', *task_functions, *message_thunks] +
                          ['m68k_layer_answer_end', 'm68k_ts_drop', 'm68k_to_host_or_shadow', 'm68k_native_task', 'thunk_exec_Signal'] +

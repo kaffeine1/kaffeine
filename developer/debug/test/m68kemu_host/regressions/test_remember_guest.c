@@ -24,6 +24,7 @@ struct M68KEmuContext
     UBYTE *mem;
     ULONG mem_size;
     BOOL low_guard;
+    BOOL stubs_in_rom;
 };
 
 struct Registers
@@ -41,7 +42,7 @@ struct M68KThunkEntry
 };
 
 static UBYTE memory[MEM_SIZE];
-static struct M68KEmuContext context = { memory, sizeof(memory), 1 };
+static struct M68KEmuContext context = { memory, sizeof(memory), 1, 0 };
 static struct Allocation
 {
     ULONG address, size, flags;

@@ -93,6 +93,14 @@ list agree with the chips, and so does `MaxLocMem` of the program's
 ExecBase from the program's first instruction on.
 The memory between that end and the 2 MiB mark is not used.
 
+All of low memory is the program's. m68kemu's own 68k code (the return of
+an exception, the entry of an interrupt, the default trap code) is at
+`0xF81000` in the ROM area for a program with a library's chips, 192 bytes
+that the program cannot write, and not at `$100` among the exception
+vectors, where a program that takes the machine over puts vectors or code
+of its own. The first eight bytes stay m68kemu's: a write to them is
+dropped, and address 4 holds the program's ExecBase.
+
 The program's own writes to this memory do not pass through the library.
 m68kemu guarantees instead that the chips are at the program's time before
 any byte below `opened.ram_size` changes (section 5).

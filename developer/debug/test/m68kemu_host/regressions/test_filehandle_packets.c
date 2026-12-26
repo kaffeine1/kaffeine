@@ -92,7 +92,7 @@ struct M68KEmuContext {
     ULONG pc_ring[512];
     ULONG pc_ring_pos;
     LONG disable;
-    BOOL trace_calls, low_guard, packet_held, fh_refused_said, lock_read_refused_said, faulted;
+    BOOL trace_calls, low_guard, stubs_in_rom, packet_held, fh_refused_said, lock_read_refused_said, faulted;
     BPTR *handles;
     ULONG num_handles;
     UBYTE handle_lock[M68KEMU_MAX_HANDLES];

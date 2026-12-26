@@ -16,6 +16,7 @@ import tempfile
 from run_lock_boundary import file_record
 
 from run_process_streams import task_trap_constants
+from stub_addresses import stub_addresses
 
 
 def extract_function(path, name):
@@ -76,6 +77,7 @@ def prepare(source, output):
         return source / 'rom/m68kemu' / name
     header = path('m68kemu_intern.h')
     offsets = path('m68kemu_offsets.h')
+    chipset = path('m68kemu_chipset.h')
     thunks = path('m68kemu_thunks.c')
     shadow = path('m68kemu_shadow.c')
     runtime = path('m68kemu_runtime.c')
@@ -153,6 +155,7 @@ def prepare(source, output):
                            header.read_text() + '\n' + boopsi.read_text(), re.M)
         assert len(value) == 1, (name, value)
         constants.append('#define ' + name + ' ' + value[0])
+    constants += stub_addresses(chipset.read_text())
     (output / 'constants.inc').write_text('\n'.join(constants) + '\n')
     (output / 'file-record.inc').write_text(file_record(header))
     layout_source = layouts.read_text()
@@ -220,7 +223,7 @@ def prepare(source, output):
     def sha(p):
         return hashlib.sha256(p.read_bytes()).hexdigest()
     record = dict(
-        source_inputs={str(p): sha(p) for p in (header, offsets, thunks, shadow,
+        source_inputs={str(p): sha(p) for p in (header, offsets, chipset, thunks, shadow,
                                                  runtime, generated, layouts, bridge,
                                                  native, dos, boopsi, tags, abi, *video_headers)},
         functions={name: [function for _, function in items]

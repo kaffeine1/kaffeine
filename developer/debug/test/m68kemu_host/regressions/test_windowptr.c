@@ -40,7 +40,7 @@ struct M68KEmuContext {
     ULONG mem_size, m68k_proc, m68k_argptr, seg_start, entry_point;
     ULONG windowptr;
     APTR windowptr_native;
-    BOOL windowptr_set, low_guard, trace_calls, trace_end, shadow_full_logged;
+    BOOL windowptr_set, low_guard, stubs_in_rom, trace_calls, trace_end, shadow_full_logged;
     struct Task *emu_task;
     BOOL main_task_reused;
     struct { struct Task *task; } tasks[1];

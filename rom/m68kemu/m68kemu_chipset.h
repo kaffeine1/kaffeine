@@ -20,12 +20,21 @@ struct Task;
 #define M68KEMU_CUSTOM_BASE 0xDFF000
 #define M68KEMU_CUSTOM_END  0xE00000
 
-#define M68KEMU_RTE_ADDR     0x100
-#define M68KEMU_IRQ_STUB     0x140  /* save registers and enter the dispatcher */
-#define M68KEMU_IRQ_FIRST    0x144
-#define M68KEMU_IRQ_CALL     0x146  /* jsr (a5) */
-#define M68KEMU_IRQ_RETURN   0x148
-#define M68KEMU_IRQ_EXIT     0x14A  /* restore registers and rte */
+/* The library's own 68k code and cells, M68KEMU_STUBS_SIZE bytes: among the
+   exception vectors, where a program that leaves the machine to the system
+   never looks, or in the ROM area for a program that owns all of low memory
+   (ctx->stubs_in_rom, set before the program is loaded and never changed).
+   Every name below needs the context in scope as ctx. */
+#define M68KEMU_LOW_STUBS    0x100
+#define M68KEMU_ROM_STUBS    0xF81000
+#define M68KEMU_STUBS_SIZE   0xC0
+#define M68KEMU_STUBS        ((ULONG)((ctx)->stubs_in_rom ? M68KEMU_ROM_STUBS : M68KEMU_LOW_STUBS))
+#define M68KEMU_RTE_ADDR     (M68KEMU_STUBS + 0x00)
+#define M68KEMU_IRQ_STUB     (M68KEMU_STUBS + 0x40)  /* save registers and enter the dispatcher */
+#define M68KEMU_IRQ_FIRST    (M68KEMU_STUBS + 0x44)
+#define M68KEMU_IRQ_CALL     (M68KEMU_STUBS + 0x46)  /* jsr (a5) */
+#define M68KEMU_IRQ_RETURN   (M68KEMU_STUBS + 0x48)
+#define M68KEMU_IRQ_EXIT     (M68KEMU_STUBS + 0x4A)  /* restore registers and rte */
 #define M68KEMU_IRQ_LEVELS   6
 
 struct M68KIntServer;

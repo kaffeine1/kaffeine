@@ -1652,6 +1652,161 @@ static void t_low_vbr_vectors()
     OK();
 }
 
+/* The library's own 68k code in the ROM area (ctx->stubs_in_rom): the program
+   has 0x100-0x1BF for itself, cannot change the code where it is now, and
+   every path through that code still works: the return of a library call,
+   Supervisor(), a skipped MOVEC, an interrupt with two servers, and
+   the report of an exception nobody handles. */
+static void t_stubs_in_rom()
+{
+    TEST("Stubs in the ROM area: 0x100-0x1BF is the program's");
+    static const M68KThunkEntry exec_thunks[] = {
+        {30, vbr_supervisor_thunk},
+        {60, vbr_const_thunk}
+    };
+    const ULONG rom = M68KEMU_ROM_STUBS;
+    M68KEmuLibBase base = {};
+    auto *ctx = M68KEmu_CreateContext(&base);
+    CHK(ctx, "ctx null");
+    CHK(M68KEMU_STUBS == 0x100 && M68KEMU_FAULT_STUB == 0x188, "the stubs do not start in low memory");
+    ctx->stubs_in_rom = TRUE;
+    CHK(M68KEMU_STUBS == rom && rom == 0xF81000 && rom + M68KEMU_STUBS_SIZE <= M68KEMU_ROM_END - 20 &&
+        rom >= M68KEMU_ROM_BASE + 0x200, "the stubs are not where the ROM area has room for them");
+    ctx->m68k_sysbase = M68KEmu_SetupLibBase(ctx, 0, "exec.library", 64, exec_thunks, 2, nullptr, 0);
+    const ULONG code = M68KEmu_HeapAlloc(ctx, 256, MEMF_CLEAR);
+    const ULONG out = M68KEmu_HeapAlloc(ctx, 64, MEMF_CLEAR);
+    const ULONG is = M68KEmu_HeapAlloc(ctx, 64, MEMF_CLEAR);
+    if (!ctx->m68k_sysbase || !code || !out || !is)
+    {
+        M68KEmu_DestroyContext(ctx);
+        NG("setup failed");
+    }
+    memset(ctx->mem + 0x100, 0xA5, M68KEMU_STUBS_SIZE);
+    ctx->mem[rom + 0xBF] = 0x5A;
+
+    ULONG p = code;
+    auto emit = [&](UWORD op) {
+        m68k_write16(ctx, p, op);
+        p += 2;
+    };
+    auto emit32 = [&](ULONG value) {
+        emit(UWORD(value >> 16));
+        emit(UWORD(value));
+    };
+    /* what the program does with low memory and with the ROM area */
+    emit(0x21FC); emit32(0x11223344); emit(0x0100);     /* MOVE.L #$11223344,$100.w */
+    emit(0x31FC); emit(0x5566); emit(0x0188);           /* MOVE.W #$5566,$188.w */
+    emit(0x11FC); emit(0x0077); emit(0x01BF);           /* MOVE.B #$77,$1BF.w */
+    emit(0x33FC); emit(0x4E71); emit32(rom);            /* MOVE.W #$4E71,stubs: dropped */
+    emit(0x13FC); emit(0x0012); emit32(rom + 0xBF);     /* MOVE.B #$12,last byte: dropped */
+    emit(0x33FC); emit(0x1234); emit32(rom + 0xC0);     /* MOVE.W #$1234,after them: written */
+    emit(0x33FC); emit(0x4321); emit32(rom - 2);        /* MOVE.W #$4321,before them: written */
+    /* a library call returns through the RTE */
+    emit(0x4EAE); emit(0xFFC4);                         /* JSR -60(A6) */
+    emit(0x23C0); emit32(out);                          /* MOVE.L D0,out */
+    /* and so it does when the Line-A vector is the program's long at 0x100 */
+    emit(0x223C); emit32(0xD8);                         /* MOVE.L #$D8,D1 */
+    emit(0x4E7B); emit(0x1801);                         /* MOVEC D1,VBR */
+    emit(0x7000);                                       /* MOVEQ #0,D0 */
+    emit(0x4EAE); emit(0xFFC4);                         /* JSR -60(A6) */
+    emit(0x23C0); emit32(out + 28);                     /* MOVE.L D0,out+28 */
+    emit(0x7200);                                       /* MOVEQ #0,D1 */
+    emit(0x4E7B); emit(0x1801);                         /* MOVEC D1,VBR */
+    /* Supervisor() runs the function through the trampoline */
+    emit(0x4BFA); const ULONG lea = p; emit(0);         /* LEA function(PC),A5 */
+    emit(0x4EAE); emit(0xFFE2);                         /* JSR -30(A6) */
+    /* a MOVEC the core does not have reads zero and returns through the RTE */
+    emit(0x7E07);                                       /* MOVEQ #7,D7 */
+    emit(0x4E7A); emit(0x7808);                         /* MOVEC $808,D7 */
+    emit(0x23C7); emit32(out + 8);                      /* MOVE.L D7,out+8 */
+    /* a vertical blank goes to its two servers through the interrupt stub */
+    emit(0x33FC); emit(0xC020); emit32(0xDFF09A);       /* MOVE.W #SET|INTEN|VERTB,INTENA */
+    emit(0x33FC); emit(0x8020); emit32(0xDFF09C);       /* MOVE.W #SET|VERTB,INTREQ */
+    emit(0x4E71); emit(0x4E71);
+    emit(0x23F8); emit(0x006C); emit32(out + 16);       /* MOVE.L $6C.w,out+16 */
+    emit(0x23F8); emit(0x0028); emit32(out + 20);       /* MOVE.L $28.w,out+20 */
+    emit(0x23F8); emit(0x0008); emit32(out + 24);       /* MOVE.L $8.w,out+24 */
+    /* an exception with no handler ends the program in the fault stub, also
+       through an empty vector at 0x158 */
+    emit(0x42B8); emit(0x0158);                         /* CLR.L $158.w */
+    emit(0x223C); emit32(0xD8);                         /* MOVE.L #$D8,D1 */
+    emit(0x4E7B); emit(0x1801);                         /* MOVEC D1,VBR */
+    emit(0x4E40);                                       /* TRAP #0 */
+    emit(0x7063);                                       /* MOVEQ #99,D0: not reached */
+    emit(0x4E75);                                       /* RTS */
+    const ULONG function = p;
+    m68k_write16(ctx, lea, UWORD(function - lea));
+    emit(0x52B9); emit32(out + 4);                      /* ADDQ.L #1,out+4 */
+    emit(M68K_OP_RTE);
+    const ULONG handler = p;
+    emit(0x5291);                                       /* ADDQ.L #1,(A1) */
+    emit(0x33FC); emit(0x0020); emit32(0xDFF09A);       /* MOVE.W #VERTB,INTENA: once */
+    emit(0x7000);                                       /* MOVEQ #0,D0: the chain goes on */
+    emit(0x4E75);                                       /* RTS */
+    CHK(p <= code + 256, "the program does not fit");
+    for (ULONG server = is; server <= is + 32; server += 32)
+    {
+        m68k_write32(ctx, server + 14, out + (server == is ? 12 : 32)); /* is_Data */
+        m68k_write32(ctx, server + 18, handler);                         /* is_Code */
+        m68k_chipset_add_int_server(ctx, 5, server);                     /* INTB_VERTB */
+    }
+    CHK(ctx->chipset.vectors[5].servers && ctx->chipset.vectors[5].servers->next,
+        "the two servers were not added");
+
+    ctx->entry_point = code;
+    M68KEmu_Execute(ctx);
+
+    bool low = m68k_read32(ctx, 0x100) == 0x11223344 && m68k_read16(ctx, 0x188) == 0x5566 &&
+               ctx->mem[0x1BF] == 0x77;
+    for (ULONG at = 0x104; at < 0x1BF; at++)
+        low = low && (at == 0x188 || at == 0x189 || (at >= 0x158 && at < 0x15C) || ctx->mem[at] == 0xA5);
+    static const UWORD irq_stub[] = { 0x48E7, 0xFFFE, 0x4E71, 0x4E95, 0x4E71, 0x4CDF, 0x7FFF, 0x4E73 };
+    bool stubs = m68k_read16(ctx, rom) == M68K_OP_RTE && m68k_read16(ctx, rom + 8) == M68K_OP_ADDQ8_SP &&
+                 m68k_read16(ctx, rom + 10) == M68K_OP_JMP_A5 && m68k_read16(ctx, rom + 0x80) == 0x586F &&
+                 m68k_read16(ctx, rom + 0x82) == 0x0002 && m68k_read16(ctx, rom + 0x84) == 0x4E73 &&
+                 m68k_read16(ctx, rom + 0x88) == 0xA0FF && ctx->mem[rom + 0xBF] == 0x5A;
+    for (unsigned i = 0; i < 8; i++)
+        stubs = stubs && m68k_read16(ctx, rom + 0x40 + i * 2) == irq_stub[i];
+    const bool around = m68k_read16(ctx, rom + 0xC0) == 0x1234 && m68k_read16(ctx, rom - 2) == 0x4321;
+    const ULONG call = m68k_read32(ctx, out), supervisor = m68k_read32(ctx, out + 4);
+    const ULONG movec = m68k_read32(ctx, out + 8), served = m68k_read32(ctx, out + 12);
+    const ULONG level3 = m68k_read32(ctx, out + 16), linea = m68k_read32(ctx, out + 20);
+    const ULONG bus = m68k_read32(ctx, out + 24), moved = m68k_read32(ctx, out + 28);
+    const ULONG trap = m68k_read32(ctx, 0x158), illegal = m68k_read32(ctx, 0x10);
+    const ULONG served_too = m68k_read32(ctx, out + 32);
+    const bool faulted = ctx->faulted != FALSE;
+    const ULONG last_exc = ctx->last_exc;
+    const bool guarded = m68k_guest_write_guarded(ctx, rom, 1) && m68k_guest_write_guarded(ctx, rom + 0xBF, 1) &&
+                         m68k_guest_write_guarded(ctx, rom - 1, 2) && m68k_guest_write_guarded(ctx, 0x40, rom) &&
+                         m68k_guest_write_guarded(ctx, 7, 1) &&
+                         !m68k_guest_write_guarded(ctx, rom + 0xC0, 4) && !m68k_guest_write_guarded(ctx, rom - 4, 4) &&
+                         !m68k_guest_write_guarded(ctx, 0x100, 0xC0) && !m68k_guest_write_guarded(ctx, 8, 0x3F8);
+    const bool thunks = !m68k_write_allowed(ctx, 0x140) && !m68k_write_allowed(ctx, 0x18E) &&
+                        m68k_write_allowed(ctx, 0x6C) && m68k_write_allowed(ctx, rom + 0x40);
+    ctx->stubs_in_rom = FALSE;
+    const bool thunks_low = m68k_write_allowed(ctx, 0x140) && m68k_write_allowed(ctx, 0x18E) &&
+                            !m68k_write_allowed(ctx, 0x13E) && !m68k_write_allowed(ctx, 0x190);
+    const bool guarded_low = m68k_guest_write_guarded(ctx, 0x100, 1) && m68k_guest_write_guarded(ctx, 0x1BF, 1) &&
+                             m68k_guest_write_guarded(ctx, 0xFF, 2) && !m68k_guest_write_guarded(ctx, 0x1C0, 4) &&
+                             !m68k_guest_write_guarded(ctx, rom, 0xC0);
+    M68KEmu_DestroyContext(ctx);
+
+    CHK(low, "m68kemu wrote into 0x100-0x1BF, or the program could not");
+    CHK(stubs, "the stubs are not whole in the ROM area, or the program changed them");
+    CHK(around, "the guard took more of the ROM area than the stubs");
+    CHK(call == 0x1234, "a library call did not return through the RTE");
+    CHK(moved == 0x1234, "a library call did not borrow a Line-A vector at 0x100");
+    CHK(supervisor == 1, "Supervisor() did not run the function once");
+    CHK(movec == 0 && illegal == rom, "the MOVEC was not answered and skipped");
+    CHK(served == 1 && served_too == 1, "the two servers of the vertical blank did not run once each");
+    CHK(level3 == rom + 0x40 && linea == rom && bus == rom + 0x88, "the vectors do not point at the stubs");
+    CHK(faulted && last_exc == 32 && trap == rom + 0x88,
+        "TRAP #0 through an empty vector at 0x158 did not end in the fault report");
+    CHK(guarded && guarded_low, "what CopyMem may not write does not follow the stubs");
+    CHK(thunks && thunks_low, "what a thunk may write below 0x400 does not follow the stubs");
+    OK();
+}
+
 static void t_exec_task_final()
 {
     TEST("Exec task: use supplied stack and enter finalPC");
@@ -1718,6 +1873,7 @@ int main()
     t_linea("Line-A with an empty relocated vector stops", true, false);
     t_linea_vbr_supervisor();
     t_low_vbr_vectors();
+    t_stubs_in_rom();
     t_exec_task_final();
     printf("\n%d passed, %d failed\n", pass, fail);
     return fail ? 1 : 0;

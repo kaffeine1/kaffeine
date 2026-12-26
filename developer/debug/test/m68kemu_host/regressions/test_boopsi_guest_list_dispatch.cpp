@@ -108,6 +108,7 @@ struct M68KEmuContext
     ULONG *gobj_more[M68KEMU_GOBJ_BLOCKS - 1];
     UWORD num_gobjs;
     BOOL gobjs_full_said, gobjs_bad_said, gobjs_tag_said;
+    BOOL stubs_in_rom;
 };
 struct Task;
 struct M68KTaskState

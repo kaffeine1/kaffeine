@@ -21,7 +21,7 @@ struct M68KEmuContext
 {
     UBYTE *mem;
     ULONG mem_size, heap_start, heap_end;
-    BOOL low_guard, trace_calls;
+    BOOL low_guard, stubs_in_rom, trace_calls;
     ULONG num_gobjs;
     UWORD num_own_rps;
     UWORD num_port_twins;

@@ -21,7 +21,7 @@ typedef UBYTE *PLANEPTR;
 #define TRUE 1
 #define FALSE 0
 struct BitMap { UWORD BytesPerRow, Rows; UBYTE Flags, Depth; UWORD pad; PLANEPTR Planes[8]; };
-struct M68KEmuContext { UBYTE *mem; ULONG mem_size, plane_base; BOOL low_guard; };
+struct M68KEmuContext { UBYTE *mem; ULONG mem_size, plane_base; BOOL low_guard, stubs_in_rom; };
 struct M68KBitMapView { ULONG bpr, rows, depth; ULONG planes[8]; };
 #include "args.inc"
 
@@ -160,7 +160,7 @@ static void run(struct M68KEmuContext *ctx, ULONG a0, BOOL reaches, const char *
 
 int main(void)
 {
-    struct M68KEmuContext ctx = { guest.bytes, MEM, PLANES, 0 };
+    struct M68KEmuContext ctx = { guest.bytes, MEM, PLANES, 0, 0 };
     unsigned checks = 0;
 
     reset();

@@ -100,6 +100,7 @@ struct M68KEmuContext
     UWORD num_gobjs;
     BOOL gobjs_full_said, gobjs_bad_said, gobjs_tag_said;
     BOOL tags_keep_guest;
+    BOOL stubs_in_rom;
 };
 typedef struct { ULONG MethodID; } *Msg;
 struct M68KTaskState
@@ -122,7 +123,7 @@ static M68KClassRec *class_rec(M68KEmuContext *, Class *cl)
 }
 
 static UBYTE arena[0x10000];
-static M68KEmuContext ctx = { arena, sizeof(arena), 0, 0, "test", {}, 0, {}, 0, 0, {}, {}, 0, 0, 0, 0, 0 };
+static M68KEmuContext ctx = { arena, sizeof(arena), 0, 0, "test", {}, 0, {}, 0, 0, {}, {}, 0, 0, 0, 0, 0, 0 };
 static M68KTaskState ts;
 static M68KTaskState *m68k_ts(M68KEmuContext *) { return &ts; }
 struct Task;

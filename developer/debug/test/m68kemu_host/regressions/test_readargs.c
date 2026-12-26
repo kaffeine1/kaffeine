@@ -28,7 +28,7 @@ struct M68KEmuContext
 {
     UBYTE *mem;
     ULONG mem_size;
-    BOOL low_guard, shadow_full_logged;
+    BOOL low_guard, stubs_in_rom, shadow_full_logged;
     char program_name[32];
     UWORD num_shadows, num_libs;
     struct { ULONG m68k_addr; } libs[1];

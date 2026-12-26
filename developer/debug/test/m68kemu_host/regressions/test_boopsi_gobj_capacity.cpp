@@ -98,7 +98,7 @@ struct M68KEmuContext
 {
     UBYTE *mem;
     ULONG mem_size;
-    BOOL low_guard;
+    BOOL low_guard, stubs_in_rom;
     BOOL trace_calls;
     ULONG m68k_sysbase;
     struct { void *native; ULONG m68k; } tagorigin[8];

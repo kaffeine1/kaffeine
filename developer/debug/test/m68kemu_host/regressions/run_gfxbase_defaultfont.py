@@ -10,6 +10,8 @@ import subprocess  # nosec B404 - developer-selected compiler
 import sys
 import tempfile
 
+from stub_addresses import stub_addresses
+
 
 def masked(source):
     return re.sub(
@@ -62,6 +64,7 @@ def prepare(root, output):
     for macro in ('PAL', 'REALLY_PAL', 'NTSC'):
         constants.append(re.search(rf'(?m)^#define {macro}\b.*$', gfx)[0])
     constants.append(re.search(r'(?m)^[ \t]*#define M68KEMU_FAULT_STUB\b.*$', intern_t)[0].strip())
+    constants += stub_addresses((bridge / 'm68kemu_chipset.h').read_text())
     for macro in ('M68K_TC_TRAPCODE', 'M68K_TC_TRAPALLOC', 'M68K_DEFAULT_TRAPALLOC'):
         constants.append(re.search(rf'(?m)^#define {macro}\b.*$', offsets_t)[0])
     declarations = shadow_ht.split('/* Field types */', 1)[1].split('struct M68KEmuContext;', 1)[0]

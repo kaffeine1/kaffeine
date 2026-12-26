@@ -31,7 +31,7 @@ struct MsgPort { int unused; };
 struct Process { struct Task pr_Task; BPTR pr_CLI; struct MsgPort pr_MsgPort; const char *pr_Arguments; };
 struct M68KStructLayout { UWORD shadow_type; };
 struct M68KEmuContext {
-    UBYTE *mem; ULONG mem_size,m68k_sysbase,m68k_argptr,m68k_argsize,m68k_proc,seg_start; BOOL low_guard,shadow_full_logged;
+    UBYTE *mem; ULONG mem_size,m68k_sysbase,m68k_argptr,m68k_argsize,m68k_proc,seg_start; BOOL low_guard,stubs_in_rom,shadow_full_logged;
     struct Task *emu_task;
     BOOL main_task_reused;
     struct { struct Task *task; } tasks[1];

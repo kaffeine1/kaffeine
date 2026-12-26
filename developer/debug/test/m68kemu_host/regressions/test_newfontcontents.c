@@ -51,6 +51,7 @@ struct M68KEmuContext {
     BOOL low_guard;
     ULONG font_contents[M68KEMU_MAX_FONTCONTENTS];
     char program_name[32];
+    BOOL stubs_in_rom;
 };
 struct M68KThunkEntry {
     ULONG lvo;
@@ -66,7 +67,7 @@ static struct {
 } native;
 static const struct FontContents fonts[] = { {"a/12", 0x0123, 2, 4}, {"a/23", 0x0234, 8, 0x40} };
 static UBYTE memory[2048];
-static struct M68KEmuContext guest = { memory, sizeof(memory), 1, {0}, "test" };
+static struct M68KEmuContext guest = { memory, sizeof(memory), 1, {0}, "test", 0 };
 static ULONG regs[2] = { 0x1234 };
 static ULONG expected_name_addr = NAME;
 static unsigned failures, allocs, frees, disposals, handle_calls, new_calls, log_calls;

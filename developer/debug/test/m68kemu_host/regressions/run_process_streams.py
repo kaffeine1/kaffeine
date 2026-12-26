@@ -14,6 +14,7 @@ import subprocess  # nosec B404 - this developer test runs a selected compiler
 import tempfile
 
 from run_lock_boundary import file_record
+from stub_addresses import stub_addresses
 
 
 def task_trap_constants(offsets_text, fields):
@@ -56,6 +57,7 @@ def prepare(source, output):
         return source / 'rom/m68kemu' / name
     header = path('m68kemu_intern.h')
     offsets = path('m68kemu_offsets.h')
+    chipset = path('m68kemu_chipset.h')
     shadow = path('m68kemu_shadow.c')
     launch = path('m68kemu_run.c')
     thunks = path('m68kemu_thunks.c')
@@ -156,6 +158,7 @@ def prepare(source, output):
     constants += ['#define API_SELECT_IN ' + selectors[0],
                   '#define API_SELECT_OUT ' + selectors[1],
                   '#define HAVE_PROCESS_FORGET ' + ('1' if has_forget else '0')]
+    constants += stub_addresses(chipset.read_text())
     (output / 'constants.inc').write_text('\n'.join(constants) + '\n')
     (output / 'file-record.inc').write_text(file_record(header))
     registry = ['shadow_register', 'shadow_lookup', 'shadow_remove']
@@ -191,7 +194,7 @@ def prepare(source, output):
     def sha(p):
         return hashlib.sha256(p.read_bytes()).hexdigest()
     record = dict(
-        source_inputs={str(p): sha(p) for p in (header, offsets, shadow, launch, thunks,
+        source_inputs={str(p): sha(p) for p in (header, offsets, chipset, shadow, launch, thunks,
                                                  runtime, layouts, tasks, generated,
                                                  bridge, *native)},
         has_stream_helper=has_helper,

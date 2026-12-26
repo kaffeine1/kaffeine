@@ -28,7 +28,7 @@ struct M68KEmuContext
     BPTR *handles;
     struct M68KFileHandle *files;
     UBYTE handle_lock[M68KEMU_MAX_HANDLES];
-    BOOL low_guard;
+    BOOL low_guard, stubs_in_rom;
     UWORD num_shadows;
     struct { ULONG m68k_addr; APTR native_ptr; UWORD type; } shadow_map[2];
 };

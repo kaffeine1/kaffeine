@@ -1080,13 +1080,14 @@ static unsigned stack_skip_count()
 
 static void test_default_linef_stack_boundary()
 {
-    const ULONG trap_codes[] = {0, M68KEMU_FAULT_STUB, HANDLER_ADDR};
-    for (const ULONG trap : trap_codes)
+    for (unsigned route = 0; route < 3; route++)
     {
         TestEnv env;
         if (!env.ctx)
             continue;
         auto *ctx = env.ctx;
+        const ULONG trap_codes[] = {0, M68KEMU_FAULT_STUB, HANDLER_ADDR};
+        const ULONG trap = trap_codes[route];
         env.init_vectors();
         m68k_ts_main(ctx);
 

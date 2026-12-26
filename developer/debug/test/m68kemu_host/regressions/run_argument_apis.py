@@ -14,6 +14,7 @@ import subprocess  # nosec B404 - this developer test runs a selected compiler
 import tempfile
 
 from run_process_streams import task_trap_constants
+from stub_addresses import stub_addresses
 
 
 def extract_function(path, name):
@@ -112,6 +113,7 @@ def prepare(source, output):
         return source / 'rom/m68kemu' / name
     header = path('m68kemu_intern.h')
     offsets = path('m68kemu_offsets.h')
+    chipset = path('m68kemu_chipset.h')
     manual = path('m68kemu_thunks.c')
     generated = path('m68kemu_thunks_gen.c')
     bridge = path('m68kemu_moira.cpp')
@@ -147,6 +149,7 @@ def prepare(source, output):
                   '#define HAVE_PROCESS_FORGET ' + ('1' if has_forget else '0'),
                   '#define PROCESS_PORT_LAYOUT_CHECKED ' +
                   ('1' if port_layout_checked else '0')]
+    constants += stub_addresses(chipset.read_text())
     (output / 'constants.inc').write_text('\n'.join(constants) + '\n')
     (output / 'api.inc').write_text(body)
     (output / 'accessors.inc').write_text('\n'.join(
@@ -159,7 +162,7 @@ def prepare(source, output):
     second = dispatch.index('for (ULONG j = 0; j < lib->num_gen_thunks; j++)')
     assert first < second and 'return;' in dispatch[first:second]
 
-    write_source_record(output, (header, offsets, manual, generated, bridge, tasks, native, nodes),
+    write_source_record(output, (header, offsets, chipset, manual, generated, bridge, tasks, native, nodes),
                         selected, has_manual, names, lookup, has_forget, lifetime,
                         unchecked_port_layout, port_layout_checked)
 

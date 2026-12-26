@@ -22,7 +22,7 @@ struct Node { struct Node *ln_Succ, *ln_Pred; };
 struct List { int dummy; };
 struct ShadowEntry { ULONG m68k_addr; void *native_ptr; UWORD type; };
 struct M68KEmuContext {
-    UBYTE *mem; ULONG mem_size; BOOL low_guard, trace_calls, trace_end;
+    UBYTE *mem; ULONG mem_size; BOOL low_guard, stubs_in_rom, trace_calls, trace_end;
     struct ShadowEntry shadow_map[8]; UWORD num_shadows;
 };
 

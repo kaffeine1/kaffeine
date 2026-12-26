@@ -177,6 +177,7 @@ struct M68KFakeLibBase { ULONG m68k_addr; };
 
 struct M68KEmuContext {
     UBYTE *mem;
+    BOOL stubs_in_rom;
     ULONG mem_size;
     ULONG heap_start;
     ULONG heap_end;
