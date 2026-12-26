@@ -67,6 +67,8 @@ struct M68KEmuContext {
     unsigned num_shadows;
     ULONG intuition_base;
     ULONG gfx_base;
+    APTR  chips;                /* none here: run_program_view.py has the other case */
+    ULONG screen_view;
 };
 
 struct FakeCpu {

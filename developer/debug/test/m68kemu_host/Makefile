@@ -913,6 +913,18 @@ test-closescreen-refused-sanitize:
 
 .PHONY: test-closescreen-refused test-closescreen-refused-sanitize
 
+# Whose View LoadView(), RemakeDisplay() and RethinkDisplay() load: AROS's, or
+# that of a program with a display of its own.
+test: test-program-view
+
+test-program-view:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_program_view.py" --cc "$(CC)"
+
+test-program-view-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_program_view.py" --cc "$(CC)" --sanitize
+
+.PHONY: test-program-view test-program-view-sanitize
+
 # commodities CreateCxObj object types handed to native code: ordinary fixture in test, sanitizer optional.
 CX_OBJECTS_ARGS ?=
 test: test-cx-objects
