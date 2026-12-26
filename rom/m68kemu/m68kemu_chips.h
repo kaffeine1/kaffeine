@@ -3,8 +3,9 @@
 
     The interface between m68kemu and a library of custom chips: an optional
     library that emulates the Amiga's custom chips and CIAs for one program,
-    in place of m68kemu's own set. CHIPSET.md is its specification. A
-    library includes this file as it is.
+    in place of m68kemu's own set. CHIPSET.md is its specification. The
+    file is installed as <libraries/m68kemu_chips.h>, and a library is built
+    against that.
 */
 #ifndef M68KEMU_CHIPS_H
 #define M68KEMU_CHIPS_H
