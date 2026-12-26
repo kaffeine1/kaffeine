@@ -1968,6 +1968,9 @@ checks cover per-task `tc_UserData`, a callback that waits and resumes,
 nesting restoration, an uncontended reacquire, retirement, and late shadow
 creation after reuse of a native task address. The fixture records writes,
 allocations, and shadow sync calls at the handoff.
+For a program with a library's chips it checks that the task that lets go
+of the lock tells the chips before the lock is free, that the task that
+takes it tells them after, and that a nested hold tells them nothing.
 It also models reuse of the first task's native address and checks that
 the replacement starts with a clear `ThisTask`. Its first lookup publishes
 its own Process, with the original Task and port still translatable by
@@ -3439,11 +3442,13 @@ make -C developer/debug/test/m68kemu_host test-chips-library-sanitize
 ```
 
 The host `test` target runs the ordinary fixture. It uses the selected
-tree's `m68kemu_chips.c` without its one call into the library, the chipset
-module, the interpreter's memory callbacks with the methods that tell the
+tree's `m68kemu_chips.c` without its two calls out of m68kemu, into the
+library and to the host's clock, the chipset module, the interpreter's memory callbacks with the methods that tell the
 chips the time, `m68k_chipset_select()` and the engine's `eng_select()`. The
 fixture is `chipset.library`: it can be absent, answer with any table, and
-its chips record every call with its time and answer the state a check set.
+its chips record every call with its time and answer the state a check set;
+they can request an interrupt at times a check gives, and have a deadline
+that moves. The host's clock is a number a check sets.
 A stand-in for the interpreter's core runs instructions a check writes, with
 the cycles it gives them. It needs Python 3.9+ and a C++20 compiler, and no
 Moira checkout.
@@ -3461,8 +3466,17 @@ after every instruction when they say `follow`; register accesses in the
 middle of an instruction carrying the time of the access; Exec's
 acknowledge and enables arriving as writes to `INTREQ` and `INTENA`, from
 the table and from `AddIntServer`, `RemIntServer` and an unowned audio
-vector; the three wait functions answering that nothing is armed, against
-the same state on m68kemu's own chips; a write into Chip RAM first bringing
+vector; a request that is pending when the program goes to sleep starting
+in its wait, as on m68kemu's own chips; the host's time between the lock
+let go and taken again becoming the program's, with the part of a clock
+kept, a clock that went back, the tenth of a second that is the most of one
+sleep, a host without a clock, and an interrupt in service keeping the rest
+of a sleep for after it; a wait taking the chips through the time slept by
+raster lines or from deadline to deadline, two requests of one sleep served
+as two interrupts, each with its handler's register access and Exec's
+acknowledge at its own time, how long a wait may sleep in each case, and a
+source with no handler or on a vector of the program's own left to the
+running program; a write into Chip RAM first bringing
 the chips to the program's time, at the last byte of it and not past it; a
 failed call stopping the program as a fault with one line and no further
 call, chips that answer another time than the one asked stopping it the
@@ -3471,7 +3485,10 @@ such chips: `jit` refused, `auto` and the rest on the interpreter, the
 engine's library opened only for m68kemu's own chips.
 
 Not covered here: the catch-up before an exception or a library call
-(`prepareException()`).
+(`prepareException()`), and the wait itself (`wait_cycle()` and
+`M68KEmu_ServiceWaitIRQs()`), whose calls into the chipset module the
+fixture makes in their place. That the lock tells the chips is in
+`test-execbase-thistask`.
 
 What a program can then do with 0x100-0x1BF, and that every path through
 m68kemu's code still works from the ROM area, is `t_stubs_in_rom` in

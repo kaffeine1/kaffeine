@@ -110,6 +110,10 @@ static HostTask *current_host_task()
 
 extern "C" {
 
+/* No program of this fixture has a library's chips. */
+void m68k_chips_asleep(struct M68KEmuContext *) { std::abort(); }
+void m68k_chips_awake(struct M68KEmuContext *) { std::abort(); }
+
 ULONG M68KEmu_OpenLibrary(struct M68KEmuContext *, const char *) { return 0; }
 ULONG M68KEmu_LoadM68KLibrary(struct M68KEmuContext *, const char *, ULONG) { return 0; }
 

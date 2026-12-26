@@ -5,8 +5,9 @@
     interface of m68kemu_chips.h, which CHIPSET.md specifies. The library
     is opened for the program that asked for it by name in M68KEMU_CHIPSET,
     is lent the low part of the program's memory as Chip RAM, and is told
-    the program's time. Interrupt delivery stays with m68kemu, which reads
-    the chips' INTENA and INTREQ after every call.
+    the program's time: the cycles of its CPU, and the host's time while
+    all of its tasks sleep. Interrupt delivery stays with m68kemu, which
+    reads the chips' INTENA and INTREQ after every call.
 */
 #include <aros/libcall.h>
 #include <exec/memory.h>
@@ -25,6 +26,11 @@ const struct M68KChipsOps *m68k_chips_table(struct Library *base)
         struct Library *, base, 5, M68KChips);
 }
 
+UQUAD m68k_chips_host_clock(struct M68KEmuContext *ctx, ULONG *hz)
+{
+    return m68k_chipset_eclock(ctx, hz);
+}
+
 /* CPU cycles in one of the chips' clocks: a 68000 on a colour clock twice
    as slow as its own. Moira counts the cycles of the CPU it plays, so this
    is the rate at which the program's time passes and no claim about the
@@ -38,6 +44,18 @@ const struct M68KChipsOps *m68k_chips_table(struct Library *base)
 #define CHIPS_INTREQ 0x09C
 #define CHIPS_DMACON 0x096
 
+/* The time the program sleeps passes for the chips in steps of a raster
+   line of a PAL display when they cannot tell their deadline. */
+#define CHIPS_LINES_PER_SECOND 15625
+/* What a sleep leaves for the chips to go through is at most this part of
+   a second: the rest was no time of the program's. */
+#define CHIPS_SLEEP_PART 10
+/* How long a wait sleeps before it looks at the chips: when nothing of
+   theirs can interrupt it, and when something can and they cannot tell
+   their deadline. */
+#define CHIPS_SLEEP_US  20000
+#define CHIPS_FOLLOW_US 1000
+
 struct M68KChips
 {
     struct Library *base;
@@ -46,6 +64,13 @@ struct M68KChips
     struct M68KChipsHost host;
     struct M68KChipsState state;        /* after the last call */
     UQUAD   cpu_time;                   /* the program's time: state.time may be behind it */
+    UQUAD   idle;                       /* time the program slept that is not in cpu_time yet */
+    UQUAD   asleep_at;                  /* the host's clock when the program's lock was let go */
+    UQUAD   slept;                      /* what of a sleep is not a whole clock yet, in host_hz parts */
+    ULONG   clock_hz;                   /* the chips' unit */
+    ULONG   line;                       /* a raster line in it */
+    ULONG   host_hz;                    /* the host's clock; 0: there is none, and no time passes in a sleep */
+    BOOL    asleep;                     /* no task of the program holds its lock */
     UBYTE   cycles;                     /* CPU cycles that are not a whole clock yet */
     BOOL    failed;
     char    name[32];
@@ -100,10 +125,7 @@ static void chips_taken(struct M68KEmuContext *ctx, LONG status)
         m68k_program_stop(ctx, FALSE);
 }
 
-/* The chips lag behind the program for as long as it cannot notice. Bring
-   them to its time: before its memory is written behind their back, and
-   before their requests are looked at. */
-static void chips_reach(struct M68KEmuContext *ctx)
+static void chips_advance(struct M68KEmuContext *ctx)
 {
     struct M68KChips *c = ctx->chips;
 
@@ -112,17 +134,124 @@ static void chips_reach(struct M68KEmuContext *ctx)
     chips_taken(ctx, c->ops->advance(c->chips, c->cpu_time, &c->state));
 }
 
+/* While no task of the program holds its lock, all of them sleep in native
+   calls and the program's time is the host's. The task that lets go of the
+   lock notes the host's clock, the task that takes it counts what passed. */
+void m68k_chips_asleep(struct M68KEmuContext *ctx)
+{
+    struct M68KChips *c = ctx->chips;
+    ULONG hz;
+
+    if (!c->host_hz || c->failed)
+        return;
+    c->asleep_at = m68k_chips_host_clock(ctx, &hz);
+    c->asleep = TRUE;
+}
+
+void m68k_chips_awake(struct M68KEmuContext *ctx)
+{
+    struct M68KChips *c = ctx->chips;
+    const UQUAD most = c->clock_hz / CHIPS_SLEEP_PART;
+    UQUAD now, ticks;
+    ULONG hz;
+
+    if (!c->asleep)
+        return;
+    c->asleep = FALSE;
+    now = m68k_chips_host_clock(ctx, &hz);
+    ticks = now > c->asleep_at ? now - c->asleep_at : 0;
+    if (ticks > c->host_hz)             /* over the most that is kept, whatever the two rates */
+        ticks = c->host_hz;
+    ticks = ticks * c->clock_hz + c->slept;
+    c->slept = ticks % c->host_hz;
+    c->idle += ticks / c->host_hz;
+    if (c->idle > most)
+    {
+        c->idle = most;
+        c->slept = 0;
+    }
+}
+
+/* The program is running again: what it slept, and the chips have not gone
+   through in its wait, has passed. Not while an interrupt that a wait
+   started is served: its handlers run at the time of their request. */
+static void chips_slept(struct M68KEmuContext *ctx)
+{
+    struct M68KChips *c = ctx->chips;
+
+    if (c->idle && !ctx->chipset.irq_active)
+    {
+        c->cpu_time += c->idle;
+        c->idle = 0;
+    }
+}
+
+/* The chips lag behind the program for as long as it cannot notice. Bring
+   them to its time: before its memory is written behind their back, and
+   before their requests are looked at. */
+static void chips_reach(struct M68KEmuContext *ctx)
+{
+    chips_slept(ctx);
+    chips_advance(ctx);
+}
+
+/* The wait of a sleeping program lets the time it slept pass for the chips
+   in steps that no request can hide in: to their deadline, or by a raster
+   line when they cannot tell it. It stops at the first step that brought a
+   new request of an armed source. */
+static BOOL chips_idle(struct M68KEmuContext *ctx, UWORD armed)
+{
+    struct M68KChips *c = ctx->chips;
+
+    while (c->idle && !c->failed && !c->state.stop)
+    {
+        const UWORD before = ctx->chipset.intreq;
+        UQUAD step = c->line;
+
+        if (!c->state.follow && c->state.deadline > c->cpu_time)
+            step = c->state.deadline - c->cpu_time;
+        if (step > c->idle)
+            step = c->idle;
+        c->idle -= step;
+        c->cpu_time += step;
+        chips_advance(ctx);
+        if (ctx->chipset.intreq & ~before & armed)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static ULONG chips_sleep_us(struct M68KEmuContext *ctx, UWORD armed)
+{
+    struct M68KChips *c = ctx->chips;
+    UQUAD left;
+
+    if (c->failed || !c->host_hz)
+        return 0xFFFFFFFFu;
+    if (c->idle)
+        return 0;
+    if (!armed)
+        return CHIPS_SLEEP_US;
+    if (c->state.follow)
+        return CHIPS_FOLLOW_US;
+    left = c->state.deadline > c->cpu_time ? c->state.deadline - c->cpu_time : 0;
+    if (left >= c->clock_hz / (1000000 / CHIPS_SLEEP_US))
+        return CHIPS_SLEEP_US;
+    return (ULONG)(left * 1000000 / c->clock_hz) + 1;
+}
+
 static void chips_cycles(struct M68KEmuContext *ctx, UQUAD cycles)
 {
     struct M68KChips *c = ctx->chips;
 
     if (c->failed)
         return;
+    chips_slept(ctx);
     cycles += c->cycles;
     c->cycles = cycles % CHIPS_CYCLES_PER_CLOCK;
     c->cpu_time += cycles / CHIPS_CYCLES_PER_CLOCK;
     if (c->state.follow || c->cpu_time >= c->state.deadline)
-        chips_reach(ctx);
+        chips_advance(ctx);
     else
         ctx->chipset_behind = c->state.time < c->cpu_time;
 }
@@ -134,6 +263,7 @@ static ULONG chips_get(struct M68KEmuContext *ctx, ULONG addr, ULONG size)
 
     if (c->failed)
         return 0;
+    chips_slept(ctx);
     chips_taken(ctx, c->ops->read(c->chips, c->cpu_time, addr, size, &value, &c->state));
     return c->failed ? 0 : value;
 }
@@ -142,8 +272,10 @@ static void chips_put(struct M68KEmuContext *ctx, ULONG addr, ULONG size, ULONG 
 {
     struct M68KChips *c = ctx->chips;
 
-    if (!c->failed)
-        chips_taken(ctx, c->ops->write(c->chips, c->cpu_time, addr, size, value, &c->state));
+    if (c->failed)
+        return;
+    chips_slept(ctx);
+    chips_taken(ctx, c->ops->write(c->chips, c->cpu_time, addr, size, value, &c->state));
 }
 
 static BOOL chips_read8(struct M68KEmuContext *ctx, ULONG addr, ULONG pc, UBYTE *value)
@@ -226,6 +358,8 @@ static const struct M68KChipsetBus chips_bus =
     .ack = chips_ack,
     .enable = chips_enable,
     .cycles = chips_cycles,
+    .idle = chips_idle,
+    .sleep_us = chips_sleep_us,
     .parked = FALSE
 };
 
@@ -267,6 +401,11 @@ static const char *chips_open(struct M68KEmuContext *ctx, struct M68KChips *c)
     ram->avail = ram->end - ram->start;
     m68k_write32(ctx, ram->free + FB_SIZE, ram->avail);
     ctx->chipset_ram = opened.ram_size;
+    c->clock_hz = opened.clock_hz;
+    c->line = opened.clock_hz / CHIPS_LINES_PER_SECOND;
+    if (!c->line)
+        c->line = 1;
+    m68k_chips_host_clock(ctx, &c->host_hz);
     return NULL;
 }
 

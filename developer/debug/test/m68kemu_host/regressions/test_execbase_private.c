@@ -42,12 +42,16 @@ struct M68KEmuContext
     struct Task *eng_caller;
     struct M68KEngWaiter *eng_waiters;
     struct M68KGil gil;
+    void *chips;            /* no library's chips: the lock tells nobody */
     ULONG pubports[16];     /* the program's AddPort()ed ports: none here */
     struct { ULONG base; } *m68klibs; /* no guest libraries in this fixture */
     UWORD num_m68klibs;
     UWORD num_shadows;
     struct { ULONG m68k_addr; void *native_ptr; UWORD type; UBYTE exec_task; } shadow_map[1];
 };
+
+static void m68k_chips_asleep(struct M68KEmuContext *ctx) { (void)ctx; abort(); }
+static void m68k_chips_awake(struct M68KEmuContext *ctx) { (void)ctx; abort(); }
 struct TestCPU { ULONG d[8], a[8]; };
 #define THUNK_A(n) (((struct TestCPU *)cpu)->a[n])
 #define THUNK_D(n) (((struct TestCPU *)cpu)->d[n])

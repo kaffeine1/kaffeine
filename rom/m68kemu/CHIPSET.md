@@ -116,7 +116,8 @@ them, in `state.time`.
 The program's time is m68kemu's to say. The interpreter counts CPU cycles
 and takes two of them for one unit: the rate of a 68000 on a colour clock,
 with no claim about how long one instruction of the CPU Moira plays would
-take on that machine.
+take on that machine. While all tasks of the program sleep, its time is the
+host's (below).
 
 The chips may lag behind the program for as long as the program cannot tell.
 After every call they say until when that is: `state.deadline`, the first
@@ -139,10 +140,25 @@ no longer the program's (section 3), with the reason `the chips are not at
 the program's time`. A time never goes back; `M68KCHIPS_ERR_TIME` answers
 one that does.
 
-While the program waits in a native call (`Wait`, `Delay`, a slow library
-function), no time passes for the chips: they stand still. A program that
-sleeps until one of its interrupt servers signals it does not wake. This is
-the main limit of version 1.
+While every task of the program sleeps in a native call, none of them holds
+the program's lock, and the program's time is the host's: what the host's
+clock counts from the task that lets go of the lock to the task that takes
+it again is added to the program's time, in the chips' unit. Of one sleep
+at most a tenth of a second is added: more than that, with nobody taking
+the chips through it, was no time of the program's. A native call that does
+not sleep adds nothing, and the chips stand still for it. On a host without
+a clock (no `timer.device`) no sleep adds anything.
+
+The waits m68kemu makes for the program (`Wait`, `WaitPort`, `Delay`,
+`WaitIO`, a packet sent to a handler) take the chips through that time
+while it passes. Such a wait sleeps 20 ms at a time at most. When a source
+of the chips can interrupt it (section 7) it sleeps until their deadline,
+or 1 ms when they say `follow`. After each sleep it advances the chips
+through the time slept in steps no request can hide in: from deadline to
+deadline, or by a raster line of a PAL display (1/15625 s) while `follow`
+is set. A native call that sleeps in another way leaves its time to the
+program's next instruction, which finds the chips that much later, in one
+step.
 
 Only the interpreter counts cycles. A program with a library's chips runs on
 it: `M68KEMU_CPU=auto` says so in its line, `M68KEMU_CPU=jit` is refused
@@ -178,8 +194,16 @@ What Exec does to the two registers on a real machine m68kemu does through
   last server clears it;
 - an audio request that nobody of the program takes is cleared in both.
 
-No interrupt of the chips starts while the program waits in a native call
-(section 5).
+While the program waits (section 5), a request is served where it came up.
+The wait stops the chips at the step that brought the request, runs the
+program's handlers on the waiting task as Exec would, and then goes on with
+the rest of the time slept: two requests of one source in one sleep are two
+interrupts, each at its own time. This is for a source that is enabled, has
+a server or a handler of the program, and is on a level whose vector is
+Exec's and above the interrupt mask of the waiting task, with interrupts
+not disabled. A level whose vector the program has replaced is not served
+in a wait: its request stays for the program's next instruction after the
+call, and requests of one source that came up in between are one.
 
 ## 8. The end of the program
 
@@ -207,7 +231,7 @@ the program writes to them.
 ## 10. Scope
 
 Version 1 is the interpreter, with the limits above. Not in it, and the
-next steps in this order: time that passes while the program waits in a
-native call, with the chips' interrupts served there; the engine, with the
-program's time counted in instructions and the budget of a run taken from
-the deadline; a rate of the program's time that can be set.
+next steps in this order: the engine, with the program's time counted in
+instructions and the budget of a run taken from the deadline; a rate of the
+program's time that can be set; the time of native calls that do not sleep;
+a program's own autovectors served while it waits.

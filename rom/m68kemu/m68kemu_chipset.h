@@ -179,7 +179,16 @@ struct M68KChipsetBus
     /* CPU cycles the program has run, for a set that keeps the program's
        time. NULL for a set on the host's clock. */
     void  (*cycles)(struct M68KEmuContext *ctx, UQUAD cycles);
-    /* Its requests are served while the program waits in a native call. */
+    /* For a set that keeps the program's time, the time the program slept
+       in native calls. idle() lets it pass for the chips as far as the
+       first new request among the armed sources: TRUE when it stopped at
+       one, FALSE when none of that time is left. sleep_us() is how long a
+       wait may sleep before the chips are to be looked at, 0xFFFFFFFF for
+       no limit. Both NULL for a set on the host's clock. */
+    BOOL  (*idle)(struct M68KEmuContext *ctx, UWORD armed);
+    ULONG (*sleep_us)(struct M68KEmuContext *ctx, UWORD armed);
+    /* It runs on the host's clock: a waiting program is served from the
+       native sources of m68kemu_chipset.c. */
     BOOL  parked;
 };
 
@@ -221,6 +230,16 @@ LONG  m68k_chipset_select(struct M68KEmuContext *ctx);
 struct M68KChipsOps;
 LONG  m68k_chips_select(struct M68KEmuContext *ctx, const char *name);
 const struct M68KChipsOps *m68k_chips_table(struct Library *base);
+/* The program's lock is let go by the task that held it, and taken again:
+   between the two no task of the program runs, and that time is the
+   host's. Called with the lock held, for a program with a library's chips. */
+void  m68k_chips_asleep(struct M68KEmuContext *ctx);
+void  m68k_chips_awake(struct M68KEmuContext *ctx);
+/* The host's clock, and in hz how many of its ticks are a second: none
+   when there is no such clock. The first is for the library's chips, the
+   second is where m68kemu_chipset.c reads it. */
+UQUAD m68k_chips_host_clock(struct M68KEmuContext *ctx, ULONG *hz);
+UQUAD m68k_chipset_eclock(struct M68KEmuContext *ctx, ULONG *hz);
 
 /* Read DOS settings before queueing a Workbench startup message. */
 void  m68k_chipset_settings(struct M68KEmuContext *ctx);

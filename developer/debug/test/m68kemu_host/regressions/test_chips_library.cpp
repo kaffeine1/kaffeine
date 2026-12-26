@@ -139,6 +139,12 @@ struct FakeChips
     long long astray = 0;       /* or this far from it */
     ULONG read_value = 0;
     const UBYTE *watch = nullptr;
+    /* Chips with requests of their own: `request` comes up at each of these
+       times, stays until a write to INTREQ clears it, and their deadline is
+       the next multiple of `period`. */
+    std::vector<UQUAD> requests;
+    UWORD request = 0;
+    UQUAD period = 0;
 };
 
 static FakeChips fake;
@@ -147,8 +153,15 @@ static int fake_handle;
 static void fake_answer(char op, UQUAD time, ULONG addr, ULONG size, ULONG value, M68KChipsState *state)
 {
     fake.calls.push_back({op, time, addr, size, value, static_cast<UBYTE>(fake.watch ? *fake.watch : 0)});
+    while (!fake.requests.empty() && time >= fake.requests.front())
+    {
+        fake.next.intreq |= fake.request;
+        fake.requests.erase(fake.requests.begin());
+    }
     *state = fake.next;
     state->time = time + fake.astray;
+    if (fake.period)
+        state->deadline = (time / fake.period + 1) * fake.period;
 }
 
 static LONG fake_open(const M68KChipsHost *host, CONST_STRPTR name, M68KChipsOpened *opened,
@@ -196,7 +209,11 @@ static LONG fake_write(APTR chips, UQUAD time, ULONG addr, ULONG size, ULONG val
     if (chips != &fake_handle)
         std::abort();
     if (fake.status == M68KCHIPS_OK)
+    {
+        if (fake.request && addr == 0xDFF09C && size == 2 && !(value & 0x8000))
+            fake.next.intreq &= ~value;
         fake_answer('w', time, addr, size, value, state);
+    }
     return fake.status;
 }
 
@@ -208,6 +225,16 @@ extern "C" const struct M68KChipsOps *m68k_chips_table(struct Library *base)
     if (base != &fake_library)
         std::abort();
     return fake_table;
+}
+
+/* The host's clock, which a check sets: microseconds, unless it has none. */
+static UQUAD host_now;
+static ULONG host_hz;
+
+extern "C" UQUAD m68k_chips_host_clock(struct M68KEmuContext *, ULONG *hz)
+{
+    *hz = host_hz;
+    return host_now;
 }
 
 /* What the chips' DMA reports reaches the engine. */
@@ -325,6 +352,8 @@ static void fixture_reset()
     invalidations = 0;
     engine_opens = 0;
     program_log.clear();
+    host_now = 5000;
+    host_hz = 1000000;
 }
 
 /* A request that cannot be met: the program is not run, and nothing is left open. */
@@ -682,7 +711,8 @@ static void test_exec_side()
     m68k_chipset_close(program.get());
 }
 
-/* The chips stand still while the program waits in a native call. */
+/* A request that is there when the program goes to sleep starts in its
+   wait, whichever chips made it. */
 static void test_waits(bool library)
 {
     Program program;
@@ -703,24 +733,242 @@ static void test_waits(bool library)
     program.ram[(24 + 3) * 4 + 3] = M68KEMU_IRQ_STUB & 0xFF;
     program->chipset.intena = INTF_INTEN | INTF_VERTB;
     program->chipset.intreq = INTF_VERTB;
+    check(library ? "a pending request of the library's chips lets no wait sleep"
+                  : "a pending request of m68kemu's own chips lets no wait sleep",
+          m68k_chipset_wait_us(program.get(), 0, 0) == 0);
+    check("it is a source to wait for", m68k_chipset_wait_source(program.get(), 0, 0));
+    check("and its interrupt starts in the wait",
+          m68k_chipset_wait_irq(program.get(), 0, 0) == 3 && program->chipset.irq_active == (1U << 3));
     if (library)
-    {
-        check("no wait is armed by the library's chips",
-              m68k_chipset_wait_us(program.get(), 0, 0) == 0xFFFFFFFFu);
-        check("no source of theirs is waited for", !m68k_chipset_wait_source(program.get(), 0, 0));
-        check("no interrupt of theirs starts in a wait",
-              m68k_chipset_wait_irq(program.get(), 0, 0) == 0 && !program->chipset.irq_active);
-    }
-    else
-    {
-        check("the same state arms a wait on m68kemu's own chips",
-              m68k_chipset_wait_us(program.get(), 0, 0) == 0);
-        check("has a source to wait for", m68k_chipset_wait_source(program.get(), 0, 0));
-        check("and starts the interrupt in the wait",
-              m68k_chipset_wait_irq(program.get(), 0, 0) == 3 && program->chipset.irq_active == (1U << 3));
-    }
+        check("with no call to chips that are at the program's time",
+              fake.calls.size() == 1 && call_is(0, 'w', 0, 0xDFF09A, 2, 0x8020));
     m68k_chipset_rem_int_server(program.get(), INTB_VERTB, server);
     m68k_chipset_close(program.get());
+}
+
+#define CLOCK_HZ 3546895u
+#define LINE     (CLOCK_HZ / 15625)
+
+/* The program sleeps: its lock is let go, and taken again that much later. */
+static void sleep_for(Program &program, long long us)
+{
+    m68k_chips_asleep(program.get());
+    host_now += us;
+    m68k_chips_awake(program.get());
+}
+
+static bool read_is_at(Program &program, UQUAD time)
+{
+    fake.calls.clear();
+    m68k_chipset_bus(program.get())->read16(program.get(), 0x01E);
+    return fake.calls.size() == 1 && call_is(0, 'r', time, 0xDFF01E, 2);
+}
+
+/* The time all tasks of the program sleep is the host's, and the program's. */
+static void test_sleep()
+{
+    Program program;
+    AROSMoira cpu(program.get());
+
+    fixture_reset();
+    m68k_chipset_select(program.get());
+    sleep_for(program, 20000);
+    check("a sleep alone asks the chips nothing", fake.calls.empty());
+    cpu.tail = 2;
+    cpu.execute();
+    check("the next instruction is 20 ms later, in the chips' clocks, and one clock of its own",
+          fake.calls.size() == 1 && call_is(0, 'a', 70938));
+    sleep_for(program, 1);
+    check("a microsecond is three and a half clocks: four with what the first sleep left",
+          read_is_at(program, 70942));
+    sleep_for(program, 1);
+    check("and three the next time", read_is_at(program, 70945));
+    host_now += 1000;
+    m68k_chips_awake(program.get());
+    check("time in which a task held the lock is not counted again", read_is_at(program, 70945));
+    sleep_for(program, -5);
+    check("a host clock that went back is no time", read_is_at(program, 70945));
+    sleep_for(program, 10000000);
+    check("of a long sleep a tenth of a second is the program's", read_is_at(program, 70945 + CLOCK_HZ / 10));
+
+    /* an interrupt in service keeps the rest of a sleep for after it */
+    sleep_for(program, 1000);
+    program->chipset.irq_active = 1U << 3;
+    check("a handler that a wait started runs at the time of its request",
+          read_is_at(program, 70945 + CLOCK_HZ / 10));
+    fake.calls.clear();
+    cpu.execute();
+    check("and so do its instructions", fake.calls.size() == 1 && call_is(0, 'a', 70946 + CLOCK_HZ / 10));
+    program->chipset.irq_active = 0;
+    check("the rest of the sleep passes after it", read_is_at(program, 70946 + CLOCK_HZ / 10 + 3546));
+
+    /* every way of the program to its chips finds them after the sleep */
+    sleep_for(program, 100);
+    fake.calls.clear();
+    m68k_chipset_bus(program.get())->ack(program.get(), 0x0008);
+    check("a write of Exec's after a sleep is at the later time",
+          fake.calls.size() == 1 && call_is(0, 'w', 70946 + CLOCK_HZ / 10 + 3546 + 355, 0xDFF09C, 2, 0x0008));
+    sleep_for(program, 100);
+    fake.calls.clear();
+    m68k_chipset_bus(program.get())->clock(program.get());
+    check("and so is a look at their requests",
+          fake.calls.size() == 1 && call_is(0, 'a', 70946 + CLOCK_HZ / 10 + 3546 + 710));
+    m68k_chipset_close(program.get());
+
+    /* a host without a clock: version 1, the chips stand still */
+    fixture_reset();
+    host_hz = 0;
+    {
+        Program still;
+
+        m68k_chipset_select(still.get());
+        sleep_for(still, 20000);
+        check("without a host clock a sleep is no time", read_is_at(still, 0));
+        check("and no wait is timed for the chips", m68k_chipset_wait_us(still.get(), 0, 0) == 0xFFFFFFFFu);
+        m68k_chipset_close(still.get());
+    }
+}
+
+/* A program with a vertical blank server, asleep with the level 3 vector as
+   given: Exec's, or its own. */
+static void sleeper(Program &program, bool server, ULONG vector)
+{
+    struct M68KEmuContext *ctx = program.get();
+    const ULONG node = 0x20000;
+
+    fake.next.intena = 0x4020;
+    fake.request = 0x0020;
+    m68k_chipset_select(ctx);
+    if (server)
+    {
+        program.ram[node + IRQ_NODE_PRI] = 0;
+        m68k_write32(ctx, node + IRQ_IS_CODE, 0x30000);
+        m68k_chipset_add_int_server(ctx, INTB_VERTB, node);
+    }
+    m68k_write32(ctx, (24 + 3) * 4, vector ? vector : M68KEMU_IRQ_STUB);
+    fake.calls.clear();
+}
+
+/* The server chain of a level a wait started, to its end */
+static bool serve(Program &program, UQUAD time)
+{
+    struct M68KEmuContext *ctx = program.get();
+    struct M68KIrqCall call;
+    bool ok = m68k_chipset_irq_next(ctx, 3, 0, &call) && call.code == 0x30000;
+
+    ok = ok && read_is_at(program, time);
+    fake.calls.clear();
+    ok = ok && !m68k_chipset_irq_next(ctx, 3, 0, &call) && !ctx->chipset.irq_active;
+    return ok && !fake.calls.empty() && call_is(fake.calls.size() - 1, 'w', time, 0xDFF09C, 2, 0x0020);
+}
+
+/* In a wait the chips go through the time the program slept, and their
+   requests are served where they came up. */
+static void test_sleep_served()
+{
+    {
+        Program program;
+        struct M68KEmuContext *ctx = program.get();
+
+        fixture_reset();
+        fake.next.follow = 1;
+        sleeper(program, true, 0);
+        check("chips that cannot tell their deadline are looked at every millisecond",
+              m68k_chipset_wait_us(ctx, 0, 0) == 1000 && m68k_chipset_wait_source(ctx, 0, 0));
+        fake.requests = {1000, 3000};
+        sleep_for(program, 1000);
+        check("time that was slept is due at once", m68k_chipset_wait_us(ctx, 0, 0) == 0);
+        check("the wait takes the chips line by line to the first request",
+              m68k_chipset_wait_irq(ctx, 0, 0) == 3 && ctx->chipset.irq_active == (1U << 3) &&
+              fake.calls.size() == 5 && call_is(0, 'a', LINE) && call_is(4, 'a', 5 * LINE));
+        check("its server runs there and Exec acknowledges it there", serve(program, 5 * LINE));
+        fake.calls.clear();
+        check("the second request of the same sleep is a second interrupt",
+              m68k_chipset_wait_irq_next(ctx, 0, 0) == 3 && fake.calls.size() == 9 &&
+              call_is(8, 'a', 14 * LINE));
+        check("served at its own time", serve(program, 14 * LINE));
+        fake.calls.clear();
+        check("then the rest of the sleep passes and nothing starts",
+              m68k_chipset_wait_irq_next(ctx, 0, 0) == 0 && !ctx->chipset.irq_active &&
+              fake.calls.size() == 2 && call_is(0, 'a', 15 * LINE) && call_is(1, 'a', 3546));
+        check("and the wait may sleep again", m68k_chipset_wait_us(ctx, 0, 0) == 1000);
+        ctx->chipset.intena = 0x0020;
+        check("with the master enable off nothing of the chips can interrupt a wait",
+              m68k_chipset_wait_us(ctx, 0, 0) == 20000 && !m68k_chipset_wait_source(ctx, 0, 0));
+        ctx->chipset.intena = 0x4020;
+        ctx->disable = 1;
+        check("nor with interrupts disabled",
+              m68k_chipset_wait_us(ctx, 0, 0) == 20000 && !m68k_chipset_wait_source(ctx, 0, 0));
+        ctx->disable = 0;
+        m68k_chipset_close(ctx);
+    }
+    {
+        Program program;
+        struct M68KEmuContext *ctx = program.get();
+
+        fixture_reset();
+        fake.period = 1000;
+        sleeper(program, true, 0);
+        check("chips that tell their deadline are looked at then: 1000 clocks are 282 microseconds",
+              m68k_chipset_wait_us(ctx, 0, 0) == 282);
+        fake.requests = {2500};
+        sleep_for(program, 1000);
+        check("and the wait takes them from deadline to deadline",
+              m68k_chipset_wait_irq(ctx, 0, 0) == 3 && fake.calls.size() == 3 &&
+              call_is(0, 'a', 1000) && call_is(1, 'a', 2000) && call_is(2, 'a', 3000));
+        check("to the request, which is served", serve(program, 3000));
+        fake.calls.clear();
+        check("the rest of the sleep ends before their next deadline: one step",
+              m68k_chipset_wait_irq_next(ctx, 0, 0) == 0 && fake.calls.size() == 1 &&
+              call_is(0, 'a', 3546));
+        check("the wait sleeps what is left to that deadline: 454 clocks are 128 microseconds",
+              m68k_chipset_wait_us(ctx, 0, 0) == 128);
+        fake.period = 10000000;
+        sleep_for(program, 100);
+        fake.calls.clear();
+        check("a short sleep passes in one step, with the part of a clock the first one left",
+              m68k_chipset_wait_irq_next(ctx, 0, 0) == 0 && fake.calls.size() == 1 &&
+              call_is(0, 'a', 3546 + 355));
+        check("the wait of chips with a far deadline sleeps a frame at most",
+              m68k_chipset_wait_us(ctx, 0, 0) == 20000);
+        m68k_chipset_close(ctx);
+    }
+    {
+        Program program;
+        struct M68KEmuContext *ctx = program.get();
+
+        fixture_reset();
+        fake.next.follow = 1;
+        sleeper(program, false, 0);
+        check("with no handler of the program a wait sleeps a frame at most",
+              m68k_chipset_wait_us(ctx, 0, 0) == 20000 && !m68k_chipset_wait_source(ctx, 0, 0));
+        fake.requests = {500};
+        sleep_for(program, 1000);
+        check("the chips go through the sleep all the same",
+              m68k_chipset_wait_irq(ctx, 0, 0) == 0 && !ctx->chipset.irq_active &&
+              fake.calls.size() == 16 && call_is(15, 'a', 3546));
+        check("and their request is left to the running program", (ctx->chipset.intreq & 0x0020) != 0);
+        m68k_chipset_close(ctx);
+    }
+    {
+        Program program;
+        struct M68KEmuContext *ctx = program.get();
+
+        fixture_reset();
+        fake.next.follow = 1;
+        sleeper(program, true, 0x40000);
+        check("a level whose vector is the program's own arms no wait",
+              m68k_chipset_wait_us(ctx, 0, 0) == 20000 && !m68k_chipset_wait_source(ctx, 0, 0));
+        fake.requests = {500};
+        sleep_for(program, 1000);
+        check("no interrupt of it starts in one",
+              m68k_chipset_wait_irq(ctx, 0, 0) == 0 && !ctx->chipset.irq_active && call_is(15, 'a', 3546));
+        check("nor in the next wait, where it is pending from the start",
+              (ctx->chipset.intreq & 0x0020) && m68k_chipset_wait_irq(ctx, 0, 0) == 0 &&
+              !ctx->chipset.irq_active);
+        check("the program takes it when it runs again", m68k_chipset_poll_irq(ctx, FALSE, 0) == 3);
+        m68k_chipset_close(ctx);
+    }
 }
 
 /* The chips' DMA reads what was in memory until the program's time. */
@@ -883,6 +1131,8 @@ int main()
     test_exec_side();
     test_waits(true);
     test_waits(false);
+    test_sleep();
+    test_sleep_served();
     test_memory();
     test_failure();
     test_astray(-1);

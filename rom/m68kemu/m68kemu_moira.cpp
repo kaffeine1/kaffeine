@@ -2307,7 +2307,10 @@ void M68KEmu_ServiceWaitIRQs(struct M68KEmuContext *ctx, void *cpu)
        this task's nested CPU with the IRQ's supervisor IPL. As in Exec,
        a server claims the chain by returning with the Z flag clear. */
     const UWORD zero_flag = 1U << 2;
-    for (unsigned n = 0; n < 4 && !ctx->faulted && !m68k_task_removed(ctx); n++)
+    /* Chips that keep the program's time are taken through the time it
+       slept by these calls, one request at a time: more of them fit. */
+    const unsigned rounds = m68k_chipset_bus(ctx)->idle ? 64 : 4;
+    for (unsigned n = 0; n < rounds && !ctx->faulted && !m68k_task_removed(ctx); n++)
     {
         unsigned level = (n == 0) ? m68k_chipset_wait_irq(ctx, vbr, ipl)
                                   : m68k_chipset_wait_irq_next(ctx, vbr, ipl);

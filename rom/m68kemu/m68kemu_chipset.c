@@ -389,6 +389,15 @@ static UQUAD vbl_clock(struct M68KChipset *chip)
     return now;
 }
 
+UQUAD m68k_chipset_eclock(struct M68KEmuContext *ctx, ULONG *hz)
+{
+    struct M68KChipset *chip = &ctx->chipset;
+    UQUAD now = vbl_clock(chip);
+
+    *hz = chip->vbl_timerio ? chip->vbl_efreq : 0;
+    return now;
+}
+
 /* Round the next boundary up to the first observable E tick. */
 static ULONG vbl_period(const struct M68KChipset *chip)
 {
@@ -2660,10 +2669,52 @@ unsigned m68k_chipset_wait_irq(struct M68KEmuContext *ctx, ULONG vbr, unsigned i
     return m68k_chipset_wait_irq_next(ctx, vbr, ipl);
 }
 
+/* The sources a waiting program can be interrupted by: enabled, with a
+   handler of the program, on a level whose vector is Exec's. */
+static UWORD wait_armed(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
+{
+    const struct M68KChipset *chip = &ctx->chipset;
+    UWORD armed = 0;
+
+    if (ctx->disable || !(chip->intena & INTF_INTEN))
+        return 0;
+    for (unsigned level = 1; level <= M68KEMU_IRQ_LEVELS; level++)
+        if (wait_owns_level(ctx, level, vbr, ipl))
+            armed |= chip->intena & irq_level_mask[level];
+    return irq_owned(chip, armed);
+}
+
+/* Chips that keep the program's time go through the time the program
+   slept, and stop where one of the armed sources requests: its handlers
+   run there, on the waiting task, before the rest of that time passes. */
+static unsigned timed_wait_irq(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
+{
+    const struct M68KChipsetBus *bus = m68k_chipset_bus(ctx);
+    UWORD armed;
+
+    if (!bus->idle)
+        return 0;
+    armed = wait_armed(ctx, vbr, ipl);
+    do
+    {
+        UWORD pending = irq_eligible(ctx) & armed;
+        unsigned level = custom_irq_level(pending);
+
+        if (level)
+        {
+            if (irq_deferred(ctx))
+                return 0;
+            irq_start(ctx, level, pending & irq_level_mask[level]);
+            return level;
+        }
+    } while (bus->idle(ctx, armed));
+    return 0;
+}
+
 unsigned m68k_chipset_wait_irq_next(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
 {
     if (!m68k_chipset_bus(ctx)->parked)
-        return 0;
+        return timed_wait_irq(ctx, vbr, ipl);
     cia_sync(ctx);
     if (vbl_wait_owns(ctx, vbr, ipl))
         poll_vblank(ctx);
@@ -2707,7 +2758,9 @@ BOOL m68k_chipset_wait_source(struct M68KEmuContext *ctx, ULONG vbr, unsigned ip
     const struct M68KChipset *chip = &ctx->chipset;
     const struct M68KPaula *p = chip->paula;
 
-    if (ctx->disable || !(chip->intena & INTF_INTEN) || !m68k_chipset_bus(ctx)->parked)
+    if (!m68k_chipset_bus(ctx)->parked)
+        return m68k_chipset_bus(ctx)->idle && wait_armed(ctx, vbr, ipl);
+    if (ctx->disable || !(chip->intena & INTF_INTEN))
         return FALSE;
     if (vbl_wait_owns(ctx, vbr, ipl) || blit_wait_pending(ctx, vbr, ipl) ||
         paula_wait_pending(ctx, vbr, ipl))
@@ -2754,9 +2807,17 @@ BOOL m68k_chipset_wait_source(struct M68KEmuContext *ctx, ULONG vbr, unsigned ip
 
 ULONG m68k_chipset_wait_us(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
 {
-    /* Chips that keep the program's time stand still while it waits. */
+    /* Chips that keep the program's time say themselves when they are due. */
     if (!m68k_chipset_bus(ctx)->parked)
-        return 0xFFFFFFFFu;
+    {
+        const struct M68KChipsetBus *bus = m68k_chipset_bus(ctx);
+        UWORD armed;
+
+        if (!bus->sleep_us)
+            return 0xFFFFFFFFu;
+        armed = wait_armed(ctx, vbr, ipl);
+        return (irq_eligible(ctx) & armed) ? 0 : bus->sleep_us(ctx, armed);
+    }
 
     const struct M68KPaula *p = ctx->chipset.paula;
     UWORD pending = blit_wait_pending(ctx, vbr, ipl);
@@ -3454,5 +3515,7 @@ const struct M68KChipsetBus m68k_chipset_internal =
     .ack = internal_ack,
     .enable = internal_enable,
     .cycles = NULL,
+    .idle = NULL,
+    .sleep_us = NULL,
     .parked = TRUE
 };

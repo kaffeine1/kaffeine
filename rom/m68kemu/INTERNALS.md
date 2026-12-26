@@ -3706,8 +3706,14 @@ access. Such chips keep the program's time. The interpreter tells them the
 CPU cycles of each instruction through `cycles` (`AROSMoira::execute()` and
 `chipsTime()`), and brings them to the program's time before a byte of
 their Chip RAM is written (`chipsBeforeWrite()`) and before an exception or
-a library call. Their `parked` is FALSE: the three wait functions answer
-that nothing is armed, and the chips stand still while the program waits.
+a library call. Their `parked` is FALSE, and they have `idle` and
+`sleep_us` in its place. The program's lock tells them when its last task
+lets go of it and when a task has it again (`m68k_chips_asleep()` and
+`m68k_chips_awake()`, from `gil_release()` and `m68k_gil_obtain()`): the
+host's time in between is the program's. The wait functions take the chips
+through that time and serve their requests where they come up
+(`timed_wait_irq()`, with `M68KEmu_ServiceWaitIRQs()` running the handlers
+as for m68kemu's own set); `CHIPSET.md` sections 5 and 7 say when.
 
 `M68KEMU_CHIPSET` chooses the set for one program, as `M68KEMU_CPU` chooses
 the engine: it is read once by `RunHunk` and `RunFile`, before the engine is
