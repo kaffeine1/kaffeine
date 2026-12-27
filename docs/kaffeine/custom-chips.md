@@ -1,0 +1,80 @@
+# Custom chips for programs that take the machine
+
+> **Status, 27 December 2026.** Local work on hosted x86_64. Nothing here has
+> run on AArch64 or on a real machine yet.
+
+kaffeine aims to be the AROS that runs classic Amiga software as it is. Most
+68k applications use the system and touch the hardware little or not at all:
+`m68kemu.library` serves them with its own small set of chip registers. A
+demo, a game or a loader such as JST or WHDLoad takes the whole machine: it
+turns the system off, writes its own copper list, moves bitplane pointers
+while the beam runs and counts on the blitter finishing at the right clock.
+Such a program needs chips that behave as one machine in the program's own
+time.
+
+[`chipset.library`](../../workbench/libs/chipset/README.md) supplies them. It
+wraps [Rigel](https://github.com/JJDSNT/rigel), an emulator of the OCS and ECS
+chipset, behind the interface `m68kemu.library` defines in
+[CHIPSET.md](../../rom/m68kemu/CHIPSET.md). The library and Rigel are the work
+of the [aros-jst-chipset](https://github.com/JJDSNT/aros-jst-chipset) project;
+kaffeine builds them with the rest of the system.
+
+## How a program gets them
+
+A program is started for these chips; nothing changes for the others.
+
+```
+ChipsetRun WINDOW SOUND C:JST Demo.slave
+```
+
+`ChipsetRun` sets `M68KEMU_CHIPSET` for the program it starts, so
+`m68kemu.library` opens `chipset.library`, lends it the low part of the
+program's memory as Chip RAM and passes it every access to the CIA and custom
+chip pages. The picture goes to a window on the default public screen and the
+sound to `ahi.device`.
+
+Choosing by hand is the first step. The aim is that the system notices a
+program that takes the machine and gives it the chips by itself.
+
+## What has been run
+
+On AROS hosted on Linux x86_64, with the interpreter, through JST 7.3 and
+without sound. One frame every half second was compared by eye with the same
+program on a reference emulator; the table says how far each one was followed.
+
+| Program | Followed |
+| --- | --- |
+| State of the Art (Spaceballs) | all scenes of the first 150 seconds |
+| Eon (The Black Lotus) | the first 46 seconds |
+| Voyage (Razor 1911) | the first 30 seconds |
+| Techno Trance III (Bastards) | the first 30 seconds |
+| Hardwired (Crionics and Silents) | the first 40 seconds |
+| Software (WFMH) | the first 60 seconds |
+| Terminator (Status OK), Synthesis (Underground) | the first 30 seconds |
+| Prime 90 (Mirage) | up to its menu |
+| Inside the Machine (Desire) | does not start: it fails in the same way with JST on the reference emulator, without AROS |
+| Tell It To My Heart (Algotech) | not run: it wants 2 MB of Chip RAM |
+
+The checks of the aros-jst-chipset project inside AROS pass with the library
+built here.
+
+## What is not there yet
+
+- **The JIT.** A program with these chips runs on the interpreter; the engine
+  is refused for it.
+- **AArch64.** The library is built on x86_64 only.
+- **Sound.** Paula plays through AHI, but these runs were made without sound
+  and nobody has listened to them.
+- **WHDLoad itself.** The programs above were started with JST, which loads
+  WHDLoad slaves. A slave that wants a Kickstart image has not been tried.
+- **More than 1 MB of Chip RAM**, **AGA**, **NTSC**.
+- **Input.** Keys reach the program; the mouse and the joystick were not tried.
+- **Choosing by itself.** A program is started with `ChipsetRun`.
+
+## Rigel and its corrections
+
+Running these programs showed faults in Rigel. Each one was isolated with a
+test of its own and corrected; the corrections go back to Rigel's author as
+pull requests, and until they are merged kaffeine builds Rigel from a fork
+that has them all. The [library's README](../../workbench/libs/chipset/README.md#rigel)
+lists them and where each one stands.

@@ -181,7 +181,8 @@ and are not supplied in this repository.
 ## Licenses
 
 AROS and the changes of this project are under the AROS Public License 1.1,
-and Moira under MIT. Emu68 (MPL 2.0) is not included.
+and Moira under MIT. `chipset.library` and the Rigel chipset emulator it is
+built with are under MIT. Emu68 (MPL 2.0) is not included.
 [LICENSING.md](docs/kaffeine/LICENSING.md) has the details, with the open
 point of the provenance of the NDK data.
 
@@ -302,6 +303,7 @@ the agreed scope.
 - [Technical case study: the 68k-to-AArch64 JIT](docs/kaffeine/jit-case-study.md).
 - [The engine under `m68kemu.library`: the adapter, its patch and its native runs](docs/kaffeine/jit68-adapter/README.md).
 - [Source of the separate engine, its interface and its host checks](experimental/kaffeine-jit68/README.md).
+- [Custom chips for programs that take the machine: `chipset.library`, what runs and what does not](docs/kaffeine/custom-chips.md).
 - [Licenses and component provenance](docs/kaffeine/LICENSING.md).
 - [CPU backend contract of the legacy library](rom/kaffeine/BACKENDS.md).
 - [Hosted AArch64 translation probe](docs/kaffeine/hosted-jit-probe.md) and [standalone AROS AArch64 JIT probe](developer/debug/test/kaffeine_native/README.md).
