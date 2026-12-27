@@ -1,0 +1,60 @@
+# chipset.library and ChipsetRun: the custom chips of a classic Amiga for the
+# 68k programs m68kemu.library runs, built with the system.
+#
+# The library and its launcher come from the aros-jst-chipset project and keep
+# its license (LICENSE, MIT). README.md names the revision and says how a newer
+# one is brought in. The chips themselves are Rigel (MIT), fetched at the
+# revision in deps/rigel.rev from the repository in deps/rigel.url.
+#
+# m68kemu.library asks chipset.library for a program's chips through
+# <libraries/m68kemu_chips.h> and works without it.
+
+include $(SRCDIR)/config/aros.cfg
+include $(SRCDIR)/$(CURDIR)/deps/rigel-sources.mk
+
+CHIPSET_SRC    := $(SRCDIR)/$(CURDIR)
+RIGEL_REVISION := $(shell cat $(CHIPSET_SRC)/deps/rigel.rev)
+RIGEL_ORIGIN   := $(patsubst %.git,%,$(shell cat $(CHIPSET_SRC)/deps/rigel.url))
+RIGEL_SRC      := $(PORTSDIR)/rigel/rigel-$(RIGEL_REVISION)
+
+# Built for the processors it has been tried on: so far x86_64 only.
+#MM- workbench-libs-complete : workbench-libs-chipset-build-$(AROS_TARGET_CPU)
+#MM- workbench-libs : workbench-libs-chipset-build-$(AROS_TARGET_CPU)
+#MM- workbench-libs-chipset-build-x86_64 : workbench-libs-chipset
+#MM- workbench-libs-chipset : workbench-libs-chipset-library workbench-libs-chipset-run
+#MM workbench-libs-chipset-library : workbench-libs-chipset-rigel
+#MM workbench-libs-chipset-rigel : includes linklibs workbench-libs-chipset-fetch
+# AHI installs its headers itself, so they are not among "includes".
+#MM workbench-libs-chipset-run : includes linklibs workbench-devs-AHI-subsystem
+
+USER_CFLAGS   := $(CFLAGS_GNU11)
+USER_INCLUDES := -I$(CHIPSET_SRC)/include -I$(CHIPSET_SRC)/native \
+    -I$(RIGEL_SRC)/include -I$(RIGEL_SRC)/src -I$(RIGEL_SRC)/src/chipset
+# Rigel without its own logging, environment and clock: the library supplies them.
+USER_CPPFLAGS := -DRIGEL_ENABLE_STDIO_LOG=0 -DRIGEL_ENABLE_STDLIB_ENV=0 \
+    -DRIGEL_ENABLE_STDLIB_ALLOC=1 -DRIGEL_ENABLE_HOSTED_RTC=0 -DRIGEL_ENABLE_SIMD=0 -DNDEBUG
+
+USER_LDFLAGS  := -L$(GENDIR)/$(CURDIR)/lib
+
+# The library's own types, for a program that opens it.
+INCLUDE_FILES := chipset.h
+%copy_includes path=libraries dir=include/libraries
+
+%fetch mmake=workbench-libs-chipset-fetch archive=$(RIGEL_REVISION) \
+    destination=$(PORTSDIR)/rigel location=$(PORTSSOURCEDIR) \
+    archive_origins=$(RIGEL_ORIGIN)/archive suffixes="tar.gz"
+
+%build_linklib mmake=workbench-libs-chipset-rigel libname=rigel \
+    files="$(addprefix $(RIGEL_SRC)/,$(RIGEL_FILES))" \
+    objdir=$(GENDIR)/$(CURDIR)/rigel libdir=$(GENDIR)/$(CURDIR)/lib
+
+%build_module mmake=workbench-libs-chipset-library modname=chipset modtype=library \
+    conffile=$(CHIPSET_SRC)/native/chipset.conf \
+    files="$(addprefix $(CHIPSET_SRC)/,src/chipset src/chipset_m68kemu native/provider native/runtime) $(basename $(wildcard $(CHIPSET_SRC)/native/api/*.c))" \
+    objdir=$(GENDIR)/$(CURDIR)/library uselibs="rigel stdc.static"
+
+%build_prog mmake=workbench-libs-chipset-run progname=ChipsetRun \
+    files="$(addprefix $(CHIPSET_SRC)/native/,chipset_run chipset_window chipset_sound chipset_sound_queue chipset_sound_ring chipset_midi chipset_midi_stream)" \
+    objdir=$(GENDIR)/$(CURDIR)/run targetdir=$(AROS_C)
+
+%common
