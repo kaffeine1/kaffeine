@@ -77,7 +77,7 @@ built here.
 
 Running these programs showed faults in Rigel. Each one was isolated with a
 test of its own and corrected, and the corrections went back to Rigel's
-author as pull requests. The six made so far are merged, so kaffeine builds
+author as pull requests. The nine made so far are merged, so kaffeine builds
 a commit of Rigel's own `main`; a later correction is kept on a fork until it
 is merged too. The [library's README](../../workbench/libs/chipset/README.md#rigel)
 lists them.
@@ -85,11 +85,14 @@ lists them.
 Jaime Dias reviewed each of them, pointed out that BRDSPRT belongs to AGA
 before the display window correction was sent, and agreed in
 [issue 4](https://github.com/JJDSNT/rigel/issues/4) on how the window should
-be modelled. His reviews of the last three also found cases they do not cover,
-which are open as follow-up work: a SKIP right at the position it compares
+be modelled. His reviews also found cases the corrections did not cover.
+Three are answered and merged: a SKIP right at the position it compares
 with, one half of a bitplane pointer written after the last fetch of its
-line, a sprite in the frame of the whole raster after a hires line turns into
-one without bitplanes, and DIWHIGH read differently by Rigel's two pictures.
+line, and the memory the frame of the whole raster costs a host that does not
+use it. These are open as follow-up work: a sprite in the frame of the whole
+raster after a hires line turns into one without bitplanes, DIWHIGH read
+differently by Rigel's two pictures, and the lines on which Agnus fetches
+bitplanes, which do not follow the display window the way the picture does.
 
 ## Credits
 
