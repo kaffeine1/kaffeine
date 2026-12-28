@@ -43,6 +43,13 @@ UQUAD m68k_chips_host_clock(struct M68KEmuContext *ctx, ULONG *hz)
 #define CHIPS_INTENA 0x09A
 #define CHIPS_INTREQ 0x09C
 #define CHIPS_DMACON 0x096
+#define CHIPS_COP1LC 0x080
+#define CHIPS_SPR0PT 0x120
+
+/* The copper list of a machine that shows nothing: an empty sprite, the
+   eight sprite pointers set to it, and a wait that never ends. */
+#define CHIPS_IDLE_SPRITE 8
+#define CHIPS_IDLE_SIZE   (CHIPS_IDLE_SPRITE + 8 * 2 * 4 + 4)
 
 /* The time the program sleeps passes for the chips in steps of a raster
    line of a PAL display when they cannot tell their deadline. */
@@ -311,14 +318,44 @@ static void chips_enable(struct M68KEmuContext *ctx, UWORD bits, BOOL on)
     chips_write16(ctx, CHIPS_INTENA, (bits & 0x7FFF) | (on ? 0x8000 : 0));
 }
 
-/* What Exec has set up before a program starts: the end of Chip RAM in its
-   base, where the chips' memory ends; the master and blitter DMA enables,
-   the master interrupt enable with the two CIA lines, and the power light
-   on, which is also the audio filter. */
+/* The display of a running machine, which a program that takes the
+   machine without a word to the system counts on: the copper on a list of
+   the system's until the program gives its own, and the DMA of the
+   bitplanes, the copper and the sprites on. The list is Chip memory of the
+   program's, as the one of graphics.library is. Without it the copper
+   stays off, and so does what it would have read from address 0. */
+static BOOL chips_idle_display(struct M68KEmuContext *ctx)
+{
+    ULONG sprite = M68KEmu_HeapAlloc(ctx, CHIPS_IDLE_SIZE, MEMF_CHIP);
+    ULONG list = sprite + CHIPS_IDLE_SPRITE, at = list;
+    int i;
+
+    if (!sprite)
+        return FALSE;
+    m68k_write32(ctx, sprite, 0);
+    m68k_write32(ctx, sprite + 4, 0);
+    for (i = 0; i < 8; i++, at += 8)
+    {
+        m68k_write16(ctx, at, CHIPS_SPR0PT + i * 4);
+        m68k_write16(ctx, at + 2, sprite >> 16);
+        m68k_write16(ctx, at + 4, CHIPS_SPR0PT + i * 4 + 2);
+        m68k_write16(ctx, at + 6, sprite & 0xFFFF);
+    }
+    m68k_write32(ctx, at, 0xFFFFFFFE);
+    chips_write16(ctx, CHIPS_COP1LC, list >> 16);
+    chips_write16(ctx, CHIPS_COP1LC + 2, list & 0xFFFF);
+    return TRUE;
+}
+
+/* What the system has set up before a program starts. Exec: the end of
+   Chip RAM in its base, where the chips' memory ends; the master and
+   blitter DMA enables, the master interrupt enable with the two CIA lines,
+   and the power light on, which is also the audio filter. Graphics and the
+   disk: the display above, and the disk's DMA. */
 static void chips_start(struct M68KEmuContext *ctx)
 {
     m68k_write32(ctx, ctx->m68k_sysbase + M68K_EXECBASE_MAXLOCMEM, ctx->chipset_ram);
-    chips_write16(ctx, CHIPS_DMACON, 0x8240);
+    chips_write16(ctx, CHIPS_DMACON, chips_idle_display(ctx) ? 0x83F0 : 0x8240);
     chips_write16(ctx, CHIPS_INTENA, 0xE008);
     chips_put(ctx, 0xBFE201, 1, 0x03);
     chips_put(ctx, 0xBFE001, 1, 0x00);

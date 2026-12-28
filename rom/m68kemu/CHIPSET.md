@@ -174,10 +174,16 @@ m68kemu splits a long word into two words. A register the chips do not have
 is `M68KCHIPS_ERR_ACCESS`, which ends the program: the chips answer for the
 whole of both ranges.
 
-Before the program's first instruction m68kemu writes what Exec has set up
-on a running machine: `DMACON` `$8240` (master and blitter), `INTENA`
-`$E008` (master, PORTS and EXTER), CIA-A DDRA `$03` and PRA `$00` (the
-power light on, which is also the audio filter).
+Before the program's first instruction m68kemu writes what the system has
+set up on a running machine: `COP1LC` with a copper list of its own, in
+Chip memory allocated from the program's, which sets the eight sprite
+pointers to an empty sprite and waits for ever; `DMACON` `$83F0` (master,
+bitplanes, copper, blitter, sprites and disk); `INTENA` `$E008` (master,
+PORTS and EXTER); CIA-A DDRA `$03` and PRA `$00` (the power light on, which
+is also the audio filter). A program that takes the machine without a word
+to the system, as many intros do, writes its own copper list and counts on
+that DMA being on. When the list cannot be allocated `COP1LC` is not
+written and `DMACON` is `$8240`, master and blitter alone.
 
 ## 7. Interrupts
 
