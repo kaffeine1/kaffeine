@@ -54,10 +54,11 @@ The pinned revision is a commit of Rigel's own `main`. The repository in
 a correction that Rigel has not merged yet is kept on that branch, and listed
 here, until it is merged.
 
-Nothing is waiting now. These corrections were found by running programs with
-this library and are all in Rigel's `main`:
+Nothing is waiting now. These changes were found by running programs with
+this library, or asked for in the reviews of the ones before, and are all in
+Rigel's `main`:
 
-| Correction | Merged with |
+| Change | Merged with |
 | --- | --- |
 | The copper takes its slot before the blitter | [pull request 1](https://github.com/JJDSNT/rigel/pull/1) |
 | The first pixel of a blitter line is written where BLTDPT points | [pull request 2](https://github.com/JJDSNT/rigel/pull/2) |
@@ -65,10 +66,13 @@ this library and are all in Rigel's `main`:
 | The copper reads one word in a bus cycle, every second clock | [pull request 5](https://github.com/JJDSNT/rigel/pull/5) |
 | A bitplane pointer written during its line takes effect at once | [pull request 6](https://github.com/JJDSNT/rigel/pull/6) |
 | The display window line by line, and a frame of the whole raster | [pull request 7](https://github.com/JJDSNT/rigel/pull/7), after [issue 4](https://github.com/JJDSNT/rigel/issues/4) |
+| One half of a bitplane pointer written after the last fetch of its line keeps the other | [pull request 8](https://github.com/JJDSNT/rigel/pull/8) |
+| A SKIP compares the beam one copper cycle earlier | [pull request 9](https://github.com/JJDSNT/rigel/pull/9) |
+| The frame of the whole raster can be left out of the build; this library keeps it | [pull request 10](https://github.com/JJDSNT/rigel/pull/10) |
 
-Rigel's author reviewed and merged them. His reviews of pull requests 5, 6
-and 7 name cases those corrections do not cover; they are open there as
-follow-up work, and [custom-chips.md](../../../docs/kaffeine/custom-chips.md#rigel-and-its-corrections)
+Rigel's author reviewed and merged them. His reviews name cases they do not
+cover; pull requests 8, 9 and 10 answer three of them, the others are open
+there as follow-up work, and [custom-chips.md](../../../docs/kaffeine/custom-chips.md#rigel-and-its-corrections)
 lists them.
 
 ## Building

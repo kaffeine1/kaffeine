@@ -31,8 +31,10 @@ USER_CFLAGS   := $(CFLAGS_GNU11)
 USER_INCLUDES := -I$(CHIPSET_SRC)/include -I$(CHIPSET_SRC)/native \
     -I$(RIGEL_SRC)/include -I$(RIGEL_SRC)/src -I$(RIGEL_SRC)/src/chipset
 # Rigel without its own logging, environment and clock: the library supplies them.
+# With the frame of the whole raster, which is the picture the library shows.
 USER_CPPFLAGS := -DRIGEL_ENABLE_STDIO_LOG=0 -DRIGEL_ENABLE_STDLIB_ENV=0 \
-    -DRIGEL_ENABLE_STDLIB_ALLOC=1 -DRIGEL_ENABLE_HOSTED_RTC=0 -DRIGEL_ENABLE_SIMD=0 -DNDEBUG
+    -DRIGEL_ENABLE_STDLIB_ALLOC=1 -DRIGEL_ENABLE_HOSTED_RTC=0 -DRIGEL_ENABLE_SIMD=0 \
+    -DRIGEL_ENABLE_RASTER_FRAME=1 -DNDEBUG
 
 USER_LDFLAGS  := -L$(GENDIR)/$(CURDIR)/lib
 
