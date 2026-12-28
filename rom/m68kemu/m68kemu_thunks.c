@@ -6571,6 +6571,8 @@ void m68k_publish_gfxbase(struct M68KEmuContext *ctx, ULONG gb, struct Library *
 
     if (!gbase)
         return;
+    if (ctx->chipset_bus && ctx->chipset_bus->gfxbase)
+        ctx->chipset_bus->gfxbase(ctx, gb);
 
     if (ctx->default_font)
     {

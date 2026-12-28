@@ -854,7 +854,11 @@ ULONG m68k_chipset_irq_vector(struct M68KEmuContext *ctx, int vector, ULONG addr
     if (!pending)
         return M68KEMU_RTE_ADDR;
     if (ctx->chips)
+    {
         cia_chip_serve(ctx, pending);
+        if ((pending & INTF_VERTB) && ctx->chipset_bus->vblank)
+            ctx->chipset_bus->vblank(ctx);
+    }
     if (irq_owned(&ctx->chipset, pending))
         return addr;
     /* Exec serves PORTS, COPER, VERTB and EXTER through server chains. An
@@ -3609,5 +3613,7 @@ const struct M68KChipsetBus m68k_chipset_internal =
     .cycles = NULL,
     .idle = NULL,
     .sleep_us = NULL,
+    .gfxbase = NULL,
+    .vblank = NULL,
     .parked = TRUE
 };

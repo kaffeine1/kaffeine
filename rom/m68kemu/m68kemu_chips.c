@@ -91,6 +91,8 @@ struct M68KChips
     ULONG   clock_hz;                   /* the chips' unit */
     ULONG   line;                       /* a raster line in it */
     ULONG   host_hz;                    /* the host's clock; 0: there is none, and no time passes in a sleep */
+    ULONG   cop_first;                  /* the system's Copper list of chips_idle_display(), 0: none */
+    ULONG   cop_second;                 /* and the list it jumps to, the frame's */
     BOOL    asleep;                     /* no task of the program holds its lock */
     UBYTE   cycles;                     /* CPU cycles that are not a whole clock yet */
     BOOL    failed;
@@ -366,7 +368,43 @@ static BOOL chips_idle_display(struct M68KEmuContext *ctx)
     chips_write16(ctx, CHIPS_COP1LC + 2, list & 0xFFFF);
     chips_write16(ctx, CHIPS_COP2LC, second >> 16);
     chips_write16(ctx, CHIPS_COP2LC + 2, second & 0xFFFF);
+    ctx->chips->cop_first = list;
+    ctx->chips->cop_second = second;
     return TRUE;
+}
+
+/* The two lists are those of the program's GfxBase: copinit, which a
+   program puts back in COP1LC when it leaves, and the list of the frame,
+   LOFlist and SHFlist, which a program replaces with its own. */
+static void chips_gfxbase(struct M68KEmuContext *ctx, ULONG gb)
+{
+    struct M68KChips *c = ctx->chips;
+
+    if (!c || !c->cop_first || !gb)
+        return;
+    m68k_write32(ctx, gb + M68K_GB_COPINIT, c->cop_first);
+    m68k_write32(ctx, gb + M68K_GB_LOFLIST, c->cop_second);
+    m68k_write32(ctx, gb + M68K_GB_SHFLIST, c->cop_second);
+}
+
+/* What graphics.library's server of the vertical blank does for the
+   Copper: the list of the frame goes to COP2LC, where the system's list
+   jumps. A program that stores its list in GfxBase->LOFlist and leaves the
+   interrupt to the system counts on it, and one that writes COP2LC itself
+   with the system's interrupt still running loses its list, there as here. */
+static void chips_vblank(struct M68KEmuContext *ctx)
+{
+    struct M68KChips *c = ctx->chips;
+    ULONG gb, list;
+
+    if (!c || !c->cop_second || c->failed)
+        return;
+    gb = M68KEmu_FindLibBase(ctx, "graphics.library");
+    list = gb ? m68k_read32(ctx, gb + M68K_GB_LOFLIST) : 0;
+    if (!list)
+        list = c->cop_second;
+    chips_write16(ctx, CHIPS_COP2LC, list >> 16);
+    chips_write16(ctx, CHIPS_COP2LC + 2, list & 0xFFFF);
 }
 
 /* What the system has set up before a program starts. Exec: the end of
@@ -382,6 +420,7 @@ static void chips_start(struct M68KEmuContext *ctx)
     chips_write16(ctx, CHIPS_INTENA, 0xE02C);
     chips_put(ctx, 0xBFE201, 1, 0x03);
     chips_put(ctx, 0xBFE001, 1, 0x00);
+    chips_gfxbase(ctx, M68KEmu_FindLibBase(ctx, "graphics.library"));
 }
 
 static void chips_close(struct M68KEmuContext *ctx)
@@ -420,6 +459,8 @@ static const struct M68KChipsetBus chips_bus =
     .cycles = chips_cycles,
     .idle = chips_idle,
     .sleep_us = chips_sleep_us,
+    .gfxbase = chips_gfxbase,
+    .vblank = chips_vblank,
     .parked = FALSE
 };
 

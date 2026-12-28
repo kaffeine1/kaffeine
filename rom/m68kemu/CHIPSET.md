@@ -198,6 +198,13 @@ handler into the autovector and expects the request enabled. When the lists
 cannot be allocated `COP1LC` and `COP2LC` are not written and `DMACON` is
 `$8240`, master and blitter alone.
 
+The two lists are also those of the program's GfxBase, written when the
+program opens graphics.library: `copinit` is the first, which a program
+puts back in `COP1LC` when it leaves, and `LOFlist` and `SHFlist` are the
+second, the list of the frame. Section 7 has what the vertical blank does
+with them. The bus has two calls for this, `gfxbase` and `vblank`, that
+only a set that is the program's display has.
+
 ## 7. Interrupts
 
 Delivery is m68kemu's: the vectors of the program's ExecBase, the server
@@ -214,7 +221,16 @@ What Exec does to the two registers on a real machine m68kemu does through
 - an audio request that nobody of the program takes is cleared in both;
 - a blitter request that nobody of the program takes is cleared in
   `INTREQ`: graphics.library owns that vector on a real machine, and a
-  program may enable the request and leave it to the system.
+  program may enable the request and leave it to the system;
+- at a vertical blank that the system serves, the list of the frame goes
+  to `COP2LC`, as graphics.library's server does: the address in
+  `GfxBase->LOFlist`, or m68kemu's second list when that is 0 or the
+  program has not opened graphics.library. A program may install its
+  Copper list by storing it there, with the interrupts still the system's,
+  and never write a Copper register. One that writes `COP2LC` itself and
+  leaves the system's vertical blank running loses its list at the next
+  frame, there as here. A program that has replaced the vector of level 3
+  is not served.
 
 The two CIAs are the library's, and `ciaa.resource` and `ciab.resource`
 are still m68kemu's. For a CIA that has a vector of the resource's
