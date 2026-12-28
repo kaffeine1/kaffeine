@@ -587,6 +587,66 @@ static ULONG cia_sync(struct M68KEmuContext *ctx)
     return freq;
 }
 
+/* With a library's chips the two CIAs are the library's, and cia.resource
+   is still m68kemu's: the flags it keeps for its vectors, and what it
+   enables for them. Its half of a real machine goes to the chips through
+   their bus. It reads the chip's ICR, which clears it there, into its own
+   flags; it writes the chip's mask when a vector's flag is enabled or
+   disabled; and it requests the CIA's interrupt in INTREQ when a flag it
+   holds is enabled. */
+static const ULONG cia_chip_icr[] = { 0xBFED01, 0xBFDD00 };
+
+static void cia_chip_read(struct M68KEmuContext *ctx, int c)
+{
+    UBYTE icr = 0;
+
+    if (m68k_chipset_bus(ctx)->read8(ctx, cia_chip_icr[c], 0, &icr))
+        ctx->chipset.cia[c].icr_pending |= icr & CIA_ICR_SOURCES;
+}
+
+static void cia_chip_request(struct M68KEmuContext *ctx, int c)
+{
+    if (ctx->chips && ctx->chipset.cia[c].icr_irq)
+        m68k_chipset_bus(ctx)->write16(ctx, CUSTOM_INTREQ, INTF_SETCLR | cia_irq_bit[c]);
+}
+
+static BOOL cia_has_vector(const struct M68KCia *cia)
+{
+    for (unsigned bit = 0; bit < 5; bit++)
+        if (cia->vector[bit].owner)
+            return TRUE;
+    return FALSE;
+}
+
+/* The interrupt of a CIA that has a vector of the resource's: its server
+   reads the chip's flags before the vectors are looked at. A CIA without
+   one is left alone: its ICR is the program's own to read. */
+static void cia_chip_serve(struct M68KEmuContext *ctx, UWORD pending)
+{
+    for (int c = 0; c < 2; c++)
+    {
+        if (!(pending & cia_irq_bit[c]) || !cia_has_vector(&ctx->chipset.cia[c]))
+            continue;
+        cia_chip_read(ctx, c);
+        cia_assert_irq(&ctx->chipset, c);
+    }
+}
+
+/* After the request was acknowledged in INTREQ: a flag the chip raised
+   while the vectors ran is in its ICR and no longer in INTREQ. The
+   resource reads it and requests again. */
+static void cia_chip_served(struct M68KEmuContext *ctx, UWORD acked)
+{
+    for (int c = 0; c < 2; c++)
+    {
+        if (!(acked & cia_irq_bit[c]) || !cia_has_vector(&ctx->chipset.cia[c]))
+            continue;
+        cia_chip_read(ctx, c);
+        cia_assert_irq(&ctx->chipset, c);
+        cia_chip_request(ctx, c);
+    }
+}
+
 UBYTE m68k_cia_able(struct M68KEmuContext *ctx, int c, ULONG mask)
 {
     struct M68KCia *cia = &ctx->chipset.cia[c];
@@ -594,7 +654,10 @@ UBYTE m68k_cia_able(struct M68KEmuContext *ctx, int c, ULONG mask)
 
     cia_sync(ctx);
     cia->icr_enable = cia_setclr(old, mask);
+    if (ctx->chips && (mask & CIA_ICR_SOURCES))
+        m68k_chipset_bus(ctx)->write8(ctx, cia_chip_icr[c], mask & (CIA_ICR_IRQ | CIA_ICR_SOURCES), 0);
     cia_assert_irq(&ctx->chipset, c);
+    cia_chip_request(ctx, c);
     if (cia->icr_enable & ~old)
         m68k_chipset_wake_waiters(ctx);
     return old;
@@ -607,12 +670,15 @@ UBYTE m68k_cia_set(struct M68KEmuContext *ctx, int c, ULONG mask)
     UWORD requests;
 
     cia_sync(ctx);
+    if (ctx->chips)
+        cia_chip_read(ctx, c);
     requests = ctx->chipset.intreq;
     old = cia->icr_pending | cia->icr_running;
     cia->icr_pending = cia_setclr(cia->icr_pending, mask);
     if (mask & CIA_ICR_SOURCES)
         cia->icr_irq = FALSE;
     cia_assert_irq(&ctx->chipset, c);
+    cia_chip_request(ctx, c);
     if (ctx->chipset.intreq & ~requests)
         m68k_chipset_wake_waiters(ctx);
     return old;
@@ -787,6 +853,8 @@ ULONG m68k_chipset_irq_vector(struct M68KEmuContext *ctx, int vector, ULONG addr
     pending = irq_eligible(ctx) & irq_level_mask[level];
     if (!pending)
         return M68KEMU_RTE_ADDR;
+    if (ctx->chips)
+        cia_chip_serve(ctx, pending);
     if (irq_owned(&ctx->chipset, pending))
         return addr;
     /* Exec serves PORTS, COPER, VERTB and EXTER through server chains. An
@@ -795,8 +863,12 @@ ULONG m68k_chipset_irq_vector(struct M68KEmuContext *ctx, int vector, ULONG addr
        Cause runs synchronously, so an explicit SOFTINT request with no
        handler also has no work left for Exec. audio.device owns the audio
        vectors when no program does. It switches off a source that
-       interrupts a channel without a write. */
-    empty = pending & (IRQ_SERVER_SOURCES | INTF_SOFTINT | irq_level_mask[PAULA_IRQ_LEVEL]);
+       interrupts a channel without a write. graphics.library owns the
+       blitter's vector for its queue: a program with a library's chips,
+       which has the whole machine, may enable that request and leave it
+       to the system, and with nothing queued it is only acknowledged. */
+    empty = pending & (IRQ_SERVER_SOURCES | INTF_SOFTINT | irq_level_mask[PAULA_IRQ_LEVEL] |
+                       (ctx->chips ? INTF_BLIT : 0));
     if (!empty)
         return M68KEMU_FAULT_STUB;
     if (empty & irq_level_mask[PAULA_IRQ_LEVEL])
@@ -830,6 +902,8 @@ void m68k_chipset_irq_start(struct M68KEmuContext *ctx, unsigned level)
 static void irq_ack(struct M68KEmuContext *ctx, UWORD bit)
 {
     m68k_chipset_bus(ctx)->ack(ctx, bit);
+    if (ctx->chips && (bit & (INTF_PORTS | INTF_EXTER)))
+        cia_chip_served(ctx, bit);
 }
 
 static void internal_enable(struct M68KEmuContext *ctx, UWORD bits, BOOL on)
@@ -2674,14 +2748,18 @@ unsigned m68k_chipset_wait_irq(struct M68KEmuContext *ctx, ULONG vbr, unsigned i
 static UWORD wait_armed(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
 {
     const struct M68KChipset *chip = &ctx->chipset;
-    UWORD armed = 0;
+    UWORD armed = 0, owned = 0;
 
     if (ctx->disable || !(chip->intena & INTF_INTEN))
         return 0;
     for (unsigned level = 1; level <= M68KEMU_IRQ_LEVELS; level++)
         if (wait_owns_level(ctx, level, vbr, ipl))
             armed |= chip->intena & irq_level_mask[level];
-    return irq_owned(chip, armed);
+    /* a CIA of a library's chips requests for the resource's vectors too */
+    for (int c = 0; ctx->chips && c < 2; c++)
+        if ((armed & cia_irq_bit[c]) && cia_has_vector(&chip->cia[c]))
+            owned |= cia_irq_bit[c];
+    return owned | irq_owned(chip, armed);
 }
 
 /* Chips that keep the program's time go through the time the program
@@ -2698,8 +2776,22 @@ static unsigned timed_wait_irq(struct M68KEmuContext *ctx, ULONG vbr, unsigned i
     do
     {
         UWORD pending = irq_eligible(ctx) & armed;
-        unsigned level = custom_irq_level(pending);
+        unsigned level;
 
+        if (ctx->chips && (pending & (INTF_PORTS | INTF_EXTER)))
+        {
+            /* what the resource's server read for no vector is only acknowledged */
+            UWORD unowned;
+
+            cia_chip_serve(ctx, pending);
+            unowned = pending & (INTF_PORTS | INTF_EXTER) & ~irq_owned(&ctx->chipset, pending);
+            if (unowned)
+            {
+                irq_ack(ctx, unowned);
+                pending &= ~unowned;
+            }
+        }
+        level = custom_irq_level(pending);
         if (level)
         {
             if (irq_deferred(ctx))

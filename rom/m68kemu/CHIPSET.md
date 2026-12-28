@@ -211,7 +211,22 @@ What Exec does to the two registers on a real machine m68kemu does through
 - a request Exec has served is cleared with a write to `INTREQ`;
 - `AddIntServer` sets the source in `INTENA`, `RemIntServer` of a chain's
   last server clears it;
-- an audio request that nobody of the program takes is cleared in both.
+- an audio request that nobody of the program takes is cleared in both;
+- a blitter request that nobody of the program takes is cleared in
+  `INTREQ`: graphics.library owns that vector on a real machine, and a
+  program may enable the request and leave it to the system.
+
+The two CIAs are the library's, and `ciaa.resource` and `ciab.resource`
+are still m68kemu's. For a CIA that has a vector of the resource's
+(`AddICRVector`), m68kemu does the resource's half through the bus: at the
+CIA's interrupt it reads the chip's ICR (`$BFED01`, `$BFDD00`), which
+clears it there, and calls the vectors of the flags it read; after the
+request is cleared in `INTREQ` it reads the ICR once more, for a flag the
+chip raised while the vectors ran. `AddICRVector`, `RemICRVector` and
+`AbleICR` write the chip's mask, `SetICR` reads the ICR first, and both
+set the CIA's request in `INTREQ` when a flag the resource holds is
+enabled. A CIA without such a vector is not read: its ICR is the program's
+own.
 
 While the program waits (section 5), a request is served where it came up.
 The wait stops the chips at the step that brought the request, runs the

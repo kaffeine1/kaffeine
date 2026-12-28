@@ -783,7 +783,135 @@ static void test_exec_side()
     check("after its source was switched off and acknowledged in the chips",
           fake.calls.size() == 2 && call_is(0, 'w', 0, 0xDFF09A, 2, 0x0080) &&
           call_is(1, 'w', 0, 0xDFF09C, 2, 0x0080));
+
+    /* a blitter request the program enabled and left to the system, where
+       graphics.library owns its vector: acknowledged, and still enabled */
+    fake.calls.clear();
+    fake.next.intena = 0x4040;
+    fake.next.intreq = 0x0040;
+    m68k_chipset_bus(program.get())->read16(program.get(), 0x01E);
+    fake.calls.clear();
+    check("a blitter request nobody of the program takes does not stop it",
+          m68k_chipset_irq_vector(program.get(), 24 + 3, M68KEMU_IRQ_STUB) == M68KEMU_RTE_ADDR);
+    check("and is acknowledged in the chips",
+          fake.calls.size() == 1 && call_is(0, 'w', 0, 0xDFF09C, 2, 0x0040));
+    /* a source of the same kind that no part of the system owns still stops it */
+    fake.calls.clear();
+    fake.next.intena = 0x4800;
+    fake.next.intreq = 0x0800;
+    m68k_chipset_bus(program.get())->read16(program.get(), 0x01E);
+    check("a serial request nobody takes still takes the fault path",
+          m68k_chipset_irq_vector(program.get(), 24 + 5, M68KEMU_IRQ_STUB) == M68KEMU_FAULT_STUB);
     m68k_chipset_close(program.get());
+}
+
+/* The two CIAs are the library's and cia.resource is m68kemu's: its half
+   of a real machine goes through the bus. */
+static void test_cia_resource()
+{
+    Program program;
+    struct M68KEmuContext *ctx = program.get();
+    const ULONG is = 0x20000;
+    struct M68KIrqCall call;
+
+    fixture_reset();
+    m68k_chipset_select(ctx);
+    m68k_write32(ctx, is + 14, 0x1234);
+    m68k_write32(ctx, is + 18, 0x30000);
+
+    /* without a vector the chip's ICR is the program's own */
+    fake.next.intena = 0x6000;
+    fake.next.intreq = 0x2000;
+    m68k_chipset_bus(ctx)->read16(ctx, 0x01E);
+    fake.calls.clear();
+    check("an EXTER request with no vector and no server is only acknowledged",
+          m68k_chipset_irq_vector(ctx, 24 + 6, M68KEMU_IRQ_STUB) == M68KEMU_RTE_ADDR);
+    check("and the CIA's ICR is not read for it",
+          fake.calls.size() == 1 && call_is(0, 'w', 0, 0xDFF09C, 2, 0x2000));
+
+    fake.calls.clear();
+    fake.next.intreq = 0;
+    check("AddICRVector of CIA-B's timer A is taken", m68k_cia_vector(ctx, 1, 0, is, TRUE) == 0);
+    check("and enables the flag in the chip's mask",
+          fake.calls.size() == 1 && call_is(0, 'w', 0, 0xBFDD00, 1, 0x81));
+
+    /* the timer's interrupt: the resource reads the flags and calls the vector */
+    fake.next.intreq = 0x2000;
+    fake.read_value = 0x81;
+    m68k_chipset_bus(ctx)->read16(ctx, 0x01E);
+    fake.calls.clear();
+    check("the CIA's interrupt enters Exec's dispatcher",
+          m68k_chipset_irq_vector(ctx, 24 + 6, M68KEMU_IRQ_STUB) == M68KEMU_IRQ_STUB);
+    check("after the resource read the chip's ICR",
+          fake.calls.size() == 1 && call_is(0, 'r', 0, 0xBFDD00, 1, 0));
+    fake.read_value = 0;
+    m68k_chipset_irq_start(ctx, 6);
+    check("the vector of the flag is called",
+          m68k_chipset_irq_next(ctx, 6, 0, &call) && call.code == 0x30000 && call.data == 0x1234);
+    fake.calls.clear();
+    check("and nothing else", !m68k_chipset_irq_next(ctx, 6, 0, &call) && !ctx->chipset.irq_active);
+    check("the request is acknowledged, and the ICR read once more for what came meanwhile",
+          fake.calls.size() == 2 && call_is(0, 'w', 0, 0xDFF09C, 2, 0x2000) &&
+          call_is(1, 'r', 0, 0xBFDD00, 1, 0));
+
+    /* a flag that came while the vector ran is requested again */
+    fake.next.intreq = 0x2000;
+    fake.read_value = 0x81;
+    m68k_chipset_bus(ctx)->read16(ctx, 0x01E);
+    check("the next interrupt enters too", m68k_chipset_irq_vector(ctx, 24 + 6, M68KEMU_IRQ_STUB) == M68KEMU_IRQ_STUB);
+    m68k_chipset_irq_start(ctx, 6);
+    check("and calls the vector", m68k_chipset_irq_next(ctx, 6, 0, &call) && call.code == 0x30000);
+    fake.calls.clear();
+    check("which ends", !m68k_chipset_irq_next(ctx, 6, 0, &call));
+    check("a flag read after the acknowledgement sets the request in the chips again",
+          fake.calls.size() == 3 && call_is(1, 'r', 0, 0xBFDD00, 1, 0) &&
+          call_is(2, 'w', 0, 0xDFF09C, 2, 0xA000));
+    fake.read_value = 0;
+    m68k_chipset_bus(ctx)->read16(ctx, 0x01E);
+    check("that flag has its interrupt", m68k_chipset_irq_vector(ctx, 24 + 6, M68KEMU_IRQ_STUB) == M68KEMU_IRQ_STUB);
+    m68k_chipset_irq_start(ctx, 6);
+    check("and its call", m68k_chipset_irq_next(ctx, 6, 0, &call) && call.code == 0x30000 &&
+          !m68k_chipset_irq_next(ctx, 6, 0, &call));
+
+    /* a flag of the chip that no vector has: read, kept, and the request only acknowledged */
+    fake.next.intreq = 0x2000;
+    fake.read_value = 0x82;
+    m68k_chipset_bus(ctx)->read16(ctx, 0x01E);
+    check("a flag no vector has does not enter the dispatcher",
+          m68k_chipset_irq_vector(ctx, 24 + 6, M68KEMU_IRQ_STUB) == M68KEMU_RTE_ADDR);
+    fake.read_value = 0;
+    fake.next.intreq = 0;
+    fake.calls.clear();
+    check("SetICR reads the chip and answers the flags the resource holds", m68k_cia_set(ctx, 1, 0x02) == 0x02);
+    check("through the bus", fake.calls.size() == 1 && call_is(0, 'r', 0, 0xBFDD00, 1, 0));
+
+    /* the same while the program sleeps: Exec's own level 6 vector, which a parked CPU may serve */
+    m68k_write32(ctx, (24 + 6) * 4, M68KEMU_IRQ_STUB);
+    fake.next.intreq = 0x2000;
+    fake.read_value = 0x81;
+    m68k_chipset_bus(ctx)->read16(ctx, 0x01E);
+    check("a CIA with a vector is a source to wait for", m68k_chipset_wait_source(ctx, 0, 0));
+    check("a wait starts the CIA's interrupt for the resource's vector", m68k_chipset_wait_irq(ctx, 0, 0) == 6);
+    fake.read_value = 0;
+    fake.next.intreq = 0;
+    check("and calls it", m68k_chipset_irq_next(ctx, 6, 0, &call) && call.code == 0x30000 &&
+          !m68k_chipset_irq_next(ctx, 6, 0, &call));
+    fake.next.intreq = 0x2000;
+    fake.read_value = 0x82;
+    m68k_chipset_bus(ctx)->read16(ctx, 0x01E);
+    fake.calls.clear();
+    check("a wait starts nothing for a flag no vector has", m68k_chipset_wait_irq(ctx, 0, 0) == 0);
+    check("and acknowledges its request", fake.calls.size() >= 2 && call_is(0, 'r', 0, 0xBFDD00, 1, 0) &&
+          call_is(1, 'w', 0, 0xDFF09C, 2, 0x2000));
+    fake.read_value = 0;
+    fake.next.intreq = 0;
+    m68k_cia_set(ctx, 1, 0x02);
+
+    fake.calls.clear();
+    m68k_cia_vector(ctx, 1, 0, is, FALSE);
+    check("RemICRVector disables the flag in the chip's mask",
+          fake.calls.size() == 1 && call_is(0, 'w', 0, 0xBFDD00, 1, 0x01));
+    m68k_chipset_close(ctx);
 }
 
 /* A request that is there when the program goes to sleep starts in its
@@ -1205,6 +1333,7 @@ int main()
     test_time();
     test_registers();
     test_exec_side();
+    test_cia_resource();
     test_waits(true);
     test_waits(false);
     test_sleep();
