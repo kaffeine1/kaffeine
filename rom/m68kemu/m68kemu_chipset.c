@@ -903,6 +903,21 @@ void m68k_chipset_irq_start(struct M68KEmuContext *ctx, unsigned level)
     irq_start(ctx, level, irq_eligible(ctx) & irq_level_mask[level]);
 }
 
+/* A program's handler jumped to the saved Exec vector. The stub has
+   already saved the registers, so it must restore them before RTE. */
+ULONG m68k_chipset_irq_chain(struct M68KEmuContext *ctx, unsigned level)
+{
+    ULONG target;
+
+    if (!level || level > M68KEMU_IRQ_LEVELS)
+        return M68KEMU_IRQ_EXIT;
+    target = m68k_chipset_irq_vector(ctx, 24 + (int)level, M68KEMU_IRQ_STUB);
+    if (target != M68KEMU_IRQ_STUB)
+        return target == M68KEMU_RTE_ADDR ? M68KEMU_IRQ_EXIT : target;
+    m68k_chipset_irq_start(ctx, level);
+    return M68KEMU_IRQ_FIRST;
+}
+
 static void irq_ack(struct M68KEmuContext *ctx, UWORD bit)
 {
     m68k_chipset_bus(ctx)->ack(ctx, bit);

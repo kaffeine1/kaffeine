@@ -868,6 +868,23 @@ static void test_graphics_side()
               fake.calls.size() == 3 && call_is(0, 'w', 0, 0xDFF084, 2, wanted >> 16) &&
               call_is(1, 'w', 0, 0xDFF086, 2, wanted & 0xFFFF) && call_is(2, 'w', 0, 0xDFF09C, 2, 0x0020));
     }
+
+    /* The program's level 3 handler jumps to the vector it saved. */
+    gfx_base = gb;
+    m68k_write32(ctx, gb + 50, own);
+    fake.request = 0x0020;
+    fake.next.intena = 0x4020;
+    fake.next.intreq = fake.request;
+    m68k_chipset_bus(ctx)->read16(ctx, 0x01E);
+    fake.calls.clear();
+    check("a jump to the old vector loads COP2LC and acknowledges the vertical blank",
+          m68k_chipset_irq_chain(ctx, 3) == M68KEMU_IRQ_EXIT &&
+          fake.calls.size() == 3 && call_is(0, 'w', 0, 0xDFF084, 2, own >> 16) &&
+          call_is(1, 'w', 0, 0xDFF086, 2, own & 0xFFFF) && call_is(2, 'w', 0, 0xDFF09C, 2, 0x0020));
+    fake.calls.clear();
+    check("a second jump with nothing pending leaves the chips alone",
+          !ctx->chipset.intreq && m68k_chipset_irq_chain(ctx, 3) == M68KEMU_IRQ_EXIT &&
+          fake.calls.empty() && !ctx->chipset.irq_active);
     m68k_chipset_close(ctx);
 }
 

@@ -674,8 +674,16 @@ gets acknowledged there. An audio request with no vector is acknowledged and
 its `INTENA` bit cleared, as `audio.device` does on Amiga hardware for a
 channel without a write. A program can therefore restore an empty vector
 before it masks the source. Other unhandled vector sources go to the FAULT
-stub. Otherwise the stub runs. At IRQ_FIRST and
-IRQ_RETURN `stepChipsetIRQ()` asks `m68k_chipset_irq_next()` for the next
+stub. Otherwise the stub runs.
+
+A program's handler can jump to the Exec vector it saved. At IRQ_FIRST,
+if no dispatch is active for the level in SR, `m68k_chipset_irq_chain()`
+applies the same rules as direct entry through the vector. Where direct
+entry would return through `M68KEMU_RTE_ADDR`, the stub uses IRQ_EXIT to
+restore the registers it has already saved.
+
+During a dispatch, at IRQ_FIRST and IRQ_RETURN `stepChipsetIRQ()` asks
+`m68k_chipset_irq_next()` for the next
 call and loads D1 = the pending request mask, A0 = $DFF000, A1 = `is_Data`,
 A5 = `is_Code`, A6 = SysBase before `jsr (a5)`. As in Exec, a server returning
 with the Z flag clear ends its chain. The dispatcher acknowledges a chain

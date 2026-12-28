@@ -1086,6 +1086,7 @@ static void test_custom_irq(AROSMoira &cpu, const AROSMoira &other)
     cpu.write16(intena, INTF_SETCLR | INTF_BLIT);
     cpu.write16(intreq, INTF_SETCLR | INTF_BLIT);
     expect("a vector source with no handler uses the fault path", enter_vector(cpu, 27, M68KEMU_IRQ_STUB), M68KEMU_FAULT_STUB);
+    expect("a jump to the old vector faults on the same request", m68k_chipset_irq_chain(ctx, 3), M68KEMU_FAULT_STUB);
     expect("the fault path leaves the request pending", cpu.read16(intreqr) & INTF_BLIT, INTF_BLIT);
     cpu.write16(intreq, INTF_BLIT);
     cpu.write16(intena, 0x7FFF);
@@ -1459,6 +1460,19 @@ static void test_exec_irq()
     expect("negative priority handler is selected", cpu.a5, 0x804);
     expect("a duplicate registration did not add a callback", return_irq(cpu, 3, 0), 0);
     expect("Exec acknowledges VBlank at the end", cpu.read16(intreqr), 0);
+
+    cpu.write16(intreq, INTF_SETCLR | INTF_VERTB);
+    expect("the program takes level 3 first", enter_vector(cpu, 27, 0x900), 0x900);
+    cpu.sr = 0x2300;
+    cpu.setPC0(M68KEMU_IRQ_FIRST);
+    poll(cpu, M68KEMU_IRQ_FIRST, 1);
+    expect("a jump to the old vector starts the VBlank chain",
+           cpu.getPC0() == M68KEMU_IRQ_CALL && cpu.a5 == 0x824 && cpu.d1 == INTF_VERTB, 1);
+    expect("claiming the chained VBlank ends the dispatch", return_irq(cpu, 3, 1), 0);
+    expect("the chained VBlank is acknowledged", cpu.read16(intreqr), 0);
+    cpu.setPC0(M68KEMU_IRQ_FIRST);
+    poll(cpu, M68KEMU_IRQ_FIRST, 1);
+    expect("with no request the stub restores the registers before RTE", cpu.getPC0(), M68KEMU_IRQ_EXIT);
 
     /* Exec tests the Z flag after jsr (a5), not D0. */
     cpu.write16(intreq, INTF_SETCLR | INTF_VERTB);
