@@ -44,12 +44,26 @@ UQUAD m68k_chips_host_clock(struct M68KEmuContext *ctx, ULONG *hz)
 #define CHIPS_INTREQ 0x09C
 #define CHIPS_DMACON 0x096
 #define CHIPS_COP1LC 0x080
+#define CHIPS_COP2LC 0x084
+#define CHIPS_COPJMP2 0x08A
 #define CHIPS_SPR0PT 0x120
 
-/* The copper list of a machine that shows nothing: an empty sprite, the
-   eight sprite pointers set to it, and a wait that never ends. */
+/* The copper lists of a machine that shows nothing. The first, as the one
+   graphics.library keeps in COP1LC: the eight sprite pointers set to an
+   empty sprite, then the jump to the second. The second, where
+   graphics.library has the lists of its View: a wait that never ends. */
 #define CHIPS_IDLE_SPRITE 8
-#define CHIPS_IDLE_SIZE   (CHIPS_IDLE_SPRITE + 8 * 2 * 4 + 4)
+#define CHIPS_IDLE_FIRST  (8 * 2 * 4 + 4 + 4)
+#define CHIPS_IDLE_SIZE   (CHIPS_IDLE_SPRITE + CHIPS_IDLE_FIRST + 4)
+
+/* The display registers nobody reads back, as a PAL Workbench leaves them:
+   its window and its fetch, no shift, the playfields before the sprites,
+   no modulo, and no bitplanes, since there is no Workbench picture. */
+static const UWORD chips_idle_registers[][2] =
+{
+    { 0x08E, 0x2C81 }, { 0x090, 0x2CC1 }, { 0x092, 0x003C }, { 0x094, 0x00D4 },
+    { 0x100, 0x0200 }, { 0x102, 0x0000 }, { 0x104, 0x0024 }, { 0x108, 0x0000 }, { 0x10A, 0x0000 },
+};
 
 /* The time the program sleeps passes for the chips in steps of a raster
    line of a PAL display when they cannot tell their deadline. */
@@ -320,16 +334,19 @@ static void chips_enable(struct M68KEmuContext *ctx, UWORD bits, BOOL on)
 
 /* The display of a running machine, which a program that takes the
    machine without a word to the system counts on: the copper on a list of
-   the system's until the program gives its own, and the DMA of the
-   bitplanes, the copper and the sprites on. The list is Chip memory of the
-   program's, as the one of graphics.library is. Without it the copper
-   stays off, and so does what it would have read from address 0. */
+   the system's until the program gives its own, in COP1LC or only in
+   COP2LC, and the DMA of the bitplanes, the copper and the sprites on. The
+   lists are Chip memory of the program's, as those of graphics.library
+   are. Without them the copper stays off, and so does what it would have
+   read from address 0. */
 static BOOL chips_idle_display(struct M68KEmuContext *ctx)
 {
     ULONG sprite = M68KEmu_HeapAlloc(ctx, CHIPS_IDLE_SIZE, MEMF_CHIP);
-    ULONG list = sprite + CHIPS_IDLE_SPRITE, at = list;
-    int i;
+    ULONG list = sprite + CHIPS_IDLE_SPRITE, second = list + CHIPS_IDLE_FIRST, at = list;
+    unsigned i;
 
+    for (i = 0; i < sizeof(chips_idle_registers) / sizeof(chips_idle_registers[0]); i++)
+        chips_write16(ctx, chips_idle_registers[i][0], chips_idle_registers[i][1]);
     if (!sprite)
         return FALSE;
     m68k_write32(ctx, sprite, 0);
@@ -341,22 +358,28 @@ static BOOL chips_idle_display(struct M68KEmuContext *ctx)
         m68k_write16(ctx, at + 4, CHIPS_SPR0PT + i * 4 + 2);
         m68k_write16(ctx, at + 6, sprite & 0xFFFF);
     }
-    m68k_write32(ctx, at, 0xFFFFFFFE);
+    m68k_write16(ctx, at, CHIPS_COPJMP2);
+    m68k_write16(ctx, at + 2, 0);
+    m68k_write32(ctx, at + 4, 0xFFFFFFFE);
+    m68k_write32(ctx, second, 0xFFFFFFFE);
     chips_write16(ctx, CHIPS_COP1LC, list >> 16);
     chips_write16(ctx, CHIPS_COP1LC + 2, list & 0xFFFF);
+    chips_write16(ctx, CHIPS_COP2LC, second >> 16);
+    chips_write16(ctx, CHIPS_COP2LC + 2, second & 0xFFFF);
     return TRUE;
 }
 
 /* What the system has set up before a program starts. Exec: the end of
    Chip RAM in its base, where the chips' memory ends; the master and
    blitter DMA enables, the master interrupt enable with the two CIA lines,
-   and the power light on, which is also the audio filter. Graphics and the
-   disk: the display above, and the disk's DMA. */
+   the vertical blank and the software interrupt, whose chains are never
+   empty there, and the power light on, which is also the audio filter.
+   Graphics and the disk: the display above, and the disk's DMA. */
 static void chips_start(struct M68KEmuContext *ctx)
 {
     m68k_write32(ctx, ctx->m68k_sysbase + M68K_EXECBASE_MAXLOCMEM, ctx->chipset_ram);
     chips_write16(ctx, CHIPS_DMACON, chips_idle_display(ctx) ? 0x83F0 : 0x8240);
-    chips_write16(ctx, CHIPS_INTENA, 0xE008);
+    chips_write16(ctx, CHIPS_INTENA, 0xE02C);
     chips_put(ctx, 0xBFE201, 1, 0x03);
     chips_put(ctx, 0xBFE001, 1, 0x00);
 }

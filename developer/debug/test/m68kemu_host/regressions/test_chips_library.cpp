@@ -491,6 +491,20 @@ static void test_opened(ULONG ram_size)
     check("a second end closes nothing", fake.closes == 1 && library_closes == 1);
 }
 
+/* The display registers nobody reads back, as a PAL Workbench leaves them. */
+static bool display_started()
+{
+    static const UWORD wanted[][2] = {
+        { 0x08E, 0x2C81 }, { 0x090, 0x2CC1 }, { 0x092, 0x003C }, { 0x094, 0x00D4 },
+        { 0x100, 0x0200 }, { 0x102, 0x0000 }, { 0x104, 0x0024 }, { 0x108, 0x0000 }, { 0x10A, 0x0000 },
+    };
+
+    for (size_t i = 0; i < 9; i++)
+        if (!call_is(i, 'w', 0, 0xDFF000 + wanted[i][0], 2, wanted[i][1]))
+            return false;
+    return true;
+}
+
 static void test_start()
 {
     Program program;
@@ -504,12 +518,14 @@ static void test_start()
           m68k_read32(program.get(), 0x20000 + 62) == 0x80000 && m68k_read32(program.get(), 0x20000 + 58) == 0 &&
           m68k_read32(program.get(), 0x20000 + 66) == 0);
     check("and sets the registers of a machine the system has set up",
-          fake.calls.size() == 6 &&
-          call_is(0, 'w', 0, 0xDFF080, 2, fake.calls[0].value) && call_is(1, 'w', 0, 0xDFF082, 2, fake.calls[1].value) &&
-          call_is(2, 'w', 0, 0xDFF096, 2, 0x83F0) && call_is(3, 'w', 0, 0xDFF09A, 2, 0xE008) &&
-          call_is(4, 'w', 0, 0xBFE201, 1, 0x03) && call_is(5, 'w', 0, 0xBFE001, 1, 0x00));
+          fake.calls.size() == 17 && display_started() &&
+          call_is(9, 'w', 0, 0xDFF080, 2, fake.calls[9].value) && call_is(10, 'w', 0, 0xDFF082, 2, fake.calls[10].value) &&
+          call_is(11, 'w', 0, 0xDFF084, 2, fake.calls[11].value) && call_is(12, 'w', 0, 0xDFF086, 2, fake.calls[12].value) &&
+          call_is(13, 'w', 0, 0xDFF096, 2, 0x83F0) && call_is(14, 'w', 0, 0xDFF09A, 2, 0xE02C) &&
+          call_is(15, 'w', 0, 0xBFE201, 1, 0x03) && call_is(16, 'w', 0, 0xBFE001, 1, 0x00));
     {
-        ULONG list = fake.calls.size() == 6 ? (fake.calls[0].value << 16) | fake.calls[1].value : 0;
+        ULONG list = fake.calls.size() == 17 ? (fake.calls[9].value << 16) | fake.calls[10].value : 0;
+        ULONG second = fake.calls.size() == 17 ? (fake.calls[11].value << 16) | fake.calls[12].value : 0;
         ULONG sprite = list - 8;
         bool moves = list != 0;
 
@@ -518,11 +534,15 @@ static void test_start()
                     m68k_read16(program.get(), list + i * 8 + 2) == (sprite >> 16) &&
                     m68k_read16(program.get(), list + i * 8 + 4) == 0x122 + i * 4 &&
                     m68k_read16(program.get(), list + i * 8 + 6) == (sprite & 0xFFFF);
-        check("the copper starts on a list in the chips' Chip RAM", list >= 8 && list + 68 <= 0x80000 && !(list & 1));
-        check("which is Chip memory of the program's", heap_asked == 76 && heap_requirements == MEMF_CHIP);
-        check("which sets the eight sprite pointers to an empty sprite and waits for ever",
-              moves && m68k_read32(program.get(), sprite) == 0 && m68k_read32(program.get(), sprite + 4) == 0 &&
-              m68k_read32(program.get(), list + 64) == 0xFFFFFFFE);
+        check("the copper starts on a list in the chips' Chip RAM", list >= 8 && list + 76 <= 0x80000 && !(list & 1));
+        check("which is Chip memory of the program's", heap_asked == 84 && heap_requirements == MEMF_CHIP);
+        check("which sets the eight sprite pointers to an empty sprite",
+              moves && m68k_read32(program.get(), sprite) == 0 && m68k_read32(program.get(), sprite + 4) == 0);
+        check("and jumps to the second list, as the system's does",
+              list && m68k_read32(program.get(), list + 64) == 0x008A0000 &&
+              m68k_read32(program.get(), list + 68) == 0xFFFFFFFE);
+        check("the second list, where a program may put only its own, waits for ever",
+              second == list + 72 && m68k_read32(program.get(), second) == 0xFFFFFFFE);
     }
     check("m68kemu's own registers are not started", program->chipset.dmacon == 0);
     m68k_chipset_close(program.get());
@@ -540,10 +560,10 @@ static void test_start_without_list()
     program->m68k_sysbase = 0x20000;
     heap_empty = true;
     m68k_chipset_bus(program.get())->start(program.get());
-    check("without memory for the list the copper and the display stay off",
-          fake.calls.size() == 4 &&
-          call_is(0, 'w', 0, 0xDFF096, 2, 0x8240) && call_is(1, 'w', 0, 0xDFF09A, 2, 0xE008) &&
-          call_is(2, 'w', 0, 0xBFE201, 1, 0x03) && call_is(3, 'w', 0, 0xBFE001, 1, 0x00));
+    check("without memory for the lists the copper and the display stay off",
+          fake.calls.size() == 13 && display_started() &&
+          call_is(9, 'w', 0, 0xDFF096, 2, 0x8240) && call_is(10, 'w', 0, 0xDFF09A, 2, 0xE02C) &&
+          call_is(11, 'w', 0, 0xBFE201, 1, 0x03) && call_is(12, 'w', 0, 0xBFE001, 1, 0x00));
     m68k_chipset_close(program.get());
 }
 
