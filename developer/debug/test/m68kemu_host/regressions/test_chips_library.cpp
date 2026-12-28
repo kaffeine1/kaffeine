@@ -248,6 +248,14 @@ extern "C" void m68k_engine_invalidate_range(struct M68KEmuContext *, ULONG addr
     invalidated_size = size;
 }
 
+/* The program's GfxBase, once it has opened graphics.library. */
+static ULONG gfx_base;
+
+extern "C" ULONG M68KEmu_FindLibBase(struct M68KEmuContext *, const char *name)
+{
+    return strcmp(name, "graphics.library") == 0 ? gfx_base : 0;
+}
+
 /* The program's Chip memory, as far as a check needs it: the next free
    place of the region, or none at all. */
 static bool heap_empty;
@@ -367,6 +375,7 @@ static void fixture_reset()
     chipset_setting = "rigel";
     cpu_setting = nullptr;
     invalidations = 0;
+    gfx_base = 0;
     engine_opens = 0;
     heap_empty = false;
     heap_asked = heap_requirements = 0;
@@ -803,6 +812,89 @@ static void test_exec_side()
     check("a serial request nobody takes still takes the fault path",
           m68k_chipset_irq_vector(program.get(), 24 + 5, M68KEMU_IRQ_STUB) == M68KEMU_FAULT_STUB);
     m68k_chipset_close(program.get());
+}
+
+/* graphics.library's part of a real machine: the system's two lists in
+   the program's GfxBase, and at each vertical blank the list of the frame
+   from there to COP2LC. */
+static void test_graphics_side()
+{
+    Program program;
+    struct M68KEmuContext *ctx = program.get();
+    const ULONG gb = 0x30000, later = 0x31000, own = 0x45678;
+    ULONG list, second;
+
+    fixture_reset();
+    fake.answer.ram_size = 0x80000;
+    m68k_chipset_select(ctx);
+    ctx->m68k_sysbase = 0x20000;
+    gfx_base = gb;
+    m68k_chipset_bus(ctx)->start(ctx);
+    list = fake.calls.size() == 17 ? (fake.calls[9].value << 16) | fake.calls[10].value : 0;
+    second = fake.calls.size() == 17 ? (fake.calls[11].value << 16) | fake.calls[12].value : 0;
+    check("a GfxBase the program has at the start holds the system's two lists",
+          list && m68k_read32(ctx, gb + 38) == list && m68k_read32(ctx, gb + 50) == second &&
+          m68k_read32(ctx, gb + 54) == second);
+    m68k_chipset_bus(ctx)->gfxbase(ctx, later);
+    check("and so does one it opens later",
+          list && m68k_read32(ctx, later + 38) == list && m68k_read32(ctx, later + 50) == second &&
+          m68k_read32(ctx, later + 54) == second);
+
+    for (int round = 0; round < 4; round++)
+    {
+        static const char *const what[] = {
+            "the vertical blank left to the system puts the list of the frame in COP2LC",
+            "a list the program stored in GfxBase->LOFlist goes there at the next one",
+            "no list there is the system's own again",
+            "and so it is for a program without a GfxBase",
+        };
+        ULONG wanted = round == 1 ? own : second;
+
+        if (round == 1)
+            m68k_write32(ctx, gb + 50, own);
+        else if (round == 2)
+            m68k_write32(ctx, gb + 50, 0);
+        else if (round == 3)
+            gfx_base = 0;
+        fake.calls.clear();
+        fake.next.intena = 0x4020;
+        fake.next.intreq = 0x0020;
+        m68k_chipset_bus(ctx)->read16(ctx, 0x01E);
+        fake.calls.clear();
+        check(what[round],
+              m68k_chipset_irq_vector(ctx, 24 + 3, M68KEMU_IRQ_STUB) == M68KEMU_RTE_ADDR &&
+              fake.calls.size() == 3 && call_is(0, 'w', 0, 0xDFF084, 2, wanted >> 16) &&
+              call_is(1, 'w', 0, 0xDFF086, 2, wanted & 0xFFFF) && call_is(2, 'w', 0, 0xDFF09C, 2, 0x0020));
+    }
+    m68k_chipset_close(ctx);
+}
+
+/* Without the lists there is nothing of the system's to point to. */
+static void test_graphics_side_without_lists()
+{
+    Program program;
+    struct M68KEmuContext *ctx = program.get();
+    const ULONG gb = 0x30000;
+
+    fixture_reset();
+    fake.answer.ram_size = 0x80000;
+    m68k_chipset_select(ctx);
+    ctx->m68k_sysbase = 0x20000;
+    heap_empty = true;
+    gfx_base = gb;
+    m68k_write32(ctx, gb + 50, 0x12345678);
+    m68k_chipset_bus(ctx)->start(ctx);
+    fake.calls.clear();
+    fake.next.intena = 0x4020;
+    fake.next.intreq = 0x0020;
+    m68k_chipset_bus(ctx)->read16(ctx, 0x01E);
+    fake.calls.clear();
+    check("without the system's lists GfxBase is left alone and the vertical blank only acknowledged",
+          m68k_read32(ctx, gb + 50) == 0x12345678 &&
+          m68k_chipset_irq_vector(ctx, 24 + 3, M68KEMU_IRQ_STUB) == M68KEMU_RTE_ADDR &&
+          fake.calls.size() == 1 && call_is(0, 'w', 0, 0xDFF09C, 2, 0x0020));
+    heap_empty = false;
+    m68k_chipset_close(ctx);
 }
 
 /* The two CIAs are the library's and cia.resource is m68kemu's: its half
@@ -1333,6 +1425,8 @@ int main()
     test_time();
     test_registers();
     test_exec_side();
+    test_graphics_side();
+    test_graphics_side_without_lists();
     test_cia_resource();
     test_waits(true);
     test_waits(false);

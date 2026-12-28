@@ -131,6 +131,9 @@
 #define M68K_LIB_SUM               28
 
 /* GfxBase offsets (m68k) */
+#define M68K_GB_COPINIT            38
+#define M68K_GB_LOFLIST            50
+#define M68K_GB_SHFLIST            54
 #define M68K_GB_DEFAULTFONT        154
 #define M68K_GB_DISPLAYFLAGS       206
 #define M68K_GB_CHIPREVBITS0       236

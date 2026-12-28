@@ -207,6 +207,8 @@ static const M68KChipsetBus recording_bus =
     .cycles = nullptr,
     .idle = nullptr,
     .sleep_us = nullptr,
+    .gfxbase = nullptr,
+    .vblank = nullptr,
     .parked = TRUE
 };
 

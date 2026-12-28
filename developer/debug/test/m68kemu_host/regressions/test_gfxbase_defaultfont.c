@@ -115,8 +115,16 @@ struct M68KShadowEntry {
     UBYTE saved_addr_only;
 };
 
+/* What m68k_publish_gfxbase() asks of a set of chips that is the program's
+   display: there is none here. */
+struct M68KEmuContext;
+struct M68KChipsetBus {
+    void (*gfxbase)(struct M68KEmuContext *ctx, ULONG gb);
+};
+
 struct M68KEmuContext {
     UBYTE *mem;
+    const struct M68KChipsetBus *chipset_bus;
     BOOL stubs_in_rom;
     ULONG  mem_size;
     ULONG  heap_next;

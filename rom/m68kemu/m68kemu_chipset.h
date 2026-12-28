@@ -187,6 +187,13 @@ struct M68KChipsetBus
        no limit. Both NULL for a set on the host's clock. */
     BOOL  (*idle)(struct M68KEmuContext *ctx, UWORD armed);
     ULONG (*sleep_us)(struct M68KEmuContext *ctx, UWORD armed);
+    /* graphics.library's part, for a set that is the program's display:
+       the system's Copper lists in the program's GfxBase at gb, when it
+       opens the library, and what the library's server does at each
+       vertical blank the system serves. Both NULL for a set that shows
+       the program's screens. */
+    void  (*gfxbase)(struct M68KEmuContext *ctx, ULONG gb);
+    void  (*vblank)(struct M68KEmuContext *ctx);
     /* It runs on the host's clock: a waiting program is served from the
        native sources of m68kemu_chipset.c. */
     BOOL  parked;
