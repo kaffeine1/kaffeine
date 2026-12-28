@@ -231,8 +231,13 @@ What Exec does to the two registers on a real machine m68kemu does through
   Copper list by storing it there, with the interrupts still the system's,
   and never write a Copper register. One that writes `COP2LC` itself and
   leaves the system's vertical blank running loses its list at the next
-  frame, there as here. A program that has replaced the vector of level 3
-  is not served.
+  frame, there as here.
+
+A program that replaces the level 3 vector gets the interrupt first.
+If its handler jumps to the saved Exec vector with the vertical blank still
+pending and enabled, the system loads `COP2LC` and serves the request as usual.
+If the handler has cleared all requests on that level, the stub just
+restores the registers and returns.
 
 The two CIAs are the library's, and `ciaa.resource` and `ciab.resource`
 are still m68kemu's. For a CIA that has a vector of the resource's

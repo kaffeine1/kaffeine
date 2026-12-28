@@ -259,6 +259,7 @@ UWORD m68k_chipset_read16(struct M68KEmuContext *ctx, UWORD reg);
 void  m68k_chipset_write16(struct M68KEmuContext *ctx, UWORD reg, UWORD value);
 UBYTE m68k_chipset_poll_irq(struct M68KEmuContext *ctx, BOOL poll_clock, UWORD sr);
 ULONG m68k_chipset_irq_vector(struct M68KEmuContext *ctx, int vector, ULONG addr);
+ULONG m68k_chipset_irq_chain(struct M68KEmuContext *ctx, unsigned level);
 
 ULONG m68k_chipset_set_int_vector(struct M68KEmuContext *ctx, ULONG source, ULONG interrupt);
 void  m68k_chipset_add_int_server(struct M68KEmuContext *ctx, ULONG source, ULONG interrupt);

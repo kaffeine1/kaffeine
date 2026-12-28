@@ -1637,6 +1637,17 @@ public:
             return;
         }
 
+        /* A jump to the old vector bypasses didJumpToVector(). */
+        if (pc == M68KEMU_IRQ_FIRST && !(chip.irq_active & (1U << level)))
+        {
+            ULONG target = m68k_chipset_irq_chain(ctx, level);
+            if (target != M68KEMU_IRQ_FIRST)
+            {
+                engSetPC(target);
+                return;
+            }
+        }
+
         /* Exec ends a server chain on the Z flag after jsr (a5). */
         struct M68KIrqCall call;
         ULONG claimed = pc == M68KEMU_IRQ_RETURN && !(getSR() & 0x0004);
