@@ -527,14 +527,15 @@ static void test_start()
           m68k_read32(program.get(), 0x20000 + 62) == 0x80000 && m68k_read32(program.get(), 0x20000 + 58) == 0 &&
           m68k_read32(program.get(), 0x20000 + 66) == 0);
     check("and sets the registers of a machine the system has set up",
-          fake.calls.size() == 17 && display_started() &&
+          fake.calls.size() == 18 && display_started() &&
           call_is(9, 'w', 0, 0xDFF080, 2, fake.calls[9].value) && call_is(10, 'w', 0, 0xDFF082, 2, fake.calls[10].value) &&
           call_is(11, 'w', 0, 0xDFF084, 2, fake.calls[11].value) && call_is(12, 'w', 0, 0xDFF086, 2, fake.calls[12].value) &&
           call_is(13, 'w', 0, 0xDFF096, 2, 0x83F0) && call_is(14, 'w', 0, 0xDFF09A, 2, 0xE02C) &&
           call_is(15, 'w', 0, 0xBFE201, 1, 0x03) && call_is(16, 'w', 0, 0xBFE001, 1, 0x00));
+    check("and the frames are long ones", fake.calls.size() == 18 && call_is(17, 'w', 0, 0xDFF02A, 2, 0x8000));
     {
-        ULONG list = fake.calls.size() == 17 ? (fake.calls[9].value << 16) | fake.calls[10].value : 0;
-        ULONG second = fake.calls.size() == 17 ? (fake.calls[11].value << 16) | fake.calls[12].value : 0;
+        ULONG list = fake.calls.size() == 18 ? (fake.calls[9].value << 16) | fake.calls[10].value : 0;
+        ULONG second = fake.calls.size() == 18 ? (fake.calls[11].value << 16) | fake.calls[12].value : 0;
         ULONG sprite = list - 8;
         bool moves = list != 0;
 
@@ -570,9 +571,10 @@ static void test_start_without_list()
     heap_empty = true;
     m68k_chipset_bus(program.get())->start(program.get());
     check("without memory for the lists the copper and the display stay off",
-          fake.calls.size() == 13 && display_started() &&
+          fake.calls.size() == 14 && display_started() &&
           call_is(9, 'w', 0, 0xDFF096, 2, 0x8240) && call_is(10, 'w', 0, 0xDFF09A, 2, 0xE02C) &&
-          call_is(11, 'w', 0, 0xBFE201, 1, 0x03) && call_is(12, 'w', 0, 0xBFE001, 1, 0x00));
+          call_is(11, 'w', 0, 0xBFE201, 1, 0x03) && call_is(12, 'w', 0, 0xBFE001, 1, 0x00) &&
+          call_is(13, 'w', 0, 0xDFF02A, 2, 0x8000));
     m68k_chipset_close(program.get());
 }
 
@@ -830,8 +832,8 @@ static void test_graphics_side()
     ctx->m68k_sysbase = 0x20000;
     gfx_base = gb;
     m68k_chipset_bus(ctx)->start(ctx);
-    list = fake.calls.size() == 17 ? (fake.calls[9].value << 16) | fake.calls[10].value : 0;
-    second = fake.calls.size() == 17 ? (fake.calls[11].value << 16) | fake.calls[12].value : 0;
+    list = fake.calls.size() == 18 ? (fake.calls[9].value << 16) | fake.calls[10].value : 0;
+    second = fake.calls.size() == 18 ? (fake.calls[11].value << 16) | fake.calls[12].value : 0;
     check("a GfxBase the program has at the start holds the system's two lists",
           list && m68k_read32(ctx, gb + 38) == list && m68k_read32(ctx, gb + 50) == second &&
           m68k_read32(ctx, gb + 54) == second);

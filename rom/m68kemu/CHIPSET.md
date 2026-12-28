@@ -189,7 +189,9 @@ set up on a running machine:
 - `DMACON` `$83F0` (master, bitplanes, copper, blitter, sprites and disk);
 - `INTENA` `$E02C` (master, EXTER, VERTB, PORTS and SOFTINT);
 - CIA-A DDRA `$03` and PRA `$00` (the power light on, which is also the
-  audio filter).
+  audio filter);
+- `VPOSW` `$8000`, the long frame bit: a display without interlace has long
+  frames there, 313 lines in PAL, and a program may wait for line 312.
 
 A program that takes the machine without a word to the system, as many
 intros do, counts on this: it writes its own copper list, sometimes only
