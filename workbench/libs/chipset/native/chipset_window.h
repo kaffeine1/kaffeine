@@ -20,6 +20,9 @@ BOOL chipset_window_frame(struct ChipsetWindow *window, const struct ChipsetImag
 /* Appends keys pressed while the window was active, as ChipsetFrameSink has them.
  * Keys still held when it stops being active are released. */
 void chipset_window_keys(struct ChipsetWindow *window, struct ChipsetFrameSink *sink);
+/* Sets the controllers of the sink: the mouse over the active window in port 0,
+ * and in port 1 a joystick made of the cursor keys and the right Alt key. */
+void chipset_window_ports(struct ChipsetWindow *window, struct ChipsetFrameSink *sink);
 /* Returns after the window and its process are gone. */
 void chipset_window_close(struct ChipsetWindow *window, struct ChipsetWindowTotals *totals);
 

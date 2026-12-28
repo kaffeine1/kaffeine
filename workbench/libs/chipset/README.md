@@ -19,6 +19,15 @@ the picture in a window on the default public screen (`WINDOW`) and plays
 Paula through `ahi.device` (`SOUND`). The template is
 `WINDOW/S,SOUND/S,GIVETIME/S,MIDI/K,LIMIT/K/N,FILE/A,ARGS/F`.
 
+While the window is active the program has the keyboard, a mouse in port 0
+and a joystick in port 1. The mouse is the pointer's movement over the
+window and its three buttons. The joystick is made of keys: the cursor keys,
+or 8, 4, 6 and 2 of the numeric pad, for its directions, and the right Alt
+key, or 0 of the numeric pad, for its button. Those keys reach the program's
+keyboard as well. The pointer is not held in the window: a click outside it
+makes another window active, and the keys and buttons are released for the
+program.
+
 [docs/kaffeine/custom-chips.md](../../../docs/kaffeine/custom-chips.md) says
 what has been run with it and what has not.
 

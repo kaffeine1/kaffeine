@@ -162,6 +162,23 @@ uint32_t chipset_serial_write(Chipset *chipset, const uint16_t *words, uint32_t 
  * while 32 are waiting: try again later. */
 bool chipset_key(Chipset *chipset, uint8_t code, bool pressed);
 
+/* The buttons of a controller: the first is the left mouse button or the fire
+ * button, the second the right mouse button, the third the middle one. */
+enum {
+    CHIPSET_BUTTON_FIRST = 1,
+    CHIPSET_BUTTON_SECOND = 2,
+    CHIPSET_BUTTON_THIRD = 4
+};
+
+/* What the controller in port 0 (where the mouse goes) or port 1 (the joystick)
+ * shows now: its direction counters as the program reads them in JOY0DAT or
+ * JOY1DAT, Y in the high byte and X in the low one, and its buttons. A mouse
+ * counts its movement in the two bytes; a joystick has right in bit 1, left in
+ * bit 9, down in bit 0 exclusive-or bit 1 and up in bit 8 exclusive-or bit 9.
+ * The values stay until the next call. False without a Rigel core or for
+ * another port. */
+bool chipset_port(Chipset *chipset, uint8_t port, uint16_t counters, uint8_t buttons);
+
 /* Synchronize before MMIO, using CPU-visible addresses and logical big-endian
  * values. An unhandled read preserves *value. Only UNMAPPED permits forwarding
  * to another backend; UNSUPPORTED/ERROR must be handled by the host. Ordinary

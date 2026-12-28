@@ -202,8 +202,10 @@ static BOOL play_output(void *opaque, const struct ChipsetOutput *output)
         !(playback->sound != NULL ? show_later(playback, output->frame) :
             chipset_window_frame(playback->window, output->frame)))
         return FALSE;
-    if (playback->window != NULL)
+    if (playback->window != NULL) {
         chipset_window_keys(playback->window, &playback->sink);
+        chipset_window_ports(playback->window, &playback->sink);
+    }
     TRACE('W', 0, playback->sink.sound_rate);
 #ifdef CHIPSET_DIGEST
     playback->sink.sound_rate = CHIPSET_SOUND_RATE;  /* does not follow the card, so that runs are alike */

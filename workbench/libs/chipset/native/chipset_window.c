@@ -22,6 +22,20 @@
 /* Above these AROS has codes for a mouse wheel and media keys. */
 #define KEY_CODES     0x68
 
+/* The joystick in port 1 is the keyboard: the cursor keys or 8, 4, 6 and 2 of
+ * the numeric pad for its directions, the right Alt key or 0 of the numeric
+ * pad for its button. The program's keyboard has those keys as well. */
+#define KEY_UP        0x4C
+#define KEY_DOWN      0x4D
+#define KEY_RIGHT     0x4E
+#define KEY_LEFT      0x4F
+#define KEY_PAD_UP    0x3E
+#define KEY_PAD_DOWN  0x1E
+#define KEY_PAD_RIGHT 0x2F
+#define KEY_PAD_LEFT  0x2D
+#define KEY_FIRE      0x65
+#define KEY_PAD_FIRE  0x0F
+
 struct Picture {
     ULONG *pixels;                      /* 0x00RRGGBB, rows without gaps */
     ULONG width, height;
@@ -47,6 +61,10 @@ struct ChipsetWindow {
     volatile UBYTE keys[256];
     volatile ULONG keys_written, keys_read;
     UBYTE held[KEY_CODES];              /* the presenter's */
+    /* The mouse in port 0 and the joystick in port 1, as chipset_port() takes
+     * them. Written by the presenter, read by the owner. */
+    volatile UWORD counters[2];
+    volatile UBYTE buttons[2];
 };
 
 static BOOL blank(const struct Picture *picture)
@@ -124,6 +142,42 @@ static void put_key(struct ChipsetWindow *shared, UBYTE code)
     shared->keys_written++;
 }
 
+/* The joystick from the keys that are held: JOY1DAT has right in bit 1, left
+ * in bit 9, down in bit 0 exclusive-or bit 1 and up in bit 8 exclusive-or bit 9. */
+static void put_joystick(struct ChipsetWindow *shared)
+{
+    const UBYTE *held = shared->held;
+    BOOL up = held[KEY_UP] || held[KEY_PAD_UP], down = held[KEY_DOWN] || held[KEY_PAD_DOWN];
+    BOOL left = held[KEY_LEFT] || held[KEY_PAD_LEFT], right = held[KEY_RIGHT] || held[KEY_PAD_RIGHT];
+
+    shared->counters[1] = (right ? 0x0002 : 0) | (down != right ? 0x0001 : 0) |
+        (left ? 0x0200 : 0) | (up != left ? 0x0100 : 0);
+    shared->buttons[1] = held[KEY_FIRE] || held[KEY_PAD_FIRE] ? CHIPSET_BUTTON_FIRST : 0;
+}
+
+/* The mouse moved by this much: its two counters are a byte each and wrap. */
+static void put_mouse_move(struct ChipsetWindow *shared, WORD dx, WORD dy)
+{
+    UWORD counters = shared->counters[0];
+
+    shared->counters[0] = (UWORD)(((counters + ((UWORD)dy << 8)) & 0xFF00) | ((counters + (UWORD)dx) & 0x00FF));
+}
+
+static void put_mouse_button(struct ChipsetWindow *shared, UWORD code)
+{
+    UBYTE button = 0;
+
+    switch (code & ~IECODE_UP_PREFIX) {
+    case IECODE_LBUTTON: button = CHIPSET_BUTTON_FIRST; break;
+    case IECODE_RBUTTON: button = CHIPSET_BUTTON_SECOND; break;
+    case IECODE_MBUTTON: button = CHIPSET_BUTTON_THIRD; break;
+    }
+    if (code & IECODE_UP_PREFIX)
+        shared->buttons[0] &= ~button;
+    else
+        shared->buttons[0] |= button;
+}
+
 static struct Window *open_window(struct ChipsetWindow *shared, ULONG *divisor)
 {
     struct Window *window = NULL;
@@ -147,7 +201,11 @@ static struct Window *open_window(struct ChipsetWindow *shared, ULONG *divisor)
             WA_PubScreen, (IPTR)screen,
             WA_CloseGadget, TRUE, WA_DragBar, TRUE, WA_DepthGadget, TRUE,
             WA_Activate, TRUE, WA_SmartRefresh, TRUE, WA_NoCareRefresh, TRUE,
-            WA_IDCMP, IDCMP_CLOSEWINDOW | IDCMP_RAWKEY | IDCMP_INACTIVEWINDOW,
+            /* the mouse is the program's while the window is active: its
+             * movement as it comes, and the right button too */
+            WA_ReportMouse, TRUE, WA_RMBTrap, TRUE,
+            WA_IDCMP, IDCMP_CLOSEWINDOW | IDCMP_RAWKEY | IDCMP_INACTIVEWINDOW |
+                IDCMP_MOUSEBUTTONS | IDCMP_MOUSEMOVE | IDCMP_DELTAMOVE,
             TAG_DONE);
         if (window == NULL)
             shared->reason = "the window could not be opened";
@@ -182,11 +240,19 @@ static void presenter(void)
             while ((message = (struct IntuiMessage *)GetMsg(window->UserPort)) != NULL) {
                 if (message->Class == IDCMP_CLOSEWINDOW)
                     shared->closed = TRUE;
-                else if (message->Class == IDCMP_RAWKEY)
+                else if (message->Class == IDCMP_RAWKEY) {
                     put_key(shared, message->Code);
-                else if (message->Class == IDCMP_INACTIVEWINDOW)
+                    put_joystick(shared);
+                } else if (message->Class == IDCMP_MOUSEMOVE)
+                    put_mouse_move(shared, message->MouseX, message->MouseY);
+                else if (message->Class == IDCMP_MOUSEBUTTONS)
+                    put_mouse_button(shared, message->Code);
+                else if (message->Class == IDCMP_INACTIVEWINDOW) {
                     for (UBYTE key = 0; key < KEY_CODES; key++)
                         put_key(shared, key | IECODE_UP_PREFIX);
+                    put_joystick(shared);
+                    shared->buttons[0] = 0;
+                }
                 ReplyMsg((struct Message *)message);
             }
             if (!(signals & shared->frame_signal) || shared->quit || !collect(shared))
@@ -243,6 +309,14 @@ void chipset_window_keys(struct ChipsetWindow *shared, struct ChipsetFrameSink *
         __sync_synchronize();
         sink->keys[sink->key_count++] = shared->keys[shared->keys_read % sizeof(shared->keys)];
         shared->keys_read++;
+    }
+}
+
+void chipset_window_ports(struct ChipsetWindow *shared, struct ChipsetFrameSink *sink)
+{
+    for (int port = 0; port < 2; port++) {
+        sink->port_counters[port] = shared->counters[port];
+        sink->port_buttons[port] = shared->buttons[port];
     }
 }
 

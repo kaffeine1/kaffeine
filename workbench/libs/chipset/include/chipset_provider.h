@@ -5,7 +5,7 @@
 
 /* Private native experiment. Callers must hold chipset.library open until all
  * contexts, function pointers and callbacks have ceased to be in use. */
-#define CHIPSET_PROVIDER_ABI 6u
+#define CHIPSET_PROVIDER_ABI 7u
 
 struct ChipsetProvider {
     uint32_t abi;
@@ -26,6 +26,7 @@ struct ChipsetProvider {
     uint32_t (*serial_lost)(const Chipset *chipset);
     uint32_t (*serial_write)(Chipset *chipset, const uint16_t *words, uint32_t count);
     bool (*key)(Chipset *chipset, uint8_t code, bool pressed);
+    bool (*port)(Chipset *chipset, uint8_t port, uint16_t counters, uint8_t buttons);
 };
 
 #endif
