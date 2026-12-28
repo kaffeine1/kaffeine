@@ -182,7 +182,8 @@ and are not supplied in this repository.
 
 AROS and the changes of this project are under the AROS Public License 1.1,
 and Moira under MIT. `chipset.library` and the Rigel chipset emulator it is
-built with are under MIT. Emu68 (MPL 2.0) is not included.
+built with are the work of Jaime Dias, under MIT. Emu68 (MPL 2.0) is not
+included.
 [LICENSING.md](docs/kaffeine/LICENSING.md) has the details, with the open
 point of the provenance of the NDK data.
 
