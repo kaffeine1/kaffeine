@@ -28,7 +28,7 @@ def prepare(source, output):
     ))
     constants += definitions((include / 'exec/memory.h').read_text(encoding='latin-1'), (
         'MEM_BLOCKSIZE', 'MEM_BLOCKMASK', 'MEMB_CHIP', 'MEMF_CHIP', 'MEMB_FAST',
-        'MEMF_FAST', 'MEMB_CLEAR', 'MEMF_CLEAR',
+        'MEMF_FAST', 'MEMB_CLEAR', 'MEMF_CLEAR', 'MEMB_REVERSE', 'MEMF_REVERSE',
     ))
     bptr = (include / 'dos/bptr.h').read_text(encoding='latin-1')
     start = bptr.index('struct AROSSegment\n')

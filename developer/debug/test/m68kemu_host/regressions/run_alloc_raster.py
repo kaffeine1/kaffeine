@@ -26,6 +26,7 @@ def prepare(source, output):
     definitions = '\n'.join(path.read_text(encoding='latin1') for path in headers)
     constants = (
         'RASSIZE', 'MEM_BLOCKSIZE', 'MEM_BLOCKMASK', 'MEMB_CHIP', 'MEMF_CHIP',
+        'MEMB_REVERSE', 'MEMF_REVERSE',
         'MEMB_FAST', 'MEMF_FAST', 'MEMB_CLEAR', 'MEMF_CLEAR', 'MEMB_LARGEST',
         'MEMF_LARGEST', 'MEMB_TOTAL', 'MEMF_TOTAL', 'M68KEMU_HANDLE_BASE',
         'M68KEMU_HEAP_BASE', 'M68KEMU_HEAP_HDR', 'M68KEMU_HEAP_MIN_SPLIT',

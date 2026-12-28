@@ -10,4 +10,5 @@
 #define MEMF_FAST 4
 #endif
 #define MEMF_LARGEST (1<<17)
+#define MEMF_REVERSE (1L<<18)
 #define MEMF_TOTAL (1<<19)

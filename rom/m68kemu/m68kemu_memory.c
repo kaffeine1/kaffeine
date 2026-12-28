@@ -596,7 +596,7 @@ static ULONG heap_alloc_in(struct M68KEmuContext *ctx, struct M68KHeapRegion *r,
 
             if (remainder < M68KEMU_HEAP_MIN_SPLIT)
                 needed = blk_size;
-            else if (ctx->chips && r == &ctx->rgn[RGN_CHIP])
+            else if (ctx->chips && r == &ctx->rgn[RGN_CHIP] && !(requirements & MEMF_REVERSE))
             {
                 /* Like Exec, take low Chip RAM first. The remainder
                    replaces this chunk in the same list position. */
@@ -606,7 +606,7 @@ static ULONG heap_alloc_in(struct M68KEmuContext *ctx, struct M68KHeapRegion *r,
             }
             else
             {
-                /* Fast RAM and programs with internal chips take the high end. */
+                /* MEMF_REVERSE, Fast RAM and internal chips take the high end. */
                 m68k_write32(ctx, cur + FB_SIZE, remainder);
                 m68k_write32(ctx, cur + remainder, needed);
                 if (requirements & MEMF_CLEAR)

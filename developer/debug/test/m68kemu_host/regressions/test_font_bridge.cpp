@@ -71,6 +71,7 @@ using APTR = AnyPtr;
 #define MEMF_CHIP   (1U << 1)
 #define MEMF_FAST   (1U << 2)
 #define MEMF_CLEAR  (1U << 16)
+#define MEMF_REVERSE (1U << 18)
 
 #define FS_NORMAL      0x00U
 #define FSF_BOLD       0x02U

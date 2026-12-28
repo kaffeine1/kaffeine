@@ -6,6 +6,7 @@
     its state the interrupt dispatcher reads, and how it ends.
 */
 #include <aros/debug.h>
+#include <exec/memory.h>
 #include <proto/dos.h>
 #include <proto/exec.h>
 #include <cstdarg>
@@ -545,7 +546,8 @@ static void test_start()
                     m68k_read16(program.get(), list + i * 8 + 4) == 0x122 + i * 4 &&
                     m68k_read16(program.get(), list + i * 8 + 6) == (sprite & 0xFFFF);
         check("the copper starts on a list in the chips' Chip RAM", list >= 8 && list + 76 <= 0x80000 && !(list & 1));
-        check("which is Chip memory of the program's", heap_asked == 84 && heap_requirements == MEMF_CHIP);
+        check("the idle sprite and both lists ask for the high end of Chip RAM",
+              heap_asked == 84 && heap_requirements == (MEMF_CHIP | MEMF_REVERSE));
         check("which sets the eight sprite pointers to an empty sprite",
               moves && m68k_read32(program.get(), sprite) == 0 && m68k_read32(program.get(), sprite + 4) == 0);
         check("and jumps to the second list, as the system's does",
@@ -837,9 +839,11 @@ static void test_graphics_side()
     check("a GfxBase the program has at the start holds the system's two lists",
           list && m68k_read32(ctx, gb + 38) == list && m68k_read32(ctx, gb + 50) == second &&
           m68k_read32(ctx, gb + 54) == second);
+    const ULONG free_after_start = ctx->rgn[RGN_CHIP].free;
     m68k_chipset_bus(ctx)->gfxbase(ctx, later);
-    check("and so does one it opens later",
-          list && m68k_read32(ctx, later + 38) == list && m68k_read32(ctx, later + 50) == second &&
+    check("a GfxBase opened later reuses both lists without allocating more Chip RAM",
+          ctx->rgn[RGN_CHIP].free == free_after_start && list &&
+          m68k_read32(ctx, later + 38) == list && m68k_read32(ctx, later + 50) == second &&
           m68k_read32(ctx, later + 54) == second);
 
     for (int round = 0; round < 4; round++)
