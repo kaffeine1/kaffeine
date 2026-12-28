@@ -147,8 +147,9 @@ MemHeaders' chunk lists, so a program that walks `MemList` sees the real state;
 - **Free block**: an Amiga `MemChunk` (`FB_NEXT` 0, `FB_SIZE` 4)
 - **Allocated block**: 8-byte header (`M68KEMU_HEAP_HDR`) holding the size
 - **Alignment**: `MEM_BLOCKSIZE` (8 bytes) for chunks and ordinary allocations
-- **Strategy**: first fit; a block is split when the remainder is at least
-  `M68KEMU_HEAP_MIN_SPLIT` (16) bytes, allocating from the end of the free block
+- **Strategy**: The heap splits the first chunk that fits if at least
+  `M68KEMU_HEAP_MIN_SPLIT` (16) bytes would remain. It takes the low end
+  for Chip RAM when `ctx->chips` is set and the high end in all other cases.
 - **Requirements**: `MEMF_CHIP` allocates from the Chip region only, `MEMF_FAST`
   from the Fast region only, anything else tries Fast first, then Chip;
   `MEMF_CLEAR` is honoured
