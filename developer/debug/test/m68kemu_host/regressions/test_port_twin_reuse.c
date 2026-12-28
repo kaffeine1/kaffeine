@@ -123,6 +123,7 @@ struct M68KEmuContext
     ULONG mem_size;
     ULONG heap_start, heap_end;
     struct M68KHeapRegion rgn[2];
+    void *chips;
     BOOL low_guard, stubs_in_rom, trace_calls, shadow_full_logged;
     BOOL faulted;
     struct M68KExecTask *detached;

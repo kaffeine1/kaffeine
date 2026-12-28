@@ -182,6 +182,7 @@ struct M68KEmuContext {
     ULONG heap_start;
     ULONG heap_end;
     M68KHeapRegion rgn[2];
+    void *chips;
     char program_name[64];
     BOOL trace_calls;
     BOOL shadow_full_logged;

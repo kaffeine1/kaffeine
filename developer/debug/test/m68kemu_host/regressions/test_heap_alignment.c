@@ -25,6 +25,7 @@ struct M68KEmuContext
     UBYTE *mem;
     ULONG mem_size, heap_start, heap_end;
     struct M68KHeapRegion rgn[2];
+    void *chips;
     BOOL low_guard, stubs_in_rom, trace_calls;
     unsigned num_gobjs;
     unsigned num_own_rps;
@@ -224,6 +225,94 @@ static void free_mem(ULONG addr, ULONG size)
     exec_call(thunk_exec_FreeMem, size, 0, 0, addr);
 }
 
+/* Walk the list a program sees, including the links between holes. */
+static BOOL chip_list(ULONG chunks, ULONG bytes)
+{
+    const struct M68KHeapRegion *r = &ctx.rgn[RGN_CHIP];
+    ULONG cur = m68k_read32(&ctx, r->mh + M68K_MH_FIRST);
+    ULONG end = 0, total = 0, largest = 0;
+
+    if (cur != r->free || m68k_read32(&ctx, r->mh + M68K_MH_FREE) != bytes)
+        return FALSE;
+    while (cur)
+    {
+        ULONG size;
+        if (!chunks || cur <= end || cur < r->start || cur > r->end - MEM_BLOCKSIZE ||
+            (cur & MEM_BLOCKMASK))
+            return FALSE;
+        size = m68k_read32(&ctx, cur + FB_SIZE);
+        if (size < MEM_BLOCKSIZE || (size & MEM_BLOCKMASK) || size > r->end - cur)
+            return FALSE;
+        end = cur + size;
+        total += size;
+        if (size > largest)
+            largest = size;
+        cur = m68k_read32(&ctx, cur + FB_NEXT);
+        --chunks;
+    }
+    return !chunks && total == bytes && r->avail == bytes &&
+           available(MEMF_CHIP | MEMF_LARGEST) ==
+               (largest ? largest - M68KEMU_HEAP_HDR : 0);
+}
+
+static void chip_allocation_order(void)
+{
+    const ULONG low = CHIP_START + M68KEMU_HEAP_HDR;
+    const ULONG top = CHIP_START + CHIP_BYTES;
+    ULONG a, b, fixed, c, fast;
+
+    reset();
+    a = alloc_mem(13, MEMF_CHIP);
+    b = alloc_mem(32, MEMF_CHIP);
+    check(a == top - 16 && b == top - 24 - 32 && chip_list(1, CHIP_BYTES - 64),
+          "internal chips still take the high end of each chunk");
+
+    reset();
+    ctx.chips = &ctx;  /* only the presence of the library matters here */
+    a = alloc_mem(13, MEMF_CHIP | MEMF_CLEAR);
+    b = alloc_mem(32, MEMF_CHIP);
+    check(a == low && b == low + 24 && m68k_read32(&ctx, CHIP_START) == 24 &&
+          !m68k_read32(&ctx, a) && !m68k_read32(&ctx, a + 12),
+          "library chips take the first two blocks from the bottom and clear the first");
+    check(ctx.rgn[RGN_CHIP].free == CHIP_START + 64 && chip_list(1, CHIP_BYTES - 64),
+          "the remainder follows both payloads");
+    free_mem(a, 13);
+    check(chip_list(2, CHIP_BYTES - 40) && ctx.heap_alloc_live == 1,
+          "the first block is free below the second");
+
+    /* Leave a 64-byte hole between b and the fixed block. A 48-byte
+       allocation skips the first hole and leaves the minimum split. */
+    fixed = exec_call(thunk_exec_AllocAbs_m, 8, 0, 0, low + 128);
+    c = alloc_mem(40, MEMF_CHIP);
+    check(fixed == low + 128 && c == low + 64 && chip_list(3, CHIP_BYTES - 104),
+          "splitting a middle chunk preserves both links and the 16-byte remainder");
+    a = alloc_mem(13, MEMF_CHIP);
+    check(a == low && chip_list(2, CHIP_BYTES - 128) && ctx.heap_alloc_live == 4,
+          "the same request reuses the whole first hole");
+    free_mem(c, 40);
+    free_mem(fixed, 8);
+    free_mem(a, 13);
+    free_mem(b, 32);
+    check(chip_list(1, CHIP_BYTES) && !ctx.heap_alloc_live,
+          "freeing both neighbours and the middle block restores one chunk");
+
+    fast = alloc_mem(16, MEMF_FAST);
+    check(fast == M68KEMU_CHIP_END + FAST_BYTES - 16,
+          "Fast RAM still comes from the high end with library chips");
+    free_mem(fast, 16);
+    fast = alloc_mem(FAST_BYTES - M68KEMU_HEAP_HDR, MEMF_FAST);
+    a = alloc_mem(16, MEMF_ANY);
+    check(fast && a == low, "a fallback to Chip RAM also takes the low end");
+    free_mem(a, 16);
+    free_mem(fast, FAST_BYTES - M68KEMU_HEAP_HDR);
+
+    a = alloc_mem(CHIP_BYTES - M68KEMU_HEAP_HDR - 8, MEMF_CHIP);
+    check(a == low && m68k_read32(&ctx, CHIP_START) == CHIP_BYTES && chip_list(0, 0),
+          "an eight-byte remainder is part of the allocation");
+    free_mem(a, CHIP_BYTES - M68KEMU_HEAP_HDR - 8);
+    check(chip_list(1, CHIP_BYTES), "free restores the whole Chip chunk");
+}
+
 static void pinned_free(void)
 {
     struct M68KHeapPin pin;
@@ -343,6 +432,7 @@ int main(void)
     private_pool_in_allocmem();
     vec_and_pooled();
     absolute_allocation();
+    chip_allocation_order();
     pinned_free();
     pinned_vec_and_pool();
     pin_lookup();

@@ -26,6 +26,7 @@ struct M68KEmuContext
     UWORD num_own_rps;
     UWORD num_port_twins;
     struct M68KHeapRegion rgn[2];
+    void *chips;
 };
 
 struct M68KThunkEntry

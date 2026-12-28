@@ -168,6 +168,7 @@ struct M68KEmuContext {
     UBYTE *mem;
     ULONG mem_size;
     struct M68KHeapRegion rgn[2];
+    void *chips;
     ULONG heap_start;
     ULONG heap_end;
     struct {

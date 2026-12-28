@@ -36,6 +36,7 @@ struct M68KEmuContext {
     struct M68KEmuLibBase *emuBase;
     ULONG stack_top,stack_bottom,heap_start,heap_end,cacr;
     struct M68KHeapRegion rgn[2];
+    void *chips;
     unsigned more_tasks,gfx_owned;
     struct M68KTaskState orphan;
     BOOL classic_borders,low_guard,stubs_in_rom,trace_calls;

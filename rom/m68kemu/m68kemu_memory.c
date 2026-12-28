@@ -594,9 +594,19 @@ static ULONG heap_alloc_in(struct M68KEmuContext *ctx, struct M68KHeapRegion *r,
         {
             ULONG remainder = blk_size - needed;
 
-            if (remainder >= M68KEMU_HEAP_MIN_SPLIT)
+            if (remainder < M68KEMU_HEAP_MIN_SPLIT)
+                needed = blk_size;
+            else if (ctx->chips && r == &ctx->rgn[RGN_CHIP])
             {
-                /* Split: keep remainder as free, allocate from end */
+                /* Like Exec, take low Chip RAM first. The remainder
+                   replaces this chunk in the same list position. */
+                m68k_write32(ctx, cur + needed + FB_NEXT, blk_next);
+                m68k_write32(ctx, cur + needed + FB_SIZE, remainder);
+                blk_next = cur + needed;
+            }
+            else
+            {
+                /* Fast RAM and programs with internal chips take the high end. */
                 m68k_write32(ctx, cur + FB_SIZE, remainder);
                 m68k_write32(ctx, cur + remainder, needed);
                 if (requirements & MEMF_CLEAR)
@@ -605,8 +615,6 @@ static ULONG heap_alloc_in(struct M68KEmuContext *ctx, struct M68KHeapRegion *r,
                 heap_publish(ctx, r);
                 return cur + remainder + M68KEMU_HEAP_HDR;
             }
-            /* Use whole block */
-            needed = blk_size;
             if (prev)
                 m68k_write32(ctx, prev + FB_NEXT, blk_next);
             else
@@ -1326,8 +1334,7 @@ ULONG M68KEmu_LoadHunksFromMemory(struct M68KEmuContext *ctx, UBYTE *data, LONG 
     ctx->entry_point = entry_point;
     ctx->seg_start   = entry_point;
 
-    /* The span this file occupies: the heap allocates top down, so a
-       later hunk can sit below the first one */
+    /* Hunks can land in different regions or holes, in any address order. */
     ctx->load_lo = 0xFFFFFFFF;
     ctx->load_hi = 0;
     for (i = 0; i < hunks; i++)
