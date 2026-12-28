@@ -175,15 +175,28 @@ is `M68KCHIPS_ERR_ACCESS`, which ends the program: the chips answer for the
 whole of both ranges.
 
 Before the program's first instruction m68kemu writes what the system has
-set up on a running machine: `COP1LC` with a copper list of its own, in
-Chip memory allocated from the program's, which sets the eight sprite
-pointers to an empty sprite and waits for ever; `DMACON` `$83F0` (master,
-bitplanes, copper, blitter, sprites and disk); `INTENA` `$E008` (master,
-PORTS and EXTER); CIA-A DDRA `$03` and PRA `$00` (the power light on, which
-is also the audio filter). A program that takes the machine without a word
-to the system, as many intros do, writes its own copper list and counts on
-that DMA being on. When the list cannot be allocated `COP1LC` is not
-written and `DMACON` is `$8240`, master and blitter alone.
+set up on a running machine:
+
+- the display registers nobody reads back, as a PAL Workbench leaves them
+  (`DIWSTRT` `$2C81`, `DIWSTOP` `$2CC1`, `DDFSTRT` `$3C`, `DDFSTOP` `$D4`,
+  `BPLCON1` 0, `BPLCON2` `$24`, both modulos 0), with `BPLCON0` `$0200`:
+  no bitplanes, since there is no Workbench picture;
+- `COP1LC` with a copper list of its own, in Chip memory allocated from the
+  program's, which sets the eight sprite pointers to an empty sprite and
+  then jumps to the second list, as the one of graphics.library does;
+  `COP2LC` with a second list that waits for ever, where graphics.library
+  has the lists of its View;
+- `DMACON` `$83F0` (master, bitplanes, copper, blitter, sprites and disk);
+- `INTENA` `$E02C` (master, EXTER, VERTB, PORTS and SOFTINT);
+- CIA-A DDRA `$03` and PRA `$00` (the power light on, which is also the
+  audio filter).
+
+A program that takes the machine without a word to the system, as many
+intros do, counts on this: it writes its own copper list, sometimes only
+to `COP2LC`, and expects the DMA on; it writes its own vertical blank
+handler into the autovector and expects the request enabled. When the lists
+cannot be allocated `COP1LC` and `COP2LC` are not written and `DMACON` is
+`$8240`, master and blitter alone.
 
 ## 7. Interrupts
 
