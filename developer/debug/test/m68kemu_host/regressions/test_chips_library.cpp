@@ -248,6 +248,23 @@ extern "C" void m68k_engine_invalidate_range(struct M68KEmuContext *, ULONG addr
     invalidated_size = size;
 }
 
+/* The program's Chip memory, as far as a check needs it: the next free
+   place of the region, or none at all. */
+static bool heap_empty;
+static ULONG heap_asked, heap_requirements;
+
+extern "C" ULONG M68KEmu_HeapAlloc(struct M68KEmuContext *ctx, ULONG size, ULONG requirements)
+{
+    ULONG at = ctx->rgn[RGN_CHIP].free;
+
+    heap_asked = size;
+    heap_requirements = requirements;
+    if (heap_empty || at + size > ctx->rgn[RGN_CHIP].end)
+        return 0;
+    ctx->rgn[RGN_CHIP].free = at + ((size + 7) & ~7u);
+    return at;
+}
+
 /* No check here writes where a thunk may not. */
 extern "C" void m68k_low_write_trap(struct M68KEmuContext *, ULONG, const char *) { std::abort(); }
 
@@ -351,6 +368,8 @@ static void fixture_reset()
     cpu_setting = nullptr;
     invalidations = 0;
     engine_opens = 0;
+    heap_empty = false;
+    heap_asked = heap_requirements = 0;
     program_log.clear();
     host_now = 5000;
     host_hz = 1000000;
@@ -484,11 +503,47 @@ static void test_start()
     check("start ends the Chip RAM of the program's ExecBase where the chips' does",
           m68k_read32(program.get(), 0x20000 + 62) == 0x80000 && m68k_read32(program.get(), 0x20000 + 58) == 0 &&
           m68k_read32(program.get(), 0x20000 + 66) == 0);
-    check("and sets the registers of a machine Exec has set up",
+    check("and sets the registers of a machine the system has set up",
+          fake.calls.size() == 6 &&
+          call_is(0, 'w', 0, 0xDFF080, 2, fake.calls[0].value) && call_is(1, 'w', 0, 0xDFF082, 2, fake.calls[1].value) &&
+          call_is(2, 'w', 0, 0xDFF096, 2, 0x83F0) && call_is(3, 'w', 0, 0xDFF09A, 2, 0xE008) &&
+          call_is(4, 'w', 0, 0xBFE201, 1, 0x03) && call_is(5, 'w', 0, 0xBFE001, 1, 0x00));
+    {
+        ULONG list = fake.calls.size() == 6 ? (fake.calls[0].value << 16) | fake.calls[1].value : 0;
+        ULONG sprite = list - 8;
+        bool moves = list != 0;
+
+        for (ULONG i = 0; moves && i < 8; i++)
+            moves = m68k_read16(program.get(), list + i * 8) == 0x120 + i * 4 &&
+                    m68k_read16(program.get(), list + i * 8 + 2) == (sprite >> 16) &&
+                    m68k_read16(program.get(), list + i * 8 + 4) == 0x122 + i * 4 &&
+                    m68k_read16(program.get(), list + i * 8 + 6) == (sprite & 0xFFFF);
+        check("the copper starts on a list in the chips' Chip RAM", list >= 8 && list + 68 <= 0x80000 && !(list & 1));
+        check("which is Chip memory of the program's", heap_asked == 76 && heap_requirements == MEMF_CHIP);
+        check("which sets the eight sprite pointers to an empty sprite and waits for ever",
+              moves && m68k_read32(program.get(), sprite) == 0 && m68k_read32(program.get(), sprite + 4) == 0 &&
+              m68k_read32(program.get(), list + 64) == 0xFFFFFFFE);
+    }
+    check("m68kemu's own registers are not started", program->chipset.dmacon == 0);
+    m68k_chipset_close(program.get());
+}
+
+/* Without memory for the list the copper has nothing of the system's to
+   run, and the display's DMA stays off with it. */
+static void test_start_without_list()
+{
+    Program program;
+
+    fixture_reset();
+    fake.answer.ram_size = 0x80000;
+    m68k_chipset_select(program.get());
+    program->m68k_sysbase = 0x20000;
+    heap_empty = true;
+    m68k_chipset_bus(program.get())->start(program.get());
+    check("without memory for the list the copper and the display stay off",
           fake.calls.size() == 4 &&
           call_is(0, 'w', 0, 0xDFF096, 2, 0x8240) && call_is(1, 'w', 0, 0xDFF09A, 2, 0xE008) &&
           call_is(2, 'w', 0, 0xBFE201, 1, 0x03) && call_is(3, 'w', 0, 0xBFE001, 1, 0x00));
-    check("m68kemu's own registers are not started", program->chipset.dmacon == 0);
     m68k_chipset_close(program.get());
 }
 
@@ -1125,6 +1180,7 @@ int main()
     test_opened(0x080000);
     test_opened(CHIP_END);
     test_start();
+    test_start_without_list();
     test_stubs();
     test_time();
     test_registers();
