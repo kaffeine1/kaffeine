@@ -63,7 +63,7 @@ def prepare(root, output):
     )) + definitions(exec_memory.read_text(encoding='latin-1'), (
         'MEM_BLOCKSIZE', 'MEM_BLOCKMASK', 'MEMB_CHIP', 'MEMF_CHIP',
         'MEMB_FAST', 'MEMF_FAST', 'MEMB_CLEAR', 'MEMF_CLEAR',
-        'MEMB_PUBLIC', 'MEMF_PUBLIC',
+        'MEMB_PUBLIC', 'MEMF_PUBLIC', 'MEMB_REVERSE', 'MEMF_REVERSE',
     ))
     constants += definitions(offsets.read_text(), ('M68K_SIZEOF_TASK',))
     exec_errors = root / 'compiler/include/exec/errors.h'

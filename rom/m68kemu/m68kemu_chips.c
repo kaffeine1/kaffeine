@@ -344,7 +344,8 @@ static void chips_enable(struct M68KEmuContext *ctx, UWORD bits, BOOL on)
    read from address 0. */
 static BOOL chips_idle_display(struct M68KEmuContext *ctx)
 {
-    ULONG sprite = M68KEmu_HeapAlloc(ctx, CHIPS_IDLE_SIZE, MEMF_CHIP);
+    /* Keep the system lists above the low addresses some programs write directly. */
+    ULONG sprite = M68KEmu_HeapAlloc(ctx, CHIPS_IDLE_SIZE, MEMF_CHIP | MEMF_REVERSE);
     ULONG list = sprite + CHIPS_IDLE_SPRITE, second = list + CHIPS_IDLE_FIRST, at = list;
     unsigned i;
 

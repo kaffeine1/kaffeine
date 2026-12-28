@@ -269,6 +269,16 @@ static void chip_allocation_order(void)
 
     reset();
     ctx.chips = &ctx;  /* only the presence of the library matters here */
+    a = alloc_mem(84, MEMF_CHIP | MEMF_REVERSE);
+    b = alloc_mem(13, MEMF_CHIP);
+    check(a == top - 88 && b == low && ctx.rgn[RGN_CHIP].free == CHIP_START + 24 &&
+          chip_list(1, CHIP_BYTES - 96 - 24),
+          "MEMF_REVERSE takes the high end and the next Chip request takes the low end");
+    free_mem(a, 84);
+    free_mem(b, 13);
+    check(chip_list(1, CHIP_BYTES) && !ctx.heap_alloc_live,
+          "freeing both ends restores one Chip chunk");
+
     a = alloc_mem(13, MEMF_CHIP | MEMF_CLEAR);
     b = alloc_mem(32, MEMF_CHIP);
     check(a == low && b == low + 24 && m68k_read32(&ctx, CHIP_START) == 24 &&

@@ -33,6 +33,7 @@ typedef APTR BPTR;
 #define FALSE 0
 
 #define MEMF_CLEAR    (1UL << 16)
+#define MEMF_REVERSE  (1UL << 18)
 #define MEMF_CHIP     (1UL << 1)
 #define MEMF_FAST     (1UL << 2)
 #define MEM_BLOCKSIZE 8u

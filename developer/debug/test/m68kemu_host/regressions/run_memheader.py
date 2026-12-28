@@ -56,7 +56,7 @@ def prepare_heap(args, output, thunks):
     constants += definitions(exec_memory.read_text(encoding='latin-1'), (
         'MEM_BLOCKSIZE', 'MEM_BLOCKMASK', 'MEMB_CHIP', 'MEMF_CHIP', 'MEMB_FAST',
         'MEMF_FAST', 'MEMB_CLEAR', 'MEMF_CLEAR', 'MEMB_TOTAL', 'MEMF_TOTAL',
-        'MEMB_LARGEST', 'MEMF_LARGEST', 'MEMF_ANY',
+        'MEMB_LARGEST', 'MEMF_LARGEST', 'MEMB_REVERSE', 'MEMF_REVERSE', 'MEMF_ANY',
     ))
     (output / 'heap_constants.inc').write_text(constants)
     heap = ('heap_alloc_hash', 'heap_alloc_rehash', 'm68k_heap_track_done',

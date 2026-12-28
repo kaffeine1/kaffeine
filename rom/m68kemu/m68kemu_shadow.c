@@ -5,6 +5,7 @@
 
 #include <aros/debug.h>
 #include <exec/types.h>
+#include <exec/memory.h>
 #include <exec/ports.h>
 #include <exec/execbase.h>
 #include <devices/conunit.h>
@@ -1576,8 +1577,8 @@ ULONG shadow_init_execbase(struct M68KEmuContext *ctx, ULONG m68k_base, void *na
         {
             struct M68KHeapRegion *r = &ctx->rgn[mem[i].rgn];
             ULONG len = strlen(mem[i].name) + 1;
-            ULONG mh = M68KEmu_HeapAlloc(ctx, M68K_SIZEOF_MEMHEADER + len,
-                                         MEMF_CLEAR | (mem[i].rgn == RGN_CHIP ? MEMF_CHIP : MEMF_FAST));
+            ULONG flags = mem[i].rgn == RGN_CHIP ? (MEMF_CHIP | MEMF_REVERSE) : MEMF_FAST;
+            ULONG mh = M68KEmu_HeapAlloc(ctx, M68K_SIZEOF_MEMHEADER + len, MEMF_CLEAR | flags);
 
             if (!mh)
                 continue;

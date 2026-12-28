@@ -148,8 +148,9 @@ MemHeaders' chunk lists, so a program that walks `MemList` sees the real state;
 - **Allocated block**: 8-byte header (`M68KEMU_HEAP_HDR`) holding the size
 - **Alignment**: `MEM_BLOCKSIZE` (8 bytes) for chunks and ordinary allocations
 - **Strategy**: The heap splits the first chunk that fits if at least
-  `M68KEMU_HEAP_MIN_SPLIT` (16) bytes would remain. It takes the low end
-  for Chip RAM when `ctx->chips` is set and the high end in all other cases.
+  `M68KEMU_HEAP_MIN_SPLIT` (16) bytes would remain. With `ctx->chips` set,
+  Chip RAM comes from the low end unless `MEMF_REVERSE` selects the high end.
+  Fast RAM and programs with internal chips always use the high end.
 - **Requirements**: `MEMF_CHIP` allocates from the Chip region only, `MEMF_FAST`
   from the Fast region only, anything else tries Fast first, then Chip;
   `MEMF_CLEAR` is honoured
