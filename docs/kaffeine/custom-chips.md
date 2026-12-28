@@ -1,6 +1,6 @@
 # Custom chips for programs that take the machine
 
-> **Status, 27 December 2026.** Local work on hosted x86_64. Nothing here has
+> **Status, 28 December 2026.** Local work on hosted x86_64. Nothing here has
 > run on AArch64 or on a real machine yet.
 
 kaffeine aims to be the AROS that runs classic Amiga software as it is. Most
@@ -15,9 +15,11 @@ time.
 [`chipset.library`](../../workbench/libs/chipset/README.md) supplies them. It
 wraps [Rigel](https://github.com/JJDSNT/rigel), an emulator of the OCS and ECS
 chipset, behind the interface `m68kemu.library` defines in
-[CHIPSET.md](../../rom/m68kemu/CHIPSET.md). The library and Rigel are the work
-of the [aros-jst-chipset](https://github.com/JJDSNT/aros-jst-chipset) project;
-kaffeine builds them with the rest of the system.
+[CHIPSET.md](../../rom/m68kemu/CHIPSET.md). Rigel and the library are the work
+of Jaime Dias: Rigel is his emulator, and the library comes from his
+[aros-jst-chipset](https://github.com/JJDSNT/aros-jst-chipset) project, which
+first put Rigel under `m68kemu.library`. kaffeine builds them with the rest of
+the system.
 
 ## How a program gets them
 
@@ -79,3 +81,21 @@ author as pull requests. The six made so far are merged, so kaffeine builds
 a commit of Rigel's own `main`; a later correction is kept on a fork until it
 is merged too. The [library's README](../../workbench/libs/chipset/README.md#rigel)
 lists them.
+
+Jaime Dias reviewed each of them, pointed out that BRDSPRT belongs to AGA
+before the display window correction was sent, and agreed in
+[issue 4](https://github.com/JJDSNT/rigel/issues/4) on how the window should
+be modelled. His reviews of the last three also found cases they do not cover,
+which are open as follow-up work: a SKIP right at the position it compares
+with, one half of a bitplane pointer written after the last fetch of its
+line, a sprite in the frame of the whole raster after a hires line turns into
+one without bitplanes, and DIWHIGH read differently by Rigel's two pictures.
+
+## Credits
+
+The custom chips are [Rigel](https://github.com/JJDSNT/rigel), written by
+Jaime Dias, and `chipset.library` and `ChipsetRun` come from his
+[aros-jst-chipset](https://github.com/JJDSNT/aros-jst-chipset); both are under
+the MIT license. What kaffeine adds is the interface in `m68kemu.library`, the
+build with the system and the corrections above, which are his to keep in
+Rigel.

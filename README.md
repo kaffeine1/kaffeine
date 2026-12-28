@@ -209,7 +209,10 @@ mine that are not submitted upstream yet. It did not use
 The project builds on AROS and its `m68kemu.library`. Most published results
 were made with the legacy `kaffeine.library` in `rom/kaffeine`. AROS
 mainline now includes `m68kjit.library` as a separate optional engine.
-Emu68 remains a design reference. Application software retains its own
+The [custom chips](docs/kaffeine/custom-chips.md) for programs that take the
+whole machine are [Rigel](https://github.com/JJDSNT/rigel) and the library of
+[aros-jst-chipset](https://github.com/JJDSNT/aros-jst-chipset), both by Jaime
+Dias. Emu68 remains a design reference. Application software retains its own
 licenses.
 
 ## Upstream AROS documentation

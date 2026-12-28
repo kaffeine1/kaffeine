@@ -24,6 +24,8 @@ what has been run with it and what has not.
 
 ## Where the code comes from
 
+Both parts are the work of Jaime Dias.
+
 | Part | Source | License |
 | --- | --- | --- |
 | `src`, `native`, `include` | [aros-jst-chipset](https://github.com/JJDSNT/aros-jst-chipset) at `8a05edc`, with the changes below | MIT, [LICENSE](LICENSE) |
@@ -64,8 +66,10 @@ this library and are all in Rigel's `main`:
 | A bitplane pointer written during its line takes effect at once | [pull request 6](https://github.com/JJDSNT/rigel/pull/6) |
 | The display window line by line, and a frame of the whole raster | [pull request 7](https://github.com/JJDSNT/rigel/pull/7), after [issue 4](https://github.com/JJDSNT/rigel/issues/4) |
 
-The reviews of pull requests 5, 6 and 7 name cases those corrections do not
-cover; they are open there as follow-up work.
+Rigel's author reviewed and merged them. His reviews of pull requests 5, 6
+and 7 name cases those corrections do not cover; they are open there as
+follow-up work, and [custom-chips.md](../../../docs/kaffeine/custom-chips.md#rigel-and-its-corrections)
+lists them.
 
 ## Building
 
