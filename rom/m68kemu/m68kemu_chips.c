@@ -46,6 +46,7 @@ UQUAD m68k_chips_host_clock(struct M68KEmuContext *ctx, ULONG *hz)
 #define CHIPS_COP1LC 0x080
 #define CHIPS_COP2LC 0x084
 #define CHIPS_COPJMP2 0x08A
+#define CHIPS_VPOSW 0x02A
 #define CHIPS_SPR0PT 0x120
 
 /* The copper lists of a machine that shows nothing. The first, as the one
@@ -412,7 +413,9 @@ static void chips_vblank(struct M68KEmuContext *ctx)
    blitter DMA enables, the master interrupt enable with the two CIA lines,
    the vertical blank and the software interrupt, whose chains are never
    empty there, and the power light on, which is also the audio filter.
-   Graphics and the disk: the display above, and the disk's DMA. */
+   Graphics and the disk: the display above, and the disk's DMA. The frames
+   are long ones, as those of a display without interlace are there: 313
+   lines in PAL, so that a program can wait for line 312. */
 static void chips_start(struct M68KEmuContext *ctx)
 {
     m68k_write32(ctx, ctx->m68k_sysbase + M68K_EXECBASE_MAXLOCMEM, ctx->chipset_ram);
@@ -420,6 +423,7 @@ static void chips_start(struct M68KEmuContext *ctx)
     chips_write16(ctx, CHIPS_INTENA, 0xE02C);
     chips_put(ctx, 0xBFE201, 1, 0x03);
     chips_put(ctx, 0xBFE001, 1, 0x00);
+    chips_write16(ctx, CHIPS_VPOSW, 0x8000);
     chips_gfxbase(ctx, M68KEmu_FindLibBase(ctx, "graphics.library"));
 }
 
