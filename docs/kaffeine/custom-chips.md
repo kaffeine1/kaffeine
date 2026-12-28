@@ -70,7 +70,10 @@ built here.
 - **WHDLoad itself.** The programs above were started with JST, which loads
   WHDLoad slaves. A slave that wants a Kickstart image has not been tried.
 - **More than 1 MB of Chip RAM**, **AGA**, **NTSC**.
-- **Input.** Keys reach the program; the mouse and the joystick were not tried.
+- **Input.** The program has the keyboard, a mouse in port 0 and a joystick
+  in port 1 that is made of keys (the cursor keys and the right Alt key, or
+  the numeric pad), and a test program reads each of them. A real joystick
+  or pad, a second joystick and a pointer held in the window are not there.
 - **Choosing by itself.** A program is started with `ChipsetRun`.
 
 ## Rigel and its corrections

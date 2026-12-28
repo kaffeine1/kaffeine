@@ -279,6 +279,19 @@ bool chipset_key(Chipset *chipset, uint8_t code, bool pressed)
         rigel_keyboard_inject(chipset->rigel, code, pressed);
 }
 
+bool chipset_port(Chipset *chipset, uint8_t port, uint16_t counters, uint8_t buttons)
+{
+    if (chipset == NULL || chipset->rigel == NULL || port > 1u) {
+        return false;
+    }
+    rigel_input_set_joydat(chipset->rigel, port, counters);
+    rigel_input_set_fire(chipset->rigel, port, (buttons & CHIPSET_BUTTON_FIRST) != 0);
+    /* POTGOR has the right button in the Y line of a port and the middle one in X. */
+    rigel_input_set_pot_button_y(chipset->rigel, port, (buttons & CHIPSET_BUTTON_SECOND) != 0);
+    rigel_input_set_pot_button_x(chipset->rigel, port, (buttons & CHIPSET_BUTTON_THIRD) != 0);
+    return true;
+}
+
 static enum ChipsetAccess access_result(rigel_mmio_result_t result)
 {
     switch (result) {

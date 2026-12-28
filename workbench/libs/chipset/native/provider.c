@@ -21,7 +21,8 @@ static const struct ChipsetProvider provider = {
     .serial_read = chipset_serial_read,
     .serial_lost = chipset_serial_lost,
     .serial_write = chipset_serial_write,
-    .key = chipset_key
+    .key = chipset_key,
+    .port = chipset_port
 };
 
 /* Receivers of pictures and sound, each for the programs its own task runs. The caller

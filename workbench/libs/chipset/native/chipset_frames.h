@@ -36,6 +36,11 @@ struct ChipsetFrameSink {
      * was registered. Still 0 after a program has run: m68kemu.library did not ask
      * for them, and the program ran on other chips. */
     ULONG programs;
+    /* The controllers in ports 0 and 1 as chipset_port() takes them: the
+     * direction counters and the CHIPSET_BUTTON_ bits. output() may change
+     * them; the chipset looks after every output(). */
+    UWORD port_counters[2];
+    UBYTE port_buttons[2];
 };
 
 /* chipset.library's private vector for the sinks: ChipsetExperimentFrames(sink, add). */

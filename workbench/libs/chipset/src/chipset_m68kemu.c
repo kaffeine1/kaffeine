@@ -17,6 +17,8 @@ struct Chips {
     uint64_t time;              /* where the chips are */
     uint32_t sound_rate;
     bool ended;                 /* the receiver has ended the program */
+    uint16_t port_counters[2];  /* the controllers as the chipset has them */
+    uint8_t port_buttons[2];
     int16_t sound[2 * 2048];    /* more than two video frames at 48 kHz */
     struct ChipsetSerialWord serial[1024];  /* all that the chipset keeps */
 };
@@ -59,7 +61,23 @@ static void take_keys(struct Chips *chips)
     chips->state = chipset_state(chips->chipset);   /* the deadline has changed */
 }
 
-/* One video frame's picture and sound, and the keys. false when the program must end. */
+/* The controllers, when the receiver has changed them. */
+static void take_ports(struct Chips *chips)
+{
+    const struct ChipsetFrameSink *sink = chips->sink;
+
+    for (uint8_t port = 0; port < 2; port++) {
+        if (sink->port_counters[port] == chips->port_counters[port] &&
+            sink->port_buttons[port] == chips->port_buttons[port])
+            continue;
+        chips->port_counters[port] = sink->port_counters[port];
+        chips->port_buttons[port] = sink->port_buttons[port];
+        chipset_port(chips->chipset, port, chips->port_counters[port], chips->port_buttons[port]);
+    }
+}
+
+/* One video frame's picture and sound, the keys and the controllers. false when the
+ * program must end. */
 static bool hand_over(struct Chips *chips)
 {
     struct ChipsetFrameSink *sink = chips->sink;
@@ -84,6 +102,7 @@ static bool hand_over(struct Chips *chips)
         chips->sound_rate = sink->sound_rate;
     if (sink->key_count != 0)
         take_keys(chips);
+    take_ports(chips);
     return true;
 }
 
