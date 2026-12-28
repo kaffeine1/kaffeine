@@ -74,7 +74,8 @@ built here.
 ## Rigel and its corrections
 
 Running these programs showed faults in Rigel. Each one was isolated with a
-test of its own and corrected; the corrections go back to Rigel's author as
-pull requests, and until they are merged kaffeine builds Rigel from a fork
-that has them all. The [library's README](../../workbench/libs/chipset/README.md#rigel)
-lists them and where each one stands.
+test of its own and corrected, and the corrections went back to Rigel's
+author as pull requests. The six made so far are merged, so kaffeine builds
+a commit of Rigel's own `main`; a later correction is kept on a fork until it
+is merged too. The [library's README](../../workbench/libs/chipset/README.md#rigel)
+lists them.
