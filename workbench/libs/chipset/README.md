@@ -47,17 +47,25 @@ from. AROS's build takes the archive `<revision>.tar.gz` from its ports
 sources directory if it is there and downloads it otherwise.
 `deps/rigel-sources.mk` lists the files that are compiled.
 
-The pinned revision is Rigel's `main` with these corrections on top. Each one
-leaves the pin when it is merged there.
+The pinned revision is a commit of Rigel's own `main`. The repository in
+`deps/rigel.url` is a fork that has it on its branch `kaffeine/integration`:
+a correction that Rigel has not merged yet is kept on that branch, and listed
+here, until it is merged.
 
-| Correction | Where it stands upstream |
+Nothing is waiting now. These corrections were found by running programs with
+this library and are all in Rigel's `main`:
+
+| Correction | Merged with |
 | --- | --- |
 | The copper takes its slot before the blitter | [pull request 1](https://github.com/JJDSNT/rigel/pull/1) |
 | The first pixel of a blitter line is written where BLTDPT points | [pull request 2](https://github.com/JJDSNT/rigel/pull/2) |
 | The inclusive fill keeps the edge that ends a span | [pull request 3](https://github.com/JJDSNT/rigel/pull/3) |
-| The copper reads one word in a bus cycle, every second clock | not sent yet |
-| A bitplane pointer written during its line takes effect at once | not sent yet |
-| The display window line by line, and a frame of the whole raster | a trial, discussed in [issue 4](https://github.com/JJDSNT/rigel/issues/4) |
+| The copper reads one word in a bus cycle, every second clock | [pull request 5](https://github.com/JJDSNT/rigel/pull/5) |
+| A bitplane pointer written during its line takes effect at once | [pull request 6](https://github.com/JJDSNT/rigel/pull/6) |
+| The display window line by line, and a frame of the whole raster | [pull request 7](https://github.com/JJDSNT/rigel/pull/7), after [issue 4](https://github.com/JJDSNT/rigel/issues/4) |
+
+The reviews of pull requests 5, 6 and 7 name cases those corrections do not
+cover; they are open there as follow-up work.
 
 ## Building
 
