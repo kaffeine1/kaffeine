@@ -6865,7 +6865,6 @@ static IPTR thunk_intuition_OpenScreenTagList(struct M68KEmuContext *ctx, void *
         case SA_PubSig:
         case SA_Overscan:
         case SA_ShowTitle:
-        case SA_Behind:
         case SA_Quiet:
         case SA_AutoScroll:
         case SA_FullPalette:
@@ -6877,6 +6876,14 @@ static IPTR thunk_intuition_OpenScreenTagList(struct M68KEmuContext *ctx, void *
         case SA_LikeWorkbench:
         case SA_SysFont:
             t[n].ti_Tag = tag; t[n++].ti_Data = data;
+            break;
+        case SA_Behind:
+            /* open_screen() says where the screen of a program with a
+               library's chips opens. */
+            if (!ctx->chips)
+            {
+                t[n].ti_Tag = tag; t[n++].ti_Data = data;
+            }
             break;
         }
     }
@@ -7084,6 +7091,11 @@ static ULONG open_screen(struct M68KEmuContext *ctx, const struct screen_req *r,
         SA_Type, (IPTR)(type & 0x000F),
         SA_ShowTitle, TRUE,
         (modeid != (ULONG)INVALID_ID) ? SA_DisplayID : TAG_IGNORE, (IPTR)modeid,
+        /* A program with a library's chips has a display of its own, where
+           it shows what it writes to those chips. A screen it opens, often
+           an empty one before it takes the machine, is still a screen of
+           AROS: behind the others, it leaves the user's display alone. */
+        ctx->chips ? SA_Behind : TAG_IGNORE, TRUE,
         more ? TAG_MORE : TAG_DONE, (IPTR)more);
     BOOL own_font = pfont != NULL;
     if (pfont)

@@ -228,6 +228,13 @@ program's memory is refused with a line in the log. `RemakeDisplay()` and
 program's screens. No Copper list is built from a View: the chips show what
 the program writes to them.
 
+A screen that such a program opens is still a screen of AROS, and it opens
+behind the others, whatever `SA_Behind` the program gave. A loader opens an
+empty screen before it takes the machine, and in front it would cover the
+user's display for as long as the program takes to draw. The program can
+draw on its screen and bring it to the front with `ScreenToFront()`, and so
+can the user.
+
 ## 10. Scope
 
 Version 1 is the interpreter, with the limits above. Not in it, and the
