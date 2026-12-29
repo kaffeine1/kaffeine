@@ -42,7 +42,15 @@ UQUAD m68k_chips_host_clock(struct M68KEmuContext *ctx, ULONG *hz)
 
 #define CHIPS_INTENA 0x09A
 #define CHIPS_INTREQ 0x09C
-#define CHIPS_DMACON 0x096
+#define CHIPS_DMACONR 0x002
+#define CHIPS_DMACON  0x096
+#define CHIPS_DMACON_BBUSY  0x4000
+#define CHIPS_DMACON_BLTPRI 0x0400
+#define CHIPS_DMACON_DMAEN  0x0200
+#define CHIPS_DMACON_COPEN  0x0080
+#define CHIPS_DMACON_BLTEN  0x0040
+#define CHIPS_BLIT_STEP 8               /* clocks between two looks at a blit that holds the CPU */
+#define CHIPS_BLIT_MOST 0x100000        /* the most clocks one access waits for it */
 #define CHIPS_COP1LC 0x080
 #define CHIPS_COP2LC 0x084
 #define CHIPS_COPJMP2 0x08A
@@ -95,6 +103,8 @@ struct M68KChips
     ULONG   cop_first;                  /* the system's Copper list of chips_idle_display(), 0: none */
     ULONG   cop_second;                 /* and the list it jumps to, the frame's */
     BOOL    asleep;                     /* no task of the program holds its lock */
+    UWORD   dmacon;                     /* DMACONR with CPU writes applied. BBUSY is valid only at the read. */
+    BOOL    dma_unknown;                /* the Copper or a byte write may have changed them */
     UBYTE   cycles;                     /* CPU cycles that are not a whole clock yet */
     BOOL    failed;
     char    name[32];
@@ -196,6 +206,18 @@ void m68k_chips_awake(struct M68KEmuContext *ctx)
     }
 }
 
+/* The Copper can write DMACON. Remember when it could have done so, before
+   an advance replaces the deadline, even if it leaves the Copper stopped. */
+static void chips_elapsed(struct M68KChips *c, UQUAD clocks)
+{
+    const UWORD copper = CHIPS_DMACON_DMAEN | CHIPS_DMACON_COPEN;
+
+    c->cpu_time += clocks;
+    if (clocks && (c->dmacon & copper) == copper &&
+        (c->state.follow || c->cpu_time >= c->state.deadline))
+        c->dma_unknown = TRUE;
+}
+
 /* The program is running again: what it slept, and the chips have not gone
    through in its wait, has passed. Not while an interrupt that a wait
    started is served: its handlers run at the time of their request. */
@@ -205,7 +227,7 @@ static void chips_slept(struct M68KEmuContext *ctx)
 
     if (c->idle && !ctx->chipset.irq_active)
     {
-        c->cpu_time += c->idle;
+        chips_elapsed(c, c->idle);
         c->idle = 0;
     }
 }
@@ -237,7 +259,7 @@ static BOOL chips_idle(struct M68KEmuContext *ctx, UWORD armed)
         if (step > c->idle)
             step = c->idle;
         c->idle -= step;
-        c->cpu_time += step;
+        chips_elapsed(c, step);
         chips_advance(ctx);
         if (ctx->chipset.intreq & ~before & armed)
             return TRUE;
@@ -273,21 +295,56 @@ static void chips_cycles(struct M68KEmuContext *ctx, UQUAD cycles)
     chips_slept(ctx);
     cycles += c->cycles;
     c->cycles = cycles % CHIPS_CYCLES_PER_CLOCK;
-    c->cpu_time += cycles / CHIPS_CYCLES_PER_CLOCK;
+    chips_elapsed(c, cycles / CHIPS_CYCLES_PER_CLOCK);
     if (c->state.follow || c->cpu_time >= c->state.deadline)
         chips_advance(ctx);
     else
         ctx->chipset_behind = c->state.time < c->cpu_time;
 }
 
+/* Wait before the access, even the write that clears BLTPRI. Each read
+   runs the chips to cpu_time. Moira adds only the cycles it counts from
+   here on. If the blitter never lets go, let this access through anyway. */
+static BOOL chips_blit_first(struct M68KEmuContext *ctx, BOOL read_dmacon)
+{
+    const ULONG held = CHIPS_DMACON_BBUSY | CHIPS_DMACON_BLTPRI |
+                       CHIPS_DMACON_DMAEN | CHIPS_DMACON_BLTEN;
+    struct M68KChips *c = ctx->chips;
+    ULONG waited = 0, dmacon;
+
+    if (c->failed || c->state.stop)
+        return FALSE;
+    chips_slept(ctx);
+    if (!read_dmacon && !c->dma_unknown && !(c->dmacon & CHIPS_DMACON_BLTPRI))
+        return TRUE;
+
+    for (;;)
+    {
+        chips_taken(ctx, c->ops->read(c->chips, c->cpu_time, M68KEMU_CUSTOM_BASE + CHIPS_DMACONR,
+                                      2, &dmacon, &c->state));
+        if (c->failed || c->state.stop)
+            return FALSE;
+        if ((dmacon & held) != held || waited >= CHIPS_BLIT_MOST)
+        {
+            c->dmacon = (UWORD)dmacon;
+            c->dma_unknown = FALSE;
+            return TRUE;
+        }
+        c->cpu_time += CHIPS_BLIT_STEP;
+        waited += CHIPS_BLIT_STEP;
+    }
+}
+
 static ULONG chips_get(struct M68KEmuContext *ctx, ULONG addr, ULONG size)
 {
     struct M68KChips *c = ctx->chips;
+    const BOOL read_dmacon = addr == M68KEMU_CUSTOM_BASE + CHIPS_DMACONR && size == 2;
     ULONG value = 0;
 
-    if (c->failed)
+    if (!chips_blit_first(ctx, read_dmacon))
         return 0;
-    chips_slept(ctx);
+    if (read_dmacon)
+        return c->dmacon;
     chips_taken(ctx, c->ops->read(c->chips, c->cpu_time, addr, size, &value, &c->state));
     return c->failed ? 0 : value;
 }
@@ -296,10 +353,26 @@ static void chips_put(struct M68KEmuContext *ctx, ULONG addr, ULONG size, ULONG 
 {
     struct M68KChips *c = ctx->chips;
 
-    if (c->failed)
+    if (!chips_blit_first(ctx, FALSE))
         return;
-    chips_slept(ctx);
     chips_taken(ctx, c->ops->write(c->chips, c->cpu_time, addr, size, value, &c->state));
+    /* DMACON repeats every 512 bytes. A word written to it is applied
+       here; a byte, or a long word that covers it, is left to the library
+       and read back. */
+    if (!c->failed && addr >= M68KEMU_CUSTOM_BASE)
+    {
+        ULONG reg = addr & 0x1FF;
+
+        if (size == 2 && reg == CHIPS_DMACON)
+        {
+            if (value & 0x8000)
+                c->dmacon |= value & 0x07FF;
+            else
+                c->dmacon &= ~value;
+        }
+        else if (reg < CHIPS_DMACON + 2 && reg + size > CHIPS_DMACON)
+            c->dma_unknown = TRUE;
+    }
 }
 
 static BOOL chips_read8(struct M68KEmuContext *ctx, ULONG addr, ULONG pc, UBYTE *value)
@@ -419,6 +492,8 @@ static void chips_vblank(struct M68KEmuContext *ctx)
    lines in PAL, so that a program can wait for line 312. */
 static void chips_start(struct M68KEmuContext *ctx)
 {
+    /* open() did not report DMACON. Sample it before the first write. */
+    ctx->chips->dma_unknown = TRUE;
     m68k_write32(ctx, ctx->m68k_sysbase + M68K_EXECBASE_MAXLOCMEM, ctx->chipset_ram);
     chips_write16(ctx, CHIPS_DMACON, chips_idle_display(ctx) ? 0x83F0 : 0x8240);
     chips_write16(ctx, CHIPS_INTENA, 0xE02C);

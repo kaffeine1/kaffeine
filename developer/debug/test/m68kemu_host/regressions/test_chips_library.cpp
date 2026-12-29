@@ -139,6 +139,8 @@ struct FakeChips
     M68KChipsState next = {};   /* the state after each call, at the time the call asked for */
     long long astray = 0;       /* or this far from it */
     ULONG read_value = 0;
+    UWORD dmacon = 0;
+    UQUAD busy_until = 0;       /* DMACONR reports BBUSY before this clock */
     const UBYTE *watch = nullptr;
     /* Chips with requests of their own: `request` comes up at each of these
        times, stays until a write to INTREQ clears it, and their deadline is
@@ -201,7 +203,10 @@ static LONG fake_read(APTR chips, UQUAD time, ULONG addr, ULONG size, ULONG *val
     if (fake.status != M68KCHIPS_OK)
         return fake.status;
     fake_answer('r', time, addr, size, 0, state);
-    *value = fake.read_value;
+    if (addr == 0xDFF002 && size == 2)
+        *value = fake.dmacon | (time < fake.busy_until ? 0x4000 : 0);
+    else
+        *value = fake.read_value;
     return M68KCHIPS_OK;
 }
 
@@ -211,6 +216,13 @@ static LONG fake_write(APTR chips, UQUAD time, ULONG addr, ULONG size, ULONG val
         std::abort();
     if (fake.status == M68KCHIPS_OK)
     {
+        if (addr == 0xDFF096 && size == 2)
+        {
+            if (value & 0x8000)
+                fake.dmacon |= value & 0x07FF;
+            else
+                fake.dmacon &= ~value;
+        }
         if (fake.request && addr == 0xDFF09C && size == 2 && !(value & 0x8000))
             fake.next.intreq &= ~value;
         fake_answer('w', time, addr, size, value, state);
@@ -509,8 +521,10 @@ static bool display_started()
         { 0x100, 0x0200 }, { 0x102, 0x0000 }, { 0x104, 0x0024 }, { 0x108, 0x0000 }, { 0x10A, 0x0000 },
     };
 
+    if (!call_is(0, 'r', 0, 0xDFF002, 2))
+        return false;
     for (size_t i = 0; i < 9; i++)
-        if (!call_is(i, 'w', 0, 0xDFF000 + wanted[i][0], 2, wanted[i][1]))
+        if (!call_is(i + 1, 'w', 0, 0xDFF000 + wanted[i][0], 2, wanted[i][1]))
             return false;
     return true;
 }
@@ -528,15 +542,15 @@ static void test_start()
           m68k_read32(program.get(), 0x20000 + 62) == 0x80000 && m68k_read32(program.get(), 0x20000 + 58) == 0 &&
           m68k_read32(program.get(), 0x20000 + 66) == 0);
     check("and sets the registers of a machine the system has set up",
-          fake.calls.size() == 18 && display_started() &&
-          call_is(9, 'w', 0, 0xDFF080, 2, fake.calls[9].value) && call_is(10, 'w', 0, 0xDFF082, 2, fake.calls[10].value) &&
-          call_is(11, 'w', 0, 0xDFF084, 2, fake.calls[11].value) && call_is(12, 'w', 0, 0xDFF086, 2, fake.calls[12].value) &&
-          call_is(13, 'w', 0, 0xDFF096, 2, 0x83F0) && call_is(14, 'w', 0, 0xDFF09A, 2, 0xE02C) &&
-          call_is(15, 'w', 0, 0xBFE201, 1, 0x03) && call_is(16, 'w', 0, 0xBFE001, 1, 0x00));
-    check("and the frames are long ones", fake.calls.size() == 18 && call_is(17, 'w', 0, 0xDFF02A, 2, 0x8000));
+          fake.calls.size() == 19 && display_started() &&
+          call_is(10, 'w', 0, 0xDFF080, 2, fake.calls[10].value) && call_is(11, 'w', 0, 0xDFF082, 2, fake.calls[11].value) &&
+          call_is(12, 'w', 0, 0xDFF084, 2, fake.calls[12].value) && call_is(13, 'w', 0, 0xDFF086, 2, fake.calls[13].value) &&
+          call_is(14, 'w', 0, 0xDFF096, 2, 0x83F0) && call_is(15, 'w', 0, 0xDFF09A, 2, 0xE02C) &&
+          call_is(16, 'w', 0, 0xBFE201, 1, 0x03) && call_is(17, 'w', 0, 0xBFE001, 1, 0x00));
+    check("and the frames are long ones", fake.calls.size() == 19 && call_is(18, 'w', 0, 0xDFF02A, 2, 0x8000));
     {
-        ULONG list = fake.calls.size() == 18 ? (fake.calls[9].value << 16) | fake.calls[10].value : 0;
-        ULONG second = fake.calls.size() == 18 ? (fake.calls[11].value << 16) | fake.calls[12].value : 0;
+        ULONG list = fake.calls.size() == 19 ? (fake.calls[10].value << 16) | fake.calls[11].value : 0;
+        ULONG second = fake.calls.size() == 19 ? (fake.calls[12].value << 16) | fake.calls[13].value : 0;
         ULONG sprite = list - 8;
         bool moves = list != 0;
 
@@ -573,10 +587,10 @@ static void test_start_without_list()
     heap_empty = true;
     m68k_chipset_bus(program.get())->start(program.get());
     check("without memory for the lists the copper and the display stay off",
-          fake.calls.size() == 14 && display_started() &&
-          call_is(9, 'w', 0, 0xDFF096, 2, 0x8240) && call_is(10, 'w', 0, 0xDFF09A, 2, 0xE02C) &&
-          call_is(11, 'w', 0, 0xBFE201, 1, 0x03) && call_is(12, 'w', 0, 0xBFE001, 1, 0x00) &&
-          call_is(13, 'w', 0, 0xDFF02A, 2, 0x8000));
+          fake.calls.size() == 15 && display_started() &&
+          call_is(10, 'w', 0, 0xDFF096, 2, 0x8240) && call_is(11, 'w', 0, 0xDFF09A, 2, 0xE02C) &&
+          call_is(12, 'w', 0, 0xBFE201, 1, 0x03) && call_is(13, 'w', 0, 0xBFE001, 1, 0x00) &&
+          call_is(14, 'w', 0, 0xDFF02A, 2, 0x8000));
     m68k_chipset_close(program.get());
 }
 
@@ -767,6 +781,118 @@ static void test_registers()
     m68k_chipset_close(program.get());
 }
 
+static void test_blitter_priority()
+{
+    Program program;
+    AROSMoira cpu(program.get());
+
+    fixture_reset();
+    m68k_chipset_select(program.get());
+    fake.busy_until = 18;
+    cpu.write16(0xDFF096, 0x8240);
+    cpu.clock += 2;
+    check("the blitter is busy without priority", cpu.read16(0xDFF002) == 0x4240);
+    cpu.write16(0xDFF180, 0x0123);
+    cpu.read8(0xBFE001);
+    check("without BLTPRI the accesses cost no extra read or time",
+          fake.calls.size() == 4 && call_is(0, 'w', 0, 0xDFF096, 2, 0x8240) &&
+          call_is(1, 'r', 1, 0xDFF002, 2) && call_is(2, 'w', 1, 0xDFF180, 2, 0x0123) &&
+          call_is(3, 'r', 1, 0xBFE001, 1));
+
+    fake.calls.clear();
+    cpu.write16(0xDFF096, 0x8400);
+    cpu.write16(0x400, 0x1234);
+    check("setting BLTPRI and accessing plain memory do not wait",
+          cpu.read16(0x400) == 0x1234 && fake.calls.size() == 1 && call_is(0, 'w', 1, 0xDFF096, 2, 0x8400));
+    cpu.clock += 3;
+    cpu.write16(0xDFF096, 0x0400);
+    check("the write that clears BLTPRI reaches the chips only when BBUSY drops",
+          fake.calls.size() == 5 && call_is(1, 'r', 2, 0xDFF002, 2) && call_is(2, 'r', 10, 0xDFF002, 2) &&
+          call_is(3, 'r', 18, 0xDFF002, 2) && call_is(4, 'w', 18, 0xDFF096, 2, 0x0400));
+    cpu.clock += 1;
+    cpu.write16(0xDFF180, 0x0456);
+    check("the next cycle completes the half clock left before the wait",
+          fake.calls.size() == 6 && call_is(5, 'w', 19, 0xDFF180, 2, 0x0456));
+
+    fake.busy_until = 30;
+    cpu.write16(0xDFF096, 0x8400);
+    fake.calls.clear();
+    cpu.write16(0xDFF058, 0x0041);
+    check("the next blit starts at the first check after the last one ended",
+          fake.calls.size() == 4 && call_is(0, 'r', 19, 0xDFF002, 2) && call_is(1, 'r', 27, 0xDFF002, 2) &&
+          call_is(2, 'r', 35, 0xDFF002, 2) && call_is(3, 'w', 35, 0xDFF058, 2, 0x0041));
+
+    fake.busy_until = ~UQUAD(0);
+    fake.calls.clear();
+    cpu.write16(0xDFF096, 0x0400);
+    check("even a blitter that stays busy lets the write through at the limit",
+          program->running && !program->faulted && fake.calls.size() == 0x100000 / 8 + 2 &&
+          call_is(fake.calls.size() - 2, 'r', 35 + 0x100000, 0xDFF002, 2) &&
+          call_is(fake.calls.size() - 1, 'w', 35 + 0x100000, 0xDFF096, 2, 0x0400));
+    m68k_chipset_close(program.get());
+}
+
+static void test_blitter_dma()
+{
+    Program program;
+    AROSMoira cpu(program.get());
+
+    fixture_reset();
+    m68k_chipset_select(program.get());
+    fake.busy_until = 8;
+    cpu.write16(0xDFF096, 0x8440);
+    check("without master DMA a busy blitter cannot hold the bus",
+          cpu.read16(0xDFF002) == 0x4440 && call_is(1, 'r', 0, 0xDFF002, 2));
+    cpu.write16(0xDFF096, 0x0040);
+    cpu.write16(0xDFF096, 0x8200);
+    fake.calls.clear();
+    cpu.write16(0xDFF096, 0x8040);
+    check("without blitter DMA the write that enables it can go through",
+          fake.calls.size() == 2 && call_is(0, 'r', 0, 0xDFF002, 2) && call_is(1, 'w', 0, 0xDFF096, 2, 0x8040));
+    fake.calls.clear();
+    check("the program's DMACONR read gets the last poll once both enables are set",
+          cpu.read16(0xDFF002) == 0x0640 && fake.calls.size() == 2 &&
+          call_is(0, 'r', 0, 0xDFF002, 2) && call_is(1, 'r', 8, 0xDFF002, 2));
+    m68k_chipset_close(program.get());
+}
+
+static void test_copper_priority()
+{
+    Program program;
+    AROSMoira cpu(program.get());
+
+    fixture_reset();
+    fake.next.deadline = 4;
+    m68k_chipset_select(program.get());
+    cpu.write16(0xDFF096, 0x82C0);
+    fake.calls.clear();
+    cpu.clock += 6;
+    cpu.write16(0xDFF180, 1);
+    fake.next.deadline = 100;
+    cpu.clock += 2;
+    cpu.write16(0xDFF180, 2);
+    cpu.write16(0xDFF180, 3);
+    check("with Copper DMA and no BLTPRI only the first access after the deadline checks DMACONR",
+          fake.calls.size() == 5 && call_is(0, 'w', 3, 0xDFF180, 2, 1) && call_is(1, 'a', 4) &&
+          call_is(2, 'r', 4, 0xDFF002, 2) && call_is(3, 'w', 4, 0xDFF180, 2, 2) &&
+          call_is(4, 'w', 4, 0xDFF180, 2, 3));
+
+    fake.next.follow = 1;
+    cpu.write16(0xDFF180, 4);
+    fake.calls.clear();
+    /* The Copper sets BLTPRI and stops during the next advance. */
+    fake.dmacon |= 0x0400;
+    fake.busy_until = 13;
+    fake.next.follow = 0;
+    fake.read_value = 0x1234;
+    cpu.clock += 2;
+    check("a read waits for a blit given priority by the Copper",
+          cpu.read16(0xDFF006) == 0x1234 && fake.calls.size() == 4 && call_is(0, 'a', 5) &&
+          call_is(1, 'r', 5, 0xDFF002, 2) && call_is(2, 'r', 13, 0xDFF002, 2) &&
+          call_is(3, 'r', 13, 0xDFF006, 2));
+    m68k_chipset_close(program.get());
+}
+
 /* Exec's functions on a program whose chips are the library's. */
 static void test_exec_side()
 {
@@ -834,8 +960,8 @@ static void test_graphics_side()
     ctx->m68k_sysbase = 0x20000;
     gfx_base = gb;
     m68k_chipset_bus(ctx)->start(ctx);
-    list = fake.calls.size() == 18 ? (fake.calls[9].value << 16) | fake.calls[10].value : 0;
-    second = fake.calls.size() == 18 ? (fake.calls[11].value << 16) | fake.calls[12].value : 0;
+    list = fake.calls.size() == 19 ? (fake.calls[10].value << 16) | fake.calls[11].value : 0;
+    second = fake.calls.size() == 19 ? (fake.calls[12].value << 16) | fake.calls[13].value : 0;
     check("a GfxBase the program has at the start holds the system's two lists",
           list && m68k_read32(ctx, gb + 38) == list && m68k_read32(ctx, gb + 50) == second &&
           m68k_read32(ctx, gb + 54) == second);
@@ -1447,6 +1573,9 @@ int main()
     test_stubs();
     test_time();
     test_registers();
+    test_blitter_priority();
+    test_blitter_dma();
+    test_copper_priority();
     test_exec_side();
     test_graphics_side();
     test_graphics_side_without_lists();
