@@ -175,6 +175,7 @@ static void m68k_heap_track_done(struct M68KEmuContext *ctx)
 void m68k_heap_track_add(struct M68KEmuContext *ctx, ULONG blk, ULONG addr, ULONG size)
 {
     ULONG mask, idx, first_tomb;
+    struct M68KHeapAlloc entry = { blk, addr, size, m68k_read32(ctx, blk) };
 
     if (blk <= 1 || !addr)
         return;
@@ -184,7 +185,7 @@ void m68k_heap_track_add(struct M68KEmuContext *ctx, ULONG blk, ULONG addr, ULON
     if (!ctx->heap_alloc_cap)
     {
         if (!heap_alloc_rehash(ctx, 256))
-            return;
+            goto untracked;
     }
     else if ((ctx->heap_alloc_used + 1) * 10 >= ctx->heap_alloc_cap * 7)
     {
@@ -193,7 +194,7 @@ void m68k_heap_track_add(struct M68KEmuContext *ctx, ULONG blk, ULONG addr, ULON
         if (next_cap < ctx->heap_alloc_cap || !heap_alloc_rehash(ctx, next_cap))
         {
             if (ctx->heap_alloc_live >= ctx->heap_alloc_cap)
-                return;
+                goto untracked;
         }
     }
     mask = ctx->heap_alloc_cap - 1;
@@ -208,9 +209,7 @@ void m68k_heap_track_add(struct M68KEmuContext *ctx, ULONG blk, ULONG addr, ULON
                 e = &ctx->heap_allocs[first_tomb];
             else
                 ctx->heap_alloc_used++;
-            e->blk = blk;
-            e->addr = addr;
-            e->size = size;
+            *e = entry;
             ctx->heap_alloc_live++;
             return;
         }
@@ -221,19 +220,23 @@ void m68k_heap_track_add(struct M68KEmuContext *ctx, ULONG blk, ULONG addr, ULON
         }
         else if (e->blk == blk)
         {
-            e->addr = addr;
-            e->size = size;
+            *e = entry;
             return;
         }
         idx = (idx + 1) & mask;
     }
     if (first_tomb < ctx->heap_alloc_cap)
     {
-        ctx->heap_allocs[first_tomb].blk = blk;
-        ctx->heap_allocs[first_tomb].addr = addr;
-        ctx->heap_allocs[first_tomb].size = size;
+        ctx->heap_allocs[first_tomb] = entry;
         ctx->heap_alloc_live++;
+        return;
     }
+
+untracked:
+    /* A failed host allocation must not lose the distinction between an
+       eight-byte tail and padding. The spare header word fits the requested
+       size (at most 32 MB) and the three low address bits of AllocAbs. */
+    m68k_write32(ctx, blk + 4, (size << 3) | (addr & MEM_BLOCKMASK));
 }
 
 void m68k_heap_track_del(struct M68KEmuContext *ctx, ULONG blk)
@@ -254,6 +257,7 @@ void m68k_heap_track_del(struct M68KEmuContext *ctx, ULONG blk)
             e->blk = 1;
             e->addr = 0;
             e->size = 0;
+            e->bytes = 0;
             if (ctx->heap_alloc_live)
                 ctx->heap_alloc_live--;
             return;
@@ -262,28 +266,34 @@ void m68k_heap_track_del(struct M68KEmuContext *ctx, ULONG blk)
     }
 }
 
-BOOL M68KEmu_HeapIsExact(const struct M68KEmuContext *ctx, ULONG addr, ULONG size)
+static const struct M68KHeapAlloc *heap_record(const struct M68KEmuContext *ctx, ULONG blk)
 {
-    ULONG blk, mask, idx;
+    ULONG mask, idx;
 
-    if (!ctx || !ctx->heap_allocs || !ctx->heap_alloc_cap || !size ||
-        addr < ctx->heap_start + M68KEMU_HEAP_HDR || addr >= ctx->heap_end)
-        return FALSE;
-    blk = (addr - M68KEMU_HEAP_HDR) & ~(ULONG)MEM_BLOCKMASK;
-    if (blk <= 1)
-        return FALSE;
+    if (blk <= 1 || !ctx->heap_allocs || !ctx->heap_alloc_cap)
+        return NULL;
     mask = ctx->heap_alloc_cap - 1;
     idx = heap_alloc_hash(blk) & mask;
     for (ULONG n = 0; n < ctx->heap_alloc_cap; n++)
     {
         const struct M68KHeapAlloc *e = &ctx->heap_allocs[idx];
         if (e->blk == 0)
-            return FALSE;
+            return NULL;
         if (e->blk == blk)
-            return e->addr == addr && e->size == size;
+            return e;
         idx = (idx + 1) & mask;
     }
-    return FALSE;
+    return NULL;
+}
+
+BOOL M68KEmu_HeapIsExact(const struct M68KEmuContext *ctx, ULONG addr, ULONG size)
+{
+    const struct M68KHeapAlloc *e;
+
+    if (!ctx || !size || addr < ctx->heap_start + M68KEMU_HEAP_HDR || addr >= ctx->heap_end)
+        return FALSE;
+    e = heap_record(ctx, (addr - M68KEMU_HEAP_HDR) & ~(ULONG)MEM_BLOCKMASK);
+    return e && e->addr == addr && e->size == size;
 }
 
 /* Take the pin if this record's block holds the whole span */
@@ -665,46 +675,8 @@ ULONG M68KEmu_HeapAlloc(struct M68KEmuContext *ctx, ULONG size, ULONG requiremen
     return 0;
 }
 
-void M68KEmu_HeapFree(struct M68KEmuContext *ctx, ULONG addr, ULONG size)
+static void heap_freed(struct M68KEmuContext *ctx, ULONG blk, ULONG blk_size)
 {
-    struct M68KHeapRegion *r;
-    ULONG blk, blk_size, prev, cur;
-
-    if (!addr) return;
-
-    blk      = (addr - M68KEMU_HEAP_HDR) & ~(ULONG)MEM_BLOCKMASK;
-    /* Only a block this heap handed out may come back: an address outside
-       the heap, a size that runs past it, or a block already on the free
-       list would wreck the list (the program's FreeMem() takes any pointer) */
-    if (addr < ctx->heap_start + M68KEMU_HEAP_HDR || addr > ctx->heap_end ||
-        (addr >= M68KEMU_ROM_BASE && addr < M68KEMU_ROM_END + M68KEMU_HEAP_HDR))
-    {
-        if (ctx->trace_calls) bug("[m68kemu] FreeMem of %08lx (size %lu): not heap memory, ignored\n", (unsigned long)addr, (unsigned long)size);
-        return;
-    }
-    if (heap_free_pinned(ctx, addr, 0))
-        return;
-    r = M68KEmu_HeapRegion(ctx, blk);
-    blk_size = m68k_read32(ctx, blk);
-    if (blk_size < M68KEMU_HEAP_HDR || (blk_size & MEM_BLOCKMASK) || blk_size > r->end - blk)
-    {
-        if (ctx->trace_calls) bug("[m68kemu] FreeMem of %08lx: bad block header %08lx, ignored\n", (unsigned long)addr, (unsigned long)blk_size);
-        return;
-    }
-    if (heap_free_pinned(ctx, addr, blk_size))
-        return;
-    for (cur = r->free; cur; cur = m68k_read32(ctx, cur + FB_NEXT))
-    {
-        ULONG cs = m68k_read32(ctx, cur + FB_SIZE);
-        if (blk >= cur && blk < cur + cs)
-        {
-            if (ctx->trace_calls) bug("[m68kemu] FreeMem of %08lx: already free, ignored\n", (unsigned long)addr);
-            return;
-        }
-        if (cur > blk) break;
-    }
-    m68k_heap_track_del(ctx, blk);
-    r->avail += blk_size;
     if (ctx->num_gobjs)
         M68KEmu_GuestObjectsFreed(ctx, blk, blk + blk_size);   /* objects 68k classes made in this block are gone */
     if (ctx->num_own_rps)
@@ -717,6 +689,12 @@ void M68KEmu_HeapFree(struct M68KEmuContext *ctx, ULONG addr, ULONG size)
        must allow for entries moving. */
     if (ctx->num_port_twins)
         m68k_port_twins_freed(ctx, blk, blk + blk_size);
+}
+
+static void heap_insert(struct M68KEmuContext *ctx, struct M68KHeapRegion *r,
+                        ULONG blk, ULONG blk_size)
+{
+    ULONG prev, cur;
 
     /* Insert in address order */
     prev = 0;
@@ -755,6 +733,218 @@ void M68KEmu_HeapFree(struct M68KEmuContext *ctx, ULONG addr, ULONG size)
         }
     }
     heap_publish(ctx, r);
+}
+
+void M68KEmu_HeapFree(struct M68KEmuContext *ctx, ULONG addr, ULONG size)
+{
+    struct M68KHeapRegion *r;
+    ULONG blk, blk_size, cur;
+
+    if (!addr) return;
+
+    blk      = (addr - M68KEMU_HEAP_HDR) & ~(ULONG)MEM_BLOCKMASK;
+    /* An address outside the heap, a size that runs past it, or a block
+       already on the free list would wreck the list. */
+    if (addr < ctx->heap_start + M68KEMU_HEAP_HDR || addr > ctx->heap_end ||
+        (addr >= M68KEMU_ROM_BASE && addr < M68KEMU_ROM_END + M68KEMU_HEAP_HDR))
+    {
+        if (ctx->trace_calls) bug("[m68kemu] FreeMem of %08lx (size %lu): not heap memory, ignored\n", (unsigned long)addr, (unsigned long)size);
+        return;
+    }
+    if (heap_free_pinned(ctx, addr, 0))
+        return;
+    r = M68KEmu_HeapRegion(ctx, blk);
+    blk_size = m68k_read32(ctx, blk);
+    if (blk_size < M68KEMU_HEAP_HDR || (blk_size & MEM_BLOCKMASK) || blk_size > r->end - blk)
+    {
+        if (ctx->trace_calls) bug("[m68kemu] FreeMem of %08lx: bad block header %08lx, ignored\n", (unsigned long)addr, (unsigned long)blk_size);
+        return;
+    }
+    if (heap_free_pinned(ctx, addr, blk_size))
+        return;
+    for (cur = r->free; cur; cur = m68k_read32(ctx, cur + FB_NEXT))
+    {
+        ULONG cs = m68k_read32(ctx, cur + FB_SIZE);
+        if (blk >= cur && blk < cur + cs)
+        {
+            if (ctx->trace_calls) bug("[m68kemu] FreeMem of %08lx: already free, ignored\n", (unsigned long)addr);
+            return;
+        }
+        if (cur > blk) break;
+    }
+    m68k_heap_track_del(ctx, blk);
+    r->avail += blk_size;
+    heap_freed(ctx, blk, blk_size);
+    heap_insert(ctx, r, blk, blk_size);
+}
+
+/* On a hash miss the address may be inside a block, or the host may have
+   run out of tracking records. Walk from the preceding free chunk or RAM
+   boundary. Never read a size from the middle of the program's data. */
+static BOOL heap_find_block(struct M68KEmuContext *ctx, struct M68KHeapRegion *r,
+                            ULONG addr, struct M68KHeapAlloc *block)
+{
+    ULONG key = (addr - M68KEMU_HEAP_HDR) & ~(ULONG)MEM_BLOCKMASK;
+    ULONG at = r->start, limit = r->end, bytes = 0, cur;
+    const struct M68KHeapAlloc *e = heap_record(ctx, key);
+
+    if (e)
+    {
+        bytes = m68k_read32(ctx, key);
+        if (bytes != e->bytes)
+            goto bad;
+        *block = *e;
+        return TRUE;
+    }
+
+    /* Fast RAM has three gaps that never appear on the free list. */
+    if (key >= M68KEMU_ROM_END)
+        at = M68KEMU_ROM_END;
+    else if (key >= M68KEMU_CUSTOM_END)
+    {
+        at = M68KEMU_CUSTOM_END;
+        limit = M68KEMU_ROM_BASE;
+    }
+    else if (key >= M68KEMU_CIA_END)
+    {
+        at = M68KEMU_CIA_END;
+        limit = M68KEMU_CUSTOM_BASE;
+    }
+    else if (limit > M68KEMU_CIA_BASE)
+        limit = M68KEMU_CIA_BASE;
+    if (key < at || key >= limit)
+        goto bad;
+
+    for (cur = r->free; cur; )
+    {
+        ULONG next, len;
+        if (cur < r->start || cur >= r->end || (cur & MEM_BLOCKMASK))
+            goto bad;
+        next = m68k_read32(ctx, cur + FB_NEXT);
+        len = m68k_read32(ctx, cur + FB_SIZE);
+        if (!len || len > r->end - cur || (len & MEM_BLOCKMASK) || (next && next < cur + len))
+            goto bad;
+        if (cur > key)
+        {
+            if (cur < limit)
+                limit = cur;
+            break;
+        }
+        if (key < cur + len)
+            goto already_free;
+        if (cur + len > at)
+            at = cur + len;
+        cur = next;
+    }
+    while (at <= key)
+    {
+        bytes = m68k_read32(ctx, at);
+        e = heap_record(ctx, at);
+        if (bytes < M68KEMU_HEAP_HDR || (bytes & MEM_BLOCKMASK) ||
+            bytes > limit - at || (e && bytes != e->bytes))
+            goto bad;
+        if (e)
+            *block = *e;
+        else
+        {
+            ULONG info = m68k_read32(ctx, at + 4);
+            block->blk = at;
+            block->addr = at + M68KEMU_HEAP_HDR + (info & MEM_BLOCKMASK);
+            block->size = info >> 3;
+            block->bytes = bytes;
+            if (block->addr > at + bytes || block->size > at + bytes - block->addr ||
+                at + bytes - block->addr - block->size >= M68KEMU_HEAP_MIN_SPLIT)
+                goto bad;
+        }
+        at += bytes;
+        if (key < at)
+        {
+            /* A repeated tail free starts at the next chunk. A zero-byte
+               allocation just before that chunk has the same address. */
+            if (cur && addr >= cur && addr != block->addr)
+                goto already_free;
+            return TRUE;
+        }
+    }
+bad:
+    if (ctx->trace_calls) bug("[m68kemu] FreeMem of %08lx: bad block header %08lx, ignored\n", (unsigned long)addr, (unsigned long)bytes);
+    return FALSE;
+already_free:
+    if (ctx->trace_calls) bug("[m68kemu] FreeMem of %08lx: already free, ignored\n", (unsigned long)addr);
+    return FALSE;
+}
+
+/* Exec FreeMem alone takes a range. Internal callers still give back
+   entire blocks, even when they do not know the requested size. */
+void M68KEmu_HeapFreeMem(struct M68KEmuContext *ctx, ULONG addr, ULONG size)
+{
+    struct M68KHeapAlloc a;
+    struct M68KHeapRegion *r;
+    ULONG first, last, end, used, len;
+
+    if (!addr) return;
+    if (addr < ctx->heap_start + M68KEMU_HEAP_HDR || addr > ctx->heap_end ||
+        (addr >= M68KEMU_ROM_BASE && addr < M68KEMU_ROM_END + M68KEMU_HEAP_HDR))
+        goto invalid;
+    r = M68KEmu_HeapRegion(ctx, addr - M68KEMU_HEAP_HDR);
+    if (addr > r->end || addr < r->start + M68KEMU_HEAP_HDR)
+        goto invalid;
+    if (!heap_find_block(ctx, r, addr, &a))
+        return;
+
+    /* Compare against the request, excluding any unsplit remainder.
+       An exact AllocAbs address can be unaligned for a whole free. */
+    len = size > (ULONG)-1 - MEM_BLOCKMASK ? size : (size + MEM_BLOCKMASK) & ~(ULONG)MEM_BLOCKMASK;
+    if (addr == a.addr && (!size || len >= a.size))
+    {
+        M68KEmu_HeapFree(ctx, addr, size);
+        return;
+    }
+    end = a.blk + a.bytes;
+    used = (a.addr + a.size + MEM_BLOCKMASK) & ~(ULONG)MEM_BLOCKMASK;
+    if ((addr & MEM_BLOCKMASK) || addr < a.addr || addr >= used ||
+        !len || len > end - addr)
+        goto invalid;
+
+    /* A pin covers the entire allocation. A part must never queue a
+       whole free, even when the program gives back the first bytes. */
+    for (struct M68KHeapPin *p = ctx->heap_pins; p; p = p->next)
+        if (a.blk < p->end && p->start < end)
+            return;
+
+    first = addr;
+    last = addr + len;
+    m68k_heap_track_del(ctx, a.blk);
+    if (addr == a.addr)
+        first = a.blk;
+    else
+    {
+        m68k_write32(ctx, a.blk, addr - a.blk);
+        m68k_heap_track_add(ctx, a.blk, a.addr, addr - a.addr);
+    }
+    if (last >= used)
+        last = end;  /* return the allocator's padding with the tail */
+    else
+    {
+        /* The last unit given back holds the right block's header.
+           For an eight-byte middle cut this leaves no free chunk. */
+        ULONG right = last;
+        last -= M68KEMU_HEAP_HDR;
+        m68k_write32(ctx, last, end - last);
+        m68k_heap_track_add(ctx, last, right, a.addr + a.size - right);
+    }
+    if (ctx->trace_calls) bug("[m68kemu] FreeMem of %08lx (size %lu): part of block %08lx\n",
+                              (unsigned long)addr, (unsigned long)size, (unsigned long)a.addr);
+    r->avail += last - first;
+    heap_freed(ctx, addr, len);
+    if (last > first)
+        heap_insert(ctx, r, first, last - first);
+    else
+        heap_publish(ctx, r);
+    return;
+
+invalid:
+    if (ctx->trace_calls) bug("[m68kemu] FreeMem of %08lx (size %lu): not heap memory, ignored\n", (unsigned long)addr, (unsigned long)size);
 }
 
 /* Copy a seglist LoadSeg() built from a hunk file into containment. dos

@@ -1,6 +1,6 @@
 /* Copyright (C) 2026, The AROS Development Team. All rights reserved.
 
-   Guest Exec heap alignment and pinned blocks through the production
+   Guest Exec heap alignment, partial frees and pins through the production
    allocation thunks. */
 #include <stdint.h>
 #include <stdio.h>
@@ -46,31 +46,31 @@ static void m68k_low_write_trap(struct M68KEmuContext *ctx, ULONG addr, const ch
     (void)who;
 }
 
+static struct Freed { ULONG start, end, calls; } freed[3];
+static BOOL fail_tracking;
+
 static void M68KEmu_GuestObjectsFreed(struct M68KEmuContext *ctx, ULONG start, ULONG end)
 {
     (void)ctx;
-    (void)start;
-    (void)end;
+    freed[0] = (struct Freed){start, end, freed[0].calls + 1};
 }
 
 static void m68k_own_rps_freed(struct M68KEmuContext *ctx, ULONG start, ULONG end)
 {
     (void)ctx;
-    (void)start;
-    (void)end;
+    freed[1] = (struct Freed){start, end, freed[1].calls + 1};
 }
 
 static void m68k_port_twins_freed(struct M68KEmuContext *ctx, ULONG start, ULONG end)
 {
     (void)ctx;
-    (void)start;
-    (void)end;
+    freed[2] = (struct Freed){start, end, freed[2].calls + 1};
 }
 
 static void *AllocVec(size_t size, ULONG flags)
 {
     (void)flags;
-    return calloc(1, size);
+    return fail_tracking ? NULL : calloc(1, size);
 }
 
 static void FreeVec(void *block)
@@ -118,6 +118,8 @@ static void region(int index, ULONG start, ULONG bytes, ULONG mh)
 static void reset(void)
 {
     m68k_heap_track_done(&ctx);
+    fail_tracking = FALSE;
+    memset(freed, 0, sizeof(freed));
     memset(arena, 0xa5, sizeof(arena));
     ctx = (struct M68KEmuContext){.mem = arena, .mem_size = sizeof(arena),
         .heap_start = CHIP_START, .heap_end = sizeof(arena)};
@@ -323,6 +325,165 @@ static void chip_allocation_order(void)
     check(chip_list(1, CHIP_BYTES), "free restores the whole Chip chunk");
 }
 
+static BOOL hooks_saw(ULONG start, ULONG end, ULONG calls)
+{
+    for (unsigned i = 0; i < 3; i++)
+        if (freed[i].start != start || freed[i].end != end || freed[i].calls != calls)
+            return FALSE;
+    return TRUE;
+}
+
+static void segment_header_first(void)
+{
+    static UBYTE data[0x3000];
+    ULONG header, segment, other, before;
+
+    reset();
+    ctx.chips = &ctx;
+    ctx.num_gobjs = ctx.num_own_rps = ctx.num_port_twins = 1;
+    before = available(MEMF_CHIP);
+    header = alloc_mem(sizeof(data) + 8, MEMF_CHIP);
+    check(header == CHIP_START + M68KEMU_HEAP_HDR, "the segment starts in low Chip RAM");
+    if (!header)
+        return;
+    segment = header + 8;
+    memset(data, 0x5a, sizeof(data));
+    memcpy(arena + segment, data, sizeof(data));
+    free_mem(header, 8);
+    check(chip_list(2, before - sizeof(data) - M68KEMU_HEAP_HDR) &&
+          m68k_read32(&ctx, CHIP_START + FB_SIZE) == 8 &&
+          m68k_read32(&ctx, header) == sizeof(data) + M68KEMU_HEAP_HDR &&
+          ctx.heap_alloc_live == 1 && M68KEmu_HeapIsExact(&ctx, segment, sizeof(data)) &&
+          hooks_saw(header, segment, 1),
+          "only the segment header is gone and the data has its own heap header");
+    free_mem(header, 8);
+    check(chip_list(2, before - sizeof(data) - M68KEMU_HEAP_HDR) &&
+          hooks_saw(header, segment, 1), "a second header free changes nothing");
+    other = alloc_mem(sizeof(data), MEMF_CHIP | MEMF_CLEAR);
+    check(other >= segment + sizeof(data) + M68KEMU_HEAP_HDR &&
+          !memcmp(arena + segment, data, sizeof(data)),
+          "a cleared Chip allocation skips the eight-byte chunk and leaves all segment bytes intact");
+    free_mem(segment, sizeof(data));
+    free_mem(other, sizeof(data));
+    check(chip_list(1, before) && !ctx.heap_alloc_live,
+          "freeing the data and the next allocation restores all Chip RAM");
+}
+
+static void tail_and_padding(void)
+{
+    ULONG a, guard, before, avail;
+
+    reset();
+    ctx.chips = &ctx;
+    ctx.num_gobjs = ctx.num_own_rps = ctx.num_port_twins = 1;
+    before = available(MEMF_CHIP);
+    a = alloc_mem(45, MEMF_CHIP);
+    guard = alloc_mem(16, MEMF_CHIP);
+    avail = available(MEMF_CHIP);
+    /* A plausible size just before the tail belongs to the live prefix. */
+    m68k_write32(&ctx, a + 24, 16);
+    free_mem(a + 1, 8);
+    free_mem(a + 32, 24);
+    free_mem(a + 32, 0xffffffffu);
+    check(available(MEMF_CHIP) == avail && hooks_saw(0, 0, 0) &&
+          M68KEmu_HeapIsExact(&ctx, a, 45), "reject unaligned, crossing and wrapping ranges");
+    free_mem(a + 32, 13);
+    check(chip_list(2, avail + 16) && M68KEmu_HeapIsExact(&ctx, a, 32) &&
+          m68k_read32(&ctx, a + 24) == 16 && m68k_read32(&ctx, a - 8) == 40 &&
+          hooks_saw(a + 32, a + 48, 1), "a rounded tail leaves the prefix intact");
+    free_mem(a + 32, 13);
+    check(chip_list(2, avail + 16) && hooks_saw(a + 32, a + 48, 1),
+          "the tail cannot be freed twice");
+    free_mem(guard, 16);
+    free_mem(a, 32);
+    check(chip_list(1, before) && !ctx.heap_alloc_live, "tail and prefix coalesce");
+
+    a = alloc_mem(before - 19, MEMF_CHIP);
+    check(a && chip_list(0, 0) && m68k_read32(&ctx, a - 8) == before,
+          "rounding and an unsplit eight-byte remainder pad the allocation");
+    free_mem(a, before - 19);
+    check(chip_list(1, before) && !ctx.heap_alloc_live,
+          "the original request frees the padding too");
+
+    memset(freed, 0, sizeof(freed));
+    a = alloc_mem(before - 19, MEMF_CHIP);
+    free_mem(a + before - 32, 13);
+    check(chip_list(1, 24) && M68KEmu_HeapIsExact(&ctx, a, before - 32) &&
+          hooks_saw(a + before - 32, a + before - 16, 1),
+          "a tail returns the spare unit but the hooks see only the rounded range");
+    free_mem(a, before - 32);
+    check(chip_list(1, before), "a padded tail and its prefix restore the full region");
+
+    a = alloc_mem(16, MEMF_CHIP);
+    free_mem(a, 8);
+    check(M68KEmu_HeapIsExact(&ctx, a + 8, 8) && chip_list(2, before - 16),
+          "the last eight requested bytes are live even when they look like padding");
+    free_mem(a + 8, 0);
+    check(chip_list(1, before), "zero at the surviving address frees the whole block");
+    a = alloc_mem(40, MEMF_CHIP);
+    M68KEmu_HeapFree(&ctx, a, 8);
+    check(chip_list(1, before) && !ctx.heap_alloc_live,
+          "an internal free with a short size still frees the whole block");
+}
+
+static void middle_free(void)
+{
+    ULONG a, next, avail;
+
+    reset();
+    ctx.chips = &ctx;
+    ctx.num_gobjs = ctx.num_own_rps = ctx.num_port_twins = 1;
+    a = alloc_mem(61, MEMF_CHIP);
+    avail = available(MEMF_CHIP);
+    memset(arena + a, 0x3c, 61);
+    free_mem(a + 16, 24);
+    check(chip_list(2, avail + 16) && ctx.heap_alloc_live == 2 &&
+          M68KEmu_HeapIsExact(&ctx, a, 16) && M68KEmu_HeapIsExact(&ctx, a + 40, 21) &&
+          hooks_saw(a + 16, a + 40, 1), "a middle free spends one unit on the right header");
+    free_mem(a + 16, 24);
+    check(chip_list(2, avail + 16) && hooks_saw(a + 16, a + 40, 1),
+          "a second middle free leaves both blocks alone");
+    next = alloc_mem(8, MEMF_CHIP | MEMF_CLEAR);
+    check(next == a + 24 && m68k_read32(&ctx, a + 12) == 0x3c3c3c3cu &&
+          m68k_read32(&ctx, a + 40) == 0x3c3c3c3cu,
+          "the middle chunk can be reused without touching either neighbour");
+    free_mem(a + 40, 21);
+    free_mem(a, 16);
+    free_mem(next, 8);
+    check(chip_list(1, CHIP_BYTES) && !ctx.heap_alloc_live, "both sides free independently");
+
+    a = alloc_mem(32, MEMF_CHIP);
+    avail = available(MEMF_CHIP);
+    free_mem(a + 8, 8);
+    check(chip_list(1, avail) && M68KEmu_HeapIsExact(&ctx, a, 8) &&
+          M68KEmu_HeapIsExact(&ctx, a + 16, 16),
+          "a one-unit middle free makes a header and no empty chunk");
+    free_mem(a, 8);
+    free_mem(a + 16, 16);
+    check(chip_list(1, CHIP_BYTES) && !ctx.heap_alloc_live, "the extra header is recovered");
+}
+
+static void untracked_free(void)
+{
+    ULONG a, b;
+
+    reset();
+    fail_tracking = TRUE;
+    a = alloc_mem(32, MEMF_FAST);
+    b = alloc_mem(24, MEMF_FAST);
+    check(a && b && !ctx.heap_alloc_cap, "allocation can succeed without host records");
+    free_mem(a + 24, 8);
+    free_mem(b, 8);
+    check(available(MEMF_FAST) == FAST_BYTES - 56 && m68k_read32(&ctx, a - 8) == 32 &&
+          m68k_read32(&ctx, b) == 24, "the region walk finds an untracked tail and head");
+    free_mem(b + 8, 16);
+    free_mem(a, 24);
+    check(available(MEMF_FAST) == FAST_BYTES, "untracked survivors free normally");
+    a = alloc_mem(CHIP_BYTES - 16, MEMF_CHIP);
+    free_mem(a, CHIP_BYTES - 16);
+    check(chip_list(1, CHIP_BYTES), "an untracked whole free still recovers unsplit padding");
+}
+
 static void pinned_free(void)
 {
     struct M68KHeapPin pin;
@@ -355,6 +516,10 @@ static void pinned_free(void)
     block = alloc_mem(200, MEMF_CHIP);
     avail = available(MEMF_CHIP);
     check(m68k_heap_pin(&ctx, &pin, block + 16, 64), "an interior span can be pinned");
+    free_mem(block, 8);
+    free_mem(block + 192, 8);
+    check(!pin.free_pending && available(MEMF_CHIP) == avail &&
+          M68KEmu_HeapIsExact(&ctx, block, 200), "a pinned head or tail never queues a whole free");
     /* Data being written can look like a block header */
     m68k_write32(&ctx, block + 24, 16);
     free_mem(block + 24 + M68KEMU_HEAP_HDR, 8);
@@ -443,6 +608,10 @@ int main(void)
     vec_and_pooled();
     absolute_allocation();
     chip_allocation_order();
+    segment_header_first();
+    tail_and_padding();
+    middle_free();
+    untracked_free();
     pinned_free();
     pinned_vec_and_pool();
     pin_lookup();

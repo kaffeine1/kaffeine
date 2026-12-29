@@ -104,7 +104,7 @@ def prepare(root, output):
 
     heap_code = ''.join(function(memory, n) for n in (
         'heap_publish', 'M68KEmu_HeapRegion', 'heap_largest',
-        'heap_alloc_in', 'M68KEmu_HeapAlloc', 'M68KEmu_HeapFree'))
+        'heap_alloc_in', 'M68KEmu_HeapAlloc', 'heap_freed', 'heap_insert', 'M68KEmu_HeapFree'))
 
     (output / 'production.inc').write_text(shadow_code + dev_code + heap_code)
 
