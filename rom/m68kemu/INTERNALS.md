@@ -3734,6 +3734,11 @@ through that time and serve their requests where they come up
 (`timed_wait_irq()`, with `M68KEmu_ServiceWaitIRQs()` running the handlers
 as for m68kemu's own set); `CHIPSET.md` sections 5 and 7 say when.
 
+Before a register access, `chips_blit_first()` reads `DMACONR` at successive
+times while a busy blitter has priority and both DMA enables are set.
+The wait adds to the program's time once, since `chipsTime()` passes only
+the new cycles Moira counts.
+
 `M68KEMU_CHIPSET` chooses the set for one program, as `M68KEMU_CPU` chooses
 the engine: it is read once by `RunHunk` and `RunFile`, before the engine is
 selected and the hunks are loaded, and the choice holds for the life of the

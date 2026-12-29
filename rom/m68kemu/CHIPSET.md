@@ -213,6 +213,14 @@ second, the list of the frame. Section 7 has what the vertical blank does
 with them. The bus has two calls for this, `gfxbase` and `vblank`, that
 only a set that is the program's display has.
 
+A program can wait for a blit by setting `BLTPRI` in `DMACON` and clearing
+it again. While `BBUSY`, `BLTPRI`, `DMAEN` and `BLTEN` are all set, the next
+custom or CIA register access waits, even the write that clears `BLTPRI`.
+m68kemu checks every eight chip clocks and lets the access through after
+`$100000` clocks even if the blitter is still busy. Ordinary memory accesses
+do not wait. On an Amiga a 68000 running from Chip RAM waits on every chip
+bus cycle.
+
 ## 7. Interrupts
 
 Delivery is m68kemu's: the vectors of the program's ExecBase, the server
