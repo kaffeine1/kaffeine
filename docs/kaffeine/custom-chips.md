@@ -1,7 +1,7 @@
 # Custom chips for programs that take the machine
 
-> **Status, 28 December 2026.** Local work on hosted x86_64. Nothing here has
-> run on AArch64 or on a real machine yet.
+> **Status, 29 December 2026.** Hosted x86_64 only. Nothing here has run on
+> AArch64 or on a real machine yet.
 
 kaffeine aims to be the AROS that runs classic Amiga software as it is. Most
 68k applications use the system and touch the hardware little or not at all:
@@ -60,6 +60,31 @@ program on a reference emulator; the table says how far each one was followed.
 The checks of the aros-jst-chipset project inside AROS pass with the library
 built here.
 
+### Programs started directly
+
+An intro is often one executable that takes the machine by itself, with no
+loader in front. Such a program counts on what a running Amiga has left in
+the chips and in memory: a display and its Copper lists, the vertical blank
+enabled, long frames, chip memory from the bottom.
+[CHIPSET.md](../../rom/m68kemu/CHIPSET.md) lists what `m68kemu.library` sets
+up for it.
+
+48 intros from Aminet for OCS and ECS were each started with
+`ChipsetRun WINDOW` and left to run for 30 seconds, one picture every two
+seconds looked at by eye:
+
+- 42 show their picture. Three of them were compared with a reference
+  emulator after a fault was corrected; the others were only looked at.
+- One opens a screen of the system and does not take the machine. It runs
+  without `ChipsetRun`.
+- One waits for the right mouse button on a text that is not in the window.
+- One shows a disordered picture, and the reference is not settled either.
+- One stops with a fault three seconds in. It showed its picture before the
+  vertical blank was enabled at the start, so this one is a fault of ours,
+  and open.
+- Two do not start: one is an overlay executable, which the loader does not
+  take yet, and one is a file that the reference refuses as well.
+
 ## What is not there yet
 
 - **The JIT.** A program with these chips runs on the interpreter; the engine
@@ -80,22 +105,27 @@ built here.
 
 Running these programs showed faults in Rigel. Each one was isolated with a
 test of its own and corrected, and the corrections went back to Rigel's
-author as pull requests. The nine made so far are merged, so kaffeine builds
-a commit of Rigel's own `main`; a later correction is kept on a fork until it
-is merged too. The [library's README](../../workbench/libs/chipset/README.md#rigel)
+author as pull requests. The thirteen made so far are merged, so kaffeine
+builds a commit of Rigel's own `main`; a later correction is kept on a fork
+until it is merged too. The [library's README](../../workbench/libs/chipset/README.md#rigel)
 lists them.
 
 Jaime Dias reviewed each of them, pointed out that BRDSPRT belongs to AGA
 before the display window correction was sent, and agreed in
 [issue 4](https://github.com/JJDSNT/rigel/issues/4) on how the window should
 be modelled. His reviews also found cases the corrections did not cover.
-Three are answered and merged: a SKIP right at the position it compares
+Five are answered and merged: a SKIP right at the position it compares
 with, one half of a bitplane pointer written after the last fetch of its
-line, and the memory the frame of the whole raster costs a host that does not
-use it. These are open as follow-up work: a sprite in the frame of the whole
-raster after a hires line turns into one without bitplanes, DIWHIGH read
-differently by Rigel's two pictures, and the lines on which Agnus fetches
-bitplanes, which do not follow the display window the way the picture does.
+line, the memory the frame of the whole raster costs a host that does not
+use it, DIWHIGH read differently by Rigel's two pictures, and a sprite in
+the frame of the whole raster on a line without bitplanes of a high
+resolution frame. One is open as follow-up work: the lines on which Agnus
+fetches bitplanes, which do not follow the display window the way the
+picture does.
+
+Two more came from the intros above: the long frame bit, which a display
+without interlace keeps and a program may wait on, and the count of words
+Agnus fetches in low resolution when DDFSTOP falls inside a fetch unit.
 
 ## Credits
 
