@@ -78,11 +78,15 @@ Rigel's `main`:
 | One half of a bitplane pointer written after the last fetch of its line keeps the other | [pull request 8](https://github.com/JJDSNT/rigel/pull/8) |
 | A SKIP compares the beam one copper cycle earlier | [pull request 9](https://github.com/JJDSNT/rigel/pull/9) |
 | The frame of the whole raster can be left out of the build; this library keeps it | [pull request 10](https://github.com/JJDSNT/rigel/pull/10) |
+| The frame's geometry takes DIWHIGH for the same writes as the picture | [pull request 11](https://github.com/JJDSNT/rigel/pull/11) |
+| A line without bitplanes in a high resolution frame keeps its sprites in place in the frame of the whole raster | [pull request 12](https://github.com/JJDSNT/rigel/pull/12) |
+| The long frame bit keeps its value without interlace, and VPOSW writes it | [pull request 13](https://github.com/JJDSNT/rigel/pull/13) |
+| In low resolution the fetch unit that contains DDFSTOP is finished | [pull request 14](https://github.com/JJDSNT/rigel/pull/14) |
 
 Rigel's author reviewed and merged them. His reviews name cases they do not
-cover; pull requests 8, 9 and 10 answer three of them, the others are open
-there as follow-up work, and [custom-chips.md](../../../docs/kaffeine/custom-chips.md#rigel-and-its-corrections)
-lists them.
+cover; pull requests 8 to 12 answer five of them, one is open there as
+follow-up work, and [custom-chips.md](../../../docs/kaffeine/custom-chips.md#rigel-and-its-corrections)
+names it.
 
 ## Building
 
