@@ -53,6 +53,9 @@ def prepare_heap(args, output, thunks):
         'RGN_CHIP', 'RGN_FAST', 'M68KEMU_CHIP_END', 'FB_NEXT', 'FB_SIZE',
         'M68KEMU_ROM_BASE', 'M68KEMU_ROM_SIZE', 'M68KEMU_ROM_END',
     )) + definitions(offsets.read_text(), ('M68KEMU_HEAP_HDR', 'M68KEMU_HEAP_MIN_SPLIT'))
+    constants += definitions((bridge / 'm68kemu_chipset.h').read_text(), (
+        'M68KEMU_CIA_BASE', 'M68KEMU_CIA_END', 'M68KEMU_CUSTOM_BASE', 'M68KEMU_CUSTOM_END',
+    ))
     constants += definitions(exec_memory.read_text(encoding='latin-1'), (
         'MEM_BLOCKSIZE', 'MEM_BLOCKMASK', 'MEMB_CHIP', 'MEMF_CHIP', 'MEMB_FAST',
         'MEMF_FAST', 'MEMB_CLEAR', 'MEMF_CLEAR', 'MEMB_TOTAL', 'MEMF_TOTAL',
@@ -60,9 +63,11 @@ def prepare_heap(args, output, thunks):
     ))
     (output / 'heap_constants.inc').write_text(constants)
     heap = ('heap_alloc_hash', 'heap_alloc_rehash', 'm68k_heap_track_done',
-            'm68k_heap_track_add', 'm68k_heap_track_del', 'heap_pin_slot', 'm68k_heap_pin',
+            'm68k_heap_track_add', 'm68k_heap_track_del', 'heap_record', 'M68KEmu_HeapIsExact',
+            'heap_pin_slot', 'm68k_heap_pin',
             'heap_free_pinned', 'm68k_heap_unpin', 'heap_publish', 'M68KEmu_HeapRegion', 'heap_largest', 'M68KEmu_HeapAvail',
-            'M68KEmu_HeapAllocAbs', 'heap_alloc_in', 'M68KEmu_HeapAlloc', 'M68KEmu_HeapFree')
+            'M68KEmu_HeapAllocAbs', 'heap_alloc_in', 'M68KEmu_HeapAlloc',
+            'heap_freed', 'heap_insert', 'M68KEmu_HeapFree', 'heap_find_block', 'M68KEmu_HeapFreeMem')
     handlers = ('thunk_exec_AllocMem', 'thunk_exec_FreeMem', 'thunk_exec_AllocAbs_m',
                 'is_pool', 'thunk_exec_CreatePool', 'thunk_exec_AllocPooled',
                 'pool_unlink_free', 'thunk_exec_FreePooled', 'thunk_exec_DeletePool',

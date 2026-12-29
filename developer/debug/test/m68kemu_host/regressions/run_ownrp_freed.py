@@ -90,6 +90,8 @@ def prepare(root, output):
     prod += function(memory, 'heap_largest')
     prod += function(memory, 'heap_alloc_in')
     prod += function(memory, 'M68KEmu_HeapAlloc')
+    prod += function(memory, 'heap_freed')
+    prod += function(memory, 'heap_insert')
     prod += function(memory, 'M68KEmu_HeapFree')
     prod += function(header, 'm68k_to_host_or_shadow')
 

@@ -61,6 +61,7 @@ struct M68KHeapAlloc
     ULONG blk;                  /* aligned chunk header (0 = empty, 1 = tombstone) */
     ULONG addr;                 /* exact 68k address returned to the caller */
     ULONG size;                 /* exact size requested */
+    ULONG bytes;                /* header, payload and any padding */
 };
 
 /* A block that native code fills while interrupt handlers of the program can
@@ -1058,6 +1059,7 @@ void   m68k_socket_task_end(struct M68KEmuContext *ctx, struct M68KTaskState *ts
 void   M68KEmu_GuestObjectsFreed(struct M68KEmuContext *ctx, ULONG start, ULONG end);   /* m68kemu_boopsi.c */
 IPTR   M68KEmu_GuestValue(struct M68KEmuContext *ctx, ULONG v, IPTR d);   /* m68kemu_boopsi.c: d, or 0 for an object a 68k class made */
 void   M68KEmu_HeapFree(struct M68KEmuContext *ctx, ULONG addr, ULONG size);
+void   M68KEmu_HeapFreeMem(struct M68KEmuContext *ctx, ULONG addr, ULONG size);
 ULONG  M68KEmu_HeapAvail(struct M68KEmuContext *ctx, ULONG reqs);
 #ifndef HIDD_BM_PAD_MAGIC
 #define HIDD_BM_PAD_MAGIC 0x6148   /* RDT2: as hidd/gfx.h, the pad of a HIDD (RTG) BitMap */

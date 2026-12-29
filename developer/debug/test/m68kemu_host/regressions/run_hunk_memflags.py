@@ -38,7 +38,7 @@ def prepare(source, output):
         extract_struct(header, 'M68KHeapRegion'))
     accessors = ('m68k_to_host', 'm68k_in_mem', 'm68k_read32', 'm68k_write_allowed', 'm68k_write32')
     heap = ('heap_publish', 'M68KEmu_HeapRegion', 'heap_largest', 'heap_alloc_in',
-            'M68KEmu_HeapAlloc', 'M68KEmu_HeapFree')
+            'M68KEmu_HeapAlloc', 'heap_freed', 'heap_insert', 'M68KEmu_HeapFree')
     seglist = ('M68KEmu_LoadHunks', 'M68KEmu_ImageHunk', 'M68KEmu_FreeHunks')
     (output / 'hunk_placement.inc').write_text(
         ''.join(extract_function(header, name) for name in accessors) +

@@ -561,7 +561,7 @@ static IPTR thunk_exec_FreeMem(struct M68KEmuContext *ctx, void *cpu)
     ULONG addr = THUNK_A(1);
     ULONG size = THUNK_D(0);
     imsg_copy_freed(ctx, addr);
-    M68KEmu_HeapFree(ctx, addr, size);
+    M68KEmu_HeapFreeMem(ctx, addr, size);
     return 0;
 }
 

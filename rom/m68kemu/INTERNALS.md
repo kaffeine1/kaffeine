@@ -154,10 +154,17 @@ MemHeaders' chunk lists, so a program that walks `MemList` sees the real state;
 - **Requirements**: `MEMF_CHIP` allocates from the Chip region only, `MEMF_FAST`
   from the Fast region only, anything else tries Fast first, then Chip;
   `MEMF_CLEAR` is honoured
-- **Free**: `M68KEmu_HeapFree()` ignores addresses outside the heap or in the ROM
-  area, blocks with a bad header, and blocks already on the free list (the
-  program's `FreeMem()` takes any pointer); then address-ordered insertion with
-  forward and backward coalescing
+- **Free**: Internal callers use `M68KEmu_HeapFree()` to return a whole block.
+  It ignores addresses outside the heap or in the ROM area, blocks with a bad
+  header and blocks already on the free list. It inserts chunks in address
+  order and coalesces in both directions.
+- **Program FreeMem**: `M68KEmu_HeapFreeMem()` rounds the length up to eight
+  bytes. At the original address, zero or a length covering the request frees
+  the whole block including padding. A partial free must start on an eight-byte
+  boundary and stay within one unpinned allocation. A tail shortens the block.
+  A head or middle free uses its last eight bytes for the surviving right
+  block's header, so an eight-byte middle free leaves no space on the free list.
+  An eight-byte free chunk holds a complete `MemChunk` and can coalesce later.
 - **Pins**: `m68k_heap_pin()` keeps the one live block that holds a span
   allocated while native code writes there and an interrupt handler of the
   program can run. A free of that block is remembered and carried out by the

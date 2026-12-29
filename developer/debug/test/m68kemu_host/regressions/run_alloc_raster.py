@@ -73,7 +73,7 @@ def prepare(source, output):
             'm68k_write16', 'm68k_write32')],
         'heap.inc': [extract_function(memory, name) for name in (
             'heap_publish', 'M68KEmu_HeapRegion', 'heap_largest', 'M68KEmu_HeapAvail',
-            'heap_alloc_in', 'M68KEmu_HeapAlloc', 'M68KEmu_HeapFree')],
+            'heap_alloc_in', 'M68KEmu_HeapAlloc', 'heap_freed', 'heap_insert', 'M68KEmu_HeapFree')],
         'raster.inc': raster,
     }
     for filename, lines in parts.items():

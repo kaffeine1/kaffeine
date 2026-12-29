@@ -73,7 +73,7 @@ def prepare(source, output):
     (output/'accessors.inc').write_text('\n'.join(extract_function(header,n) for n in accessors))
     creators=(['M68KEmu_CreateContextWithStack'] if sized else [])+['M68KEmu_CreateContext']
     heap=['heap_publish','M68KEmu_HeapRegion','heap_largest','M68KEmu_HeapAvail',
-          'M68KEmu_HeapAllocAbs','heap_alloc_in','M68KEmu_HeapAlloc','M68KEmu_HeapFree']
+          'M68KEmu_HeapAllocAbs','heap_alloc_in','M68KEmu_HeapAlloc','heap_freed', 'heap_insert', 'M68KEmu_HeapFree']
     (output/'production.inc').write_text('\n'.join(extract_function(memory,n) for n in creators+heap)+
                                         '\n'+extract_function(shadow,'m68k_task_stack')+
                                         '\n'+extract_function(thunks,'thunk_exec_StackSwap'))

@@ -492,7 +492,9 @@ static ULONG setup_window_shadow(struct M68KEmuContext *ctx, struct Window *w)
 #define AROS_ATOMIC_AND(a, b) ((a) &= (b))
 static void m68k_screen_bitmap_flush(struct M68KEmuContext *c) { (void)c; }
 
+#define M68KEmu_HeapFreeMem M68KEmu_HeapFree
 #include "imsg_reply_port.inc"
+#undef M68KEmu_HeapFreeMem
 
 static unsigned checks, failed;
 #define CHECK(c, l) do { checks++; if (!(c)) { failed++; printf("FAIL %s\n", l); } } while (0)

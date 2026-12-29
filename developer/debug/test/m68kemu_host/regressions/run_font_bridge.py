@@ -116,6 +116,8 @@ def run(args, output):
         extract_function(mem_src, 'heap_largest', 'm68kemu_memory.c'),
         extract_function(mem_src, 'heap_alloc_in', 'm68kemu_memory.c'),
         extract_function(mem_src, 'M68KEmu_HeapAlloc', 'm68kemu_memory.c'),
+        extract_function(mem_src, 'heap_freed', 'm68kemu_memory.c'),
+        extract_function(mem_src, 'heap_insert', 'm68kemu_memory.c'),
         extract_function(mem_src, 'M68KEmu_HeapFree', 'm68kemu_memory.c'),
         shadow_field_macros,
         fields_textfont,

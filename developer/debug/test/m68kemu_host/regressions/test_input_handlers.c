@@ -884,7 +884,9 @@ static BOOL idcmp_linked(struct M68KEmuContext *ctx, UWORD slot, BOOL take)
 { (void)ctx; (void)slot; (void)take; return FALSE; }
 static void idcmp_collected(struct M68KEmuContext *ctx, ULONG mi) { (void)ctx; (void)mi; }
 
+#define M68KEmu_HeapFreeMem M68KEmu_HeapFree
 #include "input_exec_memory.inc"
+#undef M68KEmu_HeapFreeMem
 
 static void CopyMem(const void *src, void *dst, ULONG len) { memcpy(dst, src, len); }
 
