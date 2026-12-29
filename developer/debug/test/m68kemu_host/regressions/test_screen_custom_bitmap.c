@@ -115,6 +115,7 @@ struct M68KEmuContext {
     APTR cbm_screen; ULONG cbm_planes[8]; ULONG cbm_bpr, cbm_depth, cbm_width, cbm_height; ULONG cbm_copy;
     UWORD num_shadows;
     struct { ULONG m68k_addr; void *native_ptr; UWORD type; BOOL saved_addr_only; } shadow_map[MAX_SHADOWS];
+    void *chips;    /* the chips of a library: none here */
 };
 
 static int failures;

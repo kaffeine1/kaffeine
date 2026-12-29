@@ -120,6 +120,7 @@ struct M68KEmuContext {
     ULONG plane_base, plane_size, plane_bpr, plane_rows, plane_depth;
     APTR plane_screen;
     ULONG cbm_bpr, cbm_depth;
+    void *chips;    /* the chips of a library: none here */
 };
 struct Registers { ULONG a[2]; };
 
@@ -163,7 +164,7 @@ static struct TextFont fx_long_font = { { { FX_LONG_FONT_STEM } }, 15 };
 static UBYTE fx_memory[0x10000];
 #define FX_HEAP   0x8000u       /* M68KEmu_HeapAlloc() hands out from here */
 static ULONG fx_heap_next = FX_HEAP;
-static struct M68KEmuContext fx_ctx = { fx_memory, sizeof(fx_memory), 0, 0, 0, 0, 0, 0, NULL, 0, 0 };
+static struct M68KEmuContext fx_ctx = { fx_memory, sizeof(fx_memory), 0, 0, 0, 0, 0, 0, NULL, 0, 0, NULL };
 
 static void bug(const char *fmt, ...) { (void)fmt; }
 static APTR AllocVec(ULONG size, ULONG flags) { (void)flags; return malloc(size); }
