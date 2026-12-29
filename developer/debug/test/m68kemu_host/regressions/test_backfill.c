@@ -82,6 +82,7 @@ struct M68KEmuContext {
     ULONG plane_base, plane_size, plane_bpr, plane_rows, plane_depth;
     struct Screen *plane_screen;
     ULONG cbm_bpr, cbm_depth;
+    void *chips;    /* the chips of a library: none here */
 };
 
 enum { GUEST_TAGS = 0x400, GUEST_TITLE = 0x600, GUEST_SUBTITLE = 0x640,
