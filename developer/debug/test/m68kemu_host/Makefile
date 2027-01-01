@@ -1093,6 +1093,18 @@ test-own-font-sanitize:
 
 .PHONY: test-own-font test-own-font-sanitize
 
+# The user Copper lists of a 68k program.
+USER_COPPER_ARGS ?=
+test: test-user-copper test-user-copper-sanitize
+
+test-user-copper:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_user_copper.py" --cc "$(CC)" $(USER_COPPER_ARGS)
+
+test-user-copper-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_user_copper.py" --cc "$(CC)" --sanitize $(USER_COPPER_ARGS)
+
+.PHONY: test-user-copper test-user-copper-sanitize
+
 # The mode and font a 68k program's OpenScreen asks for.
 OPENSCREEN_REQUEST_ARGS ?=
 test: test-openscreen-request test-openscreen-request-sanitize

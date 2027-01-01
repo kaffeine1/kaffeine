@@ -2234,6 +2234,13 @@ writes.
   `MAXFONTNAME`, copies the header, entries, and non-indirect embedded tags into
   program memory (disposing the native copy immediately), and records each copy so
   `DisposeFontContents` frees only bridge-owned copies
+- User Copper lists: `UCopperListInit`, `CWait`, `CMove`, `CBump`,
+  `FreeCopList` and the user lists of `FreeVPortCopLists` work on the program's
+  own `UCopList`, `CopList` and `CopIns` structures, in its heap and in the 68k
+  layout. Nothing of them reaches native code except the display's side of a
+  native ViewPort in `FreeVPortCopLists`, which frees the `UCopList` too.
+  Limit: such a list changes nothing on the screen, so colour changes and
+  splits that a program makes with it are missing
 - Area fill: `InitArea`, `InitTmpRas`, `AreaMove`, `AreaDraw`, `AreaEllipse`,
   `AreaEnd`, `Flood` with native `AreaInfo`/`TmpRas` twins; `PolyDraw`
 - Regions: `AndRectRegion`, `OrRectRegion`, `XorRectRegion`, `ClearRectRegion`
