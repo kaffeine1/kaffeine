@@ -175,7 +175,7 @@ static void put16(M68KEmuContext &ctx, ULONG a, UWORD v)
     ctx.mem[a + 1] = static_cast<UBYTE>(v);
 }
 
-static ULONG M68KEmu_LoadHunksFromMemory(M68KEmuContext *ctx, UBYTE *, LONG)
+static ULONG M68KEmu_LoadHunksFromMemory(M68KEmuContext *ctx, UBYTE *, LONG, ULONG *)
 {
     const ULONG hunk_size = 0x400;
     ULONG block = M68KEmu_HeapAlloc(ctx, hunk_size + 8, 0);

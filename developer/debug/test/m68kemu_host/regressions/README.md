@@ -949,6 +949,26 @@ the heap handed out and leave the context's fields as they were. The
 fixture prints one line for each case and
 `m68kemu hunk file loader: <cases> cases, <n> failed, <checks> checks`.
 
+## Overlaid files
+
+Run from the repository root:
+
+```sh
+make -C developer/debug/test/m68kemu_host test-overlay-file
+make -C developer/debug/test/m68kemu_host test-overlay-file-sanitize
+```
+
+`OVERLAY_FILE_ARGS` passes runner options as above. The runner extracts
+`RunFile`, the hunk loader, the file handle functions, `m68k_context_release`
+and the `Close` and `Seek` thunks. The fixture makes small overlaid files,
+stands for dos and the heap, and does in `setup_and_execute()` what the root of
+such a file does; no CPU runs. The 11 cases check the first hunk, the overlay
+table, the hunk table and reading on through the file handle, that the file is
+closed once when the program ends, when the program closed it or when a
+process outlives it, that an ordinary file loads as before, and that damaged
+files and a full heap are refused with nothing left open. On a tree without
+overlaid files the fixture builds and every case but the ordinary file fails.
+
 ## Seglist copy
 
 Run from the repository root:

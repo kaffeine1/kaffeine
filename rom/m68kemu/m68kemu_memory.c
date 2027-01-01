@@ -1302,7 +1302,16 @@ static ULONG rd32(UBYTE **p)
     return v;
 }
 
-ULONG M68KEmu_LoadHunksFromMemory(struct M68KEmuContext *ctx, UBYTE *data, LONG size)
+/* The longword after the branch at the start of an overlaid file's first
+   hunk, and the size of the header it belongs to */
+#define OVERLAY_MAGIC   0x0000ABCD
+#define OVERLAY_HEADER  24
+
+/* overlay: NULL where a file may not be overlaid, a library. Otherwise it
+   gets the place in the file after the part loaded here when the file is
+   overlaid, and 0 when it is not: m68k_overlay_attach() then gives the
+   program the file, open at that place. */
+ULONG M68KEmu_LoadHunksFromMemory(struct M68KEmuContext *ctx, UBYTE *data, LONG size, ULONG *overlay)
 {
     UBYTE *p = data;
     UBYTE *end = data + size;
@@ -1311,7 +1320,10 @@ ULONG M68KEmu_LoadHunksFromMemory(struct M68KEmuContext *ctx, UBYTE *data, LONG 
     ULONG *hunk_addrs = NULL;
     ULONG *hunk_reqs = NULL;
     ULONG i, entry_point = 0;
+    UBYTE *overlay_table = NULL;
+    ULONG overlay_size = 0;
 
+    if (overlay) *overlay = 0;
     if (p + 4 > end) return 0;
     magic = rd32(&p);
     if (magic != HUNK_HEADER) return 0;
@@ -1514,12 +1526,54 @@ ULONG M68KEmu_LoadHunksFromMemory(struct M68KEmuContext *ctx, UBYTE *data, LONG 
         {
             i++;
         }
+        else if (type == HUNK_OVERLAY && overlay)
+        {
+            /* A count, and one longword more than that of overlay table.
+               The load ends here: the program reads the rest of the file */
+            ULONG longs;
+
+            if (p + 4 > end) goto fail;
+            longs = rd32(&p);
+            if (longs >= (ULONG)(end - p) / 4) goto fail;
+            overlay_table = p;
+            overlay_size = (longs + 1) * 4;
+            p += overlay_size;
+            break;
+        }
         else
         {
             m68k_log(ctx, "hunk file: block type %lx is not supported", (unsigned long)type);
             goto fail;
         }
     }
+
+    /* The first hunk of an overlaid file starts with a branch and a mark.
+       The file handle, the address of the overlay table and the BPTR of
+       the hunk table follow, for LoadSeg() to fill in. As in dos on m68k,
+       the mark decides, and the file may lack the overlay table; a table
+       without the mark is no program. */
+    if (overlay && hunks > 1 && hunk_sizes[0] >= OVERLAY_HEADER &&
+        m68k_read32(ctx, hunk_addrs[0] + 4) == OVERLAY_MAGIC)
+    {
+        /* Both tables are one block, which goes with the program's memory.
+           The hunk table has the BPTR of each hunk, by its number, and a
+           zero at its end */
+        ULONG table = (num_hunks + 1) * 4, block;
+
+        block = M68KEmu_HeapAlloc(ctx, table + overlay_size, 0);
+        if (!block || !m68k_in_mem(ctx, block, table + overlay_size)) goto fail;
+        memset(ctx->mem + block, 0, table);
+        for (i = 0; i < hunks; i++)
+            m68k_write32(ctx, block + (first + i) * 4, (hunk_addrs[i] - 4) >> 2);
+        if (overlay_table)
+            memcpy(ctx->mem + block + table, overlay_table, overlay_size);
+        m68k_write32(ctx, hunk_addrs[0] + 8, 0);
+        m68k_write32(ctx, hunk_addrs[0] + 12, overlay_table ? block + table : 0);
+        m68k_write32(ctx, hunk_addrs[0] + 16, block >> 2);
+        *overlay = (ULONG)(p - data);
+    }
+    else if (overlay_table)
+        goto fail;
 
     ctx->entry_point = entry_point;
     ctx->seg_start   = entry_point;

@@ -194,6 +194,19 @@ LONG m68k_chipset_select(struct M68KEmuContext *ctx)
     return 0;
 }
 
+/* M68KEMU_TRACE, read once before the program is loaded */
+static void trace_select(struct M68KEmuContext *ctx)
+{
+    char v[4];
+
+    if (GetVar((CONST_STRPTR)"M68KEMU_TRACE", (STRPTR)v, sizeof(v), 0) > 0)
+    {
+        if (v[0] == 'm') ctx->trace_after_msg = TRUE;    /* "msg": start at the first IntuiMessage */
+        else if (v[0] == 'e') ctx->trace_end = TRUE;     /* "end": the last calls when it ends */
+        else ctx->trace_calls = TRUE;
+    }
+}
+
 /*****************************************************************************
 
     NAME */
@@ -251,15 +264,7 @@ LONG m68k_chipset_select(struct M68KEmuContext *ctx)
     }
     ctx->wb_startup = wb;
 
-    {
-        char tracebuf[4];
-        if (GetVar((CONST_STRPTR)"M68KEMU_TRACE", (STRPTR)tracebuf, sizeof(tracebuf), 0) > 0)
-        {
-            if (tracebuf[0] == 'm') ctx->trace_after_msg = TRUE;    /* "msg": start at the first IntuiMessage */
-            else if (tracebuf[0] == 'e') ctx->trace_end = TRUE;     /* "end": the last calls when it ends */
-            else ctx->trace_calls = TRUE;
-        }
-    }
+    trace_select(ctx);
 
     /* M68KEMU_CHIPSET: the program's custom chips (m68kemu_chipset.c), then
        M68KEMU_CPU: the interpreter, or an engine under it (m68kemu_engine.c) */
@@ -291,7 +296,9 @@ LONG m68k_chipset_select(struct M68KEmuContext *ctx)
 }
 
 /*****************************************************************************
-    RunFile — load and execute an m68k hunk binary from a file path
+    RunFile: load and execute an m68k hunk binary from a file path. An
+    overlaid one (HUNK_OVERLAY) keeps the file open and reads on from it.
+    -1 with ERROR_NOT_EXECUTABLE for a file that is not loaded.
 *****************************************************************************/
 #include <proto/m68kemu.h>
 
@@ -308,7 +315,7 @@ LONG m68k_chipset_select(struct M68KEmuContext *ctx)
     BPTR fh;
     LONG fileSize;
     UBYTE *fileData;
-    ULONG entry;
+    ULONG entry, overlay = 0;
     LONG result = -1;
     BOOL refused;
 
@@ -324,14 +331,25 @@ LONG m68k_chipset_select(struct M68KEmuContext *ctx)
 
     if (Read(fh, fileData, fileSize) != fileSize)
     { FreeMem(fileData, fileSize); Close(fh); return -1; }
-    Close(fh);
 
     ctx = M68KEmu_CreateContextWithStack(M68KEmuBase, stackSize);
-    if (!ctx) { FreeMem(fileData, fileSize); return -1; }
+    if (!ctx) { FreeMem(fileData, fileSize); Close(fh); return -1; }
 
+    trace_select(ctx);
     refused = m68k_chipset_select(ctx) < 0 || m68k_engine_select(ctx) < 0;
-    entry = refused ? 0 : M68KEmu_LoadHunksFromMemory(ctx, fileData, fileSize);
+    entry = refused ? 0 : M68KEmu_LoadHunksFromMemory(ctx, fileData, fileSize, &overlay);
     FreeMem(fileData, fileSize);
+    if (entry && overlay)
+    {
+        if (Seek(fh, (LONG)overlay, OFFSET_BEGINNING) >= 0 && m68k_overlay_attach(ctx, entry, fh))
+            fh = BNULL;                                 /* m68k_context_release() closes it */
+        else
+            entry = 0;
+    }
+    if (fh)
+        Close(fh);
+    if (ctx->trace_calls) bug("[m68kemu] TRACE build " __DATE__ " " __TIME__ " RunFile '%s' stack %u args %u overlay %u -> entry %08x\n",
+        fileName, (unsigned)stackSize, (unsigned)argSize, (unsigned)overlay, (unsigned)entry);
 
     if (entry)
     {
@@ -347,6 +365,8 @@ LONG m68k_chipset_select(struct M68KEmuContext *ctx)
     m68k_context_release(ctx);
     if (refused)
         SetIoErr(ERROR_INVALID_RESIDENT_LIBRARY);
+    else if (!entry)
+        SetIoErr(ERROR_NOT_EXECUTABLE);
     return result;
 
     AROS_LIBFUNC_EXIT

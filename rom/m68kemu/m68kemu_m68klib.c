@@ -419,7 +419,7 @@ ULONG M68KEmu_LoadM68KLibrary(struct M68KEmuContext *ctx, const char *name, ULON
     ULONG own_entry = ctx->entry_point, own_seg = ctx->seg_start;
     ULONG own_lo = ctx->load_lo, own_hi = ctx->load_hi;
 
-    entry = M68KEmu_LoadHunksFromMemory(ctx, fileData, fileSize);
+    entry = M68KEmu_LoadHunksFromMemory(ctx, fileData, fileSize, NULL);
     FreeMem(fileData, fileSize);
     ctx->entry_point = own_entry;
     ctx->seg_start   = own_seg;

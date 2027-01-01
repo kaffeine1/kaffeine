@@ -242,6 +242,7 @@ static M68KTaskState *m68k_ts_find(M68KEmuContext *context, Task *task)
     return nullptr;
 }
 
+static void m68k_overlay_close(M68KEmuContext *) {}
 static void M68KEmu_DestroyContext(M68KEmuContext *context)
 {
     check(!context->num_children && !context->gil.owner && !shadow_lookup(context, TASK) &&

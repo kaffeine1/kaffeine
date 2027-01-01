@@ -399,6 +399,18 @@ test-hunk-file-loader-sanitize:
 
 .PHONY: test-hunk-file-loader test-hunk-file-loader-sanitize
 
+# An overlaid program through RunFile(): ordinary fixture in test, sanitizer optional.
+OVERLAY_FILE_ARGS ?=
+test: test-overlay-file
+
+test-overlay-file:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_overlay_file.py" --cxx "$(CXX)" $(OVERLAY_FILE_ARGS)
+
+test-overlay-file-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_overlay_file.py" --cxx "$(CXX)" --sanitize $(OVERLAY_FILE_ARGS)
+
+.PHONY: test-overlay-file test-overlay-file-sanitize
+
 # Copy of a LoadSeg() seglist into containment, and its release: ordinary fixture in test, sanitizer optional.
 SEGLIST_COPY_ARGS ?=
 test: test-seglist-copy

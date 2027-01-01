@@ -675,6 +675,35 @@ BOOL m68k_fh_close(struct M68KEmuContext *ctx, ULONG handle)
     return Close(native);
 }
 
+/* Give an overlaid program its own file, open behind the part that was
+   loaded: the handle goes into its first hunk, where LoadSeg() leaves it. It
+   is a file as Open() gives one, which the program may also close. FALSE
+   when there is no memory for it: the file is still the caller's then. */
+BOOL m68k_overlay_attach(struct M68KEmuContext *ctx, ULONG entry, BPTR native)
+{
+    ULONG handle = m68k_fh_project(ctx, native);
+
+    if (!handle)
+        return FALSE;
+    ctx->overlay_token = ctx->file_token;
+    m68k_write32(ctx, entry + 8, handle);
+    return TRUE;
+}
+
+/* UnLoadSeg() closes that file when the program has ended, unless the
+   program did: the token tells its record from one that Open() took over.
+   Called by the last user of the context. */
+void m68k_overlay_close(struct M68KEmuContext *ctx)
+{
+    struct M68KFileHandle *file = ctx->overlay_token ? ctx->files : NULL;
+
+    while (file && file->token != ctx->overlay_token)
+        file = file->next;
+    if (file)
+        m68k_fh_close(ctx, file->guest >> 2);
+    ctx->overlay_token = 0;
+}
+
 /* the last library calls (M68KEMU_TRACE=end), string compares only counted:
    a loop that walks a list hides the calls that drive it */
 void m68k_dump_callring(struct M68KEmuContext *ctx)

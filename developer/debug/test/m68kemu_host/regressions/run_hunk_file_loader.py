@@ -39,7 +39,8 @@ def prepare(args, output):
     if missing:
         raise ValueError('Missing production constants: ' + ', '.join(missing))
     (output / 'hunk_constants.inc').write_text(
-        '\n'.join(definitions[name].rstrip() for name in required) + '\n')
+        '\n'.join([definitions[name].rstrip() for name in required] +
+                  re.findall(r'^#define OVERLAY_\w+ +\w+', memory, re.M)) + '\n')
     source = (bridge / 'm68kemu_intern.h').read_text()
     names = ['m68k_to_host', 'm68k_in_mem', 'm68k_read32']
     if re.search(r'^static inline BOOL m68k_write_allowed\s*\(', source, re.M):

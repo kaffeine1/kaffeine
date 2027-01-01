@@ -158,7 +158,7 @@ static STRPTR FilePart(STRPTR name)
 }
 /* One hunk at 0x1000, laid out as the loader places it: the size of its
    block and the link to the next hunk (none) are the two words before it. */
-static ULONG M68KEmu_LoadHunksFromMemory(M68KEmuContext *ctx, UBYTE *, LONG)
+static ULONG M68KEmu_LoadHunksFromMemory(M68KEmuContext *ctx, UBYTE *, LONG, ULONG *)
 {
     const UBYTE words[8] = {0, 0, 0x10, 0x08, 0, 0, 0, 0};
     std::memcpy(ctx->mem + 0x0FF8, words, sizeof(words));

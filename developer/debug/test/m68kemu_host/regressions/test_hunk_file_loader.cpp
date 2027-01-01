@@ -155,7 +155,7 @@ static ULONG load(M68KEmuContext &ctx, File &file)
     std::fill(host.begin(), host.begin() + ARENA, FILL);
     std::fill(host.begin() + ARENA, host.end(), BEYOND_BYTE);
     active = &ctx;
-    return M68KEmu_LoadHunksFromMemory(&ctx, file.bytes.data(), static_cast<LONG>(file.bytes.size()));
+    return M68KEmu_LoadHunksFromMemory(&ctx, file.bytes.data(), static_cast<LONG>(file.bytes.size()), nullptr);
 }
 
 /* Data address of the n-th block the heap handed out */
@@ -324,7 +324,8 @@ int main()
         refused_cleanly(ctx, load(ctx, f));
     });
 
-    run("an unsupported block", [] {
+    /* A library may not be overlaid; test_overlay_file.cpp has the programs. */
+    run("an overlay table where no overlaid file is taken", [] {
         M68KEmuContext ctx;
         File f = header(1, 0, 0, {2});
         f.ls({HUNK_CODE, 2, 0, 0, HUNK_OVERLAY, 0});
