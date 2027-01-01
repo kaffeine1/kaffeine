@@ -12,11 +12,10 @@
 struct Chips {
     Chipset *chipset;
     struct M68KChipsHost host;
-    struct ChipsetFrameSink *sink;
+    struct ChipsetProgram program;
     struct ChipsetState state;  /* after the last operation */
     uint64_t time;              /* where the chips are */
     uint32_t sound_rate;
-    bool ended;                 /* the receiver has ended the program */
     uint16_t port_counters[2];  /* the controllers as the chipset has them */
     uint8_t port_buttons[2];
     int16_t sound[2 * 2048];    /* more than two video frames at 48 kHz */
@@ -43,12 +42,13 @@ static void answer(const struct Chips *chips, struct M68KChipsState *state)
     state->intena = chips->state.intena;
     state->intreq = chips->state.intreq;
     state->follow = chips->state.follow;
-    state->stop = chips->ended;
+    /* Once the first process has returned a stop would end nothing, and m68kemu would
+     * let no more time pass in the waits of the others: see reach(). */
+    state->stop = chips->program.ended && !chips->program.returned;
 }
 
-static void take_keys(struct Chips *chips)
+static void take_keys(struct Chips *chips, struct ChipsetFrameSink *sink)
 {
-    struct ChipsetFrameSink *sink = chips->sink;
     ULONG taken = 0;
 
     while (taken < sink->key_count && taken < sizeof(sink->keys) &&
@@ -62,10 +62,8 @@ static void take_keys(struct Chips *chips)
 }
 
 /* The controllers, when the receiver has changed them. */
-static void take_ports(struct Chips *chips)
+static void take_ports(struct Chips *chips, const struct ChipsetFrameSink *sink)
 {
-    const struct ChipsetFrameSink *sink = chips->sink;
-
     for (uint8_t port = 0; port < 2; port++) {
         if (sink->port_counters[port] == chips->port_counters[port] &&
             sink->port_buttons[port] == chips->port_buttons[port])
@@ -78,9 +76,8 @@ static void take_ports(struct Chips *chips)
 
 /* One video frame's picture and sound, the keys and the controllers. false when the
  * program must end. */
-static bool hand_over(struct Chips *chips)
+static bool hand_over(struct Chips *chips, struct ChipsetFrameSink *sink)
 {
-    struct ChipsetFrameSink *sink = chips->sink;
     struct ChipsetImage frame;
     struct ChipsetOutput output = {
         .time_cck = chips->time,
@@ -101,15 +98,30 @@ static bool hand_over(struct Chips *chips)
         sink->sound_rate != 0 && chipset_sound_rate(chips->chipset, sink->sound_rate))
         chips->sound_rate = sink->sound_rate;
     if (sink->key_count != 0)
-        take_keys(chips);
-    take_ports(chips);
+        take_keys(chips, sink);
+    take_ports(chips, sink);
     return true;
 }
 
+/* A video frame is complete: its receiver, if there is one, has it. */
+static void frame_ready(struct Chips *chips)
+{
+    struct ChipsetFrameSink *sink = chipset_program_enter(&chips->program);
+
+    if (sink == NULL)
+        return;
+    if (sink->output != NULL && !hand_over(chips, sink))
+        chips->program.ended = TRUE;
+    chipset_program_leave(&chips->program);
+}
+
 /* To the program's time, in the steps of chipset_next_stop(). After the receiver has
- * ended the program the chips still go where they were asked to, and show nothing more. */
+ * ended the program the chips still go where they were asked to, and show nothing more.
+ * Processes that go on without the program's first one end when the chips fail. */
 static LONG reach(struct Chips *chips, uint64_t time)
 {
+    if (chips->program.ended && chips->program.returned)
+        return M68KCHIPS_ERR_OTHER;
     if (time < chips->time)
         return M68KCHIPS_ERR_TIME;
     while (chips->time < time) {
@@ -118,9 +130,8 @@ static LONG reach(struct Chips *chips, uint64_t time)
             return M68KCHIPS_ERR_FAULT;
         chips->time = next;
         chips->state = chipset_state(chips->chipset);
-        if (chips->sink != NULL && chips->sink->output != NULL && !chips->ended &&
-                (chips->state.events & RIGEL_EVENT_FRAME_READY) && !hand_over(chips))
-            chips->ended = true;
+        if (chips->state.events & RIGEL_EVENT_FRAME_READY)
+            frame_ready(chips);
     }
     return M68KCHIPS_OK;
 }
@@ -129,6 +140,7 @@ static void chips_close(APTR handle)
 {
     struct Chips *chips = handle;
 
+    chipset_program_remove(&chips->program);
     chipset_close(chips->chipset);
     free(chips);
 }
@@ -162,15 +174,17 @@ static LONG chips_open(const struct M68KChipsHost *host, CONST_STRPTR name,
         free(chips);
         return M68KCHIPS_ERR_NOMEM;
     }
-    chips->sink = chipset_m68kemu_sink();
-    if (chips->sink != NULL) {
-        if (chips->sink->sound_rate != 0 && !chipset_sound_rate(chips->chipset, chips->sink->sound_rate)) {
+    struct ChipsetFrameSink *sink = chipset_m68kemu_sink();
+    if (sink != NULL) {
+        if (sink->sound_rate != 0 && !chipset_sound_rate(chips->chipset, sink->sound_rate)) {
             chips_close(chips);
             return M68KCHIPS_ERR_OTHER;     /* a rate the chips cannot make */
         }
-        chips->sound_rate = chips->sink->sound_rate;
-        chips->sink->programs++;
+        chips->sound_rate = sink->sound_rate;
+        sink->programs++;
     }
+    chips->program.sink = sink;
+    chipset_program_add(&chips->program);
     chips->state = chipset_state(chips->chipset);
     opened->chips = chips;
     opened->ram_size = (ULONG)config.chip_ram_size;

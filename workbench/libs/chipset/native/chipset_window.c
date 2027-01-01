@@ -303,6 +303,11 @@ BOOL chipset_window_frame(struct ChipsetWindow *shared, const struct ChipsetImag
     return TRUE;
 }
 
+BOOL chipset_window_closed(const struct ChipsetWindow *shared)
+{
+    return shared->closed;
+}
+
 void chipset_window_keys(struct ChipsetWindow *shared, struct ChipsetFrameSink *sink)
 {
     while (shared->keys_read != shared->keys_written && sink->key_count < sizeof(sink->keys)) {

@@ -14,4 +14,24 @@ struct ChipsetFrameSink;
  * the calling task is about to run, or NULL. Asked once, in open(). */
 struct ChipsetFrameSink *chipset_m68kemu_sink(void);
 
+/* A program that has chips of this library, and its receiver. m68kemu keeps the chips
+ * until the last process of the program has ended, so the program can outlive both the
+ * call that started it and its receiver. Another task may change all but next. */
+struct ChipsetProgram {
+    struct ChipsetProgram *next;
+    struct ChipsetFrameSink *sink;      /* NULL: no receiver, or not any more */
+    struct Task *remover;               /* waits for the end of an output() */
+    volatile BOOL busy;                 /* in an output() */
+    volatile BOOL ended;                /* the program must end */
+    volatile BOOL returned;             /* its first process has: m68kemu's stop is for that
+                                         * one only, and the others end on an error */
+};
+
+/* Not in src/chipset_m68kemu.c either: the list of the programs. */
+void chipset_program_add(struct ChipsetProgram *program);
+void chipset_program_remove(struct ChipsetProgram *program);
+/* The receiver, which then stays until chipset_program_leave(), or NULL. */
+struct ChipsetFrameSink *chipset_program_enter(struct ChipsetProgram *program);
+void chipset_program_leave(struct ChipsetProgram *program);
+
 #endif

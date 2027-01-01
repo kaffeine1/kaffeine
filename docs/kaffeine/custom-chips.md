@@ -106,15 +106,21 @@ a key and a mouse click sent to them, and looked at by eye. No reference
 was run for them, so "shows" means that the picture looks like the game,
 not that it is right:
 
-- 18 show their title or the game: 17 with `ChipsetRun`, and one without
-  it, as it opens a screen of the system. Four of them were seen to go from
-  the title into the game with the fire button.
-- Two start their work in a new process and return. `ChipsetRun` ends with
-  the first process, so they do not get far with it.
+- 19 show their title or the game: 18 with `ChipsetRun`, and one without
+  it, as it opens a screen of the system. Five of them were seen to go from
+  the title, or from a text on a screen of the system, into the game with
+  the fire button.
+- One shows nothing in the window, as it draws on a screen of the system,
+  and crashes in `MrgCop()` of graphics.library when its game is started.
+  It does the same without `ChipsetRun`.
 - One draws on a screen of the system and was not taken past its first
   picture.
 - Two build a View of their own and stop `m68kemu.library`.
 - One asks for libraries of its own that were not installed.
+
+Two of the games, one in each of the first two lines, start their work in a
+process of their own and let their first one return. `ChipsetRun` stays with
+such a program until its last process has ended.
 
 ## What is not there yet
 

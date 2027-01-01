@@ -19,6 +19,18 @@ the picture in a window on the default public screen (`WINDOW`) and plays
 Paula through `ahi.device` (`SOUND`). The template is
 `WINDOW/S,SOUND/S,GIVETIME/S,MIDI/K,LIMIT/K/N,FILE/A,ARGS/F`.
 
+It ends with the program. A program may start its work in a process of its own
+and let its first one return: the window, the sound and the input then stay
+until the last process of the program has ended, and the result is the one of
+the first. `LIMIT`, the window's close gadget and, once the first process has
+returned, Ctrl-C end the processes that are left. One that does not end within
+five seconds, because it waits in a system call, is left behind without a
+receiver, and ends when it uses the chips again. `LIMIT` is in emulated
+seconds; when the chips stand still for that long after the first process has
+returned, it counts real ones.
+
+The program finds `FILE` as its command name, as if the Shell had started it.
+
 While the window is active the program has the keyboard, a mouse in port 0
 and a joystick in port 1. The mouse is the pointer's movement over the
 window and its three buttons. The joystick is made of keys: the cursor keys,
@@ -45,6 +57,8 @@ Changes to aros-jst-chipset in this copy:
 - The library answers m68kemu's own interface, so it needs no private copy of
   `m68kemu.library` and none of that project's patches to it.
 - The frame receivers are a function of the library.
+- The library keeps a list of the programs that have its chips, so that
+  `ChipsetRun` can tell when the last process of one has ended.
 - The picture is the whole visible raster with its borders, in one size.
 - `mmakefile.src` builds it as part of the system, not as contributed software.
 

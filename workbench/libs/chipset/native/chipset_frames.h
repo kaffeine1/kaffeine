@@ -46,4 +46,11 @@ struct ChipsetFrameSink {
 /* chipset.library's private vector for the sinks: ChipsetExperimentFrames(sink, add). */
 #define CHIPSET_EXPERIMENT_FRAMES 19
 
+/* And the one for the programs of a registered sink: ChipsetExperimentPrograms(sink, what)
+ * returns how many still have their chips. A program has them until the last of its
+ * processes has ended, which may be long after its first one returned. */
+#define CHIPSET_EXPERIMENT_PROGRAMS 20
+#define CHIPSET_PROGRAMS_RETURNED   1   /* the first process of each has returned */
+#define CHIPSET_PROGRAMS_END        2   /* they must end, as when output() returns FALSE */
+
 #endif
