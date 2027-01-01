@@ -2349,7 +2349,8 @@ make -C developer/debug/test/m68kemu_host test-intuition-clock-sanitize
 Needs the Moira core, like `test-setfunction`. A 68k loop reads `Seconds` in
 the program's `IntuitionBase` until it changes, on the production CPU loop,
 while a host thread changes the native value. The fixture also reads the time
-right after a call of a manual and of a generated thunk. Without the change
+right after a call of a manual and of a generated thunk, and puts data over
+either field, which must stay until the program restores it. Without the change
 the loop has no end, and an alarm of ten seconds fails the test.
 
 ## User Copper lists

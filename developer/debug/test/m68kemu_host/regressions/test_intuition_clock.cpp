@@ -127,6 +127,22 @@ int main()
     m68k_write16(ctx, code + 4, 0xFFF4);
     check(run_guest(ctx, code, ib, seconds) == 1003 && m68k_read32(ctx, seconds + 4) == 7,
           "and after one of a generated thunk");
+
+    /* A program loads its data over the base, and later puts the system back. */
+    const ULONG micros = seconds + 4, data = 0x512FE60B;
+    for (ULONG at : { seconds, micros })
+    {
+        const ULONG kept = m68k_read32(ctx, at);
+        m68k_write32(ctx, at, data);
+        run_guest(ctx, code, ib, seconds);
+        check(m68k_read32(ctx, at) == data && m68k_read32(ctx, seconds + micros - at) != data &&
+              native.Seconds != m68k_read32(ctx, seconds),
+              at == seconds ? "data over Seconds stays the program's" : "data over Micros stays the program's");
+        m68k_write32(ctx, at, kept);
+        run_guest(ctx, code, ib, seconds);
+        check(m68k_read32(ctx, seconds) == native.Seconds && m68k_read32(ctx, micros) == 7,
+              "the time goes on when the base is put back");
+    }
     M68KEmu_DestroyContext(ctx);
     return failures != 0;
 }

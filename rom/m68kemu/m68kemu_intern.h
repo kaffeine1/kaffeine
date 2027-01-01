@@ -625,6 +625,7 @@ struct M68KEmuContext
        Seconds in the program's copy, 0 until it has opened the library */
     const volatile ULONG *ib_seconds, *ib_micros;
     ULONG   ib_clock;
+    ULONG   ib_shown[2];                  /* what m68kemu last put at ib_clock */
     struct M68KOwnFont *own_fonts;      /* native twins of the fonts the program built itself */
 
     /* Program name for GetProgramName */
@@ -1036,20 +1037,23 @@ static inline void m68k_intena_written(struct M68KEmuContext *ctx, UWORD value)
 /* Intuition writes the time of each input event into its base, the timer's
    events included, and a program may read it there and wait for it to
    change. Its copy of the base follows at each clock poll, every 1024
-   instructions, and after each library call. */
+   instructions, and after each library call. A program that takes the
+   machine may load its own data over the base: where the time is no longer
+   what was put there last, the memory is the program's and is left alone. */
 static inline void m68k_intuition_clock(struct M68KEmuContext *ctx)
 {
     ULONG seconds, micros;
 
-    if (!ctx->ib_clock)
+    if (!ctx->ib_clock || m68k_read32(ctx, ctx->ib_clock) != ctx->ib_shown[0] ||
+        m68k_read32(ctx, ctx->ib_clock + 4) != ctx->ib_shown[1])
         return;
     do
     {
         seconds = *ctx->ib_seconds;
         micros = *ctx->ib_micros;
     } while (seconds != *ctx->ib_seconds);
-    m68k_write32(ctx, ctx->ib_clock, seconds);
-    m68k_write32(ctx, ctx->ib_clock + 4, micros);
+    m68k_write32(ctx, ctx->ib_clock, ctx->ib_shown[0] = seconds);
+    m68k_write32(ctx, ctx->ib_clock + 4, ctx->ib_shown[1] = micros);
 }
 
 /* A depth call answers through Layer.front of the window's copy, see

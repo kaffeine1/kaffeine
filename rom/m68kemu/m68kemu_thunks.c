@@ -6551,6 +6551,8 @@ static void intuition_clock_start(struct M68KEmuContext *ctx, ULONG ib, const st
     ctx->ib_seconds = &ibase->Seconds;
     ctx->ib_micros = &ibase->Micros;
     ctx->ib_clock = ib + M68K_IB_SECONDS;
+    ctx->ib_shown[0] = m68k_read32(ctx, ctx->ib_clock);
+    ctx->ib_shown[1] = m68k_read32(ctx, ctx->ib_clock + 4);
 }
 
 /* Programs also walk the system's screen list from FirstScreen (Blitz looks
