@@ -2340,6 +2340,7 @@ static LONG child_entry(void)
             M68KEmu_RunTask(ctx, ch->exitcode, ch->stack + ch->stacksize, regs);
         }
     }
+    m68k_ibase_task_end(ctx);
     m68k_input_task_end(ctx);
     ctx->num_children--;
     {
@@ -2712,6 +2713,7 @@ static LONG exec_task_entry(void)
         M68KEmu_RunExecTask(ctx, run->entry, run->final, run->sp, regs);
         run->entered = FALSE;
     }
+    m68k_ibase_task_end(ctx);
     m68k_input_task_end(ctx);
     m68k_home_done(ctx, ts ? ts->home_borrowed : BNULL);
     m68k_ts_drop(ctx);

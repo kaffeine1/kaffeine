@@ -12696,6 +12696,46 @@ static IPTR thunk_intuition_UnlockPubScreenList_m(struct M68KEmuContext *ctx, vo
     return 0;
 }
 
+/* intuition -414: LockIBase(D0=what) and -420: UnlockIBase(A0=lock). The lock
+   is a semaphore of the native Intuition and belongs to the task that takes
+   it: while it is held the input handler and every window of the system wait.
+   A program may end with it: one that takes the machine over never gives it
+   back, and one that faults or is stopped cannot. Its locks are counted per
+   task, and the task gives back what is left when it ends. An unlock without
+   a lock of this task is not passed on: the semaphore is somebody else's. */
+static IPTR thunk_intuition_LockIBase_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    ULONG lock = LockIBase(THUNK_D(0));
+
+    m68k_ts(ctx)->ibase_locks++;
+    return lock;
+}
+
+static IPTR thunk_intuition_UnlockIBase_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct M68KTaskState *ts = m68k_ts(ctx);
+
+    if (ts->ibase_locks)
+    {
+        ts->ibase_locks--;
+        UnlockIBase(THUNK_A(0));
+    }
+    return 0;
+}
+
+/* This task is done with the program. Before its input handlers go: to
+   remove one waits for the input task, which may be waiting for this lock. */
+void m68k_ibase_task_end(struct M68KEmuContext *ctx)
+{
+    struct M68KTaskState *ts = m68k_ts_find(ctx, FindTask(NULL));
+
+    while (ts && ts->ibase_locks)
+    {
+        ts->ibase_locks--;
+        UnlockIBase(0);
+    }
+}
+
 /* intuition -492: SetEditHook(A0=hook) is not passed on. The hook would
    become the edit hook of every string gadget in the system, and the input
    handler would call its 68k code as native code. Answers no previous hook,
@@ -12830,6 +12870,8 @@ const struct M68KThunkEntry m68kemu_thunks_intuition_manual[] = {
     { 270, thunk_intuition_SetPointer_m },
     { 276, thunk_intuition_SetWindowTitles_m },
     { 288, thunk_intuition_SizeWindow_w },
+    { 414, thunk_intuition_LockIBase_m },
+    { 420, thunk_intuition_UnlockIBase_m },
     { 510, thunk_intuition_LockPubScreen_m },
     { 516, thunk_intuition_UnlockPubScreen_m },
     { 522, thunk_intuition_LockPubScreenList_m },

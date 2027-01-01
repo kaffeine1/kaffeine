@@ -2367,6 +2367,22 @@ native doubles fail on a list in the program's memory. The fixture checks the
 68k layout of the lists and the bytes behind a `UCopList`, lists that grow and
 start again, a heap that runs out, what is freed, and bad addresses.
 
+## IntuitionBase lock
+
+```sh
+make -C developer/debug/test/m68kemu_host test-ibase-lock
+make -C developer/debug/test/m68kemu_host test-ibase-lock-sanitize
+```
+
+The runner compiles the thunks the dispatch tables name for `LockIBase` and
+`UnlockIBase` and the function that ends a task's locks. The double of the
+native semaphore knows its owner. The fixture ends a program between the two
+calls and checks that a task of the system can take the lock, that nothing is
+given back twice or for another task, and that an unlock without a lock stays
+in the program. The runner also checks in the sources that each end of a task
+gives the lock back before its input handlers go. A tree without the release
+ends with `FAIL: the system can lock IntuitionBase after the program has ended`.
+
 ## RastPort fields written by the program
 
 Run from the repository root:

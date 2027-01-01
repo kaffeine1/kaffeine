@@ -183,6 +183,7 @@ struct M68KTaskState
     ULONG   handler_port[2];              /* the fh_Type port this process last gave SetConsoleTask() [0] and SetFileSysTask() [1] ... */
     struct MsgPort *handler_native[2];    /* ... and the native port that went in its place */
     ULONG   layer_answer;                 /* where Layer.front answers this task's last call, a depth call; 0: nowhere */
+    ULONG   ibase_locks;                  /* LockIBase() calls of this task not yet unlocked */
 };
 
 /* A copy LoadSeg() or NewLoadSeg() made for the program: its entry (the
@@ -897,6 +898,7 @@ void  m68k_gfxbase_cleanup(struct M68KEmuContext *ctx);
 void  m68k_own_rps_freed(struct M68KEmuContext *ctx, ULONG start, ULONG end);
 void  m68k_own_rps_cleanup(struct M68KEmuContext *ctx);
 void  m68k_pubscreen_list_release(struct M68KEmuContext *ctx);
+void  m68k_ibase_task_end(struct M68KEmuContext *ctx);   /* before m68k_input_task_end() */
 #ifdef __cplusplus
 }
 #endif

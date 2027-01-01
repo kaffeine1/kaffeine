@@ -229,6 +229,7 @@ static void FreeSignal(int) {}
 static void m68k_blitter_task_drop(M68KEmuContext *, Task *) {}
 static void m68k_chipset_irq_task_drop(M68KEmuContext *, Task *) {}
 static void m68k_devices_task_end(M68KEmuContext *, Task *, MsgPort *) {}
+static void m68k_ibase_task_end(M68KEmuContext *) {}
 static void m68k_input_task_end(M68KEmuContext *) {}
 static void m68k_ts_timers_free(M68KTaskState *) {}
 static void m68k_socket_task_end(M68KEmuContext *, M68KTaskState *) {}

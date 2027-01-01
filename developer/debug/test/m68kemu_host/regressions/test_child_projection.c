@@ -398,6 +398,7 @@ static void m68k_ts_drop(struct M68KEmuContext *ctx)
         ctx->tasks[0].task = NULL;
     ++ts_drops;
 }
+static void m68k_ibase_task_end(struct M68KEmuContext *ctx) { (void)ctx; }
 static void m68k_input_task_end(struct M68KEmuContext *ctx) { (void)ctx; }
 #include "devices.inc"
 static void m68k_context_hold(struct M68KEmuContext *ctx) { (void)ctx; ++holds; }
