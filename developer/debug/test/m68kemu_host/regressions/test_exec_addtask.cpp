@@ -36,7 +36,7 @@ struct M68KTaskState
     int semsig, nstash;
     void *stash[16];
 };
-struct TestChipset { bool irq_active; };
+struct TestChipset { bool irq_active; BOOL disable_open; };
 
 struct M68KEmuContext
 {

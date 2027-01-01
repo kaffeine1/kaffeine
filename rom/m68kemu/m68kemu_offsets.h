@@ -353,6 +353,7 @@
 
 #define CUSTOM_BASE                 0x00DFF000
 #define CUSTOM_MASK                 0xFFFFF000u
+#define CUSTOM_INTENA               0x09A
 #define POTGOR_DEFAULT              0x5500
 
 /* ── Heap constants ──────────────────────────────────────────────── */

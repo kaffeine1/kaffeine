@@ -78,6 +78,7 @@ static unsigned chipset_wakeups;
 void m68k_chipset_wake_waiters(struct M68KEmuContext *) { ++chipset_wakeups; }
 #endif
 BOOL m68k_eng_wait_idle(struct M68KEmuContext *) { std::abort(); }
+void m68k_nest_counts(struct M68KEmuContext *) {}
 static ULONG clock_lo, clock_hi;
 static constexpr ULONG clock_frequency = 709379;
 static ULONG clock_hz = clock_frequency;
@@ -995,6 +996,42 @@ static void test_cia_icr()
     write(1, 14, 0);
     write(1, 15, 0);
     m68k_chipset_close(ctx.get());
+}
+
+/* Disable() is a write of $4000 to INTENA and a count. A program that turns
+   the master bit on again behind it has the interrupts it enabled. */
+static void test_disable_opened(AROSMoira &cpu)
+{
+    auto *ctx = cpu.ctx;
+    constexpr ULONG intena = 0xDFF09A, intreq = 0xDFF09C;
+    auto level = [&] { poll(cpu, 0x800, 1); return cpu.ipl; };
+
+    cpu.write16(intena, 0x7FFF);
+    cpu.write16(intreq, 0x7FFF);
+    cpu.write16(intena, INTF_SETCLR | INTF_INTEN | INTF_PORTS);
+    cpu.write16(intreq, INTF_SETCLR | INTF_COPER);
+    thunk_exec_Disable_m(ctx, &cpu);
+    cpu.write16(intena, INTF_SETCLR | INTF_COPER);
+    expect("a source alone does not open Disable", level(), 0);
+    cpu.write16(intena, INTF_INTEN);
+    expect("nor does clearing the master bit", level(), 0);
+    cpu.write16(intena, INTF_SETCLR | INTF_INTEN | INTF_COPER);
+    expect("the master bit written inside Disable lets the interrupt in", level(), 3);
+    expect("the nesting is unchanged", ctx->disable, 1);
+    thunk_exec_Disable_m(ctx, &cpu);
+    expect("a further Disable closes it", level(), 0);
+    thunk_exec_Enable_m(ctx, &cpu);
+    expect("and its Enable, still inside the first, leaves it closed", level(), 0);
+    cpu.write8(intena, 0xC0);
+    expect("a byte write drives both halves of INTENA", level(), 3);
+    thunk_exec_Enable_m(ctx, &cpu);
+    expect("the last Enable lets it in", level(), 3);
+    thunk_exec_Disable_m(ctx, &cpu);
+    expect("the next Disable starts closed", level(), 0);
+    thunk_exec_Enable_m(ctx, &cpu);
+    cpu.write16(intena, 0x7FFF);
+    cpu.write16(intreq, 0x7FFF);
+    level();
 }
 
 static void test_custom_irq(AROSMoira &cpu, const AROSMoira &other)
@@ -2623,6 +2660,7 @@ int main(int argc, char **argv)
         test_adkcon();
         test_cia_registers(cpu, other_cpu);
         test_custom_irq(cpu, other_cpu);
+        test_disable_opened(cpu);
         test_cia_icr();
         test_vblank_clock();
         test_exec_irq();

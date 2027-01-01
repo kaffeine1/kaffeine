@@ -1197,6 +1197,8 @@ public:
         }
         chipsTime();
         m68k_chipset_bus(ctx)->write16(ctx, reg, val);
+        if (reg == CUSTOM_INTENA)
+            m68k_intena_written(ctx, val);
     }
 
     /*
@@ -1371,7 +1373,12 @@ public:
         if (m68k_chipset_mapped(addr))
             chipsTime();
         if (m68k_chipset_mapped(addr) && m68k_chipset_bus(ctx)->write8(ctx, addr, val, getPC0()))
+        {
+            /* the chips take a byte on both halves of the register */
+            if ((addr & CUSTOM_MASK) == CUSTOM_BASE && (addr & 0xFFE) == CUSTOM_INTENA)
+                m68k_intena_written(ctx, (UWORD)(val * 0x0101));
             return;
+        }
         if (addr >= ctx->mem_size) return;
         if (ctx->low_guard && (addr < 8 || addr - M68KEMU_STUBS < M68KEMU_STUBS_SIZE))
         {

@@ -128,6 +128,7 @@ struct M68KEmuContext
     BOOL faulted;
     struct M68KExecTask *detached;
     LONG forbid, disable;
+    struct { BOOL disable_open; } chipset;
     UWORD num_gobjs;
     char program_name[64];
     struct M68KIoMap ioreqs[M68KEMU_MAX_IOREQS];

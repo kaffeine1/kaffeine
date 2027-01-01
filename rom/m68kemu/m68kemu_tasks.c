@@ -968,6 +968,8 @@ void m68k_gil_obtain(struct M68KEmuContext *ctx)
     m68k_exec_wait_progress(ctx, me, TRUE);
     ctx->forbid = ts->forbid;
     ctx->disable = ts->disable;
+    if (ctx->disable)
+        ctx->chipset.disable_open = FALSE;
     ts->forbid = ts->disable = 0;
     gil_switch_task(ctx);
     m68k_nest_counts(ctx);      /* the program's ExecBase shows the nesting of the task that runs */
@@ -1032,6 +1034,8 @@ BOOL m68k_eng_wait_idle(struct M68KEmuContext *ctx)
     m68k_exec_wait_progress(ctx, me, TRUE);
     ctx->forbid = ts->forbid;
     ctx->disable = ts->disable;
+    if (ctx->disable)
+        ctx->chipset.disable_open = FALSE;
     ts->forbid = ts->disable = 0;
     gil_switch_task(ctx);
     m68k_nest_counts(ctx);
@@ -2795,6 +2799,8 @@ static void exec_task_wait_removal(struct M68KEmuContext *ctx, struct M68KExecTa
         m68k_eng_wait_idle(ctx);
     ctx->forbid = forbid;
     ctx->disable = disable;
+    if (ctx->disable)
+        ctx->chipset.disable_open = FALSE;
     m68k_nest_counts(ctx);
 }
 

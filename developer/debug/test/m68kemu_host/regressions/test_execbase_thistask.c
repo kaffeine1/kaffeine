@@ -42,6 +42,7 @@ struct M68KEmuContext
     BOOL low_guard, stubs_in_rom, shadow_full_logged;
     BOOL eng_active, eng_yield_needed, faulted;
     LONG forbid, disable;
+    struct { BOOL disable_open; } chipset;
     struct Task *emu_task, *this_task, *eng_caller;
     BOOL main_task_reused;
     struct M68KEngWaiter *eng_waiters;

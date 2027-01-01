@@ -863,6 +863,7 @@ static IPTR thunk_exec_Disable_m(struct M68KEmuContext *ctx, void *cpu)
         m68k_eng_wait_idle(ctx);
     ctx->forbid++;
     ctx->disable++;
+    ctx->chipset.disable_open = FALSE;
     m68k_nest_counts(ctx);
     return THUNK_D(0);
 }
