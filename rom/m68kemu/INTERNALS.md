@@ -958,6 +958,12 @@ overwrites it can expose the refusal. The outer reply sets its error last.
 - `Forbid`/`Permit` count `ctx->forbid`; `Disable`/`Enable` count both
   `ctx->forbid` and `ctx->disable`. `Disable()` also suspends the vertical blank.
   Native interrupts are never turned off for the program.
+  A program that takes the machine over may call `Disable()` and then set the
+  master bit of `INTENA` itself: on an Amiga it has its interrupts from there
+  on, for `Disable()` is only a clear of that bit and a count. The write sets
+  `chipset.disable_open`, and `m68k_irqs_disabled()` is false. The next
+  `Disable()`, or a switch back to a task inside one, clears it. The nesting
+  counts and the hold on the other tasks stay.
 - `IDNestCnt` and `TDNestCnt` in the program's ExecBase follow these counts
   (`m68k_nest_counts()`): -1 with no nesting, `Disable()` and `Forbid()` shown
   apart. The four calls write them, and `m68k_gil_obtain()` writes them for the

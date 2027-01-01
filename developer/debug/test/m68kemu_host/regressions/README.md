@@ -3271,6 +3271,8 @@ change, from below the shortest one to zero, while the register keeps
 the program's value.
 The scripted E clock checks late VBlank polls, coalescing after a gap,
 low-word rollover and the remaining wait at 1 MHz and 709379 Hz.
+Exec's `Disable()` keeps interrupts from the program until it sets the master
+bit of `INTENA` itself, and a further `Disable()` closes them again.
 Forced PORTS, EXTER and AUD0 requests exercise server priority, masking,
 Z flag claims and vector precedence. For each of AUD0-AUD3, the wait path
 checks that a program's request is due immediately and dispatched once

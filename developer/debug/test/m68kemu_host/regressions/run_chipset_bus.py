@@ -71,7 +71,7 @@ def prepare(root, output):
     thunk_code = sections(thunks, 'cia_vector thunk_exec_SetIntVector thunk_exec_AddIntServer '
                                   'thunk_exec_RemIntServer exec_cause thunk_exec_Cause ciaa_AddICRVector '
                                   'ciaa_RemICRVector ciaa_AbleICR ciab_AddICRVector ciab_AbleICR '
-                                  'ciaa_SetICR ciab_SetICR')
+                                  'ciaa_SetICR ciab_SetICR thunk_exec_Disable_m thunk_exec_Enable_m')
     # Keep the actual Exec table offsets and function names.
     exec_table = between(thunks, 'const struct M68KThunkEntry m68kemu_thunks_exec[]', 'const ULONG m68kemu_thunks_exec_count')
     entries = re.findall(r'^[ \t]*(\{ (?:162|168|174), \w+ \},)$', exec_table, re.M)

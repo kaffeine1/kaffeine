@@ -37,6 +37,7 @@ struct M68KEmuContext
 {
     UBYTE *mem; ULONG mem_size; BOOL low_guard, stubs_in_rom;
     LONG forbid, disable;
+    struct { BOOL disable_open; } chipset;
     ULONG m68k_sysbase;
     BOOL eng_active, eng_yield_needed, faulted;
     struct Task *eng_caller;
@@ -336,7 +337,9 @@ static void nesting(void)
     /* a task of the program that takes the lock brings its own nesting */
     reset(); m68k_execbase_private(&context, BASE);
     owner_task.state.forbid = 2; owner_task.state.disable = 1;
+    context.chipset.disable_open = TRUE;
     m68k_gil_obtain(&context);
+    check(!context.chipset.disable_open, "a task that takes the lock inside Disable has no interrupts");
     check(context.forbid == 2 && context.disable == 1 && !owner_task.state.forbid &&
           !owner_task.state.disable && gil_owner() == &owner_task,
           "the task that takes the lock gets its nesting back");

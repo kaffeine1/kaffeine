@@ -1012,6 +1012,21 @@ static inline void m68k_write32(struct M68KEmuContext *ctx, ULONG addr, ULONG va
     p[3] = (UBYTE)(val);
 }
 
+/* Exec's Disable() is a write of $4000 to INTENA and a count. A program that
+   takes the machine over calls it, then turns the master bit on again for
+   the sources it wants, and has its interrupts from there on. The next
+   Disable(), or a switch back to a task that is inside one, closes them. */
+static inline BOOL m68k_irqs_disabled(const struct M68KEmuContext *ctx)
+{
+    return ctx->disable && !ctx->chipset.disable_open;
+}
+
+static inline void m68k_intena_written(struct M68KEmuContext *ctx, UWORD value)
+{
+    if (ctx->disable && (value & 0xC000) == 0xC000)
+        ctx->chipset.disable_open = TRUE;
+}
+
 /* Intuition writes the time of each input event into its base, the timer's
    events included, and a program may read it there and wait for it to
    change. Its copy of the base follows at each clock poll, every 1024

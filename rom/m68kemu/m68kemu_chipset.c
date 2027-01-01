@@ -23,7 +23,6 @@
 #include "m68kemu_offsets.h"
 
 #define CUSTOM_DMACON    0x096
-#define CUSTOM_INTENA    0x09A
 #define CUSTOM_INTREQ    0x09C
 #define CUSTOM_ADKCON    0x09E
 #define ADK_CONTROL_BITS 0x7FFF
@@ -736,7 +735,7 @@ static void cia_take(struct M68KChipset *chip, int c, int bit, ULONG *code, ULON
    Moira masks bit 0 of VBR when reading vectors, so match it here. */
 static BOOL wait_owns_level(struct M68KEmuContext *ctx, unsigned level, ULONG vbr, unsigned ipl)
 {
-    return level > ipl && !ctx->disable &&
+    return level > ipl && !m68k_irqs_disabled(ctx) &&
         !(ctx->chipset.irq_active >> level) &&
         m68k_read32(ctx, (vbr & ~1U) + (24 + level) * 4) == M68KEMU_IRQ_STUB;
 }
@@ -763,7 +762,7 @@ static UWORD irq_enabled_pending(const struct M68KChipset *chip)
 
 static UWORD irq_pending(struct M68KEmuContext *ctx)
 {
-    return ctx->disable ? 0 : irq_enabled_pending(&ctx->chipset);
+    return m68k_irqs_disabled(ctx) ? 0 : irq_enabled_pending(&ctx->chipset);
 }
 
 /* Leave a missed acknowledgement visible to the program. A clock poll or
@@ -2769,7 +2768,7 @@ static UWORD wait_armed(struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
     const struct M68KChipset *chip = &ctx->chipset;
     UWORD armed = 0, owned = 0;
 
-    if (ctx->disable || !(chip->intena & INTF_INTEN))
+    if (m68k_irqs_disabled(ctx) || !(chip->intena & INTF_INTEN))
         return 0;
     for (unsigned level = 1; level <= M68KEMU_IRQ_LEVELS; level++)
         if (wait_owns_level(ctx, level, vbr, ipl))
@@ -2871,7 +2870,7 @@ BOOL m68k_chipset_wait_source(struct M68KEmuContext *ctx, ULONG vbr, unsigned ip
 
     if (!m68k_chipset_bus(ctx)->parked)
         return m68k_chipset_bus(ctx)->idle && wait_armed(ctx, vbr, ipl);
-    if (ctx->disable || !(chip->intena & INTF_INTEN))
+    if (m68k_irqs_disabled(ctx) || !(chip->intena & INTF_INTEN))
         return FALSE;
     if (vbl_wait_owns(ctx, vbr, ipl) || blit_wait_pending(ctx, vbr, ipl) ||
         paula_wait_pending(ctx, vbr, ipl))
