@@ -11,6 +11,7 @@ import shlex
 import subprocess  # nosec B404 - the developer selects the host compiler
 import tempfile
 
+from own_font_stub import OWN_FONT_STUB
 from run_callbacks import installed
 from run_rastport_area_pattern import extract_function, graphics_table
 from stub_addresses import stub_addresses
@@ -100,6 +101,7 @@ def prepare(source, output):
         'm68k_write16', 'm68k_write32')]
     runtime = m68k / 'm68kemu_runtime.c'
     parts.append(extract_function(runtime, 'm68k_bptr_in'))
+    parts.append(OWN_FONT_STUB)
     parts.append(re.search(r'(?m)^struct M68KOwnRP\b[^\n]*', thunk_text)[0])
     for name in ('m68k_layer_release', 'm68k_layer_disown', 'm68k_screen_bar', 'm68k_same_screen'):
         parts.append(re.search(r'(?m)^(?:void|BOOL) ' + name + r'\([^;]+;', types)[0])

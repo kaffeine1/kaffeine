@@ -131,7 +131,7 @@ int main(void)
 
     check_refused(&ctx, FONT, 0, "NULL output makes no native call");
     check_refused(&ctx, FONT, MEM_SIZE - 11, "truncated output makes no native call");
-    check_refused(&ctx, PLAIN_FONT, EXTENT, "plain guest font address makes no native call");
+    check_refused(&ctx, PLAIN_FONT, EXTENT, "an address that holds no font makes no native call");
 
     printf("FontExtent: %u/%u checks passed\n", checks - failures, checks);
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;

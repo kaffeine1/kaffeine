@@ -2321,6 +2321,23 @@ and native field restoration on window and program-owned RastPorts. It also
 checks original big-endian pattern bytes, mono and multicolor bounds, and
 BltPattern mask handling. The fixture tests the thunk boundary.
 
+## Fonts built by the program
+
+Run from the repository root:
+
+```sh
+make -C developer/debug/test/m68kemu_host test-own-font
+make -C developer/debug/test/m68kemu_host test-own-font-sanitize
+```
+
+A program can fill in a `struct TextFont` itself and give it to `SetFont()`.
+The runner compiles the production twin of such a font with the `SetFont`,
+`FontExtent` and `CloseFont` thunks, `own_rp_in()`, `rp_state_out()` and the
+teardown. The native doubles fail on any font inside the program's memory.
+The fixture checks the twin's fields and tables, a font that changes or
+grows, fonts and tables that leave the memory, one glyph that does, the
+address the RastPort shows, and a port that outlives the program.
+
 ## RastPort fields written by the program
 
 Run from the repository root:

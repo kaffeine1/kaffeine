@@ -11,6 +11,8 @@ import shlex
 import subprocess  # nosec B404 - the developer selects the test compiler
 import tempfile
 
+from own_font_stub import OWN_FONT_STUB
+
 from run_bitmap_result import extract_function
 
 
@@ -52,6 +54,7 @@ def run(args, output):
         body.append(extract_function(intern, name))
     if manual:
         body.append(extract_function(thunks, 'shadow_lookup'))
+        body.append(OWN_FONT_STUB)
         body.append(extract_function(thunks, 'textextent_out'))
         body.append(extract_function(thunks, manual))
     body.append(extract_function(generated, fallback))

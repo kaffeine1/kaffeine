@@ -619,6 +619,7 @@ struct M68KEmuContext
 
     /* OpenFont() reference held for the 68k GfxBase->DefaultFont shadow */
     struct TextFont *default_font;
+    struct M68KOwnFont *own_fonts;      /* native twins of the fonts the program built itself */
 
     /* Program name for GetProgramName */
     char    program_name[256];

@@ -2188,6 +2188,21 @@ writes.
   draws on hidden parts, it still uses the BitMaps of their ClipRects. The
   write mask of the RastPort counts there, on a truecolor screen too, where a
   port with the screen's BitMap ignores it
+- Fonts of the program's own: a `struct TextFont` that a program filled in
+  itself gets a native twin (`struct M68KOwnFont`, the list `ctx->own_fonts`).
+  `own_font_in()` copies the fields and turns `tf_CharLoc`, `tf_CharSpace` and
+  `tf_CharKern` into the host's byte order; the glyph bits are read from the
+  program's memory. `SetFont` and `FontExtent` bring the twin up to date, a
+  RastPort in the program's memory does when its `Font` field names another
+  font than before, and `rp_state_out()` writes the program's own address back.
+  A font whose tables or rows leave the program's memory is refused, and
+  `SetFont` then leaves the port as it is. A single glyph that does gets no
+  width. `CloseFont` passes on only fonts that the program opened.
+  `m68k_own_rps_cleanup()` frees the twins and gives the ports of windows and
+  screens left open the system's font. Limits: a change to the tables shows
+  after the next `SetFont`, a ColorTextFont is drawn in one colour, and
+  `AddFont`, `RemFont`, `ExtendFont` and `StripFont` still pass the program's
+  memory to native code
 - BitMaps: `m68k_bitmap_in()` accepts a native BitMap (shadow or handle), a
   screen's `sc_BitMap`, or planes in the program's memory, for which a native
   planar BitMap is built; `BltBitMap`, `BltBitMapRastPort`,
