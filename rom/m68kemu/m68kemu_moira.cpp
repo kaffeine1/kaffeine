@@ -1677,6 +1677,8 @@ public:
            enable in INTENA but a level 6 request in INTREQ, so it counts. */
         const struct M68KChipset *chip = &ctx->chipset;
         BOOL irq_here = m68k_chipset_irq_active_for(chip, FindTask(NULL));
+        if (poll_clock)
+            m68k_intuition_clock(ctx);
         if (!poll_clock && !irq_here && !(chip->intena & chip->intreq & 0x7FFF))
         {
             ULONG pc = getPC0();
@@ -2065,6 +2067,7 @@ public:
                         ULONG in_d0 = getD(0), in_d1 = getD(1), in_a0 = getA(0), in_a1 = getA(1);
                         IPTR ret = lib->thunks[j].thunk(ctx, static_cast<void *>(this));
                         ts->cur_cpu = prev_cpu;
+                        m68k_intuition_clock(ctx);
                         if (ctx->trace_end)
                         {
                             ULONG k = ctx->callring_pos++ & 2047;
@@ -2129,6 +2132,7 @@ public:
                         ULONG in_d0 = getD(0), in_d1 = getD(1), in_a0 = getA(0), in_a1 = getA(1);
                         IPTR ret = lib->gen_thunks[j].thunk(ctx, static_cast<void *>(this));
                         ts->cur_cpu = prev_cpu;
+                        m68k_intuition_clock(ctx);
                         if (ret >= (IPTR)ctx->mem && ret < (IPTR)ctx->mem + ctx->mem_size && returns_arg_pointer(lib->name, lvo_offset))
                             ret -= (IPTR)ctx->mem;
                         if (ctx->trace_end)

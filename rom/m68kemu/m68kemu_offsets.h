@@ -174,6 +174,7 @@
 #define M68K_IB_ACTIVEWINDOW        52
 #define M68K_IB_MOUSEY              68
 #define M68K_IB_MOUSEX              70
+#define M68K_IB_SECONDS             72
 #define M68K_WIN_FLAGS              24
 #define M68K_WIN_MENUSTRIP          28
 #define M68K_WIN_TITLE              32

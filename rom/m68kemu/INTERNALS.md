@@ -1629,6 +1629,9 @@ The manual DOS entry at -204 takes precedence over the generated
   program request (writes are mirrored onto the native screen by
   `m68k_planar_touch()`), and is noted in
   `IntuitionBase->ActiveScreen/FirstScreen` and `GfxBase->ActiView`.
+  `IntuitionBase->Seconds/Micros` follow the native ones
+  (`m68k_intuition_clock()`) at each clock poll, every 1024 instructions, and
+  after each library call, for a program that waits on them in a loop.
   `LoadView()` is the native call, except for a program with the chips of a
   library, where it sets the program's `ActiView` and nothing of AROS, and
   where `RemakeDisplay()` and `RethinkDisplay()` bring back the View of its

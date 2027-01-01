@@ -619,6 +619,10 @@ struct M68KEmuContext
 
     /* OpenFont() reference held for the 68k GfxBase->DefaultFont shadow */
     struct TextFont *default_font;
+    /* Seconds and Micros of the native IntuitionBase, and the address of
+       Seconds in the program's copy, 0 until it has opened the library */
+    const volatile ULONG *ib_seconds, *ib_micros;
+    ULONG   ib_clock;
     struct M68KOwnFont *own_fonts;      /* native twins of the fonts the program built itself */
 
     /* Program name for GetProgramName */
@@ -1006,6 +1010,25 @@ static inline void m68k_write32(struct M68KEmuContext *ctx, ULONG addr, ULONG va
     p[1] = (UBYTE)(val >> 16);
     p[2] = (UBYTE)(val >> 8);
     p[3] = (UBYTE)(val);
+}
+
+/* Intuition writes the time of each input event into its base, the timer's
+   events included, and a program may read it there and wait for it to
+   change. Its copy of the base follows at each clock poll, every 1024
+   instructions, and after each library call. */
+static inline void m68k_intuition_clock(struct M68KEmuContext *ctx)
+{
+    ULONG seconds, micros;
+
+    if (!ctx->ib_clock)
+        return;
+    do
+    {
+        seconds = *ctx->ib_seconds;
+        micros = *ctx->ib_micros;
+    } while (seconds != *ctx->ib_seconds);
+    m68k_write32(ctx, ctx->ib_clock, seconds);
+    m68k_write32(ctx, ctx->ib_clock + 4, micros);
 }
 
 /* A depth call answers through Layer.front of the window's copy, see
