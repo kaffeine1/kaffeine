@@ -6543,6 +6543,15 @@ const ULONG m68kemu_thunks_dos_count = sizeof(m68kemu_thunks_dos) / sizeof(m68ke
 #define M68K_IB_FIRSTSCREEN  60
 #define M68K_GB_ACTIVIEW     34
 #define M68K_SIZEOF_VIEW     18
+/* The time of the last input event, for m68k_intuition_clock(). The native
+   base stays open and the program's copy in place for the context's life. */
+static void intuition_clock_start(struct M68KEmuContext *ctx, ULONG ib, const struct IntuitionBase *ibase)
+{
+    ctx->ib_seconds = &ibase->Seconds;
+    ctx->ib_micros = &ibase->Micros;
+    ctx->ib_clock = ib + M68K_IB_SECONDS;
+}
+
 /* Programs also walk the system's screen list from FirstScreen (Blitz looks
    for the Workbench screen there): link shadows of the native screens */
 void m68k_publish_screens(struct M68KEmuContext *ctx, ULONG ib, struct Library *native)
@@ -6551,6 +6560,7 @@ void m68k_publish_screens(struct M68KEmuContext *ctx, ULONG ib, struct Library *
     ULONG link = ib + M68K_IB_FIRSTSCREEN, ms;
     ULONG ilock = LockIBase(0);
 
+    intuition_clock_start(ctx, ib, ibase);
     for (struct Screen *scr = ibase->FirstScreen; scr; scr = scr->NextScreen)
     {
         if (!(ms = shadow_create_by_name(ctx, "Screen", scr))) break;

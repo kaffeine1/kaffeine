@@ -1093,6 +1093,18 @@ test-own-font-sanitize:
 
 .PHONY: test-own-font test-own-font-sanitize
 
+# The time in the program's IntuitionBase.
+INTUITION_CLOCK_ARGS ?=
+test: test-intuition-clock
+
+test-intuition-clock:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_intuition_clock.py" --cxx "$(CXX)" $(INTUITION_CLOCK_ARGS)
+
+test-intuition-clock-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_intuition_clock.py" --cxx "$(CXX)" --sanitize $(INTUITION_CLOCK_ARGS)
+
+.PHONY: test-intuition-clock test-intuition-clock-sanitize
+
 # The user Copper lists of a 68k program.
 USER_COPPER_ARGS ?=
 test: test-user-copper test-user-copper-sanitize
