@@ -50,7 +50,7 @@ def prepare(root, output):
     offsets_t = offsets.read_text(encoding='latin1')
 
     constants = re.findall(
-        r'^[ \t]*#define (?:M68KEMU_(?:MAX_LIBS|MAX_IOREQS|MAX_LVO|LIBBASE_REGION|LIBBASE_SIZE)|'
+        r'^[ \t]*#define (?:M68KEMU_(?:MAX_LIBS|MAX_IOREQS|MAX_LVO|LIBBASE_REGION|LIBBASE_SIZE|ROM_GFXBASE)|'
         r'M68K_SIZEOF_(?:LIBRARY|EXECBASE)|M68K_(?:JT_SLOT_SIZE|OP_ALINE|OP_NOP|'
         r'LIB_VERSION|LIB_REVISION)|IO_[A-Z0-9_]+|IOA_[A-Z0-9_]+|DEV_[A-Z0-9_]+)(?=[ (\t])[^\n]*',
         '\n'.join((intern_t, offsets_t, devices_t)), re.M)

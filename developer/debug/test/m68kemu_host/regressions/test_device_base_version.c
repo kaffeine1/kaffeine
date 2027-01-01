@@ -94,7 +94,7 @@ struct M68KIoMap {
 struct M68KEmuContext {
     UBYTE *mem;
     ULONG  mem_size;
-    UWORD  num_libs;
+    UWORD  num_libs, stubs_in_rom;
     UWORD num_shadows;
     struct { ULONG m68k_addr; UWORD type; APTR native_ptr; } shadow_map[1];
     struct M68KFakeLibBase libs[M68KEMU_MAX_LIBS];

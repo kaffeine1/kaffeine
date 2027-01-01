@@ -3543,8 +3543,9 @@ an accepted library is lent, where Chip RAM then ends for three sizes, and
 the first `INTENA` and `INTREQ` reaching the dispatcher; m68kemu's own 68k
 code placed in the ROM area for an accepted library only, with the default
 trap code of the program's ExecBase and Process following it and nothing
-else rewritten; `MaxLocMem` and
-the registers written at the start; CPU cycles becoming the chips' time two for one, with
+else rewritten; `MaxLocMem`, the
+registers written at the start, the program's GfxBase made there, and its
+address in the data of Exec's blitter vector with a list stored through it; CPU cycles becoming the chips' time two for one, with
 the odd cycle kept, the chips left behind until their deadline and advanced
 after every instruction when they say `follow`; register accesses in the
 middle of an instruction carrying the time of the access; Exec's
@@ -3579,7 +3580,9 @@ m68kemu's code still works from the ROM area, is `t_stubs_in_rom` in
 `test_moira_exec.cpp`, which runs the real core. That addresses 0 to 7 are
 such a program's too, and stay m68kemu's for any other program, is
 `t_first_eight_bytes` there: on a tree that drops those writes it ends with
-"a long written to address 0 did not stay".
+"a long written to address 0 did not stay". That such a program's
+GfxBase, which it has from the start, is not in low memory either is in
+`test-gfxbase-chiprev`.
 
 ## Chipset blitter
 

@@ -102,6 +102,8 @@
 #define M68K_EXECBASE_QUANTUM       288
 #define M68K_EXECBASE_ELAPSED       290
 #define M68K_EXECBASE_SYSFLAGS      292
+#define M68K_EXECBASE_INTVECTS      84      /* IntVects[16], of 12 bytes; iv_Data is the first field */
+#define M68K_SIZEOF_INTVECTOR       12
 #define M68K_EXECBASE_IDNESTCNT     294
 #define M68K_EXECBASE_TDNESTCNT     295
 #define M68K_EXECBASE_ATTNFLAGS     296

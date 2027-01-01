@@ -208,12 +208,19 @@ handler into the autovector and expects the request enabled. When the lists
 cannot be allocated `COP1LC` and `COP2LC` are not written and `DMACON` is
 `$8240`, master and blitter alone.
 
-The two lists are also those of the program's GfxBase, written when the
-program opens graphics.library: `copinit` is the first, which a program
-puts back in `COP1LC` when it leaves, and `LOFlist` and `SHFlist` are the
-second, the list of the frame. Section 7 has what the vertical blank does
-with them. The bus has two calls for this, `gfxbase` and `vblank`, that
-only a set that is the program's display has.
+The two lists are also those of the program's GfxBase, which is made at
+the start, whether the program opens graphics.library or not, as it is there
+on a real machine. Its address is the data of Exec's blitter vector, at
+`$9C` of ExecBase, where programs that take the machine look for it:
+Kickstart's graphics.library owns that vector. The base is in the ROM area
+with m68kemu's 68k code: a program that takes the machine without opening
+the library may already use the low address it would have had. A program
+without a library's chips has its GfxBase when it opens graphics.library and
+0 there. In the base `copinit` is the first, which a program puts back in
+`COP1LC` when it leaves, and `LOFlist` and `SHFlist` are the second, the
+list of the frame. Section 7 has what the vertical blank does with them. The
+bus has two calls for this, `gfxbase` and `vblank`, that only a set that is
+the program's display has.
 
 A program can wait for a blit by setting `BLTPRI` in `DMACON` and clearing
 it again. While `BBUSY`, `BLTPRI`, `DMAEN` and `BLTEN` are all set, the next
@@ -243,7 +250,7 @@ What Exec does to the two registers on a real machine m68kemu does through
 - at a vertical blank that the system serves, the list of the frame goes
   to `COP2LC`, as graphics.library's server does: the address in
   `GfxBase->LOFlist`, or m68kemu's second list when that is 0 or the
-  program has not opened graphics.library. A program may install its
+  base could not be made. A program may install its
   Copper list by storing it there, with the interrupts still the system's,
   and never write a Copper register. One that writes `COP2LC` itself and
   leaves the system's vertical blank running loses its list at the next

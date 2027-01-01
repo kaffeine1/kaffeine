@@ -269,6 +269,21 @@ extern "C" ULONG M68KEmu_FindLibBase(struct M68KEmuContext *, const char *name)
     return strcmp(name, "graphics.library") == 0 ? gfx_base : 0;
 }
 
+/* The base is made when it is asked for, and told to the bus, as setup_base() does. */
+static ULONG gfx_base_made;
+
+extern "C" ULONG M68KEmu_OpenLibrary(struct M68KEmuContext *ctx, const char *name)
+{
+    if (strcmp(name, "graphics.library") != 0)
+        return 0;
+    if (!gfx_base && gfx_base_made)
+    {
+        gfx_base = gfx_base_made;
+        m68k_chipset_bus(ctx)->gfxbase(ctx, gfx_base);
+    }
+    return gfx_base;
+}
+
 /* The program's Chip memory, as far as a check needs it: the next free
    place of the region, or none at all. */
 static bool heap_empty;
@@ -1018,6 +1033,40 @@ static void test_graphics_side()
     m68k_chipset_close(ctx);
 }
 
+/* A program that never opens graphics.library takes GfxBase from the data
+   of Exec's blitter vector, at $9C of ExecBase, and stores its list there. */
+static void test_blitter_vector_data()
+{
+    Program program;
+    struct M68KEmuContext *ctx = program.get();
+    const ULONG sysbase = 0x20000, gb = 0x30000, own = 0x45678;
+    ULONG found;
+
+    fixture_reset();
+    fake.answer.ram_size = 0x80000;
+    m68k_chipset_select(ctx);
+    ctx->m68k_sysbase = sysbase;
+    gfx_base = 0;
+    gfx_base_made = gb;
+    m68k_chipset_bus(ctx)->start(ctx);
+    found = m68k_read32(ctx, sysbase + 0x9C);
+    check("the data of Exec's blitter vector is GfxBase for a program that has not opened it",
+          found == gb && m68k_read32(ctx, gb + 50) != 0);
+    check("the other vectors' data are left alone",
+          m68k_read32(ctx, sysbase + 0x90) == 0 && m68k_read32(ctx, sysbase + 0xA8) == 0);
+    m68k_write32(ctx, found + 50, own);
+    fake.next.intena = 0x4020;
+    fake.next.intreq = 0x0020;
+    m68k_chipset_bus(ctx)->read16(ctx, 0x01E);
+    fake.calls.clear();
+    check("a list stored through it is the next frame's",
+          m68k_chipset_irq_vector(ctx, 24 + 3, M68KEMU_IRQ_STUB) == M68KEMU_RTE_ADDR &&
+          fake.calls.size() == 3 && call_is(0, 'w', 0, 0xDFF084, 2, own >> 16) &&
+          call_is(1, 'w', 0, 0xDFF086, 2, own & 0xFFFF));
+    gfx_base = gfx_base_made = 0;
+    m68k_chipset_close(ctx);
+}
+
 /* Without the lists there is nothing of the system's to point to. */
 static void test_graphics_side_without_lists()
 {
@@ -1578,6 +1627,7 @@ int main()
     test_copper_priority();
     test_exec_side();
     test_graphics_side();
+    test_blitter_vector_data();
     test_graphics_side_without_lists();
     test_cia_resource();
     test_waits(true);

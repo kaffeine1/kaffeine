@@ -26,6 +26,9 @@ def run(args, output):
     definitions = '\n'.join(re.search(r'^#define\s+' + name + r'\b.*$',
                                       offsets + '\n' + intern.read_text(), re.M)[0]
                             for name in constants)
+    # Only a tree that has it uses it.
+    gfxbase = re.search(r'^#define\s+M68KEMU_ROM_GFXBASE\b.*$', intern.read_text(), re.M)
+    definitions += '\n' + gfxbase[0] if gfxbase else ''
     math = (rom / 'm68kemu_math.c').read_text()
     table = math.split('m68kemu_math_libs[] = {', 1)[1].split('};', 1)[0]
     names = re.findall(r'\{\s*("[^"]+")\s*,', table)

@@ -1189,12 +1189,18 @@ static ULONG setup_base(struct M68KEmuContext *ctx, UWORD lib_id,
     region_offset = M68KEMU_LIBBASE_REGION;
     for (i = 0; i < ctx->num_libs; i++)
     {
+        if (ctx->libs[i].m68k_addr >= M68KEMU_LIBBASE_REGION + M68KEMU_LIBBASE_SIZE)
+            continue;
         ULONG lib_end = ctx->libs[i].m68k_addr + ctx->libs[i].pos_size;
         if (lib_end > region_offset)
             region_offset = (lib_end + 3) & ~3;
     }
 
-    if (region_offset + total_size > M68KEMU_LIBBASE_REGION + M68KEMU_LIBBASE_SIZE)
+    /* A program that owns low memory gets graphics.library before it runs,
+       see chips_start(). It may not know, and have a use for that memory. */
+    if (ctx->stubs_in_rom && base_layout && strcmp(lib_name, "graphics.library") == 0)
+        region_offset = M68KEMU_ROM_GFXBASE;
+    else if (region_offset + total_size > M68KEMU_LIBBASE_REGION + M68KEMU_LIBBASE_SIZE)
         return 0;
 
     base_addr = region_offset + vectors_size;
