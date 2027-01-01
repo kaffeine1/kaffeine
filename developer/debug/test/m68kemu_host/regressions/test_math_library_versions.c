@@ -31,7 +31,7 @@ struct FakeLibBase
 struct M68KEmuContext
 {
     unsigned char mem[M68KEMU_LIBBASE_REGION + M68KEMU_LIBBASE_SIZE];
-    UWORD num_libs;
+    UWORD num_libs, stubs_in_rom;
     struct FakeLibBase libs[M68KEMU_MAX_LIBS];
 };
 

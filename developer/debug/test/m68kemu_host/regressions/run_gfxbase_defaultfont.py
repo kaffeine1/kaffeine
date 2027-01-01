@@ -56,7 +56,7 @@ def prepare(root, output):
 
     constants = re.findall(
         r'^[ \t]*#define (?:M68KEMU_(?:MAX_LIBS|MAX_SHADOWS|MAX_HANDLES|HANDLE_BASE|'
-        r'LIBBASE_REGION|LIBBASE_SIZE)|M68K_SIZEOF_(?:LIBRARY|EXECBASE)|'
+        r'LIBBASE_REGION|LIBBASE_SIZE|ROM_GFXBASE)|M68K_SIZEOF_(?:LIBRARY|EXECBASE)|'
         r'M68K_(?:GB_DEFAULTFONT|GB_DISPLAYFLAGS|GB_CHIPREVBITS0|JT_SLOT_SIZE|OP_ALINE|OP_NOP|'
         r'LIB_VERSION|LIB_REVISION)|SHADOW_(?:GLYPHS|FONTNAME))(?=[ (\t])[^\n]*',
         '\n'.join((intern_t, offsets_t, shadow_t)), re.M)

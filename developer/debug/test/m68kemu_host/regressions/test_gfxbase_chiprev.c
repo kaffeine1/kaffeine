@@ -16,7 +16,7 @@ typedef const char *CONST_STRPTR;
 
 struct M68KEmuContext {
     UBYTE *mem;
-    UWORD num_libs, num_shadows;
+    UWORD num_libs, num_shadows, stubs_in_rom;
     struct M68KFakeLibBase libs[M68KEMU_MAX_LIBS];
     struct {
         void *native_ptr; UWORD type;
@@ -92,11 +92,38 @@ static unsigned check_copy(UBYTE initial, UBYTE next)
     return failed;
 }
 
+/* A program that owns low memory has the base before it runs, and may use
+   the low addresses without having asked for a library. */
+static unsigned check_place(UWORD owns_low_memory)
+{
+    static UBYTE memory[0x1000000];
+    struct M68KEmuContext ctx = { .mem = memory, .stubs_in_rom = owns_low_memory };
+    const ULONG end = M68KEMU_LIBBASE_REGION + M68KEMU_LIBBASE_SIZE;
+    ULONG gfx, other, first;
+    unsigned failed = 0;
+
+    memset(memory, 0, sizeof(memory));
+    gfx = M68KEmu_SetupLibBase(&ctx, 2, "graphics.library", 888 / M68K_JT_SLOT_SIZE, NULL, 0, NULL, 0);
+    for (first = M68KEMU_LIBBASE_REGION; first < end && !memory[first]; first++)
+        ;
+    other = M68KEmu_SetupLibBase(&ctx, 3, "fixture.library", 4, NULL, 0, NULL, 0);
+    failed += owns_low_memory ? first != end || gfx < 0xF80000 || gfx + gfx_layout.m68k_size > sizeof(memory)
+                              : first != M68KEMU_LIBBASE_REGION || gfx >= end;
+    failed += !other || other >= end || (other < gfx && !owns_low_memory);
+    failed += M68KEmu_FindLibBase(&ctx, "graphics.library") != gfx;
+    if (failed)
+        printf("FAIL: GfxBase of a program that %s low memory is at %lx\n",
+               owns_low_memory ? "owns" : "does not own", (unsigned long)gfx);
+    return failed;
+}
+
 int main(void)
 {
     const UBYTE other_bits = GFXF_HR_DENISE | GFXF_AA_MLISA;
     unsigned failed = check_copy(0, other_bits);
     failed += check_copy(other_bits, 0);
+    failed += check_place(0);
+    failed += check_place(1);
     failed += native_calls != 0;
     printf("GfxBase chip revision: %u checks failed\n", failed);
     return failed != 0;

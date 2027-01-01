@@ -450,12 +450,17 @@ static BOOL chips_idle_display(struct M68KEmuContext *ctx)
 
 /* The two lists are those of the program's GfxBase: copinit, which a
    program puts back in COP1LC when it leaves, and the list of the frame,
-   LOFlist and SHFlist, which a program replaces with its own. */
+   LOFlist and SHFlist, which a program replaces with its own. The base is
+   also the data of Exec's blitter vector, which graphics.library owns: a
+   program that takes the machine finds GfxBase there without opening it. */
 static void chips_gfxbase(struct M68KEmuContext *ctx, ULONG gb)
 {
     struct M68KChips *c = ctx->chips;
 
-    if (!c || !c->cop_first || !gb)
+    if (!c || !gb)
+        return;
+    m68k_write32(ctx, ctx->m68k_sysbase + M68K_EXECBASE_INTVECTS + INTB_BLIT * M68K_SIZEOF_INTVECTOR, gb);
+    if (!c->cop_first)
         return;
     m68k_write32(ctx, gb + M68K_GB_COPINIT, c->cop_first);
     m68k_write32(ctx, gb + M68K_GB_LOFLIST, c->cop_second);
@@ -500,7 +505,8 @@ static void chips_start(struct M68KEmuContext *ctx)
     chips_put(ctx, 0xBFE201, 1, 0x03);
     chips_put(ctx, 0xBFE001, 1, 0x00);
     chips_write16(ctx, CHIPS_VPOSW, 0x8000);
-    chips_gfxbase(ctx, M68KEmu_FindLibBase(ctx, "graphics.library"));
+    /* graphics.library is there before any program, opened or not. */
+    chips_gfxbase(ctx, M68KEmu_OpenLibrary(ctx, "graphics.library"));
 }
 
 static void chips_close(struct M68KEmuContext *ctx)

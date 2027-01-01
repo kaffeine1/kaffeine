@@ -115,6 +115,7 @@ stack lowers `stack_bottom` and the Fast region's end together.
 0x200000 - 0x1FEFFFF  Heap, "expansion fast memory" region (M68KEMU_CHIP_END .. stack_bottom)
   0xF80000 - 0xFFFFFF   Kickstart ROM area, left out of the Fast region (M68KEMU_ROM_BASE/SIZE)
     0xF81000 - 0xF810BF   The library's stubs for a program with a library's chips (M68KEMU_ROM_STUBS)
+    0xF82000              The GfxBase of such a program, jump table first (M68KEMU_ROM_GFXBASE)
 0x01FF0000 - 0x01FFFFFF Supervisor stack of the program (M68KEMU_STACK_SIZE 64 KB minimum, grows downward)
 0x7F000000 + 4n       Native BPTR handles (M68KEMU_HANDLE_BASE)
 0xFFDEAD00            Return address of the program (SENTINEL_ADDR), outside memory
@@ -1344,6 +1345,8 @@ m68k base layout synced from the native base (`GfxBase`, `IntuitionBase`,
 `GfxBase->DefaultFont` via `OpenFont()` under `Forbid()`/`Permit()`, creates a
 68k `TextFont` shadow for it, and holds that reference until
 `M68KEmu_DestroyContext()` releases it via `m68k_gfxbase_cleanup()`.
+A program with a library's chips gets this base at the start, and its address
+in `ExecBase->IntVects[INTB_BLIT].iv_Data` (see `CHIPSET.md`).
 On each `shadow_sync()` of `GfxBase`, the program's `DisplayFlags` has
 `PAL` and `REALLY_PAL` set and `NTSC` clear. The other flags are the native ones.
 `m68k_publish_base()` names the base and links it into the ExecBase

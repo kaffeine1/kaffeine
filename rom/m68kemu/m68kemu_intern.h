@@ -41,6 +41,7 @@ struct M68KLibraryRecord
 #define M68KEMU_ROM_BASE        0xF80000
 #define M68KEMU_ROM_SIZE        0x080000
 #define M68KEMU_ROM_END         (M68KEMU_ROM_BASE + M68KEMU_ROM_SIZE)
+#define M68KEMU_ROM_GFXBASE     0xF82000    /* graphics.library of a program that owns low memory, jump table first */
 
 /* the 68k heap's regions, each with its own MemHeader */
 #define RGN_CHIP 0

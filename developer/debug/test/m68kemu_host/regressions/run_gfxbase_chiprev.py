@@ -23,7 +23,7 @@ def prepare(read):
         for name in ('memory.c', 'shadow.c', 'thunks.c', 'shadow_layouts.h',
                      'intern.h', 'offsets.h', 'thunks.h', 'shadow.h'))
     constants = re.findall(
-        r'^#define (?:M68KEMU_(?:MAX_LIBS|LIBBASE_REGION|LIBBASE_SIZE)|M68K_SIZEOF_(?:LIBRARY|EXECBASE)|'
+        r'^#define (?:M68KEMU_(?:MAX_LIBS|LIBBASE_REGION|LIBBASE_SIZE|ROM_GFXBASE)|M68K_SIZEOF_(?:LIBRARY|EXECBASE)|'
         r'M68K_(?:GB_DISPLAYFLAGS|GB_CHIPREVBITS0|JT_SLOT_SIZE|OP_ALINE|OP_NOP|'
         r'LIB_VERSION|LIB_REVISION)|PAL|REALLY_PAL|NTSC|GENLOC|'
         r'GFXF_\w+|SETCHIPREV_\w+|NT_LIBRARY|THUNK_D)(?=[ (\t])[^\n]*',
