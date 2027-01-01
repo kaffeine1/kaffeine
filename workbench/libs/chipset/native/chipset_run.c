@@ -29,6 +29,9 @@ static struct Library *ChipsetBase;
 /* Without sound to meet, MIDI waits only for a frame and its variations. */
 #define MIDI_DELAY 40       /* milliseconds */
 
+/* How long the processes of a program that must end may take for it. */
+#define END_SECONDS 5
+
 struct HeldPicture {
     struct ChipsetImage frame;
     uint32_t *pixels;
@@ -48,6 +51,8 @@ struct Playback {
     uint64_t limit_cck;     /* emulated time to end at, or 0 */
     LONG first, start;      /* ticks: the first frame, and emulated time zero */
     LONG waited, behind;    /* ticks: spent waiting, and given up */
+    BOOL broken;            /* ended by Ctrl-C */
+    BOOL stalled;           /* ended by LIMIT, in real time */
     BOOL give_time;         /* experiment: see give_silence() */
     LONG given;             /* ticks: given up during the present gap in the sound */
     uint32_t silence;       /* microseconds: what give_silence() has dealt with */
@@ -64,6 +69,14 @@ static void receive(BOOL add)
     AROS_LC2(ULONG, ChipsetExperimentFrames,
         AROS_LCA(APTR, &playback.sink, A0), AROS_LCA(ULONG, add, D0),
         struct Library *, ChipsetBase, CHIPSET_EXPERIMENT_FRAMES, Chipset);
+}
+
+/* How many programs of the sink still have their chips. */
+static ULONG programs(ULONG what)
+{
+    return AROS_LC2(ULONG, ChipsetExperimentPrograms,
+        AROS_LCA(APTR, &playback.sink, A0), AROS_LCA(ULONG, what, D0),
+        struct Library *, ChipsetBase, CHIPSET_EXPERIMENT_PROGRAMS, Chipset);
 }
 
 static LONG ticks_now(void)
@@ -252,8 +265,38 @@ static BOOL is_overlaid(CONST_STRPTR file)
     return at < count && count - at >= 4 && (words[at] & 0x3FFFFFFF) == HUNK_CODE && words[at + 3] == 0xABCD;
 }
 
-/* Without a segment, the program is an overlaid one. */
-static LONG run_program(BPTR segment, CONST_STRPTR file, STRPTR arguments, ULONG length)
+/* Many programs start their work in a process of their own and let the first one return,
+ * which gives the Shell back. m68kemu.library keeps the program's memory and its chips for
+ * the processes that are left, and these go on calling play_output(). The chips are closed
+ * with the last of them: only then is the program over. */
+static void wait_for_processes(void)
+{
+    BOOL end = FALSE;
+    ULONG waits = 0, still = 0, frames = playback.frames;
+    /* The chips stand still for a process that waits in a system call, or has crashed
+     * there: then LIMIT counts real seconds. */
+    ULONG patience = (ULONG)(playback.limit_cck / CCK_PER_SECOND) * 10;
+
+    while (programs(CHIPSET_PROGRAMS_RETURNED | (end ? CHIPSET_PROGRAMS_END : 0)) != 0) {
+        if (!end) {
+            playback.broken = (SetSignal(0, SIGBREAKF_CTRL_C) & SIGBREAKF_CTRL_C) != 0;
+            still = playback.frames == frames ? still + 1 : 0;
+            frames = playback.frames;
+            playback.stalled = patience != 0 && still > patience;
+            end = playback.broken || playback.stalled || (playback.window != NULL && chipset_window_closed(playback.window)) ||
+                (playback.limit_cck != 0 && playback.time_cck >= playback.limit_cck);
+        } else if (waits++ >= END_SECONDS * 10) {
+            /* One that waits for something else than the chips does not notice. Without
+             * its receiver it can do no harm, and ends when it uses the chips again. */
+            printf("ChipsetRun: a process of the program does not end and is left behind\n");
+            break;
+        }
+        Delay(TICKS_PER_SECOND / 10);
+    }
+}
+
+/* Runs the program's first process. Without a segment, the program is an overlaid one. */
+static LONG run_first(BPTR segment, CONST_STRPTR file, STRPTR arguments, ULONG length)
 {
     if (segment)
         return RunCommand(segment, 65536, arguments, length);
@@ -270,6 +313,23 @@ static LONG run_program(BPTR segment, CONST_STRPTR file, STRPTR arguments, ULONG
      * next command. The program may have closed its input. */
     if (Input() && ((struct FileHandle *)BADDR(Input()))->fh_Func3 != -1)
         Flush(Input());
+    SetIoErr(saved_error);
+    return result;
+}
+
+/* Returns the result of the first process when the last one has ended. */
+static LONG run_program(BPTR segment, CONST_STRPTR file, STRPTR arguments, ULONG length)
+{
+    char own_name[256];
+    /* As the Shell does for a command: a program may look for its files by its name. */
+    BOOL named = GetProgramName((STRPTR)own_name, sizeof(own_name)) && SetProgramName(file);
+    LONG result = run_first(segment, file, arguments, length);
+    LONG saved_error = IoErr();
+
+    wait_for_processes();
+    receive(FALSE);         /* before what it uses is closed */
+    if (named)
+        SetProgramName((CONST_STRPTR)own_name);
     SetIoErr(saved_error);
     return result;
 }
@@ -308,7 +368,7 @@ static LONG run_presented(BPTR segment, CONST_STRPTR file, BOOL window, BOOL sou
         result = run_program(segment, file, arguments, length);
         saved_error = IoErr();
     }
-    BOOL limited = playback.limit_cck != 0 && playback.time_cck >= playback.limit_cck;
+    BOOL limited = playback.stalled || (playback.limit_cck != 0 && playback.time_cck >= playback.limit_cck);
     if (limited)
         result = 0;
     LONG elapsed = playback.frames != 0 ? ticks_now() - playback.first : 0;
@@ -342,7 +402,7 @@ static LONG run_presented(BPTR segment, CONST_STRPTR file, BOOL window, BOOL sou
     printf("ChipsetRun: %lu video frames in %ld.%02ld seconds, %ld%% of them idle, %ld ms behind%s\n", (unsigned long)playback.frames,
         (long)(elapsed / TICKS_PER_SECOND), (long)(elapsed % TICKS_PER_SECOND * 2),
         (long)(elapsed ? playback.waited * 100 / elapsed : 0), (long)playback.behind * 20,
-        limited ? ", ended by LIMIT" : "");
+        limited ? ", ended by LIMIT" : playback.broken ? ", ended by Ctrl-C" : "");
 #ifdef CHIPSET_TRACE
     print_trace();
 #endif
@@ -387,7 +447,7 @@ int main(void)
         SetVar((CONST_STRPTR)"M68KEMU_CPU", (CONST_STRPTR)"interpreter", 11, GVF_LOCAL_ONLY);
     ChipsetBase = selected ? OpenLibrary((CONST_STRPTR)"chipset.library", 1) : NULL;
     if (ChipsetBase != NULL) {
-        BOOL capable = ChipsetBase->lib_NegSize >= CHIPSET_EXPERIMENT_FRAMES * LIB_VECTSIZE;
+        BOOL capable = ChipsetBase->lib_NegSize >= CHIPSET_EXPERIMENT_PROGRAMS * LIB_VECTSIZE;
         if (capable) {
             CONST_STRPTR file = (CONST_STRPTR)values[5];
             BPTR segment = LoadSeg(file);
