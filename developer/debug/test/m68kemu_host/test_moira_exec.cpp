@@ -1851,7 +1851,7 @@ static void t_stubs_in_rom()
     const ULONG last_exc = ctx->last_exc;
     const bool guarded = m68k_guest_write_guarded(ctx, rom, 1) && m68k_guest_write_guarded(ctx, rom + 0xBF, 1) &&
                          m68k_guest_write_guarded(ctx, rom - 1, 2) && m68k_guest_write_guarded(ctx, 0x40, rom) &&
-                         m68k_guest_write_guarded(ctx, 7, 1) &&
+                         !m68k_guest_write_guarded(ctx, 0, 8) &&
                          !m68k_guest_write_guarded(ctx, rom + 0xC0, 4) && !m68k_guest_write_guarded(ctx, rom - 4, 4) &&
                          !m68k_guest_write_guarded(ctx, 0x100, 0xC0) && !m68k_guest_write_guarded(ctx, 8, 0x3F8);
     const bool thunks = !m68k_write_allowed(ctx, 0x140) && !m68k_write_allowed(ctx, 0x18E) &&
@@ -1861,6 +1861,7 @@ static void t_stubs_in_rom()
                             !m68k_write_allowed(ctx, 0x13E) && !m68k_write_allowed(ctx, 0x190);
     const bool guarded_low = m68k_guest_write_guarded(ctx, 0x100, 1) && m68k_guest_write_guarded(ctx, 0x1BF, 1) &&
                              m68k_guest_write_guarded(ctx, 0xFF, 2) && !m68k_guest_write_guarded(ctx, 0x1C0, 4) &&
+                             m68k_guest_write_guarded(ctx, 0, 1) && m68k_guest_write_guarded(ctx, 7, 1) &&
                              !m68k_guest_write_guarded(ctx, rom, 0xC0);
     M68KEmu_DestroyContext(ctx);
 
@@ -1877,6 +1878,106 @@ static void t_stubs_in_rom()
         "TRAP #0 through an empty vector at 0x158 did not end in the fault report");
     CHK(guarded && guarded_low, "what CopyMem may not write does not follow the stubs");
     CHK(thunks && thunks_low, "what a thunk may write below 0x400 does not follow the stubs");
+    OK();
+}
+
+static ULONG first_eight_callback;
+
+static IPTR first_eight_thunk(M68KEmuContext *ctx, void *cpu)
+{
+    ULONG regs[15] = {};
+    return M68KEmu_Call68k(ctx, cpu, first_eight_callback, regs);
+}
+
+/* Addresses 0 to 7. They are kept from a program that lives with the system:
+   its writes are dropped and address 4 stays its ExecBase. A program that
+   owns low memory keeps data there as in any other RAM, its library calls go
+   on, and a CPU made for a call from native code does not start from what it
+   left: address 4 is set so that a reset from there would prefetch the
+   program's exit sentinel and end it. */
+static void t_first_eight_bytes(bool owns)
+{
+    TEST(owns ? "The first eight bytes: a program that owns low memory keeps data there"
+              : "The first eight bytes: kept from a program that lives with the system");
+    static const M68KThunkEntry exec_thunks[] = {
+        {60, vbr_const_thunk},
+        {66, first_eight_thunk}
+    };
+    const ULONG before_sentinel = 0xFFDEAD00u - 2;
+    M68KEmuLibBase base = {};
+    auto *ctx = M68KEmu_CreateContext(&base);
+    CHK(ctx, "ctx null");
+    ctx->emu_task = FindTask(NULL);
+    ctx->orphan.task = FindTask(NULL);
+    ctx->stubs_in_rom = owns;
+    ctx->m68k_sysbase = M68KEmu_SetupLibBase(ctx, 0, "exec.library", 64, exec_thunks, 2, nullptr, 0);
+    const ULONG sysbase = ctx->m68k_sysbase;
+    const ULONG code = M68KEmu_HeapAlloc(ctx, 256, MEMF_CLEAR);
+    const ULONG out = M68KEmu_HeapAlloc(ctx, 64, MEMF_CLEAR);
+    if (!sysbase || !code || !out)
+    {
+        M68KEmu_DestroyContext(ctx);
+        NG("setup failed");
+    }
+    ULONG p = code;
+    auto emit = [&](UWORD op) {
+        m68k_write16(ctx, p, op);
+        p += 2;
+    };
+    auto emit32 = [&](ULONG value) {
+        emit(UWORD(value >> 16));
+        emit(UWORD(value));
+    };
+    auto keep = [&](UWORD at, ULONG to) {               /* MOVE.L at.w,to */
+        emit(0x23F8); emit(at); emit32(to);
+    };
+    keep(4, out);
+    emit(0x21FC); emit32(0x11223344); emit(0x0000);     /* MOVE.L #$11223344,$0.w */
+    keep(0, out + 4);
+    emit(0x21FC); emit32(before_sentinel); emit(4);     /* MOVE.L #sentinel-2,$4.w */
+    emit(0x4EAE); emit(0xFFBE);                         /* JSR -66(A6): calls back into 68k */
+    emit(0x23C0); emit32(out + 8);                      /* MOVE.L D0,out+8 */
+    keep(4, out + 12);
+    emit(0x42B8); emit(0x0000);                         /* CLR.L $0.w */
+    emit(0x4AB8); emit(0x0000);                         /* TST.L $0.w */
+    emit(0x57F9); emit32(out + 16);                     /* SEQ out+16 */
+    emit(0x11FC); emit(0x0077); emit(0x0007);           /* MOVE.B #$77,$7.w */
+    emit(0x31FC); emit(0x8899); emit(0x0002);           /* MOVE.W #$8899,$2.w */
+    keep(0, out + 20);
+    keep(4, out + 24);
+    emit(0x4EAE); emit(0xFFC4);                         /* JSR -60(A6) */
+    emit(0x23C0); emit32(out + 28);                     /* MOVE.L D0,out+28 */
+    emit(0x4E75);                                       /* RTS */
+    first_eight_callback = p;
+    emit(0x7055);                                       /* MOVEQ #$55,D0 */
+    emit(0x4E75);                                       /* RTS */
+    CHK(p <= code + 256, "the program does not fit");
+
+    ctx->entry_point = code;
+    M68KEmu_Execute(ctx);
+
+    ULONG v[8];
+    for (unsigned i = 0; i < 8; i++)
+        v[i] = m68k_read32(ctx, out + i * 4);
+    const bool cleared = ctx->mem[out + 16] == 0xFF, faulted = ctx->faulted != FALSE;
+    M68KEmu_DestroyContext(ctx);
+
+    CHK(v[0] == sysbase, "the program did not find ExecBase at address 4");
+    CHK(v[2] == 0x55, "the call from native code did not run");
+    CHK(v[7] == 0x1234 && !faulted, "the program did not go on to its end");
+    if (owns)
+    {
+        CHK(v[1] == 0x11223344, "a long written to address 0 did not stay");
+        CHK(v[3] == before_sentinel, "a long written to address 4 did not stay");
+        CHK(cleared, "address 0 was not 0 after the program cleared it");
+        CHK(v[5] == 0x00008899 && v[6] == ((before_sentinel & ~0xFFu) | 0x77),
+            "a byte or a word written below 8 did not stay");
+    }
+    else
+    {
+        CHK(v[1] != 0x11223344 && v[5] == v[1], "a write to address 0 was not dropped");
+        CHK(v[3] == sysbase && v[6] == sysbase, "ExecBase at address 4 changed");
+    }
     OK();
 }
 
@@ -1948,6 +2049,8 @@ int main()
     t_exec_setsr();
     t_low_vbr_vectors();
     t_stubs_in_rom();
+    t_first_eight_bytes(false);
+    t_first_eight_bytes(true);
     t_exec_task_final();
     printf("\n%d passed, %d failed\n", pass, fail);
     return fail ? 1 : 0;

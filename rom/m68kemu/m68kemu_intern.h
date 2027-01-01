@@ -976,10 +976,12 @@ static inline BOOL m68k_write_allowed(struct M68KEmuContext *ctx, ULONG addr)
 }
 
 /* The program's own writes while low_guard is active: the reset vectors
-   (0-7) and the emulator's stubs and cells (M68KEMU_STUBS_SIZE bytes at
-   M68KEMU_STUBS, 0x100-0x1BF unless they are in the ROM area) are not its to
-   change; the rest of the vector table is. TRUE when a write of size bytes
-   at addr touches one of the two. These are the two ranges that the CPU's
+   (0-7, with AbsExecBase) and the emulator's stubs and cells
+   (M68KEMU_STUBS_SIZE bytes at M68KEMU_STUBS) are not its to change; the
+   rest of the vector table is. A program that owns all of low memory
+   (ctx->stubs_in_rom) has the reset vectors too, and only the stubs in the
+   ROM area are kept from it. TRUE when a write of size bytes at addr touches
+   what is kept. These are the ranges that the CPU's
    write8 and write16 drop (m68kemu_moira.cpp); CopyMem asks about its span.
    (m68k_write_allowed() above is the rule for the thunks' own writes, and its
    0x140-0x18F is where the emulator writes those stubs when they are in low
@@ -989,7 +991,8 @@ static inline BOOL m68k_guest_write_guarded(struct M68KEmuContext *ctx, ULONG ad
     const ULONG stubs = M68KEMU_STUBS;
 
     return ctx->low_guard && size &&
-        (addr < 8 || (addr < stubs + M68KEMU_STUBS_SIZE && (addr >= stubs || size > stubs - addr)));
+        ((addr < 8 && !ctx->stubs_in_rom) ||
+         (addr < stubs + M68KEMU_STUBS_SIZE && (addr >= stubs || size > stubs - addr)));
 }
 
 static inline void m68k_write16(struct M68KEmuContext *ctx, ULONG addr, UWORD val)

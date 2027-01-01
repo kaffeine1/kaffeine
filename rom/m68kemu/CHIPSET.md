@@ -105,8 +105,10 @@ an exception, the entry of an interrupt, the default trap code) is at
 `0xF81000` in the ROM area for a program with a library's chips, 192 bytes
 that the program cannot write, and not at `$100` among the exception
 vectors, where a program that takes the machine over puts vectors or code
-of its own. The first eight bytes stay m68kemu's: a write to them is
-dropped, and address 4 holds the program's ExecBase.
+of its own. The first eight bytes are RAM like the rest. Address 4 holds
+the program's ExecBase when it starts, and a program that writes there has
+what it wrote from then on, as on an Amiga; m68kemu does not read its own
+ExecBase back from there.
 
 The program's own writes to this memory do not pass through the library.
 m68kemu guarantees instead that the chips are at the program's time before

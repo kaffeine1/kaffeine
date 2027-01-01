@@ -54,8 +54,10 @@ Guest addresses are 32-bit and arrive from program data, so every accessor in
 
 The CPU side (`AROSMoira::read8/read16/write8/write16` in `m68kemu_moira.cpp`)
 checks the same way and, under `low_guard`, drops program writes to addresses
-below 8 and to the library's stubs (0x100–0x1BF, or the same 0xC0 bytes in the
-ROM area: see the memory map). The regression `test_memory_bounds` compiles these
+below 8 and to the library's stubs (0x100–0x1BF). A program with a library's
+chips (`ctx->stubs_in_rom`) owns all of low memory: its writes below 8 are made
+too, and only those to the stubs, which are in the ROM area for it, are dropped
+(see the memory map). The regression `test_memory_bounds` compiles these
 functions verbatim (see [Test Infrastructure](#test-infrastructure)).
 
 ### Native BPTR Handles
@@ -87,7 +89,9 @@ stack lowers `stack_bottom` and the Fast region's end together.
 
 ```plain
 0x000000 - 0x0003FF   Exception vectors (M68KEMU_VECTORS_SIZE)
-  0x000004              AbsExecBase (restored every instruction if a program changes it)
+  0x000004              AbsExecBase (put back before the next instruction if it changes,
+                        except for a program with a library's chips, whose own
+                        the first eight bytes are)
   0x000028              LINEA vector (M68K_VEC_LINEA) → RTE_ADDR
   0x000064 - 0x000078   Level 1-6 autovectors → M68KEMU_IRQ_STUB
   0x000100              RTE instruction (RTE_ADDR)
@@ -225,7 +229,10 @@ MemHeaders' chunk lists, so a program that walks `MemList` sees the real state;
   the custom chip range (`CUSTOM_BASE` $DFF000, `CUSTOM_MASK` $FFF000), the two
   sentinel addresses and out-of-bounds accesses; `write8/write16` also call
   `m68k_planar_touch()` while a program screen has bitplanes in containment
-- **`read16OnReset` / `read16Dasm`**: plain bounds-checked reads
+- **`read16OnReset` / `read16Dasm`**: plain bounds-checked reads. Once a
+  program that owns low memory runs, `read16OnReset` answers 0 for addresses
+  0–7: the reset of a CPU made for a callback or a task does not start from
+  what the program keeps there, and its maker sets every register anyway
 - **Exception dispatch**: `willExecute()` handles LINEA (thunk dispatch) and the
   other exceptions (below)
 - After `DIVU.W` or `DIVS.W`, `executeInsn()` clears C and, if V is clear,
@@ -271,7 +278,8 @@ M68KEmu_Execute(ctx):
   11. while (ctx->running):
         record PC in pc_ring[512]
         raise the vertical blank (level 3) when due and not Disable()d
-        put AbsExecBase back if the program overwrote it
+        put AbsExecBase back if it was overwritten, unless the program owns
+          low memory (ctx->stubs_in_rom)
         stop with a message if PC is outside memory
         cpu.execute()
         every 65536 instructions (1024 with input handlers): m68k_gil_yield()
@@ -1410,10 +1418,10 @@ The manual DOS entry at -204 takes precedence over the generated
   lie wholly in it, or the copy is refused with a line in the log (a shadow is
   copied as the program's own copy, a handle is refused); under `low_guard` the
   destination follows the rule of the program's own writes
-  (`m68k_guest_write_guarded()`, the two ranges the CPU's `write8`/`write16`
+  (`m68k_guest_write_guarded()`, the ranges the CPU's `write8`/`write16`
   drop): a span that touches the reset vectors (0-7) or the emulator's stubs
-  and cells (0x100-0x1BF, or 0xF81000-0xF810BF for a program with a library's
-  chips) is refused whole, any other is copied to, so a vector
+  and cells (0x100-0x1BF), or only 0xF81000-0xF810BF for a program with a
+  library's chips, is refused whole, any other is copied to, so a vector
   the program may write with `MOVE.L` it may also copy to;
   `CacheClearU` no-op;
   `CacheControl` keeps the bits in `ctx->cacr`;
@@ -4204,6 +4212,7 @@ wait and task-exit definitions from the selected source tree.
 | t_exec_task_final | test_moira_exec.cpp | an `AddTask()` entry on the stack the program supplied, and its `finalPC` routine with the entry's D0 |
 | t_cache_supervisor | test_moira_exec.cpp | supervisor CINV and CPUSH with a Line-F handler of the program take no exception, keep registers, CCR and the vector, take the time of a NOP and drop the engine's translations; a cache word without a scope and a user-mode `CINVA` reach the handler |
 | t_stubs_in_rom | test_moira_exec.cpp | with `ctx->stubs_in_rom` the program writes 0x100-0x1BF and m68kemu writes nothing there, writes to the stubs at 0xF81000 are dropped and those next to them are made, and a library call (also with the Line-A vector at 0x100), `Supervisor()`, an unknown MOVEC, a vertical blank with a handler and a TRAP through an empty vector at 0x158 all pass through the stubs there; the guards of `CopyMem` and of the thunks follow |
+| t_first_eight_bytes | test_moira_exec.cpp | a program without a library's chips: its writes to 0 and 4 are dropped and address 4 stays its ExecBase; with `ctx->stubs_in_rom` long, word and byte writes to 0-7 stay, a cleared address 0 reads 0, library calls go on, and a callback's CPU does not prefetch from what the program left at address 4 |
 | t_mmu_off, t_mmu_user_privilege | test_moira_exec.cpp | PFLUSH and PTEST preserve registers and CCR, PTEST preserves reset and written MMUSR, and user mode takes vector 8 with the correct stacked PC and SR |
 | t_mmu_movec_* | test_moira_exec.cpp | MMU MOVEC masks, per-CPU reset, PC and CCR, custom vector 4, vector 8, and preservation of USP and MMUSR across preemption |
 | (integration) | test_hello_thunks.cpp | A-line trap → `OpenLibrary` and `PutStr` thunks → return |

@@ -642,8 +642,8 @@ static void copies(struct M68KEmuContext *ctx)
             check(low_trap_addr == ((dst < 8 || dst >= 0x100) ? dst : 0x100),
                   "CopyMem below 0x400 under low_guard: the report names the first byte refused");
         }
-        /* With the emulator's stubs in the ROM area 0x100-0x1BF is the
-           program's like the vectors around it; the reset vectors are not. */
+        /* With the emulator's stubs in the ROM area all of low memory is the
+           program's: 0x100-0x1BF and the reset vectors, like the rest. */
         ctx->stubs_in_rom = TRUE;
         for (size_t i = 0; i < sizeof(low_copies) / sizeof(low_copies[0]); i++)
         {
@@ -655,14 +655,10 @@ static void copies(struct M68KEmuContext *ctx)
             cpu.a[1] = dst;
             cpu.d[0] = len;
             thunk_exec_CopyMem(ctx, &cpu);
-            if (dst < 8)
-                check(low_traps == traps_before + 1 && low_trap_addr == dst && untouched(arena + dst, len, 0xCC),
-                      "CopyMem to the reset vectors with the stubs in the ROM area: trapped all the same");
-            else
-                check(low_traps == traps_before && logs == logs_before &&
-                      untouched(arena + dst, len, (UBYTE)(0x50 + i)) &&
-                      untouched(arena + dst - 4, 4, 0xCC) && untouched(arena + dst + len, 4, 0xCC),
-                      "CopyMem to 0x100-0x1BF with the stubs in the ROM area: copied, no more");
+            check(low_traps == traps_before && logs == logs_before &&
+                  untouched(arena + dst, len, (UBYTE)(0x50 + i)) &&
+                  untouched(arena + dst - 4, 4, 0xCC) && untouched(arena + dst + len, 4, 0xCC),
+                  "CopyMem below 0x400 with the stubs in the ROM area: copied, no more");
         }
         ctx->stubs_in_rom = FALSE;
         /* Reading from below 0x400 into >= 0x400 remains allowed under low_guard */
