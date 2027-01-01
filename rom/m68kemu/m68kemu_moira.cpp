@@ -2839,6 +2839,7 @@ LONG M68KEmu_Execute(struct M68KEmuContext *ctx)
     if (eng_refused)
         ctx->exit_code = -1;
     m68k_chipset_irq_task_drop(ctx, FindTask(NULL));
+    m68k_ibase_task_end(ctx);
     m68k_input_task_end(ctx);
     cpu.engDrop();                          /* the engine's CPU goes before this task's state */
     m68k_engine_report(ctx);

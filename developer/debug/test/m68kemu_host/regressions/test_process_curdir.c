@@ -328,6 +328,7 @@ static void m68k_gil_obtain(struct M68KEmuContext *ctx) { (void)ctx; }
 static void m68k_gil_release(struct M68KEmuContext *ctx) { (void)ctx; }
 static void m68k_context_hold(struct M68KEmuContext *ctx) { (void)ctx; }
 static void m68k_context_release(struct M68KEmuContext *ctx) { (void)ctx; }
+static void m68k_ibase_task_end(struct M68KEmuContext *ctx) { (void)ctx; }
 static void m68k_input_task_end(struct M68KEmuContext *ctx) { (void)ctx; }
 static BOOL m68k_devices_take_hold(struct M68KEmuContext *ctx, struct Task *task,
                                    ULONG slots[2])

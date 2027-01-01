@@ -1117,6 +1117,18 @@ test-user-copper-sanitize:
 
 .PHONY: test-user-copper test-user-copper-sanitize
 
+# LockIBase() of a program that ends without UnlockIBase().
+IBASE_LOCK_ARGS ?=
+test: test-ibase-lock test-ibase-lock-sanitize
+
+test-ibase-lock:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_ibase_lock.py" --cc "$(CC)" $(IBASE_LOCK_ARGS)
+
+test-ibase-lock-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_ibase_lock.py" --cc "$(CC)" --sanitize $(IBASE_LOCK_ARGS)
+
+.PHONY: test-ibase-lock test-ibase-lock-sanitize
+
 # The mode and font a 68k program's OpenScreen asks for.
 OPENSCREEN_REQUEST_ARGS ?=
 test: test-openscreen-request test-openscreen-request-sanitize

@@ -283,7 +283,8 @@ M68KEmu_Execute(ctx):
         stop with a message if PC is outside memory
         cpu.execute()
         every 65536 instructions (1024 with input handlers): m68k_gil_yield()
-  12. exit_code = D0; m68k_chipset_irq_task_drop(); m68k_ts_drop();
+  12. exit_code = D0; m68k_chipset_irq_task_drop();
+      m68k_ibase_task_end(); m68k_input_task_end(); m68k_ts_drop();
       m68k_gil_release(); stop the watchdog
 ```
 
@@ -767,6 +768,7 @@ the program's code has a `struct M68KTaskState` (`m68kemu_intern.h`,
 | `cia_port`, `cia_req`, `delay_req` | native timers for chipset deadlines and Delay waits |
 | `running` | cleared by remote AddTask removal. The main CPU uses `ctx->running`. |
 | `exec_task` | identifies the task state of an AddTask runner |
+| `ibase_locks` | `LockIBase()` calls of this task that it has not unlocked |
 | `stash[16]`, `nstash` | tag data translated for a BOOPSI object not made yet |
 
 Normal runner return and self-removal use nested CPU flags.
@@ -1165,7 +1167,14 @@ task can retain its native Task pointer. This also applies to the program's
 other tasks.
 A task that ends can leave a semaphore held, including grants already
 obtained in an unfinished `ObtainSemaphoreList()`. The program must release
-its semaphores before ending the task. An interrupted blitter drain can leave
+its semaphores before ending the task. IntuitionBase's lock is the exception:
+it is the native one, and the input handler and every window of the system wait
+for it, so `LockIBase()` is counted in the task's state and
+`m68k_ibase_task_end()` gives back what is left. It runs before
+`m68k_input_task_end()`, whose requests the input task could not serve while
+it waits for the lock. `UnlockIBase()` of a task that holds none is not passed
+on. While the program runs and holds the lock the system waits, as it does on
+an Amiga. An interrupted blitter drain can leave
 queued blit nodes and skip the current node's remaining callbacks.
 A native audio allocation can complete without a Paula attachment. An audio
 close can defer while Paula still holds the request and leave the attachment
@@ -4225,6 +4234,7 @@ wait and task-exit definitions from the selected source tree.
 | library loading bounds | regressions/run_library_loading_bounds.py, test_library_loading_bounds.cpp | the 68k disk library loader and its image helpers extracted from the sources, on well-formed libraries and malformed images (sizes, init tables, function tables, a Resident outside its hunk); a refused attempt gives back every block it took and no other; 27 cases |
 | hunk file loader | regressions/run_hunk_file_loader.py, test_hunk_file_loader.cpp | `M68KEmu_LoadHunksFromMemory()` and `rd32()` extracted from the sources, on well-formed and malformed hunk files; 33 cases |
 | overlaid files | regressions/run_overlay_file.py, test_overlay_file.cpp | `RunFile()`, the hunk loader, the file handles and `m68k_context_release()` extracted from the sources, on small overlaid files; the fixture stands for dos and the program; 11 cases |
+| IntuitionBase lock | regressions/run_ibase_lock.py, test_ibase_lock.c | the `LockIBase()` and `UnlockIBase()` thunks the tables name and `m68k_ibase_task_end()` extracted from the sources, on a model of the native semaphore: a task that ends with the lock, another task's lock, and the three ends of a task in the sources; 10 checks |
 | seglist copy | regressions/run_seglist_copy.py, test_seglist_copy.cpp | `M68KEmu_LoadHunks()`, `M68KEmu_ImageHunk()` and `M68KEmu_FreeHunks()` extracted from the sources, on seglists in order and not, with the relocation list of `dos/doshunks.h`; 22 cases |
 | child projection | regressions/run_child_projection.py, test_child_projection.c | `create_proc`, `child_entry`, the `CreateNewProc` and `CreateProc` entries, the tag walker, the Process registry and the seglist copy extracted from the sources with a recording fixture: 193 checks in eight groups, among them a cancelled child, an owned copy and duplicate `NP_FreeSeglist` tags |
 | memory bounds | regressions/run_memory_bounds.py, test_memory_bounds.cpp | compiles `m68k_read16/32`, `m68k_write16/32` and `AROSMoira::read16/write16/read16OnReset/read16Dasm` extracted verbatim from the sources against a fixture; arenas of 0, 1, 2, 3, 4 and 17 bytes, the last complete word/longword, partial accesses, wrapping addresses near `UINT32_MAX`; rejected writes leave memory unchanged; custom-register dispatch, both sentinels and the low-vector guard; `--sanitize` adds ASan/UBSan |
