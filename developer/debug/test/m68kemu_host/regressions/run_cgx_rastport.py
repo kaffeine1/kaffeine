@@ -11,6 +11,7 @@ import shlex
 import subprocess  # nosec B404 - this developer test runs a selected compiler
 import tempfile
 
+from own_font_stub import OWN_FONT_STUB
 from run_bitmap_result import extract_function
 
 
@@ -67,6 +68,7 @@ def run(args, output):
     if any(lvo in manual for lvo in LVOS):
         text = thunks.read_text()
         functions.append(re.search(r'^#define SHADOW_OWNRP .*$', text, re.M)[0])
+        functions.append(OWN_FONT_STUB)
         functions.append(re.search(r'^struct M68KOwnRP \{.*?\};$', text, re.M)[0])
         fields = ['rp_seen', 'rp_fields_in'] if 'rp_fields_in(' in text else []
         functions += [extract_function(thunks, name)

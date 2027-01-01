@@ -11,6 +11,8 @@ import shlex
 import subprocess  # nosec B404 - invokes the developer-selected compiler and test
 import tempfile
 
+from own_font_stub import OWN_FONT_STUB
+
 
 def function(path, name):
     """Extract one top-level C function definition, preserving line numbers."""
@@ -74,7 +76,7 @@ def prepare(root, output):
         raise ValueError('struct M68KOwnRP not found')
     ownrp_struct = m.group(0) + '\n'
 
-    prod = ownrp_struct
+    prod = OWN_FONT_STUB + ownrp_struct
     prod += function(thunks, 'shadow_register')
     prod += function(thunks, 'shadow_lookup')
     if 'rp_fields_in(' in thunks_text:

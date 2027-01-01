@@ -7806,12 +7806,171 @@ static struct Layer *own_rp_layer(const struct M68KEmuContext *ctx, ULONG ml)
     return NULL;
 }
 
+/* Fonts a program built in its own memory.
+   Nothing stops a program from filling in a struct TextFont itself and
+   giving it to SetFont(). Native code follows the pointers of a TextFont
+   and reads its tables in the host's byte order, so such a font gets a
+   native twin: the fields and the tables are copied in at each SetFont(),
+   the glyph bits are read where the program has them. The twins stay for
+   the life of the context, as a RastPort can still name one. */
+struct M68KOwnFont
+{
+    struct M68KOwnFont *next;
+    ULONG guest;                /* the program's TextFont */
+    ULONG count;                /* characters the tables have space for */
+    struct TextFont tf;
+};
+
+/* 68k struct TextFont */
+#define M68K_TF_NAME      10
+#define M68K_TF_YSIZE     20
+#define M68K_TF_STYLE     22
+#define M68K_TF_FLAGS     23
+#define M68K_TF_XSIZE     24
+#define M68K_TF_BASELINE  26
+#define M68K_TF_BOLDSMEAR 28
+#define M68K_TF_LOCHAR    32
+#define M68K_TF_HICHAR    33
+#define M68K_TF_CHARDATA  34
+#define M68K_TF_MODULO    38
+#define M68K_TF_CHARLOC   40
+#define M68K_TF_CHARSPACE 44
+#define M68K_TF_CHARKERN  48
+#define M68K_SIZEOF_TF    52
+
+/* The program's address of the font behind this twin, 0 for any other font. */
+static ULONG own_font_guest(const struct M68KEmuContext *ctx, const struct TextFont *tf)
+{
+    for (const struct M68KOwnFont *own = ctx->own_fonts; own; own = own->next)
+        if (&own->tf == tf)
+            return own->guest;
+    return 0;
+}
+
+/* The twin of the font at mf, brought up to date. NULL when the tables or
+   the glyphs do not lie in the program's memory. A character whose bits
+   would be read past the end of that memory gets no width. */
+static struct TextFont *own_font_in(struct M68KEmuContext *ctx, ULONG mf)
+{
+    struct M68KOwnFont *own = NULL;
+    struct TextFont *tf;
+    ULONG count, loc, data, space, kern, name, *nloc;
+    UWORD *nspace, *nkern;
+    UQUAD rows;
+    UWORD ysize, modulo;
+    UBYTE lo, hi;
+
+    if (!mf || mf >= M68KEMU_HANDLE_BASE || (mf & 1) || !m68k_in_mem(ctx, mf, M68K_SIZEOF_TF))
+        return NULL;
+    lo     = ctx->mem[mf + M68K_TF_LOCHAR];
+    hi     = ctx->mem[mf + M68K_TF_HICHAR];
+    ysize  = m68k_read16(ctx, mf + M68K_TF_YSIZE);
+    modulo = m68k_read16(ctx, mf + M68K_TF_MODULO);
+    data   = m68k_read32(ctx, mf + M68K_TF_CHARDATA);
+    loc    = m68k_read32(ctx, mf + M68K_TF_CHARLOC);
+    space  = m68k_read32(ctx, mf + M68K_TF_CHARSPACE);
+    kern   = m68k_read32(ctx, mf + M68K_TF_CHARKERN);
+    name   = m68k_read32(ctx, mf + M68K_TF_NAME);
+    count  = (ULONG)hi - lo + 2;        /* with the glyph of a character the font lacks */
+    if (hi < lo || !ysize || !loc || !data || !m68k_in_mem(ctx, loc, count * 4))
+        return NULL;
+    rows = (UQUAD)data + (UQUAD)(ysize - 1) * modulo;
+    if (rows >= ctx->mem_size || (space && !m68k_in_mem(ctx, space, count * 2)) ||
+        (kern && !m68k_in_mem(ctx, kern, count * 2)))
+        return NULL;
+
+    for (own = ctx->own_fonts; own && own->guest != mf; own = own->next)
+        ;
+    if (!own || own->count < count)
+    {
+        struct M68KOwnFont *grown = AllocVec(sizeof(*own) + count * 8, MEMF_CLEAR);
+
+        if (!grown)
+            return NULL;
+        /* a port may still name the smaller one: the list finds the new one first */
+        own = grown;
+        own->guest = mf;
+        own->count = count;
+        own->next = ctx->own_fonts;
+        ctx->own_fonts = own;
+    }
+
+    nloc   = (ULONG *)(own + 1);
+    nspace = (UWORD *)(nloc + count);
+    nkern  = nspace + count;
+    for (ULONG i = 0; i < count; i++)
+    {
+        ULONG cell = m68k_read32(ctx, loc + i * 4);
+        ULONG bits = (cell >> 16) + (cell & 0xFFFF);
+
+        nloc[i] = (cell & 0xFFFF) && rows + (bits - 1) / 8 < ctx->mem_size ? cell : 0;
+        if (space)
+            nspace[i] = m68k_read16(ctx, space + i * 2);
+        if (kern)
+            nkern[i] = m68k_read16(ctx, kern + i * 2);
+    }
+    tf = &own->tf;
+    tf->tf_Message.mn_Node.ln_Type = NT_FONT;
+    tf->tf_Message.mn_Node.ln_Name = name && name < ctx->mem_size && memchr(ctx->mem + name, 0, ctx->mem_size - name) ?
+                                     (char *)ctx->mem + name : NULL;
+    tf->tf_YSize     = ysize;
+    /* no extension and no planes of a ColorTextFont come with it */
+    tf->tf_Style     = ctx->mem[mf + M68K_TF_STYLE] & (UBYTE)~(FSF_TAGGED | FSF_COLORFONT);
+    tf->tf_Flags     = ctx->mem[mf + M68K_TF_FLAGS];
+    tf->tf_XSize     = m68k_read16(ctx, mf + M68K_TF_XSIZE);
+    tf->tf_Baseline  = m68k_read16(ctx, mf + M68K_TF_BASELINE);
+    tf->tf_BoldSmear = m68k_read16(ctx, mf + M68K_TF_BOLDSMEAR);
+    tf->tf_Accessors = 1;
+    tf->tf_LoChar    = lo;
+    tf->tf_HiChar    = hi;
+    tf->tf_CharData  = ctx->mem + data;
+    tf->tf_Modulo    = modulo;
+    tf->tf_CharLoc   = nloc;
+    tf->tf_CharSpace = space ? nspace : NULL;
+    tf->tf_CharKern  = kern ? nkern : NULL;
+    return tf;
+}
+
+/* The font a program names: one it opened, or one of its own. */
+static struct TextFont *m68k_font_in(struct M68KEmuContext *ctx, ULONG mf)
+{
+    struct TextFont *tf = (struct TextFont *)shadow_lookup(ctx, mf);
+
+    return tf ? tf : own_font_in(ctx, mf);
+}
+
+/* Context teardown, before the program's memory goes. A window or a screen
+   the program left open keeps its RastPort, which gets the system's font. */
+static void own_fonts_free(struct M68KEmuContext *ctx)
+{
+    struct M68KOwnFont *own;
+
+    for (UWORD i = 0; ctx->own_fonts && i < ctx->num_shadows; i++)
+    {
+        ULONG mrp = ctx->shadow_map[i].m68k_addr, font;
+
+        if (ctx->shadow_map[i].type != SHADOW_NATIVE_RP || ctx->shadow_map[i].saved_addr_only ||
+            !m68k_in_mem(ctx, mrp, M68K_SIZEOF_RASTPORT) || !(font = m68k_read32(ctx, mrp + 52)))
+            continue;
+        for (own = ctx->own_fonts; own && own->guest != font; own = own->next)
+            ;
+        if (own)
+            SetFont((struct RastPort *)ctx->shadow_map[i].native_ptr, NULL);
+    }
+    while ((own = ctx->own_fonts))
+    {
+        ctx->own_fonts = own->next;
+        FreeVec(own);
+    }
+}
+
 static struct RastPort *own_rp_in(struct M68KEmuContext *ctx, ULONG mrp, struct M68KOwnRP *own,
                                   BOOL fresh)
 {
     struct RastPort *rp = &own->rp;
-    struct TextFont *tf = (struct TextFont *)shadow_lookup(ctx, m68k_read32(ctx, mrp + 52));
-    ULONG ml = m68k_read32(ctx, mrp);
+    ULONG ml = m68k_read32(ctx, mrp), mf = m68k_read32(ctx, mrp + 52);
+    /* a font of the program's own is read again only when the port has another */
+    struct TextFont *tf = mf && own_font_guest(ctx, rp->Font) == mf ? rp->Font : m68k_font_in(ctx, mf);
 
     rp->BitMap = m68k_bitmap_in(ctx, m68k_read32(ctx, mrp + 4), &own->bm);
     if (!rp->BitMap)
@@ -7896,9 +8055,11 @@ void m68k_own_rps_freed(struct M68KEmuContext *ctx, ULONG start, ULONG end)
     }
 }
 
-/* Context teardown: free every remaining SHADOW_OWNRP twin in shadow_map[]. */
+/* Context teardown: free the fonts' twins and every remaining SHADOW_OWNRP
+   twin in shadow_map[]. */
 void m68k_own_rps_cleanup(struct M68KEmuContext *ctx)
 {
+    own_fonts_free(ctx);
     for (UWORD i = 0; i < ctx->num_shadows; )
     {
         if (ctx->shadow_map[i].type == SHADOW_OWNRP)
@@ -7937,7 +8098,13 @@ static void rp_state_out(struct M68KEmuContext *ctx, ULONG mrp, struct RastPort 
     m68k_write16(ctx, mrp + 48, rp->PenWidth);
     m68k_write16(ctx, mrp + 50, rp->PenHeight);
     if (font)
-        m68k_write32(ctx, mrp + 52, rp->Font ? shadow_create_by_name(ctx, "TextFont", rp->Font) : 0);
+    {
+        ULONG mf = own_font_guest(ctx, rp->Font);
+
+        if (!mf && rp->Font)
+            mf = shadow_create_by_name(ctx, "TextFont", rp->Font);
+        m68k_write32(ctx, mrp + 52, mf);
+    }
     ctx->mem[mrp + 56] = rp->AlgoStyle;
     ctx->mem[mrp + 57] = rp->TxFlags;
     m68k_write16(ctx, mrp + 58, rp->TxHeight);
@@ -8563,11 +8730,15 @@ static IPTR thunk_gfx_SetABPenDrMd(struct M68KEmuContext *ctx, void *cpu)
     return 0;
 }
 
-/* graphics -66: SetFont(A1=rp, A0=font) */
+/* graphics -66: SetFont(A1=rp, A0=font). An address that holds no font
+   leaves the port as it is. */
 static IPTR thunk_gfx_SetFont(struct M68KEmuContext *ctx, void *cpu)
 {
     struct RastPort *rp = resolve_rp(ctx, THUNK_A(1));
-    struct TextFont *font = (struct TextFont *)THUNK_PTR(0);
+    struct TextFont *font = m68k_font_in(ctx, THUNK_A(0));
+
+    if (!rp || (THUNK_A(0) && !font))
+        return 0;
     SetFont(rp, font);
     rp_state_out(ctx, THUNK_A(1), rp, TRUE);
     return 0;
@@ -13760,12 +13931,21 @@ static IPTR thunk_gfx_TextFit_m(struct M68KEmuContext *ctx, void *cpu)
     return r;
 }
 
-/* graphics -762: FontExtent(A0=font, A1=fontExtent). Only a font the program
-   opened has a native TextFont: one it built in its own memory is not given to
-   native code, which follows the pointers to the glyph tables. */
+/* graphics -78: CloseFont(A1=font): a font the program built itself was never
+   opened, so there is nothing to give back */
+static IPTR thunk_gfx_CloseFont_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct TextFont *font = shadow_lookup(ctx, THUNK_A(1));
+
+    if (font)
+        CloseFont(font);
+    return 0;
+}
+
+/* graphics -762: FontExtent(A0=font, A1=fontExtent) */
 static IPTR thunk_gfx_FontExtent_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct TextFont *font = shadow_lookup(ctx, THUNK_A(0));
+    struct TextFont *font = m68k_font_in(ctx, THUNK_A(0));
     struct TextExtent te;
 
     if (font && m68k_in_mem(ctx, THUNK_A(1), 12))
@@ -16498,6 +16678,7 @@ const struct M68KThunkEntry m68kemu_thunks_graphics_manual[] = {
     { 690, thunk_gfx_TextExtent_m },
     { 696, thunk_gfx_TextFit_m },
     { 762, thunk_gfx_FontExtent_m },
+    { 78,  thunk_gfx_CloseFont_m },
     { 192, thunk_gfx_LoadRGB4 },
     { 888, thunk_gfx_SetChipRev_m },
     { 900, thunk_gfx_GetRGB32 },

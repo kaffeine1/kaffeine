@@ -11,6 +11,8 @@ import shlex
 import subprocess  # nosec B404 - the developer selects the host compiler
 import tempfile
 
+from own_font_stub import OWN_FONT_STUB
+
 
 def extract_function(path, name):
     source = path.read_text()
@@ -61,6 +63,7 @@ def prepare(source, output):
 
     parts = [extract_function(header, name) for name in (
         'm68k_in_mem', 'm68k_read16', 'm68k_read32', 'm68k_to_host_or_shadow')]
+    parts.append(OWN_FONT_STUB)
     parts.append(re.search(r'(?m)^struct M68KOwnRP\b[^\n]*', thunk_text)[0])
     fields = ('rp_seen', 'rp_fields_in') if 'rp_fields_in(' in thunk_text else ()
     parts.extend(extract_function(thunks, name) for name in (

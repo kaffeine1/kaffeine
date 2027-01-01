@@ -13,6 +13,7 @@ import re
 import shlex
 import subprocess  # nosec B404 - this developer test must run a compiler
 import tempfile
+from own_font_stub import OWN_FONT_STUB
 from run_bitmap_result import extract_function as extract_c_function
 
 
@@ -182,7 +183,7 @@ def write_class_methods(root, output):
             for name in ('GadgetInfo', 'DrawInfo', 'Layer')]
     (output / 'method-layouts.inc').write_text('\n'.join(rows) + '\n')
     source = thunks.read_text()
-    parts = [re.search(r'(?m)^struct M68KOwnRP\b[^\n]*', source)[0]]
+    parts = [OWN_FONT_STUB, re.search(r'(?m)^struct M68KOwnRP\b[^\n]*', source)[0]]
     parts.extend(extract_c_function(thunks, n) for n in (
         'rp_seen', 'rp_fields_in', 'own_rp_layer', 'own_rp_in', 'resolve_rp', 'rp_state_out',
         'm68k_method_rp', 'thunk_gfx_SetAPen'))

@@ -1081,6 +1081,18 @@ test-rastport-fields-in-sanitize:
 
 .PHONY: test-rastport-fields-in test-rastport-fields-in-sanitize
 
+# A TextFont that the program built itself.
+OWN_FONT_ARGS ?=
+test: test-own-font test-own-font-sanitize
+
+test-own-font:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_own_font.py" --cc "$(CC)" $(OWN_FONT_ARGS)
+
+test-own-font-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_own_font.py" --cc "$(CC)" --sanitize $(OWN_FONT_ARGS)
+
+.PHONY: test-own-font test-own-font-sanitize
+
 # The mode and font a 68k program's OpenScreen asks for.
 OPENSCREEN_REQUEST_ARGS ?=
 test: test-openscreen-request test-openscreen-request-sanitize
