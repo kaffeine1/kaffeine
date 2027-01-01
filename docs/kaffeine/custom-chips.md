@@ -84,6 +84,23 @@ seconds looked at by eye:
   this side and is not corrected yet.
 - One does not start: it is a file that the reference refuses as well.
 
+36 larger demos from Aminet for OCS and ECS, each one executable as well,
+were run for 40 seconds and looked at in the same way. No reference was run
+for them, so "shows" means that the picture looks like a demo, not that it
+is right:
+
+- 30 show their pictures.
+- Two more do when they find what they ask for: one a library from its own
+  archive in `LIBS:`, the other a disk by the name `DF0:`.
+- One shows a picture that is sheared sideways.
+- One stays black. It moves and sizes a window of the Shell, which these
+  runs do not have.
+- One has its Copper list and bitplanes above the first megabyte of Chip
+  RAM, and the chips are given one megabyte.
+- One expects to start in user mode and goes to supervisor mode by itself.
+  `m68kemu.library` runs a program in supervisor mode, and the demo stops
+  after 15 seconds.
+
 24 free games from Aminet were tried in the same way, 40 seconds each with
 a key and a mouse click sent to them, and looked at by eye. No reference
 was run for them, so "shows" means that the picture looks like the game,
