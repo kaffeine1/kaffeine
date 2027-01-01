@@ -25,7 +25,8 @@ RIGEL_SRC      := $(PORTSDIR)/rigel/rigel-$(RIGEL_REVISION)
 #MM workbench-libs-chipset-library : workbench-libs-chipset-rigel
 #MM workbench-libs-chipset-rigel : includes linklibs workbench-libs-chipset-fetch
 # AHI installs its headers itself, so they are not among "includes".
-#MM workbench-libs-chipset-run : includes linklibs workbench-devs-AHI-subsystem
+#MM workbench-libs-chipset-run : includes linklibs workbench-devs-AHI-subsystem \
+#MM     kernel-m68kemu-library-includes
 
 USER_CFLAGS   := $(CFLAGS_GNU11)
 USER_INCLUDES := -I$(CHIPSET_SRC)/include -I$(CHIPSET_SRC)/native \

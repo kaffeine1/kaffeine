@@ -3,9 +3,13 @@
 #include <dos/rdargs.h>
 #include <dos/var.h>
 #include <dos/dostags.h>
+#include <dos/doshunks.h>
+#include <dos/dosextens.h>
 #include <aros/libcall.h>
+#include <aros/macros.h>
 #include <proto/dos.h>
 #include <proto/exec.h>
+#include <proto/m68kemu.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -227,8 +231,51 @@ static void print_trace(void)
 }
 #endif
 
+/* An overlaid 68k executable, the form that some packers of the time give a
+ * program: two hunks or more, the first of them code with $ABCD after a branch. */
+static BOOL is_overlaid(CONST_STRPTR file)
+{
+    ULONG words[256];
+    BPTR handle = Open(file, MODE_OLDFILE);
+    LONG size = handle ? Read(handle, words, sizeof(words)) : 0;
+    ULONG count = size > 0 ? (ULONG)size / sizeof(ULONG) : 0, at = 5;
+
+    if (handle)
+        Close(handle);
+    for (ULONG i = 0; i < count; i++)
+        words[i] = AROS_BE2LONG(words[i]);
+    /* The header without resident names: table size, first and last hunk, sizes. */
+    if (count < at || words[0] != HUNK_HEADER || words[1] != 0 || words[4] <= words[3])
+        return FALSE;
+    for (ULONG hunk = words[3]; hunk <= words[4] && at < count; hunk++)
+        at += words[at] >> 30 == 3 ? 2 : 1;     /* or a longword of memory flags as well */
+    return at < count && count - at >= 4 && (words[at] & 0x3FFFFFFF) == HUNK_CODE && words[at + 3] == 0xABCD;
+}
+
+/* Without a segment, the program is an overlaid one. */
+static LONG run_program(BPTR segment, CONST_STRPTR file, STRPTR arguments, ULONG length)
+{
+    if (segment)
+        return RunCommand(segment, 65536, arguments, length);
+
+    struct Library *M68KEmuBase = OpenLibrary((CONST_STRPTR)"m68kemu.library", 0);
+    if (M68KEmuBase == NULL) {
+        SetIoErr(ERROR_INVALID_RESIDENT_LIBRARY);
+        return -1;
+    }
+    LONG result = RunFile(file, 65536, arguments, length);
+    LONG saved_error = IoErr();
+    CloseLibrary(M68KEmuBase);
+    /* As RunCommand() does: arguments the program did not read are not the Shell's
+     * next command. The program may have closed its input. */
+    if (Input() && ((struct FileHandle *)BADDR(Input()))->fh_Func3 != -1)
+        Flush(Input());
+    SetIoErr(saved_error);
+    return result;
+}
+
 /* The program does not start without the window or sound that was asked for. */
-static LONG run_presented(BPTR segment, CONST_STRPTR title, BOOL window, BOOL sound,
+static LONG run_presented(BPTR segment, CONST_STRPTR file, BOOL window, BOOL sound,
     BOOL give_time, CONST_STRPTR midi, ULONG limit, STRPTR arguments, ULONG length)
 {
     const char *reason = NULL;
@@ -251,14 +298,14 @@ static LONG run_presented(BPTR segment, CONST_STRPTR title, BOOL window, BOOL so
         if (!heard)
             printf("ChipsetRun: nothing receives from \"%s\" yet\n", (const char *)midi);
     }
-    if (window && (playback.window = chipset_window_open(title, &reason)) == NULL) {
+    if (window && (playback.window = chipset_window_open((CONST_STRPTR)FilePart(file), &reason)) == NULL) {
         printf("ChipsetRun: %s\n", reason);
     } else {
         playback.give_time = give_time;
         playback.limit_cck = (uint64_t)limit * CCK_PER_SECOND;
         playback.sink.output = play_output;
         playback.sink.sound_rate = sound ? CHIPSET_SOUND_RATE : 0;
-        result = RunCommand(segment, 65536, arguments, length);
+        result = run_program(segment, file, arguments, length);
         saved_error = IoErr();
     }
     BOOL limited = playback.limit_cck != 0 && playback.time_cck >= playback.limit_cck;
@@ -342,22 +389,28 @@ int main(void)
     if (ChipsetBase != NULL) {
         BOOL capable = ChipsetBase->lib_NegSize >= CHIPSET_EXPERIMENT_FRAMES * LIB_VECTSIZE;
         if (capable) {
-            BPTR segment = LoadSeg((CONST_STRPTR)values[5]);
-            if (segment) {
+            CONST_STRPTR file = (CONST_STRPTR)values[5];
+            BPTR segment = LoadSeg(file);
+            LONG load_error = IoErr();
+            /* DOS loads overlaid files on 32 bit machines only, where a file handle and
+             * an address fit the program's longwords: m68kemu.library loads them. */
+            BOOL overlaid = !segment && is_overlaid(file);
+            SetIoErr(load_error);
+            if (segment || overlaid) {
                 IPTR hunk = 0;
                 struct TagItem tags[] = {
                     {GSLI_68KHUNK, (IPTR)&hunk}, {TAG_DONE, 0}
                 };
-                if (GetSegListInfo(segment, tags) && hunk) {
+                if (overlaid || (GetSegListInfo(segment, tags) && hunk)) {
                     /* DOS injects arguments into Input for native ReadArgs,
                      * then routes a 68k HUNK through m68kemu's RunHunk. */
                     playback.sink.task = FindTask(NULL);
                     playback.sink.opaque = &playback;
                     receive(TRUE);
                     result = values[0] || values[1] || values[3] || limit ?
-                        run_presented(segment, (CONST_STRPTR)FilePart((CONST_STRPTR)values[5]),
+                        run_presented(segment, file,
                             values[0] != 0, values[1] != 0, values[2] != 0, (CONST_STRPTR)values[3], limit, (STRPTR)arguments, length + 1u) :
-                        RunCommand(segment, 65536, (STRPTR)arguments, length + 1u);
+                        run_program(segment, file, (STRPTR)arguments, length + 1u);
                     LONG saved_error = IoErr();
                     receive(FALSE);
                     if (result != -1 && playback.sink.programs == 0) {
@@ -370,7 +423,8 @@ int main(void)
                     printf("ChipsetRun: FILE must be a 68k HUNK executable\n");
                 }
                 LONG saved_error = IoErr();
-                UnLoadSeg(segment);
+                if (segment)
+                    UnLoadSeg(segment);
                 SetIoErr(saved_error);
             }
             if (result == -1)

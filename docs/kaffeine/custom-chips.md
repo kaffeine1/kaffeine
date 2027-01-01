@@ -74,14 +74,13 @@ up for it.
 `ChipsetRun WINDOW` and left to run for 30 seconds, one picture every two
 seconds looked at by eye:
 
-- 43 show their picture. Three of them were compared with a reference
+- 44 show their picture. Three of them were compared with a reference
   emulator after a fault was corrected; the others were only looked at.
 - One opens a screen of the system and does not take the machine. It runs
   without `ChipsetRun`.
 - One waits for the right mouse button on a text that is not in the window.
 - One shows a disordered picture, and the reference is not settled either.
-- Two do not start: one is an overlay executable, which the loader does not
-  take yet, and one is a file that the reference refuses as well.
+- One does not start: it is a file that the reference refuses as well.
 
 ## What is not there yet
 
