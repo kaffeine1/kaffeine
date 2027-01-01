@@ -1380,7 +1380,7 @@ public:
             return;
         }
         if (addr >= ctx->mem_size) return;
-        if (ctx->low_guard && (addr < 8 || addr - M68KEMU_STUBS < M68KEMU_STUBS_SIZE))
+        if (ctx->low_guard && ((addr < 8 && !ctx->stubs_in_rom) || addr - M68KEMU_STUBS < M68KEMU_STUBS_SIZE))
         {
             if (ts && ctx->low_trap_count++ < 8 && ctx->trace_calls)
                 bug("[m68kemu] CPU wrote into the vector table at %08x from PC %08x (dropped)\n",
@@ -1403,7 +1403,7 @@ public:
             return;
         }
         if (addr >= ctx->mem_size || ctx->mem_size - addr < 2) return;
-        if (ctx->low_guard && (addr < 8 || addr - M68KEMU_STUBS < M68KEMU_STUBS_SIZE))
+        if (ctx->low_guard && ((addr < 8 && !ctx->stubs_in_rom) || addr - M68KEMU_STUBS < M68KEMU_STUBS_SIZE))
         {
             if (ts && ctx->low_trap_count++ < 8 && ctx->trace_calls)
                 bug("[m68kemu] CPU wrote into the vector table at %08x from PC %08x (dropped)\n",
@@ -1419,6 +1419,10 @@ public:
 
     u16 read16OnReset(u32 addr) const override
     {
+        /* A CPU made while such a program runs gets its registers from its
+           maker, and the program may have anything in these eight bytes. */
+        if (addr < 8 && ctx->low_guard && ctx->stubs_in_rom)
+            return 0;
         if (addr >= ctx->mem_size || ctx->mem_size - addr < 2) return 0;
         return ((u16)ctx->mem[addr] << 8) | ctx->mem[addr + 1];
     }
@@ -2767,7 +2771,7 @@ LONG M68KEmu_Execute(struct M68KEmuContext *ctx)
             bool irq_pending = cpu.pollChipsetIRQ(poll_clock, ctx->irq_stack_top);
             ULONG pc = cpu.getPC0();
             ctx->pc_ring[ctx->pc_ring_pos++ & 511] = pc;
-            if (m68k_read32(ctx, 4) != ctx->m68k_sysbase && ctx->low_trap_count < 8)
+            if (!ctx->stubs_in_rom && m68k_read32(ctx, 4) != ctx->m68k_sysbase && ctx->low_trap_count < 8)
             {
                 ULONG i;
                 ctx->low_trap_count = 8;

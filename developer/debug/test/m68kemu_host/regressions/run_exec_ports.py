@@ -56,7 +56,8 @@ def function(path, name):
 def check_dispatch(bridge):
     # CopyMem's low-memory rule repeats the two ranges that the CPU's write8 and
     # write16 drop. When those change, m68k_guest_write_guarded() has to follow.
-    cpu_rule = 'ctx->low_guard && (addr < 8 || addr - M68KEMU_STUBS < M68KEMU_STUBS_SIZE)'
+    cpu_rule = ('ctx->low_guard && ((addr < 8 && !ctx->stubs_in_rom) || '
+                'addr - M68KEMU_STUBS < M68KEMU_STUBS_SIZE)')
     if (bridge / 'm68kemu_moira.cpp').read_text(encoding='latin1').count(cpu_rule) != 2:
         raise ValueError('write8/write16 no longer drop 0-7 and the stubs: review m68k_guest_write_guarded()')
     # -654 exists in both tables. Protect the entry installed for exec and

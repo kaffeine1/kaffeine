@@ -527,10 +527,9 @@ the rule of the program's own writes: a span that touches the reset vectors
 inside them or runs across their end, is refused whole and nothing is written,
 and the report names the first byte refused;
 copies to the rest of the area below 0x400 are made and write no byte more.
-With the stubs in the ROM area (`ctx->stubs_in_rom`) the same spans over
-0x100-0x1BF are copied and the two over the reset vectors are refused; the
-fixture's memory ends below the ROM area, so a copy into the stubs there is
-not run here.
+With the stubs in the ROM area (`ctx->stubs_in_rom`) the same spans, over
+0x100-0x1BF and over the reset vectors, are all copied; the fixture's memory
+ends below the ROM area, so a copy into the stubs there is not run here.
 The runner stops when the CPU's `write8`/`write16` no longer drop those two
 ranges, since `m68k_guest_write_guarded()` repeats them.
 `NewMinList` writes an empty list of 12
@@ -3561,7 +3560,10 @@ fixture makes in their place. That the lock tells the chips is in
 
 What a program can then do with 0x100-0x1BF, and that every path through
 m68kemu's code still works from the ROM area, is `t_stubs_in_rom` in
-`test_moira_exec.cpp`, which runs the real core.
+`test_moira_exec.cpp`, which runs the real core. That addresses 0 to 7 are
+such a program's too, and stay m68kemu's for any other program, is
+`t_first_eight_bytes` there: on a tree that drops those writes it ends with
+"a long written to address 0 did not stay".
 
 ## Chipset blitter
 
