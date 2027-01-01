@@ -16,6 +16,7 @@
 #include <proto/locale.h>
 #include <proto/utility.h>
 #include <utility/date.h>
+#include <graphics/copper.h>
 #include <graphics/gfx.h>
 #include <graphics/gfxbase.h>
 #include <hardware/blit.h>
@@ -16309,6 +16310,203 @@ static IPTR thunk_gfx_ObtainPen_m(struct M68KEmuContext *ctx, void *cpu)
     return (IPTR)pen;
 }
 
+/* User Copper lists. The program allocates the UCopList, and the structures
+   behind it are its own too: it can read them, and it or the system frees
+   them. So they are kept in its memory and layout. Native code gets nothing:
+   the native display has no use for such a list. */
+#define M68K_UCL_FIRST    4
+#define M68K_UCL_CURRENT  8
+#define M68K_SIZEOF_UCL   12
+#define M68K_CL_NEXT      0
+#define M68K_CL_INS       12
+#define M68K_CL_PTR       16
+#define M68K_CL_COUNT     28
+#define M68K_CL_MAX       30
+#define M68K_SIZEOF_CL    38
+#define M68K_SIZEOF_CI    6             /* opcode, then two words or the next list */
+#define UCL_FIRST_COUNT   16            /* as the native CMove() makes one */
+#define UCL_NEXT_COUNT    10            /* as the native CBump() */
+
+static ULONG coplist_new(struct M68KEmuContext *ctx, UWORD count)
+{
+    ULONG cl = M68KEmu_HeapAlloc(ctx, M68K_SIZEOF_CL, MEMF_PUBLIC | MEMF_CLEAR), ins;
+
+    if (!cl)
+        return 0;
+    if (!(ins = M68KEmu_HeapAlloc(ctx, count * M68K_SIZEOF_CI, MEMF_PUBLIC | MEMF_CLEAR)))
+    {
+        M68KEmu_HeapFree(ctx, cl, M68K_SIZEOF_CL);
+        return 0;
+    }
+    m68k_write32(ctx, cl + M68K_CL_INS, ins);
+    m68k_write32(ctx, cl + M68K_CL_PTR, ins);
+    m68k_write16(ctx, cl + M68K_CL_MAX, count);
+    return cl;
+}
+
+/* The place of the next instruction, 0 when the list has none. */
+static ULONG coplist_at(struct M68KEmuContext *ctx, ULONG cl)
+{
+    ULONG at;
+
+    if (!cl || (cl & 1) || !m68k_in_mem(ctx, cl, M68K_SIZEOF_CL))
+        return 0;
+    at = m68k_read32(ctx, cl + M68K_CL_PTR);
+    return at && !(at & 1) && m68k_in_mem(ctx, at, M68K_SIZEOF_CI) ? at : 0;
+}
+
+static void coplist_rewind(struct M68KEmuContext *ctx, ULONG cl)
+{
+    m68k_write32(ctx, cl + M68K_CL_PTR, m68k_read32(ctx, cl + M68K_CL_INS));
+    m68k_write16(ctx, cl + M68K_CL_COUNT, 0);
+}
+
+static BOOL ucl_ok(struct M68KEmuContext *ctx, ULONG ucl)
+{
+    return ucl && !(ucl & 1) && m68k_in_mem(ctx, ucl, M68K_SIZEOF_UCL);
+}
+
+static ULONG ucl_init(struct M68KEmuContext *ctx, ULONG ucl, UWORD count)
+{
+    ULONG cl;
+
+    if (!ucl_ok(ctx, ucl))
+        return 0;
+    cl = m68k_read32(ctx, ucl + M68K_UCL_FIRST);
+    if (coplist_at(ctx, cl) && m68k_read16(ctx, cl + M68K_CL_MAX))
+        coplist_rewind(ctx, cl);        /* used again from its start */
+    else
+    {
+        cl = coplist_new(ctx, count ? count : UCL_FIRST_COUNT);
+        m68k_write32(ctx, ucl + M68K_UCL_FIRST, cl);
+    }
+    m68k_write32(ctx, ucl + M68K_UCL_CURRENT, cl);
+    return cl;
+}
+
+/* graphics -594: UCopperListInit(A0=uCopList, D0=n) -> D0=copList */
+static IPTR thunk_gfx_UCopperListInit_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    return ucl_init(ctx, THUNK_A(0), (UWORD)THUNK_D(0));
+}
+
+/* A program may begin with CWait() or CMove() on a cleared UCopList. */
+static void ucl_put(struct M68KEmuContext *ctx, ULONG ucl, UWORD op, UWORD first, UWORD second)
+{
+    ULONG at;
+
+    if (!ucl_ok(ctx, ucl) ||
+        (!m68k_read32(ctx, ucl + M68K_UCL_FIRST) && !ucl_init(ctx, ucl, UCL_FIRST_COUNT)) ||
+        !(at = coplist_at(ctx, m68k_read32(ctx, ucl + M68K_UCL_CURRENT))))
+        return;
+    m68k_write16(ctx, at, op);
+    m68k_write16(ctx, at + 2, first);
+    m68k_write16(ctx, at + 4, second);
+}
+
+/* graphics -372: CMove(A1=uCopList, D0=register, D1=value). The register comes
+   as its offset or, from the CMOVE() macro, as its address. */
+static IPTR thunk_gfx_CMove_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    ucl_put(ctx, THUNK_A(1), COPPER_MOVE, THUNK_D(0) & 0x1FE, (UWORD)THUNK_D(1));
+    return 0;
+}
+
+/* graphics -378: CWait(A1=uCopList, D0=v, D1=h) */
+static IPTR thunk_gfx_CWait_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    ucl_put(ctx, THUNK_A(1), COPPER_WAIT, (UWORD)THUNK_D(0), (UWORD)THUNK_D(1));
+    return 0;
+}
+
+/* graphics -366: CBump(A1=uCopList). The last instruction of a full list moves
+   to the next one and leaves a link in its place. Without memory for that, the
+   next instruction overwrites the last. */
+static IPTR thunk_gfx_CBump_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    ULONG ucl = THUNK_A(1), cl, at, next, to;
+    UWORD count;
+
+    if (!ucl_ok(ctx, ucl) || !(at = coplist_at(ctx, cl = m68k_read32(ctx, ucl + M68K_UCL_CURRENT))))
+        return 0;
+    count = m68k_read16(ctx, cl + M68K_CL_COUNT) + 1;
+    if (count < m68k_read16(ctx, cl + M68K_CL_MAX))
+    {
+        m68k_write16(ctx, cl + M68K_CL_COUNT, count);
+        m68k_write32(ctx, cl + M68K_CL_PTR, at + M68K_SIZEOF_CI);
+        return 0;
+    }
+    if ((next = m68k_read32(ctx, cl + M68K_CL_NEXT)))
+    {
+        if (!coplist_at(ctx, next))
+            return 0;
+        coplist_rewind(ctx, next);
+    }
+    else if (!(next = coplist_new(ctx, UCL_NEXT_COUNT)))
+        return 0;
+    if (!(to = coplist_at(ctx, next)))
+        return 0;
+    m68k_write32(ctx, cl + M68K_CL_NEXT, next);
+    m68k_write16(ctx, cl + M68K_CL_COUNT, count);
+    memcpy(ctx->mem + to, ctx->mem + at, M68K_SIZEOF_CI);
+    m68k_write16(ctx, at, CPRNXTBUF);
+    m68k_write32(ctx, at + 2, next);
+    m68k_write32(ctx, next + M68K_CL_PTR, to + M68K_SIZEOF_CI);
+    m68k_write16(ctx, next + M68K_CL_COUNT, 1);
+    m68k_write32(ctx, ucl + M68K_UCL_CURRENT, next);
+    return 0;
+}
+
+static void coplist_free(struct M68KEmuContext *ctx, ULONG cl)
+{
+    while (cl && m68k_in_mem(ctx, cl, M68K_SIZEOF_CL))
+    {
+        ULONG next = m68k_read32(ctx, cl + M68K_CL_NEXT), ins = m68k_read32(ctx, cl + M68K_CL_INS);
+
+        m68k_write32(ctx, cl + M68K_CL_NEXT, 0);    /* a ring ends here */
+        m68k_write32(ctx, cl + M68K_CL_INS, 0);
+        if (ins)
+            M68KEmu_HeapFreeExact(ctx, ins, m68k_read16(ctx, cl + M68K_CL_MAX) * M68K_SIZEOF_CI);
+        M68KEmu_HeapFreeExact(ctx, cl, M68K_SIZEOF_CL);
+        cl = next;
+    }
+}
+
+/* graphics -546: FreeCopList(A0=copList) */
+static IPTR thunk_gfx_FreeCopList_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    coplist_free(ctx, THUNK_A(0));
+    return 0;
+}
+
+/* graphics -540: FreeVPortCopLists(A0=viewPort): the user lists of the
+   program's ViewPort with the UCopLists themselves, then the display's side
+   of a native one */
+static IPTR thunk_gfx_FreeVPortCopLists_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    ULONG vp = THUNK_A(0), ucl;
+    struct ViewPort *native = (struct ViewPort *)shadow_lookup(ctx, vp);
+
+    if (m68k_in_mem(ctx, vp, 24))
+    {
+        ucl = m68k_read32(ctx, vp + 20);
+        m68k_write32(ctx, vp + 20, 0);
+        while (ucl_ok(ctx, ucl))
+        {
+            ULONG next = m68k_read32(ctx, ucl);
+
+            m68k_write32(ctx, ucl, 0);
+            coplist_free(ctx, m68k_read32(ctx, ucl + M68K_UCL_FIRST));
+            m68k_write32(ctx, ucl + M68K_UCL_FIRST, 0);
+            M68KEmu_HeapFreeExact(ctx, ucl, M68K_SIZEOF_UCL);
+            ucl = next;
+        }
+    }
+    if (native)
+        FreeVPortCopLists(native);
+    return 0;
+}
+
 /* struct bltnode in guest memory has 32-bit pointers and word alignment. */
 enum { BLIT_NEXT = 0, BLIT_FUNCTION = 4, BLIT_STATUS = 8, BLIT_CLEANUP = 14, BLIT_NODE_SIZE = 18 };
 
@@ -16633,6 +16831,12 @@ static IPTR thunk_gfx_DoPixelFunc_m(struct M68KEmuContext *ctx, void *cpu)
 }
 
 const struct M68KThunkEntry m68kemu_thunks_graphics_manual[] = {
+    { 366, thunk_gfx_CBump_m },
+    { 372, thunk_gfx_CMove_m },
+    { 378, thunk_gfx_CWait_m },
+    { 540, thunk_gfx_FreeVPortCopLists_m },
+    { 546, thunk_gfx_FreeCopList_m },
+    { 594, thunk_gfx_UCopperListInit_m },
     { 222, thunk_gfx_LoadView_m },
     { 648, thunk_gfx_SetDisplayDriverCallback_m },
     { 1194, thunk_gfx_DoRenderFunc_m },

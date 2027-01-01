@@ -2338,6 +2338,21 @@ The fixture checks the twin's fields and tables, a font that changes or
 grows, fonts and tables that leave the memory, one glyph that does, the
 address the RastPort shows, and a port that outlives the program.
 
+## User Copper lists
+
+Run from the repository root:
+
+```sh
+make -C developer/debug/test/m68kemu_host test-user-copper
+make -C developer/debug/test/m68kemu_host test-user-copper-sanitize
+```
+
+The runner compiles the thunks of `UCopperListInit`, `CWait`, `CMove`,
+`CBump`, `FreeCopList` and `FreeVPortCopLists` from the dispatch tables. The
+native doubles fail on a list in the program's memory. The fixture checks the
+68k layout of the lists and the bytes behind a `UCopList`, lists that grow and
+start again, a heap that runs out, what is freed, and bad addresses.
+
 ## RastPort fields written by the program
 
 Run from the repository root:
