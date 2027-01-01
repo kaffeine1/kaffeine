@@ -717,7 +717,10 @@ void m68k_context_release(struct M68KEmuContext *ctx)
     last = --ctx->alive == 0;
     Permit();
     if (last)
+    {
+        m68k_overlay_close(ctx);
         M68KEmu_DestroyContext(ctx);
+    }
     Forbid();
     lib->lib_OpenCnt--;
     Permit();

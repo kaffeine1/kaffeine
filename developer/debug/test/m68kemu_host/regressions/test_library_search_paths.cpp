@@ -247,7 +247,7 @@ static void M68KEmu_HeapFree(M68KEmuContext *, ULONG, ULONG) {}
 #include "accessors.inc"
 
 /* Build a minimal valid RTF_AUTOINIT library image carrying the rt_version of the opened file */
-static ULONG M68KEmu_LoadHunksFromMemory(M68KEmuContext *ctx, UBYTE *data, LONG size)
+static ULONG M68KEmu_LoadHunksFromMemory(M68KEmuContext *ctx, UBYTE *data, LONG size, ULONG *)
 {
     CHECK(size == 8, "hunk buffer size");
     UBYTE ver = data[4];

@@ -2822,6 +2822,20 @@ longword) honoured with a fallback to any memory; `HUNK_CODE`, `HUNK_DATA`,
 (skipped), `HUNK_END`. Any other block type fails the load with "hunk file: block
 type N is not supported". `ctx->load_lo/load_hi` record the span of the file.
 
+`RunFile()` also takes an overlaid file, as some packers made them: a root of two
+hunks or more whose first hunk starts with a branch and `$ABCD`, usually
+followed by `HUNK_OVERLAY`, and then data that the root reads by itself. dos
+refuses such a file where a file handle and an address do not fit the
+longwords of that hunk (`InternalLoadSeg_AOS()`, 64 bit targets), so it never
+becomes a seglist for `RunHunk()`. The loader stops behind the overlay table and
+fills in the first hunk as `LoadSeg()` does on AmigaOS: at +8 the file handle, at
++12 the address of the overlay table (0 when the file has none), at +16 the BPTR
+of the hunk table, which has the BPTR of each hunk by its number and a zero at
+its end. The handle is one like those of `Open()` (`m68k_overlay_attach()`), at the
+place in the file where the loader stopped. `m68k_context_release()` closes it
+with the last user of the context (`m68k_overlay_close()`), unless the program did.
+`ChipsetRun` calls `RunFile()` for these files. A 68k library may not be overlaid.
+
 `M68KEmu_AutoOpenLibs()` then scans the heap for the C startup pattern (N zero
 longwords followed by N consecutive `".library"` names, up to 16) and fills the
 slots with fake bases.
@@ -4170,6 +4184,7 @@ wait and task-exit definitions from the selected source tree.
 | engine profile | regressions/run_engine_profile.py, test_engine_profile.c | base and 68040 FPU profile negotiation, including selection of 1.2 exception delivery and fallback when it is unavailable |
 | library loading bounds | regressions/run_library_loading_bounds.py, test_library_loading_bounds.cpp | the 68k disk library loader and its image helpers extracted from the sources, on well-formed libraries and malformed images (sizes, init tables, function tables, a Resident outside its hunk); a refused attempt gives back every block it took and no other; 27 cases |
 | hunk file loader | regressions/run_hunk_file_loader.py, test_hunk_file_loader.cpp | `M68KEmu_LoadHunksFromMemory()` and `rd32()` extracted from the sources, on well-formed and malformed hunk files; 33 cases |
+| overlaid files | regressions/run_overlay_file.py, test_overlay_file.cpp | `RunFile()`, the hunk loader, the file handles and `m68k_context_release()` extracted from the sources, on small overlaid files; the fixture stands for dos and the program; 11 cases |
 | seglist copy | regressions/run_seglist_copy.py, test_seglist_copy.cpp | `M68KEmu_LoadHunks()`, `M68KEmu_ImageHunk()` and `M68KEmu_FreeHunks()` extracted from the sources, on seglists in order and not, with the relocation list of `dos/doshunks.h`; 22 cases |
 | child projection | regressions/run_child_projection.py, test_child_projection.c | `create_proc`, `child_entry`, the `CreateNewProc` and `CreateProc` entries, the tag walker, the Process registry and the seglist copy extracted from the sources with a recording fixture: 193 checks in eight groups, among them a cancelled child, an owned copy and duplicate `NP_FreeSeglist` tags |
 | memory bounds | regressions/run_memory_bounds.py, test_memory_bounds.cpp | compiles `m68k_read16/32`, `m68k_write16/32` and `AROSMoira::read16/write16/read16OnReset/read16Dasm` extracted verbatim from the sources against a fixture; arenas of 0, 1, 2, 3, 4 and 17 bytes, the last complete word/longword, partial accesses, wrapping addresses near `UINT32_MAX`; rejected writes leave memory unchanged; custom-register dispatch, both sentinels and the low-vector guard; `--sanitize` adds ASan/UBSan |
@@ -4218,8 +4233,12 @@ Messages the code prints mark the first group.
 - A 68k library whose Resident is not `RTF_AUTOINIT` is not loaded
   (`m68kemu_m68klib.c`).
 - Hunk block types other than those listed under [Loading a
-  Program](#loading-a-program) (overlays among them) fail the load
-  (`m68kemu_memory.c`).
+  Program](#loading-a-program) fail the load (`m68kemu_memory.c`).
+- An overlaid file runs only through `RunFile()`: started from the Shell, or
+  loaded by a program with `LoadSeg()`, it is refused by dos. Only the root is
+  loaded. The overlay manager that asks dos to load its nodes, with the
+  three-argument form of `LoadSeg()` and a global vector at +20 of the first
+  hunk, gets neither.
 - Devices outside `known_devices[]` do not open (`m68kemu_devices.c`).
 - A mapped Window can belong to another program.
   A close outside the bridged paths above bypasses console cleanup.

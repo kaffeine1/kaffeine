@@ -678,7 +678,8 @@ within the emulator.
 ### Hunk Loader
 
 - Max 100 hunks per binary
-- No overlay hunks (HUNK_OVERLAY, HUNK_BREAK)
+- Overlaid files (HUNK_OVERLAY) only through RunFile, and only their root: no
+  overlay nodes loaded by dos (HUNK_BREAK)
 - No HUNK_DEBUG or HUNK_SYMBOL support
 - Non-AUTOINIT m68k libraries not supported
 

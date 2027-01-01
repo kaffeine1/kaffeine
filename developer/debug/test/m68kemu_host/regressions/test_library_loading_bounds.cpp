@@ -197,7 +197,7 @@ static UWORD get16(M68KEmuContext &ctx, ULONG a) { return static_cast<UWORD>(ctx
    heap block of its size plus the two words before its data, the size of
    the block and the link to the next hunk; then the fields that describe
    "the image last loaded", which are also those of the running program. */
-static ULONG M68KEmu_LoadHunksFromMemory(M68KEmuContext *ctx, UBYTE *, LONG)
+static ULONG M68KEmu_LoadHunksFromMemory(M68KEmuContext *ctx, UBYTE *, LONG, ULONG *)
 {
     ULONG first = 0, previous = 0, lo = 0xFFFFFFFFu, hi = 0;
 

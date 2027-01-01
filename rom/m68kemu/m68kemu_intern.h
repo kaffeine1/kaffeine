@@ -507,6 +507,7 @@ struct M68KEmuContext
     struct M68KFileHandle *files;
     struct M68KFileHandle *files_closed;   /* closed, kept with their port for the next Open() */
     ULONG   file_token;
+    ULONG   overlay_token;      /* the token of an overlaid program's own file, or 0 */
     /* the 68k seglists LoadSeg() and NewLoadSeg() copied into containment
        for the program, until UnLoadSeg() gives one back or a process that
        frees its seglist takes it. Only these are freed as the program's,
@@ -718,6 +719,8 @@ struct MsgPort *m68k_fh_handler(BPTR native);
 ULONG m68k_fh_project(struct M68KEmuContext *ctx, BPTR native);
 ULONG m68k_fh_stream(struct M68KEmuContext *ctx, BPTR native);
 BOOL  m68k_fh_close(struct M68KEmuContext *ctx, ULONG handle);
+BOOL  m68k_overlay_attach(struct M68KEmuContext *ctx, ULONG entry, BPTR native);
+void  m68k_overlay_close(struct M68KEmuContext *ctx);
 BOOL  m68k_fh_putmsg(struct M68KEmuContext *ctx, ULONG port, ULONG msg);
 BOOL  m68k_sendpkt_program(struct M68KEmuContext *ctx, ULONG packet, ULONG port, ULONG reply);
 struct M68KFileHandle *m68k_fh_port(struct M68KEmuContext *ctx, ULONG port);
@@ -1078,7 +1081,7 @@ struct M68KHeapRegion *M68KEmu_HeapRegion(struct M68KEmuContext *ctx, ULONG addr
 ULONG  M68KEmu_HeapAllocAbs(struct M68KEmuContext *ctx, ULONG size, ULONG addr);
 void   m68k_publish_base(struct M68KEmuContext *ctx, ULONG base, const char *name);
 ULONG  M68KEmu_LoadHunks(struct M68KEmuContext *ctx, BPTR segList);
-ULONG  M68KEmu_LoadHunksFromMemory(struct M68KEmuContext *ctx, UBYTE *data, LONG size);
+ULONG  M68KEmu_LoadHunksFromMemory(struct M68KEmuContext *ctx, UBYTE *data, LONG size, ULONG *overlay);
 BOOL   M68KEmu_ImageHunk(struct M68KEmuContext *ctx, ULONG data, ULONG *size, ULONG *next);
 void   M68KEmu_FreeImage(struct M68KEmuContext *ctx, ULONG entry);
 void   M68KEmu_FreeHunks(struct M68KEmuContext *ctx, ULONG entry);
