@@ -79,8 +79,25 @@ seconds looked at by eye:
 - One opens a screen of the system and does not take the machine. It runs
   without `ChipsetRun`.
 - One waits for the right mouse button on a text that is not in the window.
-- One shows a disordered picture, and the reference is not settled either.
+- One shows a disordered picture. A reference emulator with Kickstart 1.3
+  shows a text that scrolls across the whole width there: the fault is on
+  this side and is not corrected yet.
 - One does not start: it is a file that the reference refuses as well.
+
+24 free games from Aminet were tried in the same way, 40 seconds each with
+a key and a mouse click sent to them, and looked at by eye. No reference
+was run for them, so "shows" means that the picture looks like the game,
+not that it is right:
+
+- 18 show their title or the game: 17 with `ChipsetRun`, and one without
+  it, as it opens a screen of the system. Four of them were seen to go from
+  the title into the game with the fire button.
+- Two start their work in a new process and return. `ChipsetRun` ends with
+  the first process, so they do not get far with it.
+- One draws on a screen of the system and was not taken past its first
+  picture.
+- Two build a View of their own and stop `m68kemu.library`.
+- One asks for libraries of its own that were not installed.
 
 ## What is not there yet
 
