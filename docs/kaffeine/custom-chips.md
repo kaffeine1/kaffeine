@@ -1,7 +1,8 @@
 # Custom chips for programs that take the machine
 
-> **Status, 29 December 2026.** Hosted x86_64 only. Nothing here has run on
-> AArch64 or on a real machine yet.
+> **Status, 2 January 2027.** The demos, intros and games below ran on hosted
+> x86_64 only. On AArch64 the library is built and has run small test programs
+> under QEMU (`raspi3b`). Nothing here has run on a real machine yet.
 
 kaffeine aims to be the AROS that runs classic Amiga software as it is. Most
 68k applications use the system and touch the hardware little or not at all:
@@ -121,11 +122,37 @@ Two of the games, one in each of the first two lines, start their work in a
 process of their own and let their first one return. `ChipsetRun` stays with
 such a program until its last process has ended.
 
+### AArch64
+
+On 2 January 2027 `m68kemu.library`, `chipset.library` and `ChipsetRun` were
+built for raspi-aarch64 with GCC 10.5.0, together with the kernel, the boot
+package and a Workbench from the same source. That system was started in QEMU as
+a Raspberry Pi 3 (`-M raspi3b`) and `ChipsetRun` ran small 68k programs on the
+interpreter, without sound:
+
+- Programs that use the Copper, the blitter, a blitter interrupt, a vertical
+  blank server with `Wait()`, the low memory, `SetSR()` and the cache
+  instructions returned the results they should.
+- One did not: a program that counts the chips' frames during a `Delay()` of one
+  second counted 21 instead of about 50. The chips made only about 14 frames a
+  second in this emulated machine, which would explain it, but the cause was not
+  looked into.
+- A program that changes the background colour with the Copper every sixteen
+  lines and shows one bitplane in front of it had the right picture in the
+  window: 720 by 512 pixels of a screenshot were compared with the picture
+  worked out from the program, and none was different. It was not compared with
+  a run on x86_64.
+
+QEMU translated every instruction there: 999 frames, 20 seconds of the chips'
+time, took 73 seconds. That says nothing about the speed of a real machine.
+
 ## What is not there yet
 
 - **The JIT.** A program with these chips runs on the interpreter; the engine
   is refused for it.
-- **AArch64.** The library is built on x86_64 only.
+- **Demos and games on AArch64.** Only the test programs above have run there,
+  in an emulated machine and without sound. How fast the chips are on a real
+  Raspberry Pi has not been measured.
 - **Sound.** Paula plays through AHI, but these runs were made without sound
   and nobody has listened to them.
 - **WHDLoad itself.** The programs above were started with JST, which loads
