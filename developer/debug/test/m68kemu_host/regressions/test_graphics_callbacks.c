@@ -1,5 +1,5 @@
 /*
-    Copyright (C) 2026, The AROS Development Team. All rights reserved.
+    Copyright (C) 2026-2027, The AROS Development Team. All rights reserved.
 */
 
 #include "callback_fixture.h"
@@ -7,6 +7,7 @@
 static int clears, driver_clears, renders;
 #define video_extra(ctx, v) 0
 #define video_viewport(ctx, v) 0
+#define native_behind(ctx, addr, name, embedded) m68k_to_host_or_shadow(ctx, addr)
 
 static ULONG VideoControl(const void *cm, struct TagItem *tags)
 {

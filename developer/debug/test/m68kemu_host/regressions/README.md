@@ -2380,10 +2380,30 @@ make -C developer/debug/test/m68kemu_host test-program-view-layout-sanitize
 The runner compiles the thunks of `InitView`, `MrgCop` and `LoadView` from the
 dispatch tables. The native doubles note a View in the program's memory, which
 has the 68k layout and must not reach them. The fixture checks the bytes around
-a View that is initialized, the `ActiView` of a program with a screen, for which
+a View that is initialized and its defaults, the `ActiView` of a program with a screen, for which
 AROS's View stands, `MrgCop()` under the lock of `IntuitionBase` and its error,
 a View of the program's own, the handle of `ViewAddress()`, and a program with a
 library's chips.
+
+## The ViewPorts and ColorMaps of a program
+
+Run from the repository root:
+
+```sh
+make -C developer/debug/test/m68kemu_host test-program-viewport
+make -C developer/debug/test/m68kemu_host test-program-viewport-sanitize
+```
+
+The runner compiles the thunks that the dispatch tables name for every call of
+graphics.library that takes a ViewPort or, for its colours, a ColorMap. The
+native doubles note one in the program's memory, which has the 68k layout and
+must not reach them. The fixture does what programs do before they show a View of
+their own: `InitVPort()` with the bytes around the ViewPort, `MakeVPort()`,
+`LoadRGB4()` into a ColorMap the program built by hand, whose table must hold the
+words and nothing past its `Count`, and into one of `GetColorMap()`, from which
+`GetRGB4()` must give them back. It checks the other colour calls, a missing
+ColorMap and one outside the program's memory, the answers of the calls that do
+nothing, and that a screen's ViewPort and a handle still go to the native calls.
 
 ## IntuitionBase lock
 

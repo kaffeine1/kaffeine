@@ -1,5 +1,5 @@
 /*
-    Copyright (C) 2026, The AROS Development Team. All rights reserved.
+    Copyright (C) 2026-2027, The AROS Development Team. All rights reserved.
 
     Host regression for the Views a 68k program gives to InitView(),
     MrgCop() and LoadView(). A View in its memory has eighteen bytes and 32
@@ -90,11 +90,12 @@ static void start(APTR chips)
 
 static void test_init(void)
 {
-    UBYTE zero[18] = { 0 };
+    /* All zero but DyOffset and DxOffset, the corner of a usual display */
+    const UBYTE expected[18] = { [13] = 0x2C, [15] = 0x81 };
 
     start(NULL);
     call(CALL_INITVIEW, OWN);
-    check(!raw_calls && !inits && !memcmp(memory + OWN, zero, sizeof(zero)), "InitView() clears the program's View");
+    check(!raw_calls && !inits && !memcmp(memory + OWN, expected, sizeof(expected)), "InitView() sets up the program's View");
     check(memory[OWN + 18] == GUARD && memory[OWN - 1] == GUARD, "and nothing around its eighteen bytes");
     call(CALL_INITVIEW, MEM_SIZE - 17);
     call(CALL_INITVIEW, 0);

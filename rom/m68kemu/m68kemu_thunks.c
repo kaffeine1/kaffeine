@@ -6544,6 +6544,8 @@ const ULONG m68kemu_thunks_dos_count = sizeof(m68kemu_thunks_dos) / sizeof(m68ke
 #define M68K_IB_FIRSTSCREEN  60
 #define M68K_GB_ACTIVIEW     34
 #define M68K_SIZEOF_VIEW     18
+#define M68K_VIEW_DYOFFSET   12
+#define M68K_VIEW_DXOFFSET   14
 /* The time of the last input event, for m68k_intuition_clock(). The native
    base stays open and the program's copy in place for the context's life. */
 static void intuition_clock_start(struct M68KEmuContext *ctx, ULONG ib, const struct IntuitionBase *ibase)
@@ -6702,14 +6704,103 @@ static struct View *native_view(struct M68KEmuContext *ctx, ULONG view)
     return m68k_in_mem(ctx, view, 1) ? NULL : (struct View *)m68k_to_host_or_shadow(ctx, view);
 }
 
-/* graphics -360: InitView(A1=view) */
+/* A ViewPort and a ColorMap in the program's memory, in the 68k layout */
+#define M68K_VP_COLORMAP     4
+#define M68K_VP_SPRITEPRI    34
+#define M68K_SIZEOF_VP       40
+#define M68K_CM_COUNT        2
+#define M68K_CM_COLORTABLE   4
+
+/* The native structure behind one of the program's: what native code gave
+   out as a handle, or as a shadow of this type. NULL for a structure the
+   program has in its own memory. */
+static APTR native_behind(struct M68KEmuContext *ctx, ULONG addr, const char *name, UWORD embedded)
+{
+    const struct M68KStructLayout *layout = shadow_find_layout(name);
+
+    if (!m68k_in_mem(ctx, addr, 1))
+        return m68k_to_host_or_shadow(ctx, addr);
+    for (UWORD i = 0; i < ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == addr &&
+            ((layout && ctx->shadow_map[i].type == layout->shadow_type) ||
+             (embedded && ctx->shadow_map[i].type == embedded)))
+            return ctx->shadow_map[i].native_ptr;
+    return NULL;
+}
+
+/* The ViewPort inside a Screen's shadow is of type 6. */
+static struct ViewPort *native_viewport(struct M68KEmuContext *ctx, ULONG vp)
+{
+    return (struct ViewPort *)native_behind(ctx, vp, "ViewPort", 6);
+}
+
+static struct ColorMap *native_colormap(struct M68KEmuContext *ctx, ULONG cm)
+{
+    return (struct ColorMap *)native_behind(ctx, cm, "ColorMap", 0);
+}
+
+/* The place of a colour in a ColorMap that the program built by hand: Count
+   words 0x0RGB. 0 when it has none. */
+static ULONG colormap_word(struct M68KEmuContext *ctx, ULONG cm, ULONG n)
+{
+    ULONG table;
+
+    if (!m68k_in_mem(ctx, cm, 8) || n >= m68k_read16(ctx, cm + M68K_CM_COUNT))
+        return 0;
+    table = m68k_read32(ctx, cm + M68K_CM_COLORTABLE);
+    return m68k_in_mem(ctx, table, (n + 1) * 2) ? table + n * 2 : 0;
+}
+
+/* A colour, 32 bits a gun, into the ColorMap at cm, whoever made it */
+static void colormap_set(struct M68KEmuContext *ctx, ULONG cm, ULONG n, ULONG r, ULONG g, ULONG b)
+{
+    struct ColorMap *native = native_colormap(ctx, cm);
+    ULONG at;
+
+    if (native)
+        SetRGB32CM(native, n, r, g, b);
+    else if ((at = colormap_word(ctx, cm, n)))
+        m68k_write16(ctx, at, (UWORD)((r >> 28) << 8 | (g >> 28) << 4 | b >> 28));
+}
+
+/* A colour as GetRGB4() answers it, -1 for none */
+static LONG colormap_get(struct M68KEmuContext *ctx, ULONG cm, ULONG n)
+{
+    struct ColorMap *native = native_colormap(ctx, cm);
+    ULONG at;
+
+    if (native)
+        return GetRGB4(native, n);
+    at = colormap_word(ctx, cm, n);
+    return at ? m68k_read16(ctx, at) : -1;
+}
+
+/* One colour of a ViewPort. That of a ViewPort in the program's memory goes
+   into its ColorMap and nowhere else. */
+static void viewport_color(struct M68KEmuContext *ctx, ULONG vp, ULONG n, ULONG r, ULONG g, ULONG b)
+{
+    struct ViewPort *native = native_viewport(ctx, vp);
+
+    if (native)
+        SetRGB32(native, n, r, g, b);
+    else if (m68k_in_mem(ctx, vp, M68K_SIZEOF_VP))
+        colormap_set(ctx, m68k_read32(ctx, vp + M68K_VP_COLORMAP), n, r, g, b);
+}
+
+/* graphics -360: InitView(A1=view). A program's View starts at the usual top
+   left corner of a display, as on an Amiga, and its ViewPorts are placed
+   from there. */
 static IPTR thunk_gfx_InitView_m(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG view = THUNK_A(1);
     struct View *native;
 
     if (m68k_in_mem(ctx, view, M68K_SIZEOF_VIEW))
+    {
         memset(ctx->mem + view, 0, M68K_SIZEOF_VIEW);
+        m68k_write16(ctx, view + M68K_VIEW_DYOFFSET, 0x2C);
+        m68k_write16(ctx, view + M68K_VIEW_DXOFFSET, 0x81);
+    }
     else if ((native = native_view(ctx, view)))
         InitView(native);
     return 0;
@@ -12937,10 +13028,10 @@ const ULONG m68kemu_thunks_intuition_manual_count = sizeof(m68kemu_thunks_intuit
 /* graphics -192: LoadRGB4(A0=vp, A1=colors, D0=count) */
 static IPTR thunk_gfx_LoadRGB4(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct ViewPort *vp = (struct ViewPort *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
+    struct ViewPort *vp = native_viewport(ctx, THUNK_A(0));
     ULONG m68k_colors = THUNK_A(1);
     LONG count = (WORD)(THUNK_D(0) & 0xFFFF);      /* D0.W: assembler callers leave the high word dirty */
-    if (!vp || !m68k_colors || count <= 0) return 0;
+    if (!THUNK_A(0) || !m68k_colors || count <= 0) return 0;
     if (count > 256) count = 256;
     /* Byte-swap big-endian m68k UWORDs to native */
     UWORD *native_colors = (UWORD *)AllocMem(count * sizeof(UWORD), 0);
@@ -12953,8 +13044,49 @@ static IPTR thunk_gfx_LoadRGB4(struct M68KEmuContext *ctx, void *cpu)
         for (LONG i = 0; i < count && i < 32; i++) bug(" %03x", native_colors[i]);
         bug("\n");
     }
-    LoadRGB4(vp, native_colors, count);
+    if (vp)
+        LoadRGB4(vp, native_colors, count);
+    else
+        for (LONG i = 0; i < count; i++)
+            viewport_color(ctx, THUNK_A(0), i, (native_colors[i] >> 8 & 15) * 0x11111111U,
+                           (native_colors[i] >> 4 & 15) * 0x11111111U, (native_colors[i] & 15) * 0x11111111U);
     FreeMem(native_colors, count * sizeof(UWORD));
+    return 0;
+}
+
+/* graphics -288: SetRGB4(A0=vp, D0=n, D1/D2/D3=RGB) */
+static IPTR thunk_gfx_SetRGB4_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    viewport_color(ctx, THUNK_A(0), (UWORD)THUNK_D(0), (THUNK_D(1) & 15) * 0x11111111U,
+                   (THUNK_D(2) & 15) * 0x11111111U, (THUNK_D(3) & 15) * 0x11111111U);
+    return 0;
+}
+
+/* graphics -852: SetRGB32(A0=vp, D0=n, D1/D2/D3=RGB) */
+static IPTR thunk_gfx_SetRGB32_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    viewport_color(ctx, THUNK_A(0), THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3));
+    return 0;
+}
+
+/* graphics -582: GetRGB4(A0=cm, D0=n) -> D0=0x0RGB or -1 */
+static IPTR thunk_gfx_GetRGB4_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    return (IPTR)colormap_get(ctx, THUNK_A(0), THUNK_D(0));
+}
+
+/* graphics -630: SetRGB4CM(A0=cm, D0=n, D1/D2/D3=RGB) */
+static IPTR thunk_gfx_SetRGB4CM_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    colormap_set(ctx, THUNK_A(0), (UWORD)THUNK_D(0), (THUNK_D(1) & 15) * 0x11111111U,
+                 (THUNK_D(2) & 15) * 0x11111111U, (THUNK_D(3) & 15) * 0x11111111U);
+    return 0;
+}
+
+/* graphics -996: SetRGB32CM(A0=cm, D0=n, D1/D2/D3=RGB) */
+static IPTR thunk_gfx_SetRGB32CM_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    colormap_set(ctx, THUNK_A(0), THUNK_D(0), THUNK_D(1), THUNK_D(2), THUNK_D(3));
     return 0;
 }
 
@@ -13855,12 +13987,23 @@ const ULONG m68kemu_thunks_utility_manual_count = sizeof(m68kemu_thunks_utility_
 /* -900: GetRGB32(A0=cm, D0=first, D1=ncolors, A1=table): the table is m68k longs */
 static IPTR thunk_gfx_GetRGB32(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct ColorMap *cm = (struct ColorMap *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
+    struct ColorMap *cm = native_colormap(ctx, THUNK_A(0));
     ULONG first = THUNK_D(0), n = THUNK_D(1), table = THUNK_A(1);
     ULONG *rgb;
 
-    if (!cm || !table || !n) return 0;
+    if (!THUNK_A(0) || !table || !n) return 0;
     if (n > 256) n = 256;
+    if (!cm)
+    {
+        for (ULONG i = 0; i < n; i++)
+        {
+            LONG color = colormap_get(ctx, THUNK_A(0), first + i);
+
+            for (ULONG gun = 0; gun < 3 && color >= 0; gun++)
+                m68k_write32(ctx, table + (i * 3 + gun) * 4, (color >> (8 - gun * 4) & 15) * 0x11111111U);
+        }
+        return 0;
+    }
     if (!(rgb = AllocMem(n * 12, MEMF_CLEAR))) return 0;
     GetRGB32(cm, first, n, rgb);
     for (ULONG i = 0; i < n * 3; i++)
@@ -13873,10 +14016,10 @@ static IPTR thunk_gfx_GetRGB32(struct M68KEmuContext *ctx, void *cpu)
    r,g,b longs, ended by a zero count */
 static IPTR thunk_gfx_LoadRGB32(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct ViewPort *vp = (struct ViewPort *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
+    struct ViewPort *vp = native_viewport(ctx, THUNK_A(0));
     ULONG table = THUNK_A(1), p = table, words = 0, count, *native;
 
-    if (!vp || !table) return 0;
+    if (!THUNK_A(0) || !table) return 0;
     do
     {
         count = m68k_read32(ctx, p) >> 16;
@@ -13884,6 +14027,14 @@ static IPTR thunk_gfx_LoadRGB32(struct M68KEmuContext *ctx, void *cpu)
         p += (1 + count * 3) * 4;
         if (words > 256 * 3 + 64) return 0;      /* not a colour table */
     } while (count);
+    if (!vp)
+    {
+        for (p = table; (count = m68k_read32(ctx, p) >> 16); p += (1 + count * 3) * 4)
+            for (ULONG i = 0; i < count; i++)
+                viewport_color(ctx, THUNK_A(0), (m68k_read32(ctx, p) & 0xFFFF) + i, m68k_read32(ctx, p + 4 + i * 12),
+                               m68k_read32(ctx, p + 8 + i * 12), m68k_read32(ctx, p + 12 + i * 12));
+        return 0;
+    }
     if (!(native = AllocMem(words * 4, MEMF_ANY))) return 0;
     for (ULONG i = 0; i < words; i++)
         native[i] = m68k_read32(ctx, table + i * 4);
@@ -15817,14 +15968,27 @@ static ULONG video_data(struct M68KEmuContext *ctx, const struct TagItem *reply)
    to other items. Walk the same effective items as the flattened array. */
 static IPTR thunk_gfx_VideoControl_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct ColorMap *cm = THUNK_PTR(0);
-    ULONG state = THUNK_A(1);
-    struct TagItem *tags = m68k_to_native_taglist(ctx, state);
+    struct ColorMap *cm = native_behind(ctx, THUNK_A(0), "ColorMap", 0);
+    ULONG state = THUNK_A(1), in = state, item;
+    struct TagItem *tags;
     ULONG result;
 
+    /* A ColorMap that the program built by hand has nothing to control. */
+    if (!cm && m68k_in_mem(ctx, THUNK_A(0), 1))
+        return 1;
+    tags = m68k_to_native_taglist(ctx, state);
     for (struct TagItem *t = tags; t && t->ti_Tag != TAG_DONE; t++)
     {
         if (t->ti_Tag == VTAG_ALPHAHOOK_SET && t->ti_Data)
+        {
+            t->ti_Tag = TAG_IGNORE;
+            t->ti_Data = 0;
+        }
+        /* Native code looks into an attached ViewPort later: not into one in
+           the program's memory. */
+        item = m68k_next_tag(ctx, &in);
+        if (t->ti_Tag == VTAG_ATTACH_CM_SET && t->ti_Data && item &&
+            !native_behind(ctx, m68k_read32(ctx, item + 4), "ViewPort", 6))
         {
             t->ti_Tag = TAG_IGNORE;
             t->ti_Data = 0;
@@ -15839,9 +16003,9 @@ static IPTR thunk_gfx_VideoControl_m(struct M68KEmuContext *ctx, void *cpu)
         return result;
     for (struct TagItem *t = tags; t->ti_Tag != TAG_DONE; t++)
     {
-        ULONG item = m68k_next_tag(ctx, &state);
         ULONG data;
 
+        item = m68k_next_tag(ctx, &state);
         if (!item)
             break;
         /* Every in-place answer changes ti_Tag. Leave translated inputs alone. */
@@ -15859,10 +16023,17 @@ static IPTR thunk_gfx_VideoControl_m(struct M68KEmuContext *ctx, void *cpu)
 
 /* -792: GetVPModeID(A0=vp) -> D0=modeID. A ViewPort the program found through
    an untranslated pointer resolves to nothing; answer INVALID_ID instead of
-   handing graphics.library a NULL. */
+   handing graphics.library a NULL. One in the program's memory has the mode
+   that VideoControl() gave its ColorMap. */
 static IPTR thunk_graphics_GetVPModeID_checked(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct ViewPort *vp = (struct ViewPort *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
+    struct ViewPort *vp = native_viewport(ctx, THUNK_A(0));
+    if (!vp && m68k_in_mem(ctx, THUNK_A(0), M68K_SIZEOF_VP))
+    {
+        struct ColorMap *cm = native_colormap(ctx, m68k_read32(ctx, THUNK_A(0) + M68K_VP_COLORMAP));
+
+        return (IPTR)(cm ? cm->VPModeID : 0xFFFFFFFFUL);
+    }
     if (!vp)
     {
         bug("[m68kemu] GetVPModeID: ViewPort %08lx unknown\n", (unsigned long)THUNK_A(0));
@@ -16305,6 +16476,151 @@ static IPTR thunk_gfx_WaitTOF_m(struct M68KEmuContext *ctx, void *cpu)
     return 0;
 }
 
+/* The calls below take a ViewPort. Native code gets one of its own only
+   (native_viewport()). For a ViewPort in the program's memory nothing is
+   built, moved or shown, and each answers what its comment says. */
+
+/* graphics -204: InitVPort(A0=vp): cleared but for the sprite priorities */
+static IPTR thunk_gfx_InitVPort_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    ULONG vp = THUNK_A(0);
+    struct ViewPort *native = native_viewport(ctx, vp);
+
+    if (native)
+        InitVPort(native);
+    else if (m68k_in_mem(ctx, vp, M68K_SIZEOF_VP))
+    {
+        memset(ctx->mem + vp, 0, M68K_SIZEOF_VP);
+        ctx->mem[vp + M68K_VP_SPRITEPRI] = 0x24;
+    }
+    return 0;
+}
+
+/* graphics -216: MakeVPort(A0=view, A1=vp) -> D0=error: success for the
+   program's own. A screen's ViewPort is in Intuition's View, whatever View
+   the program names. */
+static IPTR thunk_gfx_MakeVPort_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    ULONG vp = THUNK_A(1);
+    struct ViewPort *native = native_viewport(ctx, vp);
+
+    if (native)
+    {
+        struct View *view = native_view(ctx, THUNK_A(0));
+        ULONG lock = LockIBase(0);
+        IPTR error = MakeVPort(view ? view : ViewAddress(), native);
+
+        UnlockIBase(lock);
+        return error;
+    }
+    return m68k_in_mem(ctx, vp, M68K_SIZEOF_VP) ? MVP_OK : MVP_NO_DISPLAY;
+}
+
+/* graphics -402: WaitBOVP(A0=vp): the next frame for the program's own */
+static IPTR thunk_gfx_WaitBOVP_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct ViewPort *native = native_viewport(ctx, THUNK_A(0));
+
+    if (!native)
+        return thunk_gfx_WaitTOF_m(ctx, cpu);
+    WaitBOVP(native);
+    return 0;
+}
+
+/* graphics -588: ScrollVPort(A0=vp) */
+static IPTR thunk_gfx_ScrollVPort_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct ViewPort *native = native_viewport(ctx, THUNK_A(0));
+
+    if (native)
+        ScrollVPort(native);
+    return 0;
+}
+
+/* graphics -420: ChangeSprite(A0=vp, A1=sprite, A2=data). Without a ViewPort
+   the sprite is one of the View. */
+static IPTR thunk_gfx_ChangeSprite_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct ViewPort *native = native_viewport(ctx, THUNK_A(0));
+
+    if (native || !THUNK_A(0))
+        ChangeSprite(native, THUNK_PTR(1), THUNK_PTR(2));
+    return 0;
+}
+
+/* graphics -426: MoveSprite(A0=vp, A1=sprite, D0=x, D1=y) */
+static IPTR thunk_gfx_MoveSprite_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct ViewPort *native = native_viewport(ctx, THUNK_A(0));
+
+    if (native || !THUNK_A(0))
+        MoveSprite(native, THUNK_PTR(1), THUNK_D(0), THUNK_D(1));
+    return 0;
+}
+
+/* graphics -1026: ChangeExtSpriteA(A0=vp, A1=old, A2=new, A3=tags) -> D0=success */
+static IPTR thunk_gfx_ChangeExtSpriteA_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct ViewPort *native = native_viewport(ctx, THUNK_A(0));
+    struct TagItem *tags;
+    IPTR done;
+
+    if (!native && THUNK_A(0))
+        return FALSE;
+    tags = m68k_to_native_taglist(ctx, THUNK_A(3));
+    done = (IPTR)ChangeExtSpriteA(native, THUNK_PTR(1), THUNK_PTR(2), tags);
+    if (tags)
+        FreeVec(tags);
+    return done;
+}
+
+/* graphics -828: CalcIVG(A0=view, A1=vp) -> D0=lines, none for the program's own */
+static IPTR thunk_gfx_CalcIVG_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct View *view = native_view(ctx, THUNK_A(0));
+    struct ViewPort *native = native_viewport(ctx, THUNK_A(1));
+
+    return view && native ? (IPTR)CalcIVG(view, native) : 0;
+}
+
+/* graphics -834: AttachPalExtra(A0=cm, A1=vp) -> D0=0 or an error */
+static IPTR thunk_gfx_AttachPalExtra_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct ColorMap *cm = native_colormap(ctx, THUNK_A(0));
+    struct ViewPort *native = native_viewport(ctx, THUNK_A(1));
+
+    return cm && native ? (IPTR)AttachPalExtra(cm, native) : 1;
+}
+
+/* graphics -936: CoerceMode(A0=vp, D0=monitor, D1=flags) -> D0=mode, INVALID_ID
+   for the program's own */
+static IPTR thunk_gfx_CoerceMode_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct ViewPort *native = native_viewport(ctx, THUNK_A(0));
+
+    return native ? (IPTR)CoerceMode(native, THUNK_D(0), THUNK_D(1)) : (IPTR)0xFFFFFFFFUL;
+}
+
+/* graphics -966: AllocDBufInfo(A0=vp) -> D0=info, NULL for the program's own:
+   ChangeVPBitMap() could do nothing with it */
+static IPTR thunk_gfx_AllocDBufInfo_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct ViewPort *native = native_viewport(ctx, THUNK_A(0));
+
+    return native ? m68k_native_out(ctx, (APTR)AllocDBufInfo(native)) : 0;
+}
+
+/* graphics -564: FreeCprList(A0=cprList). A list in the program's memory is
+   none that native code allocated. */
+static IPTR thunk_gfx_FreeCprList_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    ULONG list = THUNK_A(0);
+
+    if (!m68k_in_mem(ctx, list, 1))
+        FreeCprList(m68k_to_host_or_shadow(ctx, list));
+    return 0;
+}
+
 /* A program often ends without giving back the pens it obtained on a
    shared screen, which then stay allocated for good. Count every obtain
    that succeeds; when the table is full the pen is simply not counted. */
@@ -16397,7 +16713,10 @@ static IPTR thunk_gfx_ReleasePen_m(struct M68KEmuContext *ctx, void *cpu)
 /* graphics -576: FreeColorMap(A0=colormap) */
 static IPTR thunk_gfx_FreeColorMap_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct ColorMap *cm = (struct ColorMap *)m68k_to_host_or_shadow(ctx, THUNK_A(0));
+    struct ColorMap *cm = native_colormap(ctx, THUNK_A(0));
+
+    if (!cm)
+        return 0;
     pens_forget(ctx, cm);
     FreeColorMap(cm);
     return 0;
@@ -16947,6 +17266,23 @@ const struct M68KThunkEntry m68kemu_thunks_graphics_manual[] = {
     { 210, thunk_gfx_MrgCop_m },
     { 222, thunk_gfx_LoadView_m },
     { 360, thunk_gfx_InitView_m },
+    { 204, thunk_gfx_InitVPort_m },
+    { 216, thunk_gfx_MakeVPort_m },
+    { 288, thunk_gfx_SetRGB4_m },
+    { 402, thunk_gfx_WaitBOVP_m },
+    { 420, thunk_gfx_ChangeSprite_m },
+    { 426, thunk_gfx_MoveSprite_m },
+    { 564, thunk_gfx_FreeCprList_m },
+    { 582, thunk_gfx_GetRGB4_m },
+    { 588, thunk_gfx_ScrollVPort_m },
+    { 630, thunk_gfx_SetRGB4CM_m },
+    { 828, thunk_gfx_CalcIVG_m },
+    { 834, thunk_gfx_AttachPalExtra_m },
+    { 852, thunk_gfx_SetRGB32_m },
+    { 936, thunk_gfx_CoerceMode_m },
+    { 966, thunk_gfx_AllocDBufInfo_m },
+    { 996, thunk_gfx_SetRGB32CM_m },
+    { 1026, thunk_gfx_ChangeExtSpriteA_m },
     { 648, thunk_gfx_SetDisplayDriverCallback_m },
     { 1194, thunk_gfx_DoRenderFunc_m },
     { 1200, thunk_gfx_DoPixelFunc_m },
@@ -17347,6 +17683,22 @@ static IPTR thunk_cybergraphics_DoCDrawMethodTagList_m(struct M68KEmuContext *ct
     return 0;
 }
 
+/* -162: CVideoCtrlTagList(A0=vp, A1=tags): a ViewPort in the program's memory
+   is on no native display */
+static IPTR thunk_cybergraphics_CVideoCtrlTagList_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct ViewPort *native = native_viewport(ctx, THUNK_A(0));
+    struct TagItem *tags;
+
+    if (!native)
+        return 0;
+    tags = m68k_to_native_taglist(ctx, THUNK_A(1));
+    CVideoCtrlTagList(native, tags);
+    if (tags)
+        FreeVec(tags);
+    return 0;
+}
+
 const struct M68KThunkEntry m68kemu_thunks_cybergraphics_manual[] = {
     { 90,  thunk_cybergraphics_ScalePixelArray_m },
     { 96,  thunk_cybergraphics_GetCyberMapAttr_m },
@@ -17358,6 +17710,7 @@ const struct M68KThunkEntry m68kemu_thunks_cybergraphics_manual[] = {
     { 144, thunk_cybergraphics_InvertPixelArray_m },
     { 150, thunk_cybergraphics_FillPixelArray_m },
     { 156, thunk_cybergraphics_DoCDrawMethodTagList_m },
+    { 162, thunk_cybergraphics_CVideoCtrlTagList_m },
     { 168, thunk_cybergraphics_LockBitMapTagList_m },
     { 186, thunk_cybergraphics_ExtractColor_m },
     { 198, thunk_cybergraphics_WriteLUTPixelArray_m },

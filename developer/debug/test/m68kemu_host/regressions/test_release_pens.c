@@ -1,5 +1,5 @@
 /*
-    Copyright (C) 2026, The AROS Development Team. All rights reserved.
+    Copyright (C) 2026-2027, The AROS Development Team. All rights reserved.
 */
 #include <stdint.h>
 #include <stdio.h>
@@ -67,6 +67,7 @@ static LONG fixture_result;
 #define THUNK_A(reg) ((void)(cpu), fixture_regs.a[reg])
 #define THUNK_D(reg) ((void)(cpu), fixture_regs.d[reg])
 #define THUNK_PTR(reg) m68k_to_host_or_shadow(ctx, THUNK_A(reg))
+#define native_colormap(ctx, cm) ((struct ColorMap *)m68k_to_host_or_shadow(ctx, cm))
 static void *m68k_to_host_or_shadow(struct M68KEmuContext *fixture_context, ULONG fixture_addr)
 {
     (void)fixture_context;
@@ -374,7 +375,7 @@ static void fixture_null_colormap(void)
     CALL(FIXTURE_OBTAIN, 0, 2, -1);
     CALL(FIXTURE_RELEASE, 0, 2, 0);
     CALL(FIXTURE_FREECM, 0, 0, 0);
-    CHECK(fixture_obtains == 1 && fixture_total == 0 && fixture_cm_frees == 1);
+    CHECK(fixture_obtains == 1 && fixture_total == 0 && fixture_cm_frees == 0);
     CHECK(fixture_context.num_pens == 1);
     fixture_end();
     CHECK(fixture_releases[0][2] == 1 && fixture_total == 1);

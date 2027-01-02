@@ -1664,11 +1664,25 @@ The manual DOS entry at -204 takes precedence over the generated
   A View in the program's memory has the 68k layout, 18 bytes, and does not
   reach native code (`native_view()`). For the one in `ActiView` that shows the
   program's screens, `MrgCop()` and `LoadView()` make the native call with
-  Intuition's View. `InitView()` clears the 18 bytes. For a View of the
-  program's own `MrgCop()` merges nothing, and `LoadView()` leaves the
-  display as it is, with a line in the log. Limit: such a View is not shown,
-  and `InitVPort()`, `MakeVPort()`, `LoadRGB4()` and the other calls for a
-  ViewPort still give one in the program's memory to native code.
+  Intuition's View. `InitView()` clears the 18 bytes and sets
+  the offsets of a usual display, `DxOffset` 0x81 and `DyOffset` 0x2C. For a
+  View of the program's own `MrgCop()` merges nothing, and `LoadView()` leaves
+  the display as it is, with a line in the log. Limit: such a View is not shown.
+  A ViewPort in the program's memory, 40 bytes in the 68k layout, does not
+  reach native code either (`native_viewport()`), which gets only the one of a
+  screen or a handle. `InitVPort()` clears the 40 bytes and sets
+  `SpritePriorities` to 0x24, `MakeVPort()` succeeds and builds nothing, and
+  `LoadRGB4()`, `LoadRGB32()`, `SetRGB4()` and `SetRGB32()` store the colours in
+  the ViewPort's ColorMap. That can be one of `GetColorMap()`, where the
+  native one behind it is set, or one the program built by hand, `Count` words
+  0x0RGB at `ColorTable`, which native code does not get (`native_colormap()`);
+  `GetRGB4()`, `GetRGB32()`, `SetRGB4CM()` and `SetRGB32CM()` work on both.
+  `WaitBOVP()` waits like `WaitTOF()`, `GetVPModeID()` answers the mode of a
+  native ColorMap or `INVALID_ID`, and `ScrollVPort()`, `MoveSprite()`,
+  `ChangeSprite()`, `ChangeExtSpriteA()`, `CalcIVG()`, `AttachPalExtra()`,
+  `CoerceMode()`, `AllocDBufInfo()` and `CVideoCtrlTagList()` do nothing and
+  say so where they have an answer. `VideoControl()` refuses a ColorMap built
+  by hand and does not attach a ViewPort of the program's.
   For a program with the chips of a library `LoadView()` sets the program's
   `ActiView` and nothing of AROS, and `RemakeDisplay()` and `RethinkDisplay()`
   bring back the View of its screens (`CHIPSET.md`, section 9). When the
@@ -2283,7 +2297,8 @@ writes.
 - Area fill: `InitArea`, `InitTmpRas`, `AreaMove`, `AreaDraw`, `AreaEllipse`,
   `AreaEnd`, `Flood` with native `AreaInfo`/`TmpRas` twins; `PolyDraw`
 - Regions: `AndRectRegion`, `OrRectRegion`, `XorRectRegion`, `ClearRectRegion`
-- Colours: `LoadRGB4`, `LoadRGB32`, `GetRGB32`; `ObtainBestPenA`, `ObtainPen`,
+- Colours: `LoadRGB4`, `LoadRGB32`, `SetRGB4`, `SetRGB32`, `SetRGB4CM`,
+  `SetRGB32CM`, `GetRGB4`, `GetRGB32`; `ObtainBestPenA`, `ObtainPen`,
   and `ReleasePen` count successful obtains per `(ColorMap, pen)` (up to
   `M68KEMU_MAX_PENS` distinct pairs), `CloseScreen()`, `CloseWorkBench()`, and
   `FreeColorMap()` forget records for a `ColorMap` that is going away via

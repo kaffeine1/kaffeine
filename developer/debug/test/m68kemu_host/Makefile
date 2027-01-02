@@ -1129,6 +1129,18 @@ test-program-view-layout-sanitize:
 
 .PHONY: test-program-view-layout test-program-view-layout-sanitize
 
+# The ViewPorts and ColorMaps a 68k program gives to graphics.library.
+PROGRAM_VIEWPORT_ARGS ?=
+test: test-program-viewport test-program-viewport-sanitize
+
+test-program-viewport:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_program_viewport.py" --cc "$(CC)" $(PROGRAM_VIEWPORT_ARGS)
+
+test-program-viewport-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_program_viewport.py" --cc "$(CC)" --sanitize $(PROGRAM_VIEWPORT_ARGS)
+
+.PHONY: test-program-viewport test-program-viewport-sanitize
+
 # LockIBase() of a program that ends without UnlockIBase().
 IBASE_LOCK_ARGS ?=
 test: test-ibase-lock test-ibase-lock-sanitize

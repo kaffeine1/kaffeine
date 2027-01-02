@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compile the actual AllocBitMap result functions with a recording C fixture."""
-# Copyright (C) 2026, The AROS Development Team. All rights reserved.
+# Copyright (C) 2026-2027, The AROS Development Team. All rights reserved.
 # Adapted from the focused memory-bounds and MemHeader regression runners.
 # No native SDK, CPU backend or application binary is needed.
 import argparse
@@ -180,7 +180,8 @@ def prepare(source, output):
         'video.inc': [(tags, n) for n in ('item_ok', 'next_item', 'm68k_next_tag')] +
                      [(shadow, n) for n in ('m68k_to_native_taglist_typed',
                                             'm68k_to_native_taglist')] +
-                     [(thunks, n) for n in ('video_viewport', 'video_extra', 'video_data',
+                     [(thunks, n) for n in ('native_behind', 'video_viewport', 'video_extra',
+                                            'video_data',
                                             'thunk_gfx_VideoControl_m')],
         'accessors.inc': [(header, n) for n in (
             'm68k_to_host', 'm68k_to_host_or_shadow', 'm68k_in_mem',

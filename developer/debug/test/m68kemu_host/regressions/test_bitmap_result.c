@@ -1,5 +1,5 @@
 /*
-    Copyright (C) 2026, The AROS Development Team. All rights reserved.
+    Copyright (C) 2026-2027, The AROS Development Team. All rights reserved.
 
     AllocBitMap result projection and BitMap lifecycle: the actual manual
     allocation thunk, the FreeBitMap thunk registered for LVO -924, the shadow
@@ -610,10 +610,17 @@ static IPTR M68KEmu_GuestValue(struct M68KEmuContext *ctx, ULONG v, IPTR d)
     return d;
 }
 
+static BOOL video_attached;
+
 static ULONG video_answer(struct ColorMap *cm, struct TagItem *item)
 {
     switch (item->ti_Tag)
     {
+    case TAG_IGNORE:
+        break;
+    case VTAG_ATTACH_CM_SET:
+        video_attached = TRUE;
+        break;
     case VTAG_VIEWPORTEXTRA_GET:
         *item = (struct TagItem){VTAG_VIEWPORTEXTRA_SET, (IPTR)cm->cm_vpe};
         break;
@@ -758,6 +765,30 @@ static void test_video_pointers(struct M68KEmuContext *ctx)
           "unsupported list and failed shadow keep GET with zero data");
 }
 
+/* A ViewPort and a ColorMap that the program has in its own memory */
+static void test_video_program(struct M68KEmuContext *ctx)
+{
+    struct Cpu cpu = video_setup(ctx);
+    ULONG p = cpu.a[1];
+
+    for (ULONG vp = p + 64; vp; vp = vp == p + 64 ? M68KEMU_HEAP_BASE + 0x8000 : 0)
+    {
+        video_item(ctx, p, TAG_IGNORE, 1);
+        video_item(ctx, p + 8, VTAG_ATTACH_CM_SET, vp);
+        video_item(ctx, p + 16, VTAG_VPMODEID_GET, 0);
+        video_item(ctx, p + 24, TAG_DONE, 0);
+        thunk_gfx_VideoControl_m(ctx, &cpu);
+        check(!video_attached && m68k_read32(ctx, p + 8) == VTAG_ATTACH_CM_SET &&
+              m68k_read32(ctx, p + 12) == vp && m68k_read32(ctx, p + 16) == VTAG_VPMODEID_SET,
+              "a ViewPort in the program's memory is not attached, the rest of the list is done");
+    }
+    cpu.a[0] = p + 128;
+    video_item(ctx, p, VTAG_VPMODEID_GET, 0);
+    video_item(ctx, p + 8, TAG_DONE, 0);
+    check(thunk_gfx_VideoControl_m(ctx, &cpu) == 1 && m68k_read32(ctx, p) == VTAG_VPMODEID_GET,
+          "a ColorMap made by hand does not reach native code");
+}
+
 int main(void) {
  struct M68KEmuContext ctx={0};ctx.mem_size=32u*1024u*1024u;ctx.mem=calloc(1,ctx.mem_size);assert(ctx.mem);
  test_contract(&ctx);
@@ -769,6 +800,7 @@ int main(void) {
  test_video_clip(&ctx);
  test_video_lists(&ctx);
  test_video_pointers(&ctx);
+ test_video_program(&ctx);
  free(ctx.handles);free(ctx.mem);
  printf("bitmap result: %u checks, %u failed\n",checks,failures);return failures?1:0;
 }

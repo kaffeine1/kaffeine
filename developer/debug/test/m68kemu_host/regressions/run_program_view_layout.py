@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Check that the Views of a 68k program do not reach native code."""
-# Copyright (C) 2026, The AROS Development Team. All rights reserved.
+# Copyright (C) 2026-2027, The AROS Development Team. All rights reserved.
 
 import argparse
 import os
@@ -28,8 +28,9 @@ def prepare(source, output):
     view = (source / 'compiler/include/graphics/view.h').read_text(encoding='latin-1')
     text = thunks.read_text(encoding='latin-1')
     parts = [define(view, name) for name in ('MCOP_OK', 'MCOP_NO_MEM', 'MCOP_NOP')]
-    parts += [define(text, name) for name in ('M68K_GB_ACTIVIEW', 'M68K_SIZEOF_VIEW')]
-    parts += [extract_function(header, name) for name in ('m68k_in_mem', 'm68k_read32', 'm68k_write32')]
+    parts += [define(text, name) for name in ('M68K_GB_ACTIVIEW', 'M68K_SIZEOF_VIEW',
+                                                 'M68K_VIEW_DYOFFSET', 'M68K_VIEW_DXOFFSET')]
+    parts += [extract_function(header, name) for name in ('m68k_in_mem', 'm68k_read32', 'm68k_write16', 'm68k_write32')]
     parts.append(extract_function(thunks, 'program_view'))
     # A tree without it gives the program's View to native code.
     if 'native_view(struct M68KEmuContext' in text:
