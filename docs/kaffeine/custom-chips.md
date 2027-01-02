@@ -110,9 +110,8 @@ not that it is right:
   it, as it opens a screen of the system. Five of them were seen to go from
   the title, or from a text on a screen of the system, into the game with
   the fire button.
-- One shows nothing in the window, as it draws on a screen of the system,
-  and crashes in `MrgCop()` of graphics.library when its game is started.
-  It does the same without `ChipsetRun`.
+- One draws on a screen of the system and stays black there: its palette
+  is in a user Copper list, and those have no effect on the screen yet.
 - One draws on a screen of the system and was not taken past its first
   picture.
 - Two build a View of their own and stop `m68kemu.library`.
