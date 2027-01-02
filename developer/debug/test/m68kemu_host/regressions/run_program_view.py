@@ -18,6 +18,7 @@ HERE = Path(__file__).resolve().parent
 FUNCTIONS = (
     'note_screen_in_bases',
     'program_view',
+    'native_view',
     'thunk_gfx_LoadView_m',
     'screens_view_loaded',
     'thunk_intuition_RemakeDisplay_m',

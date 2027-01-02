@@ -2368,6 +2368,23 @@ native doubles fail on a list in the program's memory. The fixture checks the
 68k layout of the lists and the bytes behind a `UCopList`, lists that grow and
 start again, a heap that runs out, what is freed, and bad addresses.
 
+## The layout of a program's View
+
+Run from the repository root:
+
+```sh
+make -C developer/debug/test/m68kemu_host test-program-view-layout
+make -C developer/debug/test/m68kemu_host test-program-view-layout-sanitize
+```
+
+The runner compiles the thunks of `InitView`, `MrgCop` and `LoadView` from the
+dispatch tables. The native doubles note a View in the program's memory, which
+has the 68k layout and must not reach them. The fixture checks the bytes around
+a View that is initialized, the `ActiView` of a program with a screen, for which
+AROS's View stands, `MrgCop()` under the lock of `IntuitionBase` and its error,
+a View of the program's own, the handle of `ViewAddress()`, and a program with a
+library's chips.
+
 ## IntuitionBase lock
 
 ```sh
@@ -3512,8 +3529,9 @@ Run `make -C developer/debug/test/m68kemu_host test-program-view` or
 the note of a screen in the library bases and the `LoadView()`,
 `RemakeDisplay()` and `RethinkDisplay()` thunks, and reads the two manual
 tables for their entries. Native calls are counted. The fixture checks that
-a program on m68kemu's own chips reaches the native calls and keeps its
-`ActiView`, and that one with a library's chips changes only its own
+a program on m68kemu's own chips reaches the native calls with NULL and with
+the View of its screens, for which AROS's stands, and keeps its `ActiView`,
+and that one with a library's chips changes only its own
 `ActiView`: NULL, a saved View, a View of its own, a View outside its
 memory, the View of the screens after the two display calls and after a
 failed one, and screens opened and closed while another View is loaded. It

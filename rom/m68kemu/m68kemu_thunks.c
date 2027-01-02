@@ -6690,14 +6690,66 @@ static void program_view(struct M68KEmuContext *ctx, ULONG view)
         m68k_write32(ctx, gb + M68K_GB_ACTIVIEW, view);
 }
 
-/* graphics -222: LoadView(A1=view). Any other program reaches the native
-   call, as before. */
+/* The View a graphics call gets for the program's. A View in the program's
+   memory has the 68k layout, which native code cannot read. The one that
+   note_screen_in_bases() made shows the screens of the program, and AROS has
+   those in Intuition's View. Any other is known to the program only: NULL. A
+   View that native code gave out is a handle and no memory of the program. */
+static struct View *native_view(struct M68KEmuContext *ctx, ULONG view)
+{
+    if (view && view == ctx->screen_view)
+        return ViewAddress();
+    return m68k_in_mem(ctx, view, 1) ? NULL : (struct View *)m68k_to_host_or_shadow(ctx, view);
+}
+
+/* graphics -360: InitView(A1=view) */
+static IPTR thunk_gfx_InitView_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    ULONG view = THUNK_A(1);
+    struct View *native;
+
+    if (m68k_in_mem(ctx, view, M68K_SIZEOF_VIEW))
+        memset(ctx->mem + view, 0, M68K_SIZEOF_VIEW);
+    else if ((native = native_view(ctx, view)))
+        InitView(native);
+    return 0;
+}
+
+/* graphics -210: MrgCop(A1=view) -> D0=error. Nothing is merged for a View
+   that native code does not know. */
+static IPTR thunk_gfx_MrgCop_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    ULONG view = THUNK_A(1);
+    struct View *native = ctx->chips ? NULL : native_view(ctx, view);
+    IPTR error;
+
+    if (native)
+    {
+        ULONG lock = LockIBase(0);
+
+        error = MrgCop(native);
+        UnlockIBase(lock);
+        return error;
+    }
+    return m68k_in_mem(ctx, view, M68K_SIZEOF_VIEW) && m68k_read32(ctx, view) ? MCOP_OK : MCOP_NOP;
+}
+
+/* graphics -222: LoadView(A1=view). For a program that AROS shows, NULL and
+   a native View reach the native call, and a View of its own does not: what
+   is on the display stays. */
 static IPTR thunk_gfx_LoadView_m(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG view = THUNK_A(1);
 
     if (!ctx->chips)
-        LoadView(THUNK_PTR(1));
+    {
+        struct View *native = native_view(ctx, view);
+
+        if (native || !view)
+            LoadView(native);
+        else
+            m68k_log_info(ctx, "LoadView: the View at %08lx is not shown", (unsigned long)view);
+    }
     else if (view && !m68k_in_mem(ctx, view, M68K_SIZEOF_VIEW))
         m68k_log(ctx, "LoadView: %08lx is no View of the program", (unsigned long)view);
     else
@@ -16892,7 +16944,9 @@ const struct M68KThunkEntry m68kemu_thunks_graphics_manual[] = {
     { 540, thunk_gfx_FreeVPortCopLists_m },
     { 546, thunk_gfx_FreeCopList_m },
     { 594, thunk_gfx_UCopperListInit_m },
+    { 210, thunk_gfx_MrgCop_m },
     { 222, thunk_gfx_LoadView_m },
+    { 360, thunk_gfx_InitView_m },
     { 648, thunk_gfx_SetDisplayDriverCallback_m },
     { 1194, thunk_gfx_DoRenderFunc_m },
     { 1200, thunk_gfx_DoPixelFunc_m },
