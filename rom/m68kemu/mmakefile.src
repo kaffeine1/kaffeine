@@ -1,4 +1,4 @@
-# Copyright (C) 2026, The AROS Development Team. All rights reserved.
+# Copyright (C) 2026-2027, The AROS Development Team. All rights reserved.
 #
 # m68kemu.library — Transparent M68K emulation for AmigaOS hunk binaries
 # Uses Moira (MIT license) as the CPU core
@@ -62,6 +62,7 @@ M68KEMU_FILES := \
     m68kemu_tasks \
     m68kemu_chipset \
     m68kemu_chips \
+    m68kemu_chipsview \
     m68kemu_devices \
     m68kemu_boopsi \
     m68kemu_socket \

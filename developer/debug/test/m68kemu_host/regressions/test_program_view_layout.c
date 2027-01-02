@@ -1,5 +1,5 @@
 /*
-    Copyright (C) 2026, The AROS Development Team. All rights reserved.
+    Copyright (C) 2026-2027, The AROS Development Team. All rights reserved.
 
     Host regression for the Views a 68k program gives to InitView(),
     MrgCop() and LoadView(). A View in its memory has eighteen bytes and 32
@@ -68,6 +68,12 @@ static BOOL m68k_write_allowed(struct M68KEmuContext *c, ULONG addr) { (void)c; 
 static void m68k_low_write_trap(struct M68KEmuContext *c, ULONG addr, const char *who)
 { (void)c; (void)addr; (void)who; }
 
+/* The chips' side of a View (m68kemu_chipsview.c), which test_chips_library.cpp checks */
+enum { MERGED = 77 };
+static ULONG chip_view;
+static LONG m68k_view_merge(struct M68KEmuContext *c, ULONG view) { (void)c; chip_view = view; return MERGED; }
+static void m68k_view_load(struct M68KEmuContext *c, ULONG view) { (void)c; chip_view = view; }
+
 #include "thunks.inc"
 
 static IPTR call(IPTR (*thunk)(struct M68KEmuContext *, void *), ULONG view)
@@ -90,11 +96,12 @@ static void start(APTR chips)
 
 static void test_init(void)
 {
-    UBYTE zero[18] = { 0 };
+    /* All zero but DyOffset and DxOffset, the corner of a usual display */
+    const UBYTE expected[18] = { [13] = 0x2C, [15] = 0x81 };
 
     start(NULL);
     call(CALL_INITVIEW, OWN);
-    check(!raw_calls && !inits && !memcmp(memory + OWN, zero, sizeof(zero)), "InitView() clears the program's View");
+    check(!raw_calls && !inits && !memcmp(memory + OWN, expected, sizeof(expected)), "InitView() sets up the program's View");
     check(memory[OWN + 18] == GUARD && memory[OWN - 1] == GUARD, "and nothing around its eighteen bytes");
     call(CALL_INITVIEW, MEM_SIZE - 17);
     call(CALL_INITVIEW, 0);
@@ -138,9 +145,11 @@ static void test_shown_by_aros(void)
 static void test_own_display(void)
 {
     start(&ctx);
-    check(call(CALL_MRGCOP, SCREENS) == MCOP_OK && !raw_calls && !merges, "with its own display MrgCop() leaves AROS alone");
+    check(call(CALL_MRGCOP, SCREENS) == MERGED && chip_view == SCREENS && !raw_calls && !merges,
+          "with its own display MrgCop() is the chips' and leaves AROS alone");
     call(CALL_LOADVIEW, OWN);
-    check(!raw_calls && !loads && m68k_read32(&ctx, GB + M68K_GB_ACTIVIEW) == OWN, "and LoadView() sets its ActiView");
+    check(!raw_calls && !loads && m68k_read32(&ctx, GB + M68K_GB_ACTIVIEW) == OWN && chip_view == OWN,
+          "and LoadView() sets its ActiView and goes to the chips");
 }
 
 int main(void)

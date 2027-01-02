@@ -281,7 +281,7 @@ and native AROS C functions. There are two kinds:
     RPort/UserPort/WScreen sub-shadows), `AutoRequest` (IntuiText chain
     translation)
   - **graphics**: `OpenFont` (TextAttr translation), `LoadRGB4` (big-endian
-    byte-swap), `Move`/`Draw`/`Text`/`RectFill`/`SetAPen`/`SetBPen`/`SetDrMd`/
+    byte-swap, and a ViewPort in the program's memory), `Move`/`Draw`/`Text`/`RectFill`/`SetAPen`/`SetBPen`/`SetDrMd`/
     `SetABPenDrMd`/`ScrollRaster`/`TextLength`/`SetFont` (RastPort shadow
     resolution via `resolve_rp`)
 

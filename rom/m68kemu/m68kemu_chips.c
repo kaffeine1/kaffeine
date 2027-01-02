@@ -1,5 +1,5 @@
 /*
-    Copyright (C) 2026, The AROS Development Team. All rights reserved.
+    Copyright (C) 2026-2027, The AROS Development Team. All rights reserved.
 
     The custom chips of a library, for one program: m68kemu's side of the
     interface of m68kemu_chips.h, which CHIPSET.md specifies. The library
@@ -55,6 +55,8 @@ UQUAD m68k_chips_host_clock(struct M68KEmuContext *ctx, ULONG *hz)
 #define CHIPS_COP2LC 0x084
 #define CHIPS_COPJMP2 0x08A
 #define CHIPS_VPOSW 0x02A
+#define CHIPS_VPOSR  0x004
+#define CHIPS_VHPOSR 0x006
 #define CHIPS_SPR0PT 0x120
 
 /* The copper lists of a machine that shows nothing. The first, as the one
@@ -467,6 +469,69 @@ static void chips_gfxbase(struct M68KEmuContext *ctx, ULONG gb)
     m68k_write32(ctx, gb + M68K_GB_SHFLIST, c->cop_second);
 }
 
+/* LoadView(): the list of the frame is noted where the program and the
+   vertical blank below find it, and the system's list jumps to it from the
+   next frame on. */
+void m68k_chips_frame(struct M68KEmuContext *ctx, ULONG list)
+{
+    struct M68KChips *c = ctx->chips;
+    ULONG gb = M68KEmu_FindLibBase(ctx, "graphics.library");
+
+    if (!c || !c->cop_second || c->failed)
+        return;
+    if (!list)
+        list = c->cop_second;
+    if (gb)
+    {
+        m68k_write32(ctx, gb + M68K_GB_LOFLIST, list);
+        m68k_write32(ctx, gb + M68K_GB_SHFLIST, list);
+    }
+    chips_write16(ctx, CHIPS_COP2LC, list >> 16);
+    chips_write16(ctx, CHIPS_COP2LC + 2, list & 0xFFFF);
+}
+
+ULONG m68k_chips_frame_list(struct M68KEmuContext *ctx)
+{
+    ULONG gb = M68KEmu_FindLibBase(ctx, "graphics.library");
+
+    return gb ? m68k_read32(ctx, gb + M68K_GB_LOFLIST) : 0;
+}
+
+LONG m68k_chips_beam(struct M68KEmuContext *ctx)
+{
+    LONG high = chips_read16(ctx, CHIPS_VPOSR) & 7;
+
+    return high << 8 | chips_read16(ctx, CHIPS_VHPOSR) >> 8;
+}
+
+/* What a task slept counts at once, before the chips have gone through it. */
+UQUAD m68k_chips_now(struct M68KEmuContext *ctx)
+{
+    return ctx->chips->cpu_time + ctx->chips->idle;
+}
+
+/* A frame has 313 lines, or 312 when it is a short one. The time is a few
+   clocks into the line, so that what the chips request at its start is there. */
+UQUAD m68k_chips_line_at(struct M68KEmuContext *ctx, LONG line)
+{
+    const UWORD high = chips_read16(ctx, CHIPS_VPOSR), low = chips_read16(ctx, CHIPS_VHPOSR);
+    LONG lines = line - ((high & 7) << 8 | low >> 8);
+
+    if (lines <= 0)
+        lines += (high & 0x8000) ? 313 : 312;
+    /* A line the chips cannot be at */
+    if (lines <= 0)
+        lines = 1;
+    return ctx->chips->cpu_time + (UQUAD)lines * ctx->chips->line - (low & 0xFF) + 8;
+}
+
+ULONG m68k_chips_us(struct M68KEmuContext *ctx, UQUAD clocks)
+{
+    const struct M68KChips *c = ctx->chips;
+
+    return c->failed || !c->host_hz ? 0 : (ULONG)(clocks * 1000000 / c->clock_hz) + 1;
+}
+
 /* What graphics.library's server of the vertical blank does for the
    Copper: the list of the frame goes to COP2LC, where the system's list
    jumps. A program that stores its list in GfxBase->LOFlist and leaves the
@@ -515,6 +580,7 @@ static void chips_close(struct M68KEmuContext *ctx)
 
     if (!c)
         return;
+    m68k_view_close(ctx);
     if (c->chips)
         c->ops->close(c->chips);
     if (c->base)

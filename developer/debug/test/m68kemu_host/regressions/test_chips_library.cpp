@@ -1,5 +1,5 @@
 /*
-    Copyright (C) 2026, The AROS Development Team. All rights reserved.
+    Copyright (C) 2026-2027, The AROS Development Team. All rights reserved.
 
     The chips of a library (m68kemu_chips.c): how the library is opened and
     refused, what it is lent, how it is told the program's time, what of
@@ -9,6 +9,8 @@
 #include <exec/memory.h>
 #include <proto/dos.h>
 #include <proto/exec.h>
+#include <algorithm>
+#include <array>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 #include "m68kemu_intern.h"
 #include "m68kemu_offsets.h"
@@ -301,6 +304,32 @@ extern "C" ULONG M68KEmu_HeapAlloc(struct M68KEmuContext *ctx, ULONG size, ULONG
     return at;
 }
 
+static ULONG heap_freed;
+static unsigned heap_frees;
+
+extern "C" BOOL M68KEmu_HeapFreeExact(struct M68KEmuContext *, ULONG addr, ULONG)
+{
+    heap_freed = addr;
+    ++heap_frees;
+    return TRUE;
+}
+
+/* The native structure of a screen's ViewPort, and a ColorMap of words as a
+   program makes one by hand */
+static ULONG native_port;
+
+extern "C" void *shadow_lookup(struct M68KEmuContext *ctx, ULONG addr)
+{
+    return native_port && addr == native_port ? ctx : nullptr;
+}
+
+extern "C" LONG m68k_colormap_get(struct M68KEmuContext *ctx, ULONG cm, ULONG n)
+{
+    if (!cm || n >= m68k_read16(ctx, cm + 2))
+        return -1;
+    return m68k_read16(ctx, m68k_read32(ctx, cm + 4) + n * 2);
+}
+
 /* No check here writes where a thunk may not. */
 extern "C" void m68k_low_write_trap(struct M68KEmuContext *, ULONG, const char *) { std::abort(); }
 
@@ -360,6 +389,7 @@ static const char *eng_open(struct M68KEmuContext *)
 }
 
 extern "C" {
+#include "chips_view.inc"
 #include "chips_library.inc"
 #include "chips_launch.inc"
 #include "chips_engine.inc"
@@ -1611,6 +1641,8 @@ static void test_engine(const char *cpu, bool library, LONG expected, bool opene
     m68k_chipset_close(program.get());
 }
 
+#include "test_chips_view.inc"
+
 int main()
 {
     test_refusals();
@@ -1629,6 +1661,7 @@ int main()
     test_graphics_side();
     test_blitter_vector_data();
     test_graphics_side_without_lists();
+    test_views();
     test_cia_resource();
     test_waits(true);
     test_waits(false);
