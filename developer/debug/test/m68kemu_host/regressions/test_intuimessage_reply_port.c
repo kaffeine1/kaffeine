@@ -1,5 +1,5 @@
 /*
-    Copyright (C) 2026, The AROS Development Team. All rights reserved.
+    Copyright (C) 2026-2027, The AROS Development Team. All rights reserved.
 
     The 68k copy of a native IntuiMessage and its reply port. The copy shows a reply port when the native message has one:
     the same 68k address for the same native port every time, a copy that reads as an empty MsgPort, and PutMsg() to it reaches
@@ -107,6 +107,7 @@ struct M68KEmuContext
     UBYTE mem[0x6000]; ULONG mem_size;
     struct { struct Task *owner; } gil;
     struct M68KChipset chipset;
+    void *chips;
     struct M68KTaskState state;
     BOOL low_guard, stubs_in_rom, faulted, forbid, disable, removed;
     struct MsgPort *retired_twins, *owned_ports[M68KEMU_MAX_OWNED_PORTS];
@@ -443,6 +444,7 @@ static void GT_ReplyIMsg(const struct IntuiMessage *im)
 static struct M68KTaskState *m68k_ts_find(struct M68KEmuContext *ctx, const struct Task *task) { return unregistered ? NULL : &ctx->state; }
 static BOOL m68k_task_removed(const struct M68KEmuContext *ctx) { return ctx->removed; }
 static BOOL m68k_chipset_irq_active_for(const struct M68KChipset *chip, const struct Task *task) { return chip->active; }
+static BOOL m68k_chips_wait_line(struct M68KEmuContext *ctx, LONG line) { return ctx->chips && !line; }
 static BOOL m68k_chipset_wait_armed(const struct M68KEmuContext *ctx, const void *cpu) { return armed; }
 static void m68k_delay_ticks(const struct M68KEmuContext *ctx, ULONG ticks) { WaitTOF(); }
 static ULONG m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG mask)

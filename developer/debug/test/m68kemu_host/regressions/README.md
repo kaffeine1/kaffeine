@@ -2397,13 +2397,14 @@ make -C developer/debug/test/m68kemu_host test-program-viewport-sanitize
 The runner compiles the thunks that the dispatch tables name for every call of
 graphics.library that takes a ViewPort or, for its colours, a ColorMap. The
 native doubles note one in the program's memory, which has the 68k layout and
-must not reach them. The fixture does what programs do before they show a View of
-their own: `InitVPort()` with the bytes around the ViewPort, `MakeVPort()`,
-`LoadRGB4()` into a ColorMap the program built by hand, whose table must hold the
-words and nothing past its `Count`, and into one of `GetColorMap()`, from which
-`GetRGB4()` must give them back. It checks the other colour calls, a missing
-ColorMap and one outside the program's memory, the answers of the calls that do
-nothing, and that a screen's ViewPort and a handle still go to the native calls.
+must not reach them. The fixture does what programs do before they show a View
+of their own: `InitVPort()` with the bytes around the ViewPort, `MakeVPort()`,
+`LoadRGB4()` into a ColorMap the program built by hand, whose table must hold
+the words and nothing past its `Count`, and into one of `GetColorMap()`, from
+which `GetRGB4()` must give them back. It checks the other colour calls, a
+missing ColorMap and one outside the program's memory, the answers of the calls
+that do nothing, which of them go to the chips of a library, and that a
+screen's ViewPort and a handle still go to the native calls.
 
 ## IntuitionBase lock
 
@@ -3545,17 +3546,17 @@ the dispatcher, and the end of the context must close it once.
 ## Whose View a program loads
 
 Run `make -C developer/debug/test/m68kemu_host test-program-view` or
-`test-program-view-sanitize` from the repository root. The runner extracts
-the note of a screen in the library bases and the `LoadView()`,
-`RemakeDisplay()` and `RethinkDisplay()` thunks, and reads the two manual
-tables for their entries. Native calls are counted. The fixture checks that
-a program on m68kemu's own chips reaches the native calls with NULL and with
-the View of its screens, for which AROS's stands, and keeps its `ActiView`,
-and that one with a library's chips changes only its own
-`ActiView`: NULL, a saved View, a View of its own, a View outside its
-memory, the View of the screens after the two display calls and after a
-failed one, and screens opened and closed while another View is loaded. It
-does not run a 68k program or a display.
+`test-program-view-sanitize` from the repository root. The runner extracts the
+note of a screen in the library bases and the `LoadView()`, `RemakeDisplay()`
+and `RethinkDisplay()` thunks, and reads the two manual tables for their
+entries. Native calls are counted. The fixture checks that a program on
+m68kemu's own chips reaches the native calls with NULL and with the View of its
+screens, for which AROS's stands, and keeps its `ActiView`, and that one with a
+library's chips changes only its own `ActiView`, and hands the View to the code
+for the chips: NULL, a saved View, a View of its own, a View outside its
+memory, the View of the screens after the two display calls and after a failed
+one, and screens opened and closed while another View is loaded. It does not
+run a 68k program or a display.
 
 ## Chips of a library
 
@@ -3564,17 +3565,17 @@ make -C developer/debug/test/m68kemu_host test-chips-library
 make -C developer/debug/test/m68kemu_host test-chips-library-sanitize
 ```
 
-The host `test` target runs the ordinary fixture. It uses the selected
-tree's `m68kemu_chips.c` without its two calls out of m68kemu, into the
-library and to the host's clock, the chipset module, the interpreter's memory callbacks with the methods that tell the
-chips the time, `m68k_chipset_select()` and the engine's `eng_select()`. The
-fixture is `chipset.library`: it can be absent, answer with any table, and
-its chips record every call with its time and answer the state a check set;
-they can request an interrupt at times a check gives, and have a deadline
-that moves. The host's clock is a number a check sets.
-A stand-in for the interpreter's core runs instructions a check writes, with
-the cycles it gives them. It needs Python 3.9+ and a C++20 compiler, and no
-Moira checkout.
+The host `test` target runs the ordinary fixture. It uses the selected tree's
+`m68kemu_chipsview.c`, its `m68kemu_chips.c` without its two calls out of
+m68kemu, into the library and to the host's clock, the chipset module, the
+interpreter's memory callbacks with the methods that tell the chips the time,
+`m68k_chipset_select()` and the engine's `eng_select()`. The fixture is
+`chipset.library`: it can be absent, answer with any table, and its chips
+record every call with its time and answer the state a check set; they can
+request an interrupt at times a check gives, and have a deadline that moves.
+The host's clock is a number a check sets. A stand-in for the interpreter's
+core runs instructions a check writes, with the cycles it gives them. It needs
+Python 3.9+ and a C++20 compiler, and no Moira checkout.
 
 The checks cover every refusal of `CHIPSET.md` section 2 with its line, the
 library and the chips closed again and the program's memory left whole; what
@@ -3608,10 +3609,22 @@ same way, a requested stop ending it without either; and `M68KEMU_CPU` with
 such chips: `jit` refused, `auto` and the rest on the interpreter, the
 engine's library opened only for m68kemu's own chips.
 
-Not covered here: the catch-up before an exception or a library call
+`test_chips_view.inc` checks the Views of a program. It compares the whole
+Copper list of 320 by 200 points in four planes, word by word, and the
+writes of `LoadView()`: `COP2LC` and the DMA. Then it checks colours set after
+that, with a ColorMap and without one; a second list for the same View, one
+that grows, one that is freed while it is shown, and no memory; a scroll by
+5 points and 3 rows, and columns left of the display; high resolution,
+hold-and-modify, half-brite and dual playfields; a ViewPort that ends past
+line 255, and two that touch; a user Copper list in two parts, one that leads
+back to itself, and waits around line 256; and the time of a line counted
+from the beam.
+
+Not covered here: the picture that the chips make of such a list; the sleep of
+`m68k_chips_wait_line()`; the catch-up before an exception or a library call
 (`prepareException()`), and the wait itself (`wait_cycle()` and
-`M68KEmu_ServiceWaitIRQs()`), whose calls into the chipset module the
-fixture makes in their place. That the lock tells the chips is in
+`M68KEmu_ServiceWaitIRQs()`), whose calls into the chipset module the fixture
+makes in their place. That the lock tells the chips is in
 `test-execbase-thistask`.
 
 What a program can then do with 0x100-0x1BF, and that every path through

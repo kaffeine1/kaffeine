@@ -1,5 +1,5 @@
 /*
-    Copyright (C) 2026, The AROS Development Team. All rights reserved.
+    Copyright (C) 2026-2027, The AROS Development Team. All rights reserved.
 
     m68kemu.library — more than one task in a 68k program: its processes,
     and the messages they and other programs send each other.
@@ -630,6 +630,47 @@ void m68k_delay_ticks(struct M68KEmuContext *ctx, ULONG ticks)
     timer_reap((struct IORequest *)req, TRUE);
     if (nested)
         DeleteIORequest((struct IORequest *)req);
+}
+
+struct LineWait
+{
+    struct M68KEmuContext *ctx;
+    UQUAD at;
+};
+
+static BOOL line_reached(struct M68KWait *wait, void *data)
+{
+    const struct LineWait *line = (const struct LineWait *)data;
+    UQUAD now;
+
+    /* The program can end, and its chips with it, while one of its tasks sleeps here. */
+    if (!line->ctx->chips)
+        return TRUE;
+    now = m68k_chips_now(line->ctx);
+    if (now >= line->at)
+        return TRUE;
+    wait->limit_us = m68k_chips_us(line->ctx, line->at - now);
+    return FALSE;
+}
+
+/* Sleep until the display of the program's chips begins a line, so that a
+   loop around WaitTOF() runs once a frame however long its work takes. FALSE:
+   there is no clock for it, and the caller waits for the host's time. */
+BOOL m68k_chips_wait_line(struct M68KEmuContext *ctx, LONG line)
+{
+    struct M68KTaskState *ts = m68k_ts(ctx);
+    struct M68KWait wait = {0, 0, 0, FALSE, TRUE};
+    struct LineWait to = {ctx, 0};
+
+    if (!ctx->chips || !m68k_chips_us(ctx, 0) || m68k_task_removed(ctx) || !ts->cur_cpu || !cia_wait_req(ts))
+        return FALSE;
+    /* A wait inside an interrupt server cannot use the timer of the outer one. */
+    if (ts->cia_req->tr_node.io_Message.mn_Node.ln_Type)
+        return FALSE;
+    to.at = m68k_chips_line_at(ctx, line);
+    if (wait_until(ctx, ts, &wait, line_reached, &to) || !wait.slept)
+        SetSignal(0, SIGF_M68KEMU);
+    return TRUE;
 }
 
 /* whether a process of the program has this fh_Type port as its console

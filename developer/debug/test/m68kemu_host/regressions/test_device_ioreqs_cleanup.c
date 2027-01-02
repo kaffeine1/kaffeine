@@ -1,5 +1,5 @@
 /*
-    Copyright (C) 2026, The AROS Development Team. All rights reserved.
+    Copyright (C) 2026-2027, The AROS Development Team. All rights reserved.
 
     Host regression for device IORequest task-end draining and context teardown:
     - Departing task drains its own in-flight async IORequests with GIL released
@@ -206,6 +206,7 @@ struct M68KEmuContext {
         struct { struct Task *owner; } irq[M68KEMU_IRQ_LEVELS + 1];
     } chipset;
     struct { ULONG depth; } gil;
+    void *chips;
     BOOL input_control;
     APTR emu_task;
     struct Task *this_task;
@@ -1040,6 +1041,7 @@ static struct IORequest *CreateIORequest(const struct MsgPort *port, ULONG size)
 static void DeleteIORequest(const struct IORequest *io) { (void)io; abort(); }
 static unsigned native_tofs;
 static void WaitTOF(void) { native_tofs++; }
+static BOOL m68k_chips_wait_line(struct M68KEmuContext *ctx, LONG line) { return ctx->chips && !line; }
 static ULONG m68k_chipset_wait_us(const struct M68KEmuContext *ctx, ULONG vbr, unsigned ipl)
 { (void)ctx; (void)vbr; (void)ipl; return UINT32_MAX; } /* No chipset in this fixture. */
 static void M68KEmu_ServiceWaitIRQs(const struct M68KEmuContext *ctx, const void *cpu)

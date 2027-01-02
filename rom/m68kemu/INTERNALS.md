@@ -846,9 +846,10 @@ program signal. After it has run one it signals the private bit again,
 because more replies can already be queued. A `Delay()` that waits on the
 bridge timer does the same. `Delay()` and `WaitTOF()` take that timer while
 a request of the task on a soft port still has its interrupt to run, also
-without a chipset interrupt. `WaitTOF()` then lasts one tick. If the timer
-cannot be opened, both stay native. Such a native wait, `WaitIO()` and
-`DoIO()` on the timer device and native calls that block leave these
+without a chipset interrupt. `WaitTOF()` then lasts one tick. With the chips
+of a library it lasts until their next frame (`m68k_chips_wait_line()`). If
+the timer cannot be opened, both stay native. Such a native wait, `WaitIO()`
+and `DoIO()` on the timer device and native calls that block leave these
 interrupts to the outer loops.
 
 `WaitPort()` on a native port waits in the bridge on the port's signal bit,
@@ -1667,7 +1668,8 @@ The manual DOS entry at -204 takes precedence over the generated
   Intuition's View. `InitView()` clears the 18 bytes and sets
   the offsets of a usual display, `DxOffset` 0x81 and `DyOffset` 0x2C. For a
   View of the program's own `MrgCop()` merges nothing, and `LoadView()` leaves
-  the display as it is, with a line in the log. Limit: such a View is not shown.
+  the display as it is, with a line in the log. Limit: such a View is not shown
+  on m68kemu's own chips.
   A ViewPort in the program's memory, 40 bytes in the 68k layout, does not
   reach native code either (`native_viewport()`), which gets only the one of a
   screen or a handle. `InitVPort()` clears the 40 bytes and sets
@@ -1683,7 +1685,10 @@ The manual DOS entry at -204 takes precedence over the generated
   `CoerceMode()`, `AllocDBufInfo()` and `CVideoCtrlTagList()` do nothing and
   say so where they have an answer. `VideoControl()` refuses a ColorMap built
   by hand and does not attach a ViewPort of the program's.
-  For a program with the chips of a library `LoadView()` sets the program's
+  For a program with the chips of a library `MrgCop()` builds a Copper list for
+  its View and `LoadView()` gives it to them (`m68kemu_chipsview.c`). The
+  colour calls, `ScrollVPort()`, `FreeCprList()`, `WaitTOF()`, `WaitBOVP()`
+  and `VBeamPos()` work on that display as well. `LoadView()` sets the program's
   `ActiView` and nothing of AROS, and `RemakeDisplay()` and `RethinkDisplay()`
   bring back the View of its screens (`CHIPSET.md`, section 9). When the
   program supplies a classic planar BitMap in program memory (`SA_BitMap` or
@@ -2292,8 +2297,9 @@ writes.
   own `UCopList`, `CopList` and `CopIns` structures, in its heap and in the 68k
   layout. Nothing of them reaches native code except the display's side of a
   native ViewPort in `FreeVPortCopLists`, which frees the `UCopList` too.
-  Limit: such a list changes nothing on the screen, so colour changes and
-  splits that a program makes with it are missing
+  With the chips of a library `MrgCop()` merges the lists of a View's
+  ViewPorts. Limit: on a screen of AROS such a list changes nothing, so colour
+  changes and splits that a program makes with it are missing
 - Area fill: `InitArea`, `InitTmpRas`, `AreaMove`, `AreaDraw`, `AreaEllipse`,
   `AreaEnd`, `Flood` with native `AreaInfo`/`TmpRas` twins; `PolyDraw`
 - Regions: `AndRectRegion`, `OrRectRegion`, `XorRectRegion`, `ClearRectRegion`

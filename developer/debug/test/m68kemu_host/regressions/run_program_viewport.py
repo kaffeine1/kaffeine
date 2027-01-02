@@ -18,14 +18,14 @@ CALLS = {
     'FREECOLORMAP': '576', 'GETRGB4': '582', 'SCROLLVPORT': '588', 'SETRGB4CM': '630',
     'GETVPMODEID': '792', 'CALCIVG': '828', 'ATTACHPALEXTRA': '834', 'SETRGB32': '852',
     'LOADRGB32': '882', 'GETRGB32': '900', 'COERCEMODE': '936', 'ALLOCDBUFINFO': '966',
-    'SETRGB32CM': '996', 'CHANGEEXTSPRITE': '1026',
+    'SETRGB32CM': '996', 'VBEAMPOS': '384', 'CHANGEEXTSPRITE': '1026',
 }
 VIEW = ('MVP_OK', 'MVP_NO_DISPLAY')
 LAYOUT = ('M68K_VP_COLORMAP', 'M68K_VP_SPRITEPRI', 'M68K_SIZEOF_VP', 'M68K_CM_COUNT', 'M68K_CM_COLORTABLE')
 HEADER = ('m68k_to_host_or_shadow', 'm68k_in_mem', 'm68k_read16', 'm68k_read32', 'm68k_write16', 'm68k_write32')
 # A tree without these gives the program's structures to native code.
 HELPERS = ('native_view', 'native_behind', 'native_viewport', 'native_colormap', 'colormap_word',
-           'colormap_set', 'colormap_get', 'viewport_color')
+           'colormap_set', 'm68k_colormap_get', 'viewport_color')
 
 
 def prepare(source, output):

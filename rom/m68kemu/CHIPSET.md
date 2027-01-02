@@ -1,5 +1,5 @@
 <!--
-    Copyright (C) 2026, The AROS Development Team. All rights reserved.
+    Copyright (C) 2026-2027, The AROS Development Team. All rights reserved.
 -->
 
 # m68kemu.library: the interface of an optional library of custom chips, version 1
@@ -158,7 +158,7 @@ not sleep adds nothing, and the chips stand still for it. On a host without
 a clock (no `timer.device`) no sleep adds anything.
 
 The waits m68kemu makes for the program (`Wait`, `WaitPort`, `Delay`,
-`WaitIO`, a packet sent to a handler) take the chips through that time
+`WaitTOF`, `WaitIO`, a packet sent to a handler) take the chips through that time
 while it passes. Such a wait sleeps 20 ms at a time at most. When a source
 of the chips can interrupt it (section 7) it sleeps until their deadline,
 or 1 ms when they say `follow`. After each sleep it advances the chips
@@ -305,8 +305,49 @@ are its own. `LoadView()` sets the `ActiView` of the program's GfxBase and
 does not reach AROS, whose display stays as it was; a View outside the
 program's memory is refused with a line in the log. `RemakeDisplay()` and
 `RethinkDisplay()` make the native call and then bring back the View of the
-program's screens. `MrgCop()` does not reach AROS either, and no Copper list
-is built from a View: the chips show what the program writes to them.
+program's screens. `MrgCop()` does not reach AROS either.
+
+The chips show a View that the program builds from its own structures
+(`m68kemu_chipsview.c`). `MakeVPort()` succeeds and builds nothing.
+`MrgCop()` makes one Copper list for all ViewPorts in the program's Chip RAM
+and puts it in the View's `LOFCprList`; called again for the same View it
+writes the same list, unless the program cleared that field to have a second
+one. `LoadView()` stores the list in `LOFlist` and `SHFlist` of the GfxBase
+and in `COP2LC`, where the system's first list, the one in `COP1LC` and
+`copinit`, jumps after it has set the eight sprite pointers to an empty
+sprite, and turns the DMA of the Copper and the bitplanes on. `COP1LC`
+itself is left alone, as a program that takes the machine puts it back from
+`copinit`. `LoadView(NULL)` and a View without a list give the Copper an
+empty list and turn the bitplanes off. Later calls of `LoadRGB4()`,
+`SetRGB4()` and the like change the colours in the list as well as in the
+ColorMap, and `ScrollVPort()` the pointers, the delay, the fetch and the
+modulo. A ViewPort without a ColorMap has its colours in the lists only, 32
+of them and black until they are set. `FreeCprList()` frees such a list.
+
+Shown are low and high resolution without interlace, one ViewPort below the
+other, up to six planes with half-brite and hold-and-modify (four in high
+resolution), dual playfields, scrolling with `RxOffset` and `RyOffset`, and
+the user Copper list of a ViewPort. The Copper has the line above a ViewPort
+for its moves: when two touch, the second loses its first row. In a user
+Copper list a wait counts from the top of the ViewPort; column 0 is the
+start of the line, any other counts low resolution pixels from the left edge
+of the ViewPort. What waits for a line below it is left out. Limits:
+
+- an interlaced View shows its first rows only, as if it had no interlace,
+  and there is no list for the short frames;
+- no AGA: the first 32 colours, four bits a gun, and no `FMODE`;
+- high resolution scrolls in steps of two pixels;
+- the sprites of graphics.library (`MoveSprite()`, `ChangeSprite()`) and its
+  GELs are not shown;
+- `ChangeVPBitMap()`, genlock and the mode IDs of a ColorMap do nothing;
+  `VP_HIDE` leaves a ViewPort out at the next `MrgCop()`;
+- a program's Intuition screens are AROS's, and a View with the ViewPort of
+  a screen in it does not show that one.
+
+`WaitTOF()` returns when the chips begin their next frame, `WaitBOVP()` when
+they are below the ViewPort, and `VBeamPos()` answers their line. A loop
+around `WaitTOF()` so runs once a frame, whatever its work takes. Without a
+timer for the wait it lasts a fiftieth of a second of the host's.
 
 A screen that such a program opens is still a screen of AROS, and it opens
 behind the others, whatever `SA_Behind` the program gave. A loader opens an

@@ -1,5 +1,5 @@
 /*
-    Copyright (C) 2026, The AROS Development Team. All rights reserved.
+    Copyright (C) 2026-2027, The AROS Development Team. All rights reserved.
     m68kemu.library internals — full containment memory model
 */
 #ifndef M68KEMU_INTERN_H
@@ -497,6 +497,8 @@ struct M68KEmuContext
     ULONG   screen_view;        /* the 68k View of the program's screens (note_screen_in_bases()) */
     struct M68KChips *chips;    /* the chips of a library (m68kemu_chips.c), or NULL */
     ULONG   chipset_ram;        /* where their Chip RAM ends */
+    struct M68KViewList *view_lists;    /* the Copper lists of the program's Views (m68kemu_chipsview.c) */
+    struct M68KViewColors *view_colors; /* and the colours of its ViewPorts without a ColorMap */
     BOOL    chipset_behind;     /* they are behind the program's time: catch up before its memory is written */
     ULONG   irq_stack_top;      /* containment stack for the interrupt frame in user mode */
 
@@ -892,7 +894,25 @@ ULONG m68k_ioreq_of(struct M68KEmuContext *ctx, APTR native);
 void  m68k_ioreq_out(struct M68KEmuContext *ctx, APTR native);
 ULONG m68k_ioreq_getmsg(struct M68KEmuContext *ctx, struct Message *msg);
 void  m68k_watchdog_stop(struct M68KEmuContext *ctx);
+BOOL  m68k_chips_wait_line(struct M68KEmuContext *ctx, LONG line);
+/* m68kemu_chips.c, for a program with the chips of a library */
+void  m68k_chips_frame(struct M68KEmuContext *ctx, ULONG list);     /* the Copper list of each frame; 0: an empty one */
+ULONG m68k_chips_frame_list(struct M68KEmuContext *ctx);
+LONG  m68k_chips_beam(struct M68KEmuContext *ctx);                  /* the line the display is at */
+UQUAD m68k_chips_now(struct M68KEmuContext *ctx);                   /* the program's time, in the chips' unit */
+UQUAD m68k_chips_line_at(struct M68KEmuContext *ctx, LONG line);    /* when a line begins next */
+ULONG m68k_chips_us(struct M68KEmuContext *ctx, UQUAD clocks);      /* 0: no time passes in a sleep */
+/* m68kemu_chipsview.c, for a program with the chips of a library */
+LONG  m68k_view_merge(struct M68KEmuContext *ctx, ULONG view);
+void  m68k_view_load(struct M68KEmuContext *ctx, ULONG view);
+void  m68k_view_free(struct M68KEmuContext *ctx, ULONG cpr);
+void  m68k_view_port_init(struct M68KEmuContext *ctx, ULONG vp);
+void  m68k_view_color(struct M68KEmuContext *ctx, ULONG vp, ULONG n, UWORD rgb);
+void  m68k_view_scroll(struct M68KEmuContext *ctx, ULONG vp);
+LONG  m68k_view_bottom(struct M68KEmuContext *ctx, ULONG vp);
+void  m68k_view_close(struct M68KEmuContext *ctx);
 /* m68kemu_thunks.c */
+LONG  m68k_colormap_get(struct M68KEmuContext *ctx, ULONG cm, ULONG n);   /* 0x0RGB, or -1 for none */
 void  m68k_asl_cleanup(struct M68KEmuContext *ctx);
 void  m68k_publish_screens(struct M68KEmuContext *ctx, ULONG ib, struct Library *native);
 void  m68k_publish_gfxbase(struct M68KEmuContext *ctx, ULONG gb, struct Library *native);

@@ -1,5 +1,5 @@
 /*
-    Copyright (C) 2026, The AROS Development Team. All rights reserved.
+    Copyright (C) 2026-2027, The AROS Development Team. All rights reserved.
 
     Whose View a 68k program loads. A program on m68kemu's own chips is shown
     by AROS, and its LoadView() is the native call for NULL and for the View
@@ -40,7 +40,8 @@ struct M68KEmuContext {
 struct FakeCpu { ULONG a[8]; };
 #define THUNK_A(n) (((struct FakeCpu *)cpu)->a[(n)])
 
-static unsigned checks, failures, loads, rethinks, remakes, logs;
+static unsigned checks, failures, loads, rethinks, remakes, logs, chip_loads;
+static ULONG chip_view;
 static APTR loaded;
 static LONG display_failure;
 static ULONG next_block = 0x5000;
@@ -116,6 +117,9 @@ static void *m68k_to_host_or_shadow(struct M68KEmuContext *ctx, ULONG addr) { (v
 static LONG RemakeDisplay(void) { remakes++; return display_failure; }
 static LONG RethinkDisplay(void) { rethinks++; return display_failure; }
 
+/* The chips' side of a View (m68kemu_chipsview.c), which test_chips_library.cpp checks */
+static void m68k_view_load(struct M68KEmuContext *ctx, ULONG view) { (void)ctx; chip_loads++; chip_view = view; }
+
 #include "view.inc"
 
 static UBYTE mem[0x8000];
@@ -130,7 +134,8 @@ static void start(struct M68KEmuContext *ctx, APTR chips)
     ctx->intuition_base = IB;
     ctx->gfx_base = GB;
     ctx->chips = chips;
-    loads = rethinks = remakes = logs = 0;
+    loads = rethinks = remakes = logs = chip_loads = 0;
+    chip_view = ~0U;
     loaded = NULL;
     display_failure = 0;
 }
@@ -169,6 +174,7 @@ static void test_shown_by_aros(void)
     check(thunk_intuition_RethinkDisplay_m(&ctx, NULL) == 0 && rethinks == 1 &&
           thunk_intuition_RemakeDisplay_m(&ctx, NULL) == 0 && remakes == 1 && actiview(&ctx) == view,
           "RethinkDisplay() and RemakeDisplay() are the native calls");
+    check(!chip_loads, "and no chips of a library hear of them");
     /* a View found in ActiView is the one of the screens, as before */
     m68k_write32(&ctx, GB + M68K_GB_ACTIVIEW, OWN);
     ctx.screen_view = 0;
@@ -194,6 +200,7 @@ static void test_own_display(void)
     start(&ctx, &ctx);
     load(&ctx, OWN);
     check(!loads && actiview(&ctx) == OWN, "a View loaded before any screen is the ActiView");
+    check(chip_loads == 1 && chip_view == OWN, "and goes to the chips");
     note_screen_in_bases(&ctx, SCREEN, TRUE);
     view = actiview(&ctx);
     check(view && view != OWN && view == ctx.screen_view && !m68k_read32(&ctx, OWN) &&
@@ -202,6 +209,7 @@ static void test_own_display(void)
 
     load(&ctx, 0);
     check(!loads && !actiview(&ctx), "LoadView(NULL) clears ActiView and does not reach AROS");
+    check(chip_loads == 2 && !chip_view, "but reaches the chips");
     load(&ctx, 0);
     check(!loads && !actiview(&ctx), "also when repeated");
     load(&ctx, view);
@@ -210,13 +218,15 @@ static void test_own_display(void)
     check(!loads && actiview(&ctx) == OWN && !logs, "a View of the program's own becomes the ActiView");
 
     load(&ctx, sizeof(mem) - M68K_SIZEOF_VIEW + 1);
-    check(!loads && actiview(&ctx) == OWN && logs == 1, "a View outside the program's memory is refused, with a line");
+    check(!loads && actiview(&ctx) == OWN && logs == 1 && chip_loads == 5,
+          "a View outside the program's memory is refused, with a line");
     load(&ctx, sizeof(mem) - M68K_SIZEOF_VIEW);
     check(actiview(&ctx) == sizeof(mem) - M68K_SIZEOF_VIEW && logs == 1, "the last View that fits is taken");
 
     load(&ctx, 0);
     check(thunk_intuition_RethinkDisplay_m(&ctx, NULL) == 0 && rethinks == 1 && actiview(&ctx) == view,
           "RethinkDisplay() brings back the View of the screens");
+    check(chip_view == view, "for the chips as well");
     load(&ctx, OWN);
     check(thunk_intuition_RemakeDisplay_m(&ctx, NULL) == 0 && remakes == 1 && actiview(&ctx) == view,
           "and so does RemakeDisplay()");

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Check the chips of a library: how one is opened, lent memory, told the time and closed."""
-# Copyright (C) 2026, The AROS Development Team. All rights reserved.
+# Copyright (C) 2026-2027, The AROS Development Team. All rights reserved.
 
 import argparse
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess  # nosec B404 - the developer selects a test compiler
 import sys
@@ -32,6 +33,14 @@ def run(args, output):
     library = (bridge / 'm68kemu_chips.c').read_text()
     (output / 'chips_library.inc').write_text(
         library[library.index("/* CPU cycles in one of the chips' clocks"):])
+    # The Copper lists of the program's Views, all after the includes
+    view = (bridge / 'm68kemu_chipsview.c').read_text()
+    graphics = ''.join((root / 'compiler/include/graphics' / name).read_text(encoding='latin-1')
+                       for name in ('copper.h', 'view.h'))
+    constants = [re.search(r'(?m)^#define[ \t]+' + name + r'\b[^\n]*', graphics)[0] + '\n' for name in (
+        'COPPER_MOVE', 'COPPER_WAIT', 'CPRNXTBUF', 'MCOP_OK', 'MCOP_NO_MEM', 'MCOP_NOP',
+        'PFBA', 'DUALPF', 'HAM', 'VP_HIDE', 'HIRES')]
+    (output / 'chips_view.inc').write_text(''.join(constants) + view[view.index("/* The program's structures */"):])
     (output / 'chips_launch.inc').write_text(
         sections(bridge / 'm68kemu_run.c', 'm68k_chipset_select'))
     (output / 'chips_engine.inc').write_text(
@@ -43,7 +52,7 @@ def run(args, output):
     binary = output / 'test_chips_library'
     command = shlex.split(args.cxx) + [
         '-std=c++20', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-g',
-        '-I' + str(output), '-I' + str(HERE.parent / 'stubs'), '-I' + str(bridge),
+        '-I' + str(output), '-I' + str(HERE), '-I' + str(HERE.parent / 'stubs'), '-I' + str(bridge),
         '-idirafter', str(root / 'compiler/include'),
         str(HERE / 'test_chips_library.cpp'), '-o', str(binary),
     ]

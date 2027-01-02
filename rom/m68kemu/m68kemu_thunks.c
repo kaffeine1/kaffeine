@@ -1,5 +1,5 @@
 /*
-    Copyright (C) 2026, The AROS Development Team. All rights reserved.
+    Copyright (C) 2026-2027, The AROS Development Team. All rights reserved.
     m68kemu.library — native thunk implementations for exec and dos
 */
 #include <stddef.h>
@@ -6764,7 +6764,7 @@ static void colormap_set(struct M68KEmuContext *ctx, ULONG cm, ULONG n, ULONG r,
 }
 
 /* A colour as GetRGB4() answers it, -1 for none */
-static LONG colormap_get(struct M68KEmuContext *ctx, ULONG cm, ULONG n)
+LONG m68k_colormap_get(struct M68KEmuContext *ctx, ULONG cm, ULONG n)
 {
     struct ColorMap *native = native_colormap(ctx, cm);
     ULONG at;
@@ -6776,7 +6776,7 @@ static LONG colormap_get(struct M68KEmuContext *ctx, ULONG cm, ULONG n)
 }
 
 /* One colour of a ViewPort. That of a ViewPort in the program's memory goes
-   into its ColorMap and nowhere else. */
+   into its ColorMap and, with the chips of a library, its Copper lists. */
 static void viewport_color(struct M68KEmuContext *ctx, ULONG vp, ULONG n, ULONG r, ULONG g, ULONG b)
 {
     struct ViewPort *native = native_viewport(ctx, vp);
@@ -6784,7 +6784,11 @@ static void viewport_color(struct M68KEmuContext *ctx, ULONG vp, ULONG n, ULONG 
     if (native)
         SetRGB32(native, n, r, g, b);
     else if (m68k_in_mem(ctx, vp, M68K_SIZEOF_VP))
+    {
         colormap_set(ctx, m68k_read32(ctx, vp + M68K_VP_COLORMAP), n, r, g, b);
+        if (ctx->chips)
+            m68k_view_color(ctx, vp, n, (UWORD)((r >> 28) << 8 | (g >> 28) << 4 | b >> 28));
+    }
 }
 
 /* graphics -360: InitView(A1=view). A program's View starts at the usual top
@@ -6807,7 +6811,7 @@ static IPTR thunk_gfx_InitView_m(struct M68KEmuContext *ctx, void *cpu)
 }
 
 /* graphics -210: MrgCop(A1=view) -> D0=error. Nothing is merged for a View
-   that native code does not know. */
+   that native code does not know, unless the program's chips are a library's. */
 static IPTR thunk_gfx_MrgCop_m(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG view = THUNK_A(1);
@@ -6822,6 +6826,8 @@ static IPTR thunk_gfx_MrgCop_m(struct M68KEmuContext *ctx, void *cpu)
         UnlockIBase(lock);
         return error;
     }
+    if (ctx->chips)
+        return m68k_view_merge(ctx, view);
     return m68k_in_mem(ctx, view, M68K_SIZEOF_VIEW) && m68k_read32(ctx, view) ? MCOP_OK : MCOP_NOP;
 }
 
@@ -6844,7 +6850,10 @@ static IPTR thunk_gfx_LoadView_m(struct M68KEmuContext *ctx, void *cpu)
     else if (view && !m68k_in_mem(ctx, view, M68K_SIZEOF_VIEW))
         m68k_log(ctx, "LoadView: %08lx is no View of the program", (unsigned long)view);
     else
+    {
         program_view(ctx, view);
+        m68k_view_load(ctx, view);
+    }
     return 0;
 }
 
@@ -6854,7 +6863,10 @@ static IPTR thunk_gfx_LoadView_m(struct M68KEmuContext *ctx, void *cpu)
 static IPTR screens_view_loaded(struct M68KEmuContext *ctx, LONG failure)
 {
     if (ctx->chips && !failure && ctx->screen_view)
+    {
         program_view(ctx, ctx->screen_view);
+        m68k_view_load(ctx, ctx->screen_view);
+    }
     return (IPTR)failure;
 }
 
@@ -13072,7 +13084,7 @@ static IPTR thunk_gfx_SetRGB32_m(struct M68KEmuContext *ctx, void *cpu)
 /* graphics -582: GetRGB4(A0=cm, D0=n) -> D0=0x0RGB or -1 */
 static IPTR thunk_gfx_GetRGB4_m(struct M68KEmuContext *ctx, void *cpu)
 {
-    return (IPTR)colormap_get(ctx, THUNK_A(0), THUNK_D(0));
+    return (IPTR)m68k_colormap_get(ctx, THUNK_A(0), THUNK_D(0));
 }
 
 /* graphics -630: SetRGB4CM(A0=cm, D0=n, D1/D2/D3=RGB) */
@@ -13997,7 +14009,7 @@ static IPTR thunk_gfx_GetRGB32(struct M68KEmuContext *ctx, void *cpu)
     {
         for (ULONG i = 0; i < n; i++)
         {
-            LONG color = colormap_get(ctx, THUNK_A(0), first + i);
+            LONG color = m68k_colormap_get(ctx, THUNK_A(0), first + i);
 
             for (ULONG gun = 0; gun < 3 && color >= 0; gun++)
                 m68k_write32(ctx, table + (i * 3 + gun) * 4, (color >> (8 - gun * 4) & 15) * 0x11111111U);
@@ -16464,11 +16476,14 @@ static IPTR thunk_gfx_UpdateBitMap_m(struct M68KEmuContext *ctx, void *cpu)
     return 0;
 }
 
-/* graphics -270: WaitTOF(); the wait of a program that polls instead of reading a port */
+/* graphics -270: WaitTOF(); the wait of a program that polls instead of reading a
+   port. The frames of a library's chips are those of the program's own time. */
 static IPTR thunk_gfx_WaitTOF_m(struct M68KEmuContext *ctx, void *cpu)
 {
     m68k_window_flags_in(ctx);
-    if (m68k_chipset_wait_armed(ctx, cpu) || m68k_soft_delay_ready(ctx))
+    if (ctx->chips && m68k_chips_wait_line(ctx, 0))
+        ;
+    else if (m68k_chipset_wait_armed(ctx, cpu) || m68k_soft_delay_ready(ctx))
         m68k_delay_ticks(ctx, 1);
     else
         WaitTOF();
@@ -16478,7 +16493,8 @@ static IPTR thunk_gfx_WaitTOF_m(struct M68KEmuContext *ctx, void *cpu)
 
 /* The calls below take a ViewPort. Native code gets one of its own only
    (native_viewport()). For a ViewPort in the program's memory nothing is
-   built, moved or shown, and each answers what its comment says. */
+   built, moved or shown, and each answers what its comment says. With the
+   chips of a library MrgCop() and LoadView() show it (m68kemu_chipsview.c). */
 
 /* graphics -204: InitVPort(A0=vp): cleared but for the sprite priorities */
 static IPTR thunk_gfx_InitVPort_m(struct M68KEmuContext *ctx, void *cpu)
@@ -16492,6 +16508,8 @@ static IPTR thunk_gfx_InitVPort_m(struct M68KEmuContext *ctx, void *cpu)
     {
         memset(ctx->mem + vp, 0, M68K_SIZEOF_VP);
         ctx->mem[vp + M68K_VP_SPRITEPRI] = 0x24;
+        if (ctx->chips)
+            m68k_view_port_init(ctx, vp);
     }
     return 0;
 }
@@ -16516,15 +16534,29 @@ static IPTR thunk_gfx_MakeVPort_m(struct M68KEmuContext *ctx, void *cpu)
     return m68k_in_mem(ctx, vp, M68K_SIZEOF_VP) ? MVP_OK : MVP_NO_DISPLAY;
 }
 
-/* graphics -402: WaitBOVP(A0=vp): the next frame for the program's own */
+/* graphics -402: WaitBOVP(A0=vp): the next frame for the program's own, or the
+   line below it on the chips of a library */
 static IPTR thunk_gfx_WaitBOVP_m(struct M68KEmuContext *ctx, void *cpu)
 {
     struct ViewPort *native = native_viewport(ctx, THUNK_A(0));
 
+    if (!native && ctx->chips && m68k_in_mem(ctx, THUNK_A(0), M68K_SIZEOF_VP))
+    {
+        LONG line = m68k_view_bottom(ctx, THUNK_A(0));
+
+        if (m68k_chips_beam(ctx) >= line || m68k_chips_wait_line(ctx, line))
+            return 0;
+    }
     if (!native)
         return thunk_gfx_WaitTOF_m(ctx, cpu);
     WaitBOVP(native);
     return 0;
+}
+
+/* graphics -384: VBeamPos() -> D0=line, of the chips the program has */
+static IPTR thunk_gfx_VBeamPos_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    return ctx->chips ? (IPTR)m68k_chips_beam(ctx) : (IPTR)VBeamPos();
 }
 
 /* graphics -588: ScrollVPort(A0=vp) */
@@ -16534,6 +16566,8 @@ static IPTR thunk_gfx_ScrollVPort_m(struct M68KEmuContext *ctx, void *cpu)
 
     if (native)
         ScrollVPort(native);
+    else if (ctx->chips && m68k_in_mem(ctx, THUNK_A(0), M68K_SIZEOF_VP))
+        m68k_view_scroll(ctx, THUNK_A(0));
     return 0;
 }
 
@@ -16611,13 +16645,15 @@ static IPTR thunk_gfx_AllocDBufInfo_m(struct M68KEmuContext *ctx, void *cpu)
 }
 
 /* graphics -564: FreeCprList(A0=cprList). A list in the program's memory is
-   none that native code allocated. */
+   none that native code allocated, but it can be one of m68k_view_merge(). */
 static IPTR thunk_gfx_FreeCprList_m(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG list = THUNK_A(0);
 
     if (!m68k_in_mem(ctx, list, 1))
         FreeCprList(m68k_to_host_or_shadow(ctx, list));
+    else if (ctx->chips)
+        m68k_view_free(ctx, list);
     return 0;
 }
 
@@ -17269,6 +17305,7 @@ const struct M68KThunkEntry m68kemu_thunks_graphics_manual[] = {
     { 204, thunk_gfx_InitVPort_m },
     { 216, thunk_gfx_MakeVPort_m },
     { 288, thunk_gfx_SetRGB4_m },
+    { 384, thunk_gfx_VBeamPos_m },
     { 402, thunk_gfx_WaitBOVP_m },
     { 420, thunk_gfx_ChangeSprite_m },
     { 426, thunk_gfx_MoveSprite_m },

@@ -125,6 +125,17 @@ static const struct M68KStructLayout *shadow_find_layout(const char *name)
     return !strcmp(name, "ColorMap") ? &layouts[0] : !strcmp(name, "ViewPort") ? &layouts[1] : NULL;
 }
 
+/* The chips' side of a View (m68kemu_chipsview.c), which test_chips_library.cpp checks */
+static ULONG chip_vp, chip_color, chip_list, beam, line_wait;
+static void m68k_view_color(struct M68KEmuContext *c, ULONG vp, ULONG n, UWORD rgb) { (void)c; chip_vp = vp; chip_color = n << 16 | rgb; }
+static void m68k_view_port_init(struct M68KEmuContext *c, ULONG vp) { (void)c; chip_vp = vp; }
+static void m68k_view_scroll(struct M68KEmuContext *c, ULONG vp) { (void)c; chip_vp = vp; }
+static void m68k_view_free(struct M68KEmuContext *c, ULONG list) { (void)c; chip_list = list; }
+static LONG m68k_view_bottom(struct M68KEmuContext *c, ULONG vp) { (void)c; (void)vp; return 244; }
+static LONG m68k_chips_beam(struct M68KEmuContext *c) { (void)c; return beam; }
+static BOOL m68k_chips_wait_line(struct M68KEmuContext *c, LONG line) { (void)c; line_wait = line; return TRUE; }
+static ULONG VBeamPos(void) { return 10; }
+
 #include "thunks.inc"
 
 typedef IPTR Thunk(struct M68KEmuContext *, void *);
@@ -287,6 +298,35 @@ static void test_others(void)
     check(call(CALL_MAKEVPORT, VIEW, MEM_SIZE - 39) == MVP_NO_DISPLAY && !calls, "no ViewPort, no display");
 }
 
+/* With the chips of a library the calls also reach what shows the View. */
+static void test_chips(void)
+{
+    start();
+    call(CALL_INITVPORT, VP, 0);
+    m68k_write32(&ctx, VP + 4, CM);
+    check(call(CALL_VBEAMPOS, 0, 0) == 10, "without them VBeamPos() is the native call");
+    ctx.chips = &ctx;
+    color(CALL_SETRGB4, VP, 3, 1, 2, 3);
+    check(chip_vp == VP && chip_color == (3 << 16 | 0x123) && word(3) == 0x123, "a colour goes to the chips after the ColorMap");
+    chip_vp = 0;
+    call(CALL_INITVPORT, VP, 0);
+    check(chip_vp == VP, "InitVPort() goes there");
+    chip_vp = 0;
+    call(CALL_SCROLLVPORT, VP, 0);
+    check(chip_vp == VP, "and ScrollVPort() too");
+    call(CALL_FREECPRLIST, VP, 0);
+    check(chip_list == VP, "and FreeCprList()");
+    beam = 100;
+    check(call(CALL_VBEAMPOS, 0, 0) == 100, "VBeamPos() is the line of the chips");
+    call(CALL_WAITBOVP, VP, 0);
+    check(line_wait == 244 && !waits, "WaitBOVP() waits for the line below the ViewPort");
+    line_wait = 0;
+    beam = 250;
+    call(CALL_WAITBOVP, VP, 0);
+    check(!line_wait && !waits && !calls, "and not when the display is past it");
+    ctx.chips = NULL;
+}
+
 /* The ViewPort of a screen, and a handle, are native. */
 static void test_native_viewport(ULONG vp, const char *what)
 {
@@ -313,6 +353,7 @@ int main(void)
     test_bad_colormap();
     test_native_colormap();
     test_others();
+    test_chips();
     test_native_viewport(SCREEN_VP, "a screen's ViewPort goes to the native calls");
     test_native_viewport(VP_HANDLE, "a handle goes to the native calls");
     printf("program viewport: %d failed\n", failures);

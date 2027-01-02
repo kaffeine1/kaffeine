@@ -68,6 +68,12 @@ static BOOL m68k_write_allowed(struct M68KEmuContext *c, ULONG addr) { (void)c; 
 static void m68k_low_write_trap(struct M68KEmuContext *c, ULONG addr, const char *who)
 { (void)c; (void)addr; (void)who; }
 
+/* The chips' side of a View (m68kemu_chipsview.c), which test_chips_library.cpp checks */
+enum { MERGED = 77 };
+static ULONG chip_view;
+static LONG m68k_view_merge(struct M68KEmuContext *c, ULONG view) { (void)c; chip_view = view; return MERGED; }
+static void m68k_view_load(struct M68KEmuContext *c, ULONG view) { (void)c; chip_view = view; }
+
 #include "thunks.inc"
 
 static IPTR call(IPTR (*thunk)(struct M68KEmuContext *, void *), ULONG view)
@@ -139,9 +145,11 @@ static void test_shown_by_aros(void)
 static void test_own_display(void)
 {
     start(&ctx);
-    check(call(CALL_MRGCOP, SCREENS) == MCOP_OK && !raw_calls && !merges, "with its own display MrgCop() leaves AROS alone");
+    check(call(CALL_MRGCOP, SCREENS) == MERGED && chip_view == SCREENS && !raw_calls && !merges,
+          "with its own display MrgCop() is the chips' and leaves AROS alone");
     call(CALL_LOADVIEW, OWN);
-    check(!raw_calls && !loads && m68k_read32(&ctx, GB + M68K_GB_ACTIVIEW) == OWN, "and LoadView() sets its ActiView");
+    check(!raw_calls && !loads && m68k_read32(&ctx, GB + M68K_GB_ACTIVIEW) == OWN && chip_view == OWN,
+          "and LoadView() sets its ActiView and goes to the chips");
 }
 
 int main(void)
