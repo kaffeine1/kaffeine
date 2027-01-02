@@ -17,10 +17,11 @@ RIGEL_REVISION := $(shell cat $(CHIPSET_SRC)/deps/rigel.rev)
 RIGEL_ORIGIN   := $(patsubst %.git,%,$(shell cat $(CHIPSET_SRC)/deps/rigel.url))
 RIGEL_SRC      := $(PORTSDIR)/rigel/rigel-$(RIGEL_REVISION)
 
-# Built for the processors it has been tried on: so far x86_64 only.
+# Built for the processors it has been built and run on: x86_64 and AArch64.
 #MM- workbench-libs-complete : workbench-libs-chipset-build-$(AROS_TARGET_CPU)
 #MM- workbench-libs : workbench-libs-chipset-build-$(AROS_TARGET_CPU)
 #MM- workbench-libs-chipset-build-x86_64 : workbench-libs-chipset
+#MM- workbench-libs-chipset-build-aarch64 : workbench-libs-chipset
 #MM- workbench-libs-chipset : workbench-libs-chipset-library workbench-libs-chipset-run
 #MM workbench-libs-chipset-library : workbench-libs-chipset-rigel
 #MM workbench-libs-chipset-rigel : includes linklibs workbench-libs-chipset-fetch

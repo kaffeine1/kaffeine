@@ -108,8 +108,11 @@ names it.
 make workbench-libs-chipset
 ```
 
-It is part of `workbench-libs` on x86_64, the only processor it has been built
-and run on.
+It is part of `workbench-libs` on x86_64 and AArch64, the processors it has been
+built and run on. On AArch64 that was one native system, AROS for the Raspberry
+Pi in QEMU, with small test programs only;
+[custom-chips.md](../../../docs/kaffeine/custom-chips.md#what-has-been-run) has
+the details.
 
 ## Bringing in a newer revision
 
