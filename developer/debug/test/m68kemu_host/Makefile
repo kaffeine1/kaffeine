@@ -1117,6 +1117,18 @@ test-user-copper-sanitize:
 
 .PHONY: test-user-copper test-user-copper-sanitize
 
+# The Views a 68k program gives to InitView(), MrgCop() and LoadView().
+PROGRAM_VIEW_LAYOUT_ARGS ?=
+test: test-program-view-layout test-program-view-layout-sanitize
+
+test-program-view-layout:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_program_view_layout.py" --cc "$(CC)" $(PROGRAM_VIEW_LAYOUT_ARGS)
+
+test-program-view-layout-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_program_view_layout.py" --cc "$(CC)" --sanitize $(PROGRAM_VIEW_LAYOUT_ARGS)
+
+.PHONY: test-program-view-layout test-program-view-layout-sanitize
+
 # LockIBase() of a program that ends without UnlockIBase().
 IBASE_LOCK_ARGS ?=
 test: test-ibase-lock test-ibase-lock-sanitize

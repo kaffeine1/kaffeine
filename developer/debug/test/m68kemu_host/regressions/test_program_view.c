@@ -2,7 +2,8 @@
     Copyright (C) 2026, The AROS Development Team. All rights reserved.
 
     Whose View a 68k program loads. A program on m68kemu's own chips is shown
-    by AROS, and its LoadView() is the native call, as it always was. A
+    by AROS, and its LoadView() is the native call for NULL and for the View
+    of its screens, which is AROS's there. A
     program whose chips are a library's has a display of its own: LoadView()
     changes its ActiView and nothing of AROS, RemakeDisplay() and
     RethinkDisplay() bring back the View of its screens, and closing a screen
@@ -38,7 +39,6 @@ struct M68KEmuContext {
 
 struct FakeCpu { ULONG a[8]; };
 #define THUNK_A(n) (((struct FakeCpu *)cpu)->a[(n)])
-#define THUNK_PTR(n) ((THUNK_A(n)) ? (APTR)(ctx->mem + THUNK_A(n)) : NULL)
 
 static unsigned checks, failures, loads, rethinks, remakes, logs;
 static APTR loaded;
@@ -81,6 +81,13 @@ static void m68k_log(struct M68KEmuContext *ctx, const char *fmt, ...)
     logs++;
 }
 
+static void m68k_log_info(struct M68KEmuContext *ctx, const char *fmt, ...)
+{
+    (void)ctx;
+    (void)fmt;
+    logs++;
+}
+
 static ULONG M68KEmu_HeapAlloc(struct M68KEmuContext *ctx, ULONG size, ULONG flags)
 {
     ULONG a = next_block;
@@ -100,7 +107,12 @@ static ULONG M68KEmu_FindLibBase(struct M68KEmuContext *ctx, const char *name)
     return 0;
 }
 
+struct View { int unused; };
+static struct View view_lord;
+
 static void LoadView(APTR view) { loads++; loaded = view; }
+static struct View *ViewAddress(void) { return &view_lord; }
+static void *m68k_to_host_or_shadow(struct M68KEmuContext *ctx, ULONG addr) { (void)ctx; (void)addr; return NULL; }
 static LONG RemakeDisplay(void) { remakes++; return display_failure; }
 static LONG RethinkDisplay(void) { rethinks++; return display_failure; }
 
@@ -135,8 +147,8 @@ static void load(struct M68KEmuContext *ctx, ULONG view)
     check(thunk_gfx_LoadView_m(ctx, &cpu) == 0, "LoadView() returns nothing");
 }
 
-/* On m68kemu's own chips nothing changes: the native call, and the View of
-   the screens read from ActiView. */
+/* On m68kemu's own chips: the native call for what AROS can show, and the
+   View of the screens read from ActiView. */
 static void test_shown_by_aros(void)
 {
     struct M68KEmuContext ctx;
@@ -149,8 +161,11 @@ static void test_shown_by_aros(void)
     load(&ctx, 0);
     check(loads == 1 && loaded == NULL && actiview(&ctx) == view, "LoadView(NULL) is the native call");
     load(&ctx, OWN);
-    check(loads == 2 && loaded == mem + OWN && actiview(&ctx) == view && !logs,
-          "LoadView(view) is the native call");
+    check(loads == 1 && actiview(&ctx) == view && logs == 1,
+          "a View of the program's own does not reach it, with a line");
+    load(&ctx, view);
+    check(loads == 2 && loaded == &view_lord && actiview(&ctx) == view && logs == 1,
+          "the View of its screens is AROS's for the native call");
     check(thunk_intuition_RethinkDisplay_m(&ctx, NULL) == 0 && rethinks == 1 &&
           thunk_intuition_RemakeDisplay_m(&ctx, NULL) == 0 && remakes == 1 && actiview(&ctx) == view,
           "RethinkDisplay() and RemakeDisplay() are the native calls");

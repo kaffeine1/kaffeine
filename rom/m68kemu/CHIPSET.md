@@ -305,8 +305,8 @@ are its own. `LoadView()` sets the `ActiView` of the program's GfxBase and
 does not reach AROS, whose display stays as it was; a View outside the
 program's memory is refused with a line in the log. `RemakeDisplay()` and
 `RethinkDisplay()` make the native call and then bring back the View of the
-program's screens. No Copper list is built from a View: the chips show what
-the program writes to them.
+program's screens. `MrgCop()` does not reach AROS either, and no Copper list
+is built from a View: the chips show what the program writes to them.
 
 A screen that such a program opens is still a screen of AROS, and it opens
 behind the others, whatever `SA_Behind` the program gave. A loader opens an

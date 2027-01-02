@@ -1661,10 +1661,17 @@ The manual DOS entry at -204 takes precedence over the generated
   the program has put something else there, as one that takes the machine and
   loads its data over the low bases does, they are left alone until the last
   values shown are back.
-  `LoadView()` is the native call, except for a program with the chips of a
-  library, where it sets the program's `ActiView` and nothing of AROS, and
-  where `RemakeDisplay()` and `RethinkDisplay()` bring back the View of its
-  screens (`CHIPSET.md`, section 9). When the
+  A View in the program's memory has the 68k layout, 18 bytes, and does not
+  reach native code (`native_view()`). For the one in `ActiView` that shows the
+  program's screens, `MrgCop()` and `LoadView()` make the native call with
+  Intuition's View. `InitView()` clears the 18 bytes. For a View of the
+  program's own `MrgCop()` merges nothing, and `LoadView()` leaves the
+  display as it is, with a line in the log. Limit: such a View is not shown,
+  and `InitVPort()`, `MakeVPort()`, `LoadRGB4()` and the other calls for a
+  ViewPort still give one in the program's memory to native code.
+  For a program with the chips of a library `LoadView()` sets the program's
+  `ActiView` and nothing of AROS, and `RemakeDisplay()` and `RethinkDisplay()`
+  bring back the View of its screens (`CHIPSET.md`, section 9). When the
   program supplies a classic planar BitMap in program memory (`SA_BitMap` or
   `CUSTOMBITMAP` with `ns_CustomBitMap`), the bridge uses the opened native
   screen's size for each omitted or non-positive axis. The BitMap must have
